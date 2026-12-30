@@ -180,7 +180,8 @@
   ptr, ; 77: source location of the selected Integrator
   ptr, ptr, float, float, ; 78-81: selected lens path, aperture, diameter, focus
   ptr, ; 82: pending camera transform over shutter interval
-  i1, i1 ; 83-84: explicit sampler and SPPM seeds, including zero
+  i1, i1, ; 83-84: explicit sampler and SPPM seeds, including zero
+  i1, ptr ; 85-86: failed camera transform and source of the selected Camera
 }
 
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
@@ -3621,7 +3622,7 @@ ret_null:
 }
 
 ; Parse 16 floats inside [ ... ] into column-major -> row-major Transform
-define internal void @parse_matrix16(ptr %lex, ptr %out_xf) nounwind {
+define internal void @parse_matrix16(ptr %ctx, ptr %lex, ptr %out_xf) nounwind {
 entry:
   %a = alloca [16 x float], align 32
   %inverse = alloca [16 x float], align 32
@@ -3663,6 +3664,13 @@ transpose:
   br label %inv_done
 inv_fb:
   call void @pbrt_xform_identity(ptr %out_xf)
+  ; Keep the original camera matrix until the two endpoints can be checked.
+  %world_flag = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 15
+  %world = load i32, ptr %world_flag, align 4
+  %options = icmp eq i32 %world, 0
+  br i1 %options, label %keep_matrix, label %inv_done
+keep_matrix:
+  call void @pbrt_mat4_transpose(ptr %a, ptr %out_xf)
   br label %inv_done
 inv_done:
   ret void
@@ -4416,6 +4424,7 @@ set_cw:
 ; The scene takes ownership only when the final camera is committed.
 define internal void @snapshot_render_space(ptr %ctx, ptr %state, ptr %start) nounwind {
 entry:
+  %scratch = alloca %struct.SquareMatrix4, align 32
   %finish = alloca %struct.Transform, align 32
   %end = getelementptr %struct.PbrtGfxState, ptr %state, i64 0, i32 13
   %ctm = load %struct.Transform, ptr %end, align 16
@@ -4433,8 +4442,24 @@ entry:
   %t0 = load float, ptr %t0p, align 4
   %t1 = load float, ptr %t1p, align 4
   %mode = load i32, ptr %mp, align 4
+  %moving = call i1 @pbrt_transforms_differ(ptr %state, ptr %end)
+  br i1 %moving, label %check_inverse, label %build
+check_inverse:
+  %v0 = call i32 @pbrt_mat4_invert(ptr %state, ptr %scratch)
+  %v1 = call i32 @pbrt_mat4_invert(ptr %end, ptr %scratch)
+  %both = and i32 %v0, %v1
+  %invertible = icmp ne i32 %both, 0
+  br i1 %invertible, label %build, label %record
+build:
   %ok = call i1 @pbrt_camera_frame(ptr %start, ptr %finish, float %t0, float %t1, i32 %mode, ptr %frame, ptr %slot)
-  br i1 %ok, label %store, label %fallback
+  br label %record
+record:
+  ; A later Camera replaces both the saved location and transform status.
+  %valid = phi i1 [ false, %check_inverse ], [ %ok, %build ]
+  %status = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 85
+  %failed = xor i1 %valid, true
+  store i1 %failed, ptr %status, align 1
+  br i1 %valid, label %store, label %fallback
 store:
   %target = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 68
   %origin = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %frame, %struct.Vec3f zeroinitializer)
@@ -4582,16 +4607,45 @@ load:
   %mask = load ptr, ptr %mp, align 8
   %diameter = load float, ptr %ap, align 4
   %focus = load float, ptr %fp, align 4
+  %specified = icmp ne ptr %lens, null
+  br i1 %specified, label %read_lens, label %missing
+missing:
+  ret i32 -1
+read_lens:
   %id = call i32 @pbrt_realistic_lens_load_mask(ptr %lens, float %diameter, float %focus, float %diagonal, ptr %mask)
   %valid = icmp sge i32 %id, 0
   %value = add i32 %id, 3
-  %resolved = select i1 %valid, i32 %value, i32 0
+  %resolved = select i1 %valid, i32 %value, i32 -2
   ret i32 %resolved
 }
+
+@err_cam_shutter = private unnamed_addr constant [46 x i8] c"Camera shutterclose must exceed shutteropen.\0A\00", align 1
+@err_cam_motion = private unnamed_addr constant [49 x i8] c"Animated camera transform cannot be decomposed.\0A\00", align 1
+@err_cam_lens = private unnamed_addr constant [39 x i8] c"Realistic camera requires a lensfile.\0A\00", align 1
+@err_cam_invalid = private unnamed_addr constant [43 x i8] c"Could not read realistic camera lensfile.\0A\00", align 1
 
 define internal i32 @commit_camera_film(ptr %ctx) nounwind {
 entry:
   %render_from_camera = alloca %struct.Transform, align 16
+  %cs0p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 21
+  %cs1p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 22
+  %cs0 = load float, ptr %cs0p, align 4
+  %cs1 = load float, ptr %cs1p, align 4
+  %exp_t = fsub float %cs1, %cs0
+  %opens = fcmp ogt float %exp_t, 0.0
+  %where = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 86
+  br i1 %opens, label %check_motion, label %bad_shutter
+bad_shutter:
+  %closed = call i32 @directive_error(ptr %where, ptr @err_cam_shutter)
+  ret i32 %closed
+check_motion:
+  %status = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 85
+  %failed = load i1, ptr %status, align 1
+  br i1 %failed, label %bad_motion, label %film
+bad_motion:
+  %singular = call i32 @directive_error(ptr %where, ptr @err_cam_motion)
+  ret i32 %singular
+film:
   %sc = load ptr, ptr %ctx, align 8
   %f_w = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 29
   %f_h = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 30
@@ -4756,8 +4810,6 @@ film_ok:
   %cfovp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 18
   %clrp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 19
   %cfdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 20
-  %cs0p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 21
-  %cs1p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 22
   %cmp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 23
   %chswp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 24
   %csw0p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 25
@@ -4767,11 +4819,17 @@ film_ok:
 
   %requested = load i32, ptr %ckp, align 4
   %ck = call i32 @resolve_camera_kind(ptr %ctx, i32 %requested)
+  %valid_kind = icmp sge i32 %ck, 0
+  br i1 %valid_kind, label %camera, label %bad_lens
+bad_lens:
+  %absent = icmp eq i32 %ck, -1
+  %why = select i1 %absent, ptr @err_cam_lens, ptr @err_cam_invalid
+  %no_lens = call i32 @directive_error(ptr %where, ptr %why)
+  ret i32 %no_lens
+camera:
   %cfov = load float, ptr %cfovp, align 4
   %clr = load float, ptr %clrp, align 4
   %cfd = load float, ptr %cfdp, align 4
-  %cs0 = load float, ptr %cs0p, align 4
-  %cs1 = load float, ptr %cs1p, align 4
   %cm = load i32, ptr %cmp, align 4
   %chsw = load i32, ptr %chswp, align 4
   %csw0 = load float, ptr %csw0p, align 4
@@ -4780,9 +4838,6 @@ film_ok:
   %csw3 = load float, ptr %csw3p, align 4
   %f_iso_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 47
   %f_iso_v = load float, ptr %f_iso_p, align 4
-  %exp_t0 = fsub float %cs1, %cs0
-  %exp_pos = fcmp ogt float %exp_t0, 0.0
-  %exp_t = select i1 %exp_pos, float %exp_t0, float 1.0
   %ir0 = fmul float %exp_t, %f_iso_v
   %ir = fdiv float %ir0, 100.0
   call void @pbrt_film_set_imaging_ratio(ptr %sc_film, float %ir)
@@ -8976,15 +9031,15 @@ fail:
   ret i1 false
 }
 
-; The token has been consumed, leaving the position just after "Integrator".
+; The lexer is immediately past the directive token (Camera or Integrator).
 ; Keep a prefix owned by the parse context even after a nested Include returns.
-define internal i1 @keep_integrator_location(ptr %ctx, ptr %path, ptr %lex) nounwind {
+define internal i1 @keep_directive_location(ptr %slot, ptr %path, ptr %lex, i64 %length) nounwind {
 entry:
   %buf = alloca %struct.LmlByteBuf, align 8
   %source = load ptr, ptr %lex, align 8
   %posp = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 2
   %pos = load i64, ptr %posp, align 8
-  %start = sub i64 %pos, 10
+  %start = sub i64 %pos, %length
   br label %scan
 scan:
   %i = phi i64 [ 0, %entry ], [ %next, %advance ]
@@ -9020,7 +9075,6 @@ format:
   %good = icmp ne i32 %all, 0
   br i1 %good, label %save, label %fail
 save:
-  %slot = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 77
   %old = load ptr, ptr %slot, align 8
   call void @lml_free(ptr %old)
   %text = load ptr, ptr %buf, align 8
@@ -9034,6 +9088,12 @@ fail:
 define internal i32 @integrator_error(ptr %ctx, ptr %message) nounwind {
 entry:
   %slot = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 77
+  %result = call i32 @directive_error(ptr %slot, ptr %message)
+  ret i32 %result
+}
+
+define internal i32 @directive_error(ptr %slot, ptr %message) nounwind {
+entry:
   %location = load ptr, ptr %slot, align 8
   %known = icmp ne ptr %location, null
   br i1 %known, label %prefix, label %diagnose
@@ -9642,6 +9702,26 @@ do_scale:
   %sy = call float @pbrt_lex_next_f32(ptr %lex)
   %sz = call float @pbrt_lex_next_f32(ptr %lex)
   call void @pbrt_xform_scale(float %sx, float %sy, float %sz, ptr %xf)
+  ; The generic scale constructor substitutes identity for a zero axis.
+  ; Camera validation needs to distinguish that case from a static pair.
+  %sx_zero = fcmp oeq float %sx, 0.0
+  %sy_zero = fcmp oeq float %sy, 0.0
+  %sz_zero = fcmp oeq float %sz, 0.0
+  %xy_zero = or i1 %sx_zero, %sy_zero
+  %axis_zero = or i1 %xy_zero, %sz_zero
+  %scale_flag = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 15
+  %scale_world = load i32, ptr %scale_flag, align 4
+  %scale_options = icmp eq i32 %scale_world, 0
+  %keep_scale = and i1 %axis_zero, %scale_options
+  br i1 %keep_scale, label %raw_scale, label %apply_scale
+raw_scale:
+  %scale_y = getelementptr inbounds float, ptr %xf, i64 5
+  %scale_z = getelementptr inbounds float, ptr %xf, i64 10
+  store float %sx, ptr %xf, align 4
+  store float %sy, ptr %scale_y, align 4
+  store float %sz, ptr %scale_z, align 4
+  br label %apply_scale
+apply_scale:
   call void @ctm_concat(ptr %ctx, ptr %xf)
   br label %tok_loop
 
@@ -9673,7 +9753,7 @@ do_lookat:
   br label %tok_loop
 
 do_xform:
-  call void @parse_matrix16(ptr %lex, ptr %xf)
+  call void @parse_matrix16(ptr %ctx, ptr %lex, ptr %xf)
   %st_xf = call ptr @cur_state(ptr %ctx)
   %xf_bits_p = getelementptr %struct.PbrtGfxState, ptr %st_xf, i64 0, i32 12
   %xf_bits = load i32, ptr %xf_bits_p, align 4
@@ -9694,7 +9774,7 @@ xf_upd_e:
   br label %tok_loop
 
 do_concat:
-  call void @parse_matrix16(ptr %lex, ptr %xf)
+  call void @parse_matrix16(ptr %ctx, ptr %lex, ptr %xf)
   call void @ctm_concat(ptr %ctx, ptr %xf)
   br label %tok_loop
 
@@ -9814,6 +9894,10 @@ wb_cont:
 
 ; --- Camera ---
 do_cam:
+  %cam_location = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 86
+  %cam_saved = call i1 @keep_directive_location(ptr %cam_location, ptr %path, ptr %lex, i64 6)
+  br i1 %cam_saved, label %read_cam, label %cleanup_fail
+read_cam:
   %cam_t = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
   %st_cam = call ptr @cur_state(ptr %ctx)
@@ -10004,7 +10088,8 @@ store_sampler:
 
 ; --- Integrator ---
 do_int:
-  %saved_loc = call i1 @keep_integrator_location(ptr %ctx, ptr %path, ptr %lex)
+  %int_location = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 77
+  %saved_loc = call i1 @keep_directive_location(ptr %int_location, ptr %path, ptr %lex, i64 10)
   br i1 %saved_loc, label %read_int, label %cleanup_fail
 read_int:
   %it_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
@@ -10853,6 +10938,9 @@ late_commit:
 
 post_parse:
   %final_ok = phi i32 [ %ok, %parse_done ], [ %lc_ok, %late_commit ]
+  %cam_location_p = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 86
+  %cam_location = load ptr, ptr %cam_location_p, align 8
+  call void @lml_free(ptr %cam_location)
   call void @clear_lens_paths(ptr %ctx)
   %pending = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 82
   %motion = load ptr, ptr %pending, align 8

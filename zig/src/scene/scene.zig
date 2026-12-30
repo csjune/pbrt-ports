@@ -1297,6 +1297,7 @@ const SceneBuilder = struct {
     cam_medium_name: ?[]const u8 = null,
     cam_loc: FileLoc = .{},
     has_camera: bool = false,
+    camera_transform_failed: bool = false,
     sampler_name: []const u8 = "zsobol",
     sampler_params: ParamList = .{},
     integrator_name: []const u8 = "volpath",
@@ -1758,6 +1759,19 @@ const SceneBuilder = struct {
             self.cam_world_from_cam[1],
             self.cam_t1,
         );
+        // A later Camera may replace this declaration before finalization.
+        self.camera_transform_failed = wfc.decomposition_failed;
+        // Singular input matrices can have an identity inverse. Check
+        // the original camera-from-world endpoints before accepting motion.
+        const a = self.cam_world_from_cam[0].m_inv;
+        const z = self.cam_world_from_cam[1].m_inv;
+        if (!std.meta.eql(a, z) and (a.inverse() == null or z.inverse() == null))
+            self.camera_transform_failed = true;
+        if (self.camera_transform_failed) {
+            self.world_from_render = Transform.identity();
+            self.render_from_world = Transform.identity();
+            return;
+        }
         const cam_xf = fc.CameraTransform.init(wfc, self.render_cs.toFilmSpace());
         self.world_from_render = cam_xf.world_from_render;
         self.render_from_world = cam_xf.render_from_world;
@@ -4159,8 +4173,15 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
 
     const shutter_open = b.camera_params.getOneFloat("shutteropen", 0.0);
     const shutter_close = b.camera_params.getOneFloat("shutterclose", 1.0);
-    var exp_time = shutter_close - shutter_open;
-    if (!(exp_time > 0.0)) exp_time = 1.0;
+    const exp_time = shutter_close - shutter_open;
+    if (!(exp_time > 0.0)) {
+        b.setError(b.cam_loc, "Camera shutterclose must exceed shutteropen.", .{});
+        return error.InvalidScene;
+    }
+    if (b.camera_transform_failed) {
+        b.setError(b.cam_loc, "Animated camera transform cannot be decomposed.", .{});
+        return error.InvalidScene;
+    }
 
     fcfg.diagonal_mm = fpl.getOneFloat("diagonal", 35.0);
     fcfg.sensor_name = fpl.getOneString("sensor", "cie1931");
@@ -4362,7 +4383,7 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
     s.integrator = ic;
 }
 
-fn buildCamera(b: *const SceneBuilder, s: *Scene) !void {
+fn buildCamera(b: *SceneBuilder, s: *Scene) !void {
     const cname = if (b.camera_name.len > 0) b.camera_name else "perspective";
     const cpl = &b.camera_params;
 
@@ -4370,13 +4391,12 @@ fn buildCamera(b: *const SceneBuilder, s: *Scene) !void {
     const rfc1 = sceneCompose(b.render_from_world, b.cam_world_from_cam[1]);
     const rfc = AnimatedTransform.make(rfc0, b.cam_t0, rfc1, b.cam_t1);
 
-    var sopen = cpl.getOneFloat("shutteropen", 0.0);
-    var sclose = cpl.getOneFloat("shutterclose", 1.0);
-    if (sclose < sopen) {
-        const tmp = sopen;
-        sopen = sclose;
-        sclose = tmp;
+    if (rfc.decomposition_failed) {
+        b.setError(b.cam_loc, "Animated camera transform cannot be decomposed.", .{});
+        return error.InvalidScene;
     }
+    const sopen = cpl.getOneFloat("shutteropen", 0.0);
+    const sclose = cpl.getOneFloat("shutterclose", 1.0);
 
     const cam_med: i32 = if (b.cam_medium_name) |mname|
         (if (mname.len > 0) (b.named_med_map.get(mname) orelse -1) else -1)
@@ -4410,21 +4430,24 @@ fn buildCamera(b: *const SceneBuilder, s: *Scene) !void {
         const lfile = cpl.getOneString("lensfile", "");
         const ap_diam = cpl.getOneFloat("aperturediameter", 1.0);
         const foc_dist = cpl.getOneFloat("focusdistance", 10.0);
-        if (lfile.len > 0) {
-            const resolved = try resolveAssetPath(b.allocator, b.root_dir, b.cam_loc, lfile);
-            defer b.allocator.free(resolved);
-            const aperture = cpl.getOneString("aperture", "");
-            const mask = if (aperture.len != 0 and !fc.builtinAperture(aperture))
-                try resolveAssetPath(b.allocator, b.root_dir, b.cam_loc, aperture)
-            else
-                null;
-            defer if (mask) |path| b.allocator.free(path);
-            if (fc.Camera.initRealisticWithAperture(b.allocator, &rfc, s.film, sopen, sclose, cam_med, resolved, foc_dist, ap_diam, mask orelse aperture)) |cam| {
-                s.camera = cam;
-                return;
-            } else |_| {}
+        if (lfile.len == 0) {
+            b.setError(b.cam_loc, "Realistic camera requires a lensfile.", .{});
+            return error.InvalidScene;
         }
-        b.warn(b.cam_loc, "failed to init realistic camera \"{s}\", falling back to perspective", .{lfile});
+        const resolved = try resolveAssetPath(b.allocator, b.root_dir, b.cam_loc, lfile);
+        defer b.allocator.free(resolved);
+        const aperture = cpl.getOneString("aperture", "");
+        const mask = if (aperture.len != 0 and !fc.builtinAperture(aperture))
+            try resolveAssetPath(b.allocator, b.root_dir, b.cam_loc, aperture)
+        else
+            null;
+        defer if (mask) |path| b.allocator.free(path);
+        s.camera = fc.Camera.initRealisticWithAperture(b.allocator, &rfc, s.film, sopen, sclose, cam_med, resolved, foc_dist, ap_diam, mask orelse aperture) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            b.setError(b.cam_loc, "Could not read realistic camera lensfile \"{s}\".", .{lfile});
+            return error.InvalidScene;
+        };
+        return;
     }
 
     const fov = cpl.getOneFloat("fov", 90.0);
@@ -5936,7 +5959,12 @@ fn finalizeBuilderIntoScene(
         return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
     };
     buildCamera(b, &s) catch |err| {
-        if (out_err) |oe| oe.setError(b.cam_loc, "failed to initialize camera ({s})", .{@errorName(err)});
+        if (out_err) |oe| {
+            if (b.err.has_error)
+                oe.copyFrom(&b.err)
+            else
+                oe.setError(b.cam_loc, "failed to initialize camera ({s})", .{@errorName(err)});
+        }
         return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
     };
     s.film.camera_metadata = s.camera.metadata(s.render_from_world);
@@ -6609,6 +6637,58 @@ test "MLT promotes v4 float defaults and retains explicit precision" {
         const large: Float = if (i == 0) @as(f32, 0.3) else 0.3;
         try t.expectEqual(sigma, scene.integrator.mlt_sigma);
         try t.expectEqual(large, scene.integrator.mlt_large_step_prob);
+    }
+}
+
+test "final camera validates shutter, animated transform and lens at its own source location" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = @splat(0);
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const name = try std.fs.path.join(t.allocator, &.{ dir, "camera.pbrt" });
+    defer t.allocator.free(name);
+    const lens = try std.fs.path.join(t.allocator, &.{ dir, "broken-lens.dat" });
+    defer t.allocator.free(lens);
+    try fs.writeFile(lens, "50 5 1.5 30\n0 2 1.0\n");
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "", "\"perspective\" \"float shutteropen\" 2 \"float shutterclose\" 2", "shutterclose" },
+        .{ "", "\"orthographic\" \"float shutterclose\" -1", "shutterclose" },
+        .{ "", "\"realistic\"", "lensfile" },
+        .{ "", "\"realistic\" \"string lensfile\" \"\"", "lensfile" },
+        .{ "", "\"realistic\" \"string lensfile\" \"missing-lens.dat\"", "missing-lens.dat" },
+        .{ "", "\"realistic\" \"string lensfile\" \"broken-lens.dat\"", "broken-lens.dat" },
+        .{ "ActiveTransform EndTime Scale 1 0 1 ActiveTransform All", "\"perspective\"", "transform" },
+        .{ "ActiveTransform EndTime Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1] ActiveTransform All", "\"perspective\"", "transform" },
+        .{ "ActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All", "\"orthographic\"", "transform" },
+    };
+    for (cases) |c| {
+        var src_buf: [512]u8 = undefined;
+        const src = try std.fmt.bufPrint(&src_buf, "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n" ++
+            "{s}\n  Camera {s}\nWorldBegin\n", .{ c[0], c[1] });
+        var perr: ParseError = .{};
+        try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, src, name, .{ .quiet = true }, &perr));
+        try t.expect(perr.has_error);
+        try t.expectEqualStrings(name, perr.filename());
+        try t.expectEqual(3, perr.line);
+        try t.expectEqual(3, perr.column);
+        try t.expect(std.mem.indexOf(u8, perr.message(), c[2]) != null);
+    }
+    const valid =
+        \\Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        \\Camera "realistic" "string lensfile" "missing-lens.dat"
+        \\Camera "spherical" "float shutterclose" 0
+        \\ActiveTransform EndTime Scale 1 0 1 ActiveTransform All
+        \\Camera "perspective"
+        \\Identity
+        \\Camera "orthographic"
+        \\WorldBegin
+    ;
+    var scene = try loadSceneString(t.allocator, valid, name, .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expect(scene.camera.kind == .orthographic);
+    for ([_][]const u8{ "50 5 junk 1.5 30", "50 5 1.5 30x", "50 5 nan 30", "50 5 1.5 30 0" }) |bad| {
+        try t.expectError(error.InvalidLensData, fc.parseLensDat(t.allocator, bad));
     }
 }
 

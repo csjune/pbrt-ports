@@ -191,7 +191,7 @@ jobs:
           make BUILD_NATIVE=0
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/unprofiled/pbrt
           python3 ../tools/check_mesh_cli.py build/pbrt
-          python3 ../tools/check_film_cli.py build/pbrt
+          python3 ../tools/check_film_cli.py build/pbrt --check-camera-errors
           python3 ../tools/check_portal_bdpt.py build/pbrt
           python3 ../tools/check_sppm.py build/pbrt
           python3 ../tools/check_function.py build/pbrt
@@ -209,7 +209,7 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
           python3 tests/check_measured.py build-double/project
           python3 ../tools/check_mesh_cli.py build-double/pbrt
-          python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_film_cli.py build-double/pbrt --check-camera-errors
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt
           python3 ../tools/check_function.py --double build-double/pbrt
@@ -343,7 +343,7 @@ jobs:
           cmp build/pbrt build/pgo/pbrt
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
           python3 ../tools/check_mesh_cli.py build/pbrt
-          python3 ../tools/check_film_cli.py build/pbrt --imgtool build/imgtool
+          python3 ../tools/check_film_cli.py build/pbrt --imgtool build/imgtool --check-camera-errors
           python3 ../tools/check_portal_bdpt.py build/pbrt
           python3 ../tools/check_sppm.py build/pbrt
           python3 ../tools/check_function.py build/pbrt
@@ -358,7 +358,7 @@ jobs:
           set -euo pipefail
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 -j apps test check-zero-crt
           python3 ../tools/check_mesh_cli.py build-double/pbrt
-          python3 ../tools/check_film_cli.py build-double/pbrt --imgtool build-double/imgtool
+          python3 ../tools/check_film_cli.py build-double/pbrt --imgtool build-double/imgtool --check-camera-errors
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt
           python3 ../tools/check_function.py --double build-double/pbrt
@@ -789,7 +789,7 @@ jobs:
           make BUILD_NATIVE=0 test
           git diff --exit-code -- src/data/primes_data.zig src/data/spectrum_data.zig
           python3 ../tools/check_mesh_cli.py build/pbrt
-          python3 ../tools/check_film_cli.py build/pbrt --imgtool build/imgtool
+          python3 ../tools/check_film_cli.py build/pbrt --imgtool build/imgtool --check-camera-errors
           python3 ../tools/check_portal_bdpt.py build/pbrt
           python3 ../tools/check_sppm.py build/pbrt
           python3 ../tools/check_function.py build/pbrt
@@ -812,7 +812,7 @@ jobs:
           set -euo pipefail
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
           python3 ../tools/check_mesh_cli.py build-double/pbrt
-          python3 ../tools/check_film_cli.py build-double/pbrt --imgtool build-double/imgtool
+          python3 ../tools/check_film_cli.py build-double/pbrt --imgtool build-double/imgtool --check-camera-errors
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt
           python3 ../tools/check_function.py --double build-double/pbrt

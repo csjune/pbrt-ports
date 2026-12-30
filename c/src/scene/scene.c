@@ -693,6 +693,7 @@ typedef struct SceneBuilder {
     const char          *cam_medium_name;
     PbrtFileLoc          cam_loc;
     bool                 has_camera;
+    bool                 camera_transform_failed;
     PbrtAccelOptions     accelerator;
     const char          *sampler_name;
     PbrtParamList        sampler_params;
@@ -1053,6 +1054,21 @@ static void builder_compute_render_xform(SceneBuilder *b) {
     }
     PbrtAnimatedTransform wfc = pbrt_anim_xf_make(
         b->cam_world_from_cam[0], b->cam_t0, b->cam_world_from_cam[1], b->cam_t1);
+    // Keep validation with the declaration. A later Camera can replace
+    // this transform before the final film and camera are constructed.
+    b->camera_transform_failed = wfc.decomposition_failed;
+    // Transform may have retained an identity inverse for a singular
+    // input matrix. Check the original camera-from-world endpoints too.
+    const Mat4 *a = &b->cam_world_from_cam[0].m_inv, *z = &b->cam_world_from_cam[1].m_inv;
+    if (memcmp(a, z, sizeof(*a)) != 0) {
+        Mat4 inv;
+        if (!mat4_inverse(*a, &inv) || !mat4_inverse(*z, &inv))
+            b->camera_transform_failed = true;
+    }
+    if (b->camera_transform_failed) {
+        b->world_from_render = b->render_from_world = xf_identity();
+        return;
+    }
     Float t_mid = PBRT_F(0.5) * (b->cam_t0 + b->cam_t1);
 
     switch (b->render_cs) {
@@ -3331,7 +3347,14 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
     Float shutter_open  = pbrt_param_get_one_float(&b->camera_params, "shutteropen", PBRT_F(0.0));
     Float shutter_close = pbrt_param_get_one_float(&b->camera_params, "shutterclose", PBRT_F(1.0));
     Float exp_time = shutter_close - shutter_open;
-    if (!(exp_time > PBRT_F(0.0))) exp_time = PBRT_F(1.0);
+    if (!(exp_time > PBRT_F(0.0))) {
+        builder_set_err(b, b->cam_loc, "Camera shutterclose must exceed shutteropen.");
+        return false;
+    }
+    if (b->camera_transform_failed) {
+        builder_set_err(b, b->cam_loc, "Animated camera transform cannot be decomposed.");
+        return false;
+    }
 
     fcfg.diagonal_mm         = pbrt_param_get_one_float(fpl, "diagonal", PBRT_F(35.0));
     fcfg.sensor_name         = pbrt_param_get_one_string(fpl, "sensor", "cie1931");
@@ -3532,7 +3555,10 @@ static bool build_camera(SceneBuilder *b, PbrtScene *s) {
 
     Float sopen  = pbrt_param_get_one_float(cpl, "shutteropen", PBRT_F(0.0));
     Float sclose = pbrt_param_get_one_float(cpl, "shutterclose", PBRT_F(1.0));
-    if (sclose < sopen) { Float tmp = sopen; sopen = sclose; sclose = tmp; }
+    if (rfc.decomposition_failed) {
+        builder_set_err(b, b->cam_loc, "Animated camera transform cannot be decomposed.");
+        return false;
+    }
 
     i32 cam_med = -1;
     if (b->cam_medium_name && b->cam_medium_name[0]) {
@@ -3567,6 +3593,10 @@ static bool build_camera(SceneBuilder *b, PbrtScene *s) {
         const char *lfile = pbrt_param_get_one_string(cpl, "lensfile", "");
         Float ap_diam  = pbrt_param_get_one_float(cpl, "aperturediameter", PBRT_F(1.0));
         Float foc_dist = pbrt_param_get_one_float(cpl, "focusdistance", PBRT_F(10.0));
+        if (!*lfile) {
+            builder_set_err(b, b->cam_loc, "Realistic camera requires a lensfile.");
+            return false;
+        }
         char *resolved = resolve_asset_path(b->root_dir, b->cam_loc, lfile);
         bool ok = false;
         if (resolved) {
@@ -3579,8 +3609,9 @@ static bool build_camera(SceneBuilder *b, PbrtScene *s) {
             sys_free(mask);
             sys_free(resolved);
         }
-        if (ok) return true;
-        builder_warn(b, b->cam_loc, "failed to init realistic camera \"%s\", falling back to perspective", lfile);
+        if (!ok)
+            builder_set_err(b, b->cam_loc, "Could not read realistic camera lensfile \"%s\".", lfile);
+        return ok;
     }
 
     Float fov = pbrt_param_get_one_float(cpl, "fov", PBRT_F(90.0));

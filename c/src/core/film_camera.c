@@ -130,7 +130,7 @@ Transform pbrt_transform_from_quat(PbrtQuaternion q) {
     return (Transform){ m, mat4_transpose(m), false };
 }
 
-void pbrt_transform_decompose(const Transform *xf, Vec3f *T, Mat4 *R, Mat4 *S) {
+bool pbrt_transform_decompose(const Transform *xf, Vec3f *T, Mat4 *R, Mat4 *S) {
     T->x = xf->m.m[0][3];
     T->y = xf->m.m[1][3];
     T->z = xf->m.m[2][3];
@@ -142,12 +142,16 @@ void pbrt_transform_decompose(const Transform *xf, Vec3f *T, Mat4 *R, Mat4 *S) {
 
     /* Polar decomposition R_{k+1} = 0.5 * (R_k + (R_k^T)^{-1}) */
     *R = M;
+    bool valid = true;
     Float norm = PBRT_F(0.0);
     i32 count = 0;
     do {
         Mat4 Rt = mat4_transpose(*R);
         Mat4 Rit;
-        if (!mat4_inverse(Rt, &Rit)) break;
+        if (!mat4_inverse(Rt, &Rit)) {
+            valid = false;
+            break;
+        }
         Mat4 Rnext;
         for (i32 i = 0; i < 4; ++i)
             for (i32 j = 0; j < 4; ++j)
@@ -170,8 +174,12 @@ void pbrt_transform_decompose(const Transform *xf, Vec3f *T, Mat4 *R, Mat4 *S) {
     }
 
     Mat4 Rinv;
-    if (!mat4_inverse(*R, &Rinv)) Rinv = mat4_identity();
+    if (!mat4_inverse(*R, &Rinv)) {
+        valid = false;
+        Rinv = mat4_identity();
+    }
     *S = scene_matrix_product(Rinv, M);
+    return valid;
 }
 
 Transform pbrt_transform_rotate_from_to(Vec3f from, Vec3f to) {
@@ -227,11 +235,13 @@ PbrtAnimatedTransform pbrt_anim_xf_make(Transform xf0, Float t0, Transform xf1, 
     if (!at.is_animated) return at;
 
     Mat4 Rm;
-    pbrt_transform_decompose(&xf0, &at.T[0], &Rm, &at.S[0]);
+    if (!pbrt_transform_decompose(&xf0, &at.T[0], &Rm, &at.S[0]))
+        at.decomposition_failed = true;
     Transform R0 = xf_from_pair(Rm, mat4_transpose(Rm));
     at.R[0] = pbrt_quat_from_transform(&R0);
 
-    pbrt_transform_decompose(&xf1, &at.T[1], &Rm, &at.S[1]);
+    if (!pbrt_transform_decompose(&xf1, &at.T[1], &Rm, &at.S[1]))
+        at.decomposition_failed = true;
     Transform R1 = xf_from_pair(Rm, mat4_transpose(Rm));
     at.R[1] = pbrt_quat_from_transform(&R1);
 
@@ -2689,11 +2699,16 @@ static RealisticExitPupilSample realistic_sample_exit_pupil(const PbrtCamera *ca
     return out;
 }
 
+static bool lens_whitespace(char c) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 bool pbrt_realistic_parse_lens_dat(const u8 *data, usize size, Float **out_params, i32 *out_n_floats) {
     if (!data || !out_params || !out_n_floats) return false;
     *out_params = nullptr;
     *out_n_floats = 0;
 
+    if (size == SIZE_MAX || memchr(data, 0, size)) return false;
     i32 cap = 64;
     i32 n = 0;
     Float *vals = (Float *)sys_alloc((usize)cap * sizeof(Float));
@@ -2710,7 +2725,7 @@ bool pbrt_realistic_parse_lens_dat(const u8 *data, usize size, Float **out_param
 
     const char *p = buf;
     while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        while (lens_whitespace(*p)) ++p;
         if (!*p) break;
         if (*p == '#') {
             while (*p && *p != '\n') ++p;
@@ -2722,19 +2737,15 @@ bool pbrt_realistic_parse_lens_dat(const u8 *data, usize size, Float **out_param
 #else
         Float v = c_strtof(p, &end);
 #endif
-        if (end == p) {
-            /* Skip unrecognized token to next whitespace */
-            while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
-            continue;
-        }
+        // Never close a gap in a malformed quadruple by consuming the
+        // first value of the following element.
+        if (end == p || !cf_isfinite(v) || (*end && *end != '#' && !lens_whitespace(*end)))
+            goto invalid;
         if (n == cap) {
+            if (cap > INT32_MAX / 2) goto invalid;
             i32 ncap = cap * 2;
             Float *nv = (Float *)sys_realloc(vals, (usize)ncap * sizeof(Float));
-            if (!nv) {
-                sys_free(vals);
-                sys_free(buf);
-                return false;
-            }
+            if (!nv) goto invalid;
             vals = nv;
             cap = ncap;
         }
@@ -2742,14 +2753,16 @@ bool pbrt_realistic_parse_lens_dat(const u8 *data, usize size, Float **out_param
         p = end;
     }
 
+    if (n == 0 || (n % 4) != 0) goto invalid;
     sys_free(buf);
-    if (n == 0 || (n % 4) != 0) {
-        sys_free(vals);
-        return false;
-    }
     *out_params = vals;
     *out_n_floats = n;
     return true;
+
+invalid:
+    sys_free(buf);
+    sys_free(vals);
+    return false;
 }
 
 static bool camera_init_realistic(PbrtCamera *cam, const PbrtAnimatedTransform *render_from_camera,

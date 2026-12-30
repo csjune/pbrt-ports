@@ -492,120 +492,79 @@ alloc_slot:
   %diag_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 6
   %orz_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 7
 
-  ; Default single biconvex thin lens fallback if file missing
   store i32 0, ptr %cnt_p, align 4
-  store float f0x3D4CCCCD, ptr %rz_p, align 4 ; 0.05m
-  store float f0x3C75C28F, ptr %rr_p, align 4 ; 0.015m
   store float %focus_dist, ptr %fd_p, align 4
   %diag_m = fmul float %diagonal, f0x3A83126F
   store float %diag_m, ptr %diag_p, align 4
   %support_p = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 9
   store float 1.0, ptr %support_p, align 4
-  store float f0x3D4CCCCD, ptr %orz_p, align 4
 
   %no_p = icmp eq ptr %path, null
-  br i1 %no_p, label %init_fallback, label %read_f
+  br i1 %no_p, label %release_slot, label %read_f
 
 read_f:
   %buf = call ptr @pbrt_read_entire_file(ptr %path, ptr %flen)
   %no_b = icmp eq ptr %buf, null
-  br i1 %no_b, label %init_fallback, label %parse_init
+  br i1 %no_b, label %release_slot, label %parse_init
 
 parse_init:
   %len = load i64, ptr %flen, align 8
   %end_buf = getelementptr i8, ptr %buf, i64 %len
-  br label %line_loop
+  br label %scan
 
-line_loop:
-  %p = phi ptr [ %buf, %parse_init ], [ %p_next, %line_next ]
-  %ne = phi i32 [ 0, %parse_init ], [ %ne_next, %line_next ]
-  %eof = icmp uge ptr %p, %end_buf
-  %maxed = icmp sge i32 %ne, 32
-  %stop = or i1 %eof, %maxed
-  br i1 %stop, label %parse_done, label %skip_ws
-
-skip_ws:
-  %pw = phi ptr [ %p, %line_loop ], [ %pw1, %ws_adv ]
-  %ew = icmp uge ptr %pw, %end_buf
-  br i1 %ew, label %parse_done, label %chk_ch
-chk_ch:
-  %ch = load i8, ptr %pw, align 1
-  %is_sp = icmp eq i8 %ch, 32
-  %is_tb = icmp eq i8 %ch, 9
-  %is_cr = icmp eq i8 %ch, 13
-  %is_nl = icmp eq i8 %ch, 10
-  %w0 = or i1 %is_sp, %is_tb
-  %w1 = or i1 %is_cr, %is_nl
-  %ws = or i1 %w0, %w1
-  br i1 %ws, label %ws_adv, label %chk_comment
-ws_adv:
-  %pw1 = getelementptr i8, ptr %pw, i64 1
-  br label %skip_ws
-
-chk_comment:
-  %is_hash = icmp eq i8 %ch, 35 ; '#'
-  br i1 %is_hash, label %skip_line, label %read_row
-
-skip_line:
-  %ps = phi ptr [ %pw, %chk_comment ], [ %ps1, %sl_adv ]
-  %es = icmp uge ptr %ps, %end_buf
-  br i1 %es, label %parse_done, label %sl_chk
-sl_chk:
-  %sc = load i8, ptr %ps, align 1
-  %snl = icmp eq i8 %sc, 10
-  %ps1 = getelementptr i8, ptr %ps, i64 1
-  br i1 %snl, label %line_next_s, label %sl_adv
-sl_adv:
-  br label %skip_line
-line_next_s:
-  br label %line_next
-
-read_row:
-  br label %f_loop
-f_loop:
-  %fi = phi i32 [ 0, %read_row ], [ %fi1, %f_next ]
-  %fp = phi ptr [ %pw, %read_row ], [ %fp_n, %f_next ]
-  %fdone = icmp sge i32 %fi, 4
-  br i1 %fdone, label %store_elem, label %f_ws
-f_ws:
-  %fw = phi ptr [ %fp, %f_loop ], [ %fw1, %f_ws_a ]
-  %few = icmp uge ptr %fw, %end_buf
-  br i1 %few, label %parse_done, label %f_ws_c
-f_ws_c:
-  %fc = load i8, ptr %fw, align 1
-  %fsp = icmp eq i8 %fc, 32
-  %ftb = icmp eq i8 %fc, 9
-  %fws = or i1 %fsp, %ftb
-  br i1 %fws, label %f_ws_a, label %f_parse
-f_ws_a:
-  %fw1 = getelementptr i8, ptr %fw, i64 1
-  br label %f_ws
-f_parse:
-  %ok_f = call i32 @lml_parse_f32(ptr %fw, ptr %endp, ptr %val)
-  %ok_b = icmp ne i32 %ok_f, 0
-  br i1 %ok_b, label %f_next, label %skip_bad_line
-f_next:
+; Parse a continuous stream of (radius, thickness, eta, diameter) groups.
+; Only whitespace and comments may separate fields, even across lines.
+scan:
+  %p = phi ptr [ %buf, %parse_init ], [ %next, %advance ], [ %after, %field ], [ %after, %store_elem ]
+  %ne = phi i32 [ 0, %parse_init ], [ %ne, %advance ], [ %ne, %field ], [ %ne1, %store_elem ]
+  %column = phi i32 [ 0, %parse_init ], [ %column, %advance ], [ %col_next, %field ], [ 0, %store_elem ]
+  %in_comment = phi i1 [ false, %parse_init ], [ %comment, %advance ], [ false, %field ], [ false, %store_elem ]
+  %need_sep = phi i1 [ false, %parse_init ], [ false, %advance ], [ true, %field ], [ true, %store_elem ]
+  %eof = icmp eq ptr %p, %end_buf
+  br i1 %eof, label %parse_done, label %byte
+byte:
+  %ch = load i8, ptr %p, align 1
+  %nul = icmp eq i8 %ch, 0
+  br i1 %nul, label %bad_data, label %separator
+separator:
+  %hash = icmp eq i8 %ch, 35
+  %nl = icmp eq i8 %ch, 10
+  %still = or i1 %hash, %in_comment
+  %comment = select i1 %nl, i1 false, i1 %still
+  %sp = icmp eq i8 %ch, 32
+  %distance = sub i8 %ch, 9
+  %space = icmp ult i8 %distance, 5
+  %whitespace = or i1 %sp, %space
+  %skip = or i1 %comment, %whitespace
+  br i1 %skip, label %advance, label %check_field
+advance:
+  %next = getelementptr inbounds i8, ptr %p, i64 1
+  br label %scan
+check_field:
+  %full_stack = icmp uge i32 %ne, 32
+  %invalid = or i1 %need_sep, %full_stack
+  br i1 %invalid, label %bad_data, label %number
+number:
+  %ok = call i32 @lml_parse_f32(ptr %p, ptr %endp, ptr %val)
+  %parsed = icmp ne i32 %ok, 0
+  br i1 %parsed, label %validate, label %bad_data
+validate:
+  %after = load ptr, ptr %endp, align 8
   %v = load float, ptr %val, align 4
-  %fi64 = sext i32 %fi to i64
-  %rp = getelementptr [4 x float], ptr %row, i64 0, i64 %fi64
+  %abs = call float @llvm.fabs.f32(float %v)
+  %finite = fcmp olt float %abs, f0x7F800000
+  %progress = icmp ugt ptr %after, %p
+  %bounded = icmp ule ptr %after, %end_buf
+  %range = and i1 %progress, %bounded
+  %valid = and i1 %finite, %range
+  br i1 %valid, label %field, label %bad_data
+field:
+  %index = zext nneg i32 %column to i64
+  %rp = getelementptr inbounds [4 x float], ptr %row, i64 0, i64 %index
   store float %v, ptr %rp, align 4
-  %fp_n = load ptr, ptr %endp, align 8
-  %fi1 = add i32 %fi, 1
-  br label %f_loop
-
-skip_bad_line:
-  %pbl = phi ptr [ %fw, %f_parse ], [ %pbl1, %sbl_a ]
-  %ebl = icmp uge ptr %pbl, %end_buf
-  br i1 %ebl, label %parse_done, label %sbl_c
-sbl_c:
-  %blc = load i8, ptr %pbl, align 1
-  %blnl = icmp eq i8 %blc, 10
-  %pbl1 = getelementptr i8, ptr %pbl, i64 1
-  br i1 %blnl, label %line_next_b, label %sbl_a
-sbl_a:
-  br label %skip_bad_line
-line_next_b:
-  br label %line_next
+  %col_next = add nuw nsw i32 %column, 1
+  %complete = icmp eq i32 %col_next, 4
+  br i1 %complete, label %store_elem, label %scan
 
 store_elem:
   %r0p = getelementptr [4 x float], ptr %row, i64 0, i64 0
@@ -637,49 +596,25 @@ store_elem:
   store float %thk_m, ptr %ef1, align 4
   store float %eta_v, ptr %ef2, align 4
   store float %apr_m, ptr %ef3, align 4
-  %ne1 = add i32 %ne, 1
-  br label %line_next
+  %ne1 = add nuw nsw i32 %ne, 1
+  br label %scan
 
-line_next:
-  %p_next = phi ptr [ %ps1, %line_next_s ], [ %pbl1, %line_next_b ], [ %fp, %store_elem ]
-  %ne_next = phi i32 [ %ne, %line_next_s ], [ %ne, %line_next_b ], [ %ne1, %store_elem ]
-  br label %line_loop
-
-parse_done:
-  %ne_fin = phi i32 [ %ne, %line_loop ], [ %ne, %skip_ws ], [ %ne, %skip_line ], [ %ne, %f_ws ], [ %ne, %skip_bad_line ]
+bad_data:
   call void @lml_free(ptr %buf)
-  %has_el = icmp sgt i32 %ne_fin, 0
-  br i1 %has_el, label %finalize_stack, label %init_fallback
-
-init_fallback:
-  ; Simple 50mm f/2.8 doublet fallback
-  %e0 = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 0, i64 0
-  %e1 = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 0, i64 1
-  %e0_0 = getelementptr %struct.LensElement, ptr %e0, i64 0, i32 0
-  %e0_1 = getelementptr %struct.LensElement, ptr %e0, i64 0, i32 1
-  %e0_2 = getelementptr %struct.LensElement, ptr %e0, i64 0, i32 2
-  %e0_3 = getelementptr %struct.LensElement, ptr %e0, i64 0, i32 3
-  store float f0x3D4CCCCD, ptr %e0_0, align 4 ; +50mm
-  store float f0x3BA3D70A, ptr %e0_1, align 4 ; 5mm
-  store float 1.5, ptr %e0_2, align 4
-  store float f0x3C75C28F, ptr %e0_3, align 4 ; 15mm
-  %e1_0 = getelementptr %struct.LensElement, ptr %e1, i64 0, i32 0
-  %e1_1 = getelementptr %struct.LensElement, ptr %e1, i64 0, i32 1
-  %e1_2 = getelementptr %struct.LensElement, ptr %e1, i64 0, i32 2
-  %e1_3 = getelementptr %struct.LensElement, ptr %e1, i64 0, i32 3
-  store float f0xBD4CCCCD, ptr %e1_0, align 4 ; -50mm
-  store float f0x3D4CCCCD, ptr %e1_1, align 4 ; 50mm back focus
-  store float 1.0, ptr %e1_2, align 4
-  store float f0x3C75C28F, ptr %e1_3, align 4
-  store i32 2, ptr %cnt_p, align 4
-  store float f0x3D4CCCCD, ptr %rz_p, align 4
-  store float f0x3C75C28F, ptr %rr_p, align 4
-  store float f0x3D4CCCCD, ptr %orz_p, align 4
-  br label %configure
+  br label %release_slot
+parse_done:
+  call void @lml_free(ptr %buf)
+  %has_el = icmp ne i32 %ne, 0
+  %whole = icmp eq i32 %column, 0
+  %complete_lens = and i1 %has_el, %whole
+  br i1 %complete_lens, label %finalize_stack, label %release_slot
+release_slot:
+  call void @pbrt_realistic_lens_release(i32 %lid)
+  ret i32 -1
 
 finalize_stack:
-  store i32 %ne_fin, ptr %cnt_p, align 4
-  %last_i = sub i32 %ne_fin, 1
+  store i32 %ne, ptr %cnt_p, align 4
+  %last_i = sub nuw nsw i32 %ne, 1
   %last64 = sext i32 %last_i to i64
   %le = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 0, i64 %last64
   %lth_p = getelementptr %struct.LensElement, ptr %le, i64 0, i32 1

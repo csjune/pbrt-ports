@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 from check_cli_flags import read_pfm
-from check_film_cli import attributes, check_camera_tools
+from check_film_cli import attributes, check_camera_errors, check_camera_tools
 
 
 def check_camera_attributes(renderer, root, imgtool):
@@ -61,6 +61,7 @@ def check_motion(renderer: Path, imgtool: Path):
     # nor a particular light sampler. Normalizing removes exposure differences.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        check_camera_errors(renderer, root, motion=False)
         check_camera_attributes(renderer, root, imgtool)
         src = root / 'camera.pbrt'
         out = root / 'frame.pfm'

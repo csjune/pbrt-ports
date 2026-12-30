@@ -39,6 +39,46 @@ def attributes(image):
     return attrs
 
 
+def check_camera_errors(renderer, root, *, motion=True):
+    """Invalid Camera directives must fail at their original Include location."""
+    src, inner = root / 'rejected.pbrt', root / 'camera-options.pbrt'
+    dst = root / 'rejected.pfm'
+    src.write_text('Film "rgb" "integer xresolution" 2 "integer yresolution" 2\n'
+                   'Camera "perspective"\nInclude "camera-options.pbrt"\nWorldBegin\n',
+                   encoding='ascii')
+    (root / 'truncated.dat').write_text('50 5 1.5 30\n0 2 1.0\n', encoding='ascii')
+    (root / 'malformed.dat').write_text('50 5 junk 1.5 30\n', encoding='ascii')
+    cases = [
+        ('', '"perspective" "float shutteropen" 1 "float shutterclose" 1', 'shutterclose'),
+        ('', '"orthographic" "float shutterclose" -1', 'shutterclose'),
+        ('', '"realistic"', 'lensfile'),
+        ('', '"realistic" "string lensfile" ""', 'lensfile'),
+        ('', '"realistic" "string lensfile" "absent.dat"', 'lensfile'),
+        ('', '"realistic" "string lensfile" "truncated.dat"', 'lensfile'),
+        ('', '"realistic" "string lensfile" "malformed.dat"', 'lensfile'),
+    ]
+    if motion:
+        cases += [
+            ('ActiveTransform EndTime Scale 1 0 1 ActiveTransform All', '"perspective"', 'transform'),
+            ('ActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All',
+             '"orthographic"', 'transform'),
+        ]
+
+    for i, (transform, camera, reason) in enumerate(cases):
+        inner.write_text(f'# Declared in a nested file.\n{transform}\n  Camera {camera}\n',
+                         encoding='ascii')
+        dst.unlink(missing_ok=True)
+        if i % 2:
+            dst.write_bytes(b'unchanged')
+        result = subprocess.run([renderer, '--nthreads', '1', '--outfile', dst, src],
+                                cwd=root, capture_output=True, timeout=30)
+        untouched = dst.is_file() and dst.read_bytes() == b'unchanged' if i % 2 else not dst.exists()
+        if (result.returncode <= 0 or not untouched or b'camera-options.pbrt:3:3:' not in result.stderr
+                or reason.encode() not in result.stderr.lower()):
+            raise ValueError(f'{renderer} camera {camera}: expected {reason} at the Camera directive '
+                             f'without writing output, got {result.returncode}, {result.stderr[:256]!r}')
+
+
 def check_camera_tools(imgtool, root, source, attrs):
     names = {b'worldToCamera': 'camera from world', b'worldToNDC': 'NDC from world'}
 
@@ -122,9 +162,12 @@ def check(renderer, tmp, imgtool=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('renderers', type=Path, nargs='+')
+    parser.add_argument('--check-camera-errors', action='store_true')
     parser.add_argument('--imgtool', type=Path, help='Check EXR transforms through info and conversions')
     args = parser.parse_args()
     for exe in args.renderers:
         with tempfile.TemporaryDirectory() as root:
+            if args.check_camera_errors:
+                check_camera_errors(exe.resolve(), Path(root))
             check(exe.resolve(), Path(root), args.imgtool.resolve() if args.imgtool else None)
         print('PASS: SPPM output and RGB EXR metadata:', exe)

@@ -1,10 +1,13 @@
 """Independent negative controls for the camera transport checks."""
 
+from pathlib import Path
 import struct
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from check_camera_cli import CAMERAS, cases, check_projection, compare, run, scene, signal
+from check_camera_cli import CAMERAS, cases, check_camera_errors, check_projection, compare, run, scene, signal
 
 
 def spot(x, y, value=1., *, crop=False):
@@ -90,6 +93,24 @@ class CameraRegressionTest(unittest.TestCase):
         for model in ('equalarea', 'equirectangular', 'finite', 'realistic'):
             with self.assertRaises(ValueError):
                 check_projection(controls | {(model, 'patch'): [1.]})
+
+    def test_camera_errors_reject_missing_location_or_output_changes(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def response(args, **kwargs):
+                # A parser failure after opening the output is still incorrect.
+                Path(args[-2]).write_bytes(b'')
+                return CompletedProcess(args, 1, stderr=b'camera-options.pbrt:3:3: shutterclose')
+
+            for result in (CompletedProcess([], 1, stderr=b'shutterclose'),
+                           CompletedProcess([], 1, stderr=b'rejected.pbrt:3:3: shutterclose'),
+                           CompletedProcess([], 1, stderr=b'camera-options.pbrt:3:3: other error'),
+                           CompletedProcess([], 0, stderr=b'camera-options.pbrt:3:3: shutterclose')):
+                with patch('check_film_cli.subprocess.run', return_value=result), self.assertRaises(ValueError):
+                    check_camera_errors('renderer', root)
+            with patch('check_film_cli.subprocess.run', side_effect=response), self.assertRaises(ValueError):
+                check_camera_errors('renderer', root)
 
     @patch('check_camera_cli.render', side_effect=ValueError('black'))
     def test_first_failure(self, _):

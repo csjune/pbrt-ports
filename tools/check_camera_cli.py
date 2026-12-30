@@ -9,6 +9,7 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
+from check_film_cli import check_camera_errors
 from check_render_parity import difference
 from check_sppm import render
 
@@ -259,8 +260,18 @@ def run(exe):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('renderer', type=Path)
-    parser.add_argument('--reference', type=Path, required=True)
+    parser.add_argument('--reference', type=Path)
+    parser.add_argument('--check-camera-errors', action='store_true',
+                        help='Check parser failures only when no --reference is given')
     args = parser.parse_args()
+    if args.check_camera_errors:
+        with TemporaryDirectory() as tmp:
+            check_camera_errors(args.renderer.resolve(), Path(tmp))
+        print('PASS: camera shutter, lens and animated transform errors')
+        if not args.reference:
+            return
+    if not args.reference:
+        parser.error('--reference is required for frame comparisons')
     if args.reference.samefile(args.renderer):
         parser.error('the reference must be a separate executable')
     # One thread per renderer keeps splat ordering deterministic.

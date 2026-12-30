@@ -1259,6 +1259,61 @@ static void test_mlt_float_defaults(void) {
     }
 }
 
+static void test_final_camera_validation(void) {
+    static const struct { const char *transform, *params, *message; } cases[] = {
+        { "", "\"perspective\" \"float shutteropen\" 2 \"float shutterclose\" 2", "shutterclose" },
+        { "", "\"orthographic\" \"float shutterclose\" -1", "shutterclose" },
+        { "", "\"realistic\"", "lensfile" },
+        { "", "\"realistic\" \"string lensfile\" \"\"", "lensfile" },
+        { "", "\"realistic\" \"string lensfile\" \"missing-lens.dat\"", "missing-lens.dat" },
+        { "", "\"realistic\" \"string lensfile\" \"broken-lens.dat\"", "broken-lens.dat" },
+        { "ActiveTransform EndTime Scale 1 0 1 ActiveTransform All", "\"perspective\"", "transform" },
+        { "ActiveTransform EndTime Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1] ActiveTransform All", "\"perspective\"", "transform" },
+        { "ActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All", "\"orthographic\"", "transform" },
+    };
+    const char *lens = "build/test_tmp/broken-lens.dat";
+    const char *truncated = "50 5 1.5 30\n0 2 1.0\n";
+    EXPECT_TRUE(sys_write_entire_file(lens, truncated, strlen(truncated)));
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    const char *name = "build/test_tmp/camera.pbrt";
+    for (usize i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        char src[512];
+        c_snprintf(src, sizeof(src), "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n"
+                   "%s\n  Camera %s\nWorldBegin\n", cases[i].transform, cases[i].params);
+        bool ok = pbrt_scene_build_string(src, strlen(src), name, &opts, &scene, &err);
+        EXPECT_TRUE(!ok && err.has_error);
+        EXPECT_TRUE(err.loc.filename && c_streq(err.loc.filename, name));
+        EXPECT_EQ_I64(err.loc.line, 3);
+        EXPECT_EQ_I64(err.loc.column, 3);
+        EXPECT_TRUE(c_strstr(err.message, cases[i].message) != nullptr);
+        if (ok) pbrt_scene_destroy(&scene);
+    }
+    (void)sys_unlink(lens);
+    const char *valid =
+        "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n"
+        "Camera \"realistic\" \"string lensfile\" \"missing-lens.dat\"\n"
+        "Camera \"spherical\" \"float shutterclose\" 0\n"
+        "ActiveTransform EndTime Scale 1 0 1 ActiveTransform All\n"
+        "Camera \"perspective\"\n"
+        "Identity\n"
+        "Camera \"orthographic\"\n"
+        "WorldBegin\n";
+    bool ok = pbrt_scene_build_string(valid, strlen(valid), name, &opts, &scene, &err);
+    EXPECT_TRUE(ok && !err.has_error && scene.camera.kind == PBRT_CAM_ORTHOGRAPHIC);
+    if (ok) pbrt_scene_destroy(&scene);
+
+    const char *bad[] = { "50 5 junk 1.5 30", "50 5 1.5 30x", "50 5 nan 30", "50 5 1.5 30 0" };
+    for (usize i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        Float *values = nullptr;
+        i32 count = 0;
+        EXPECT_TRUE(!pbrt_realistic_parse_lens_dat((const u8 *)bad[i], strlen(bad[i]), &values, &count));
+        sys_free(values);
+    }
+}
+
 static void test_integrator_error_locations(void) {
     static const struct { const char *params, *msg; } cases[] = {
         {"\"sppm\" \"float radius\" -0.0", "SPPM radius must be finite and positive"},
@@ -1656,6 +1711,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(medium_emission);
         TEST_RUN(scene_seed_precedence);
         TEST_RUN(mlt_float_defaults);
+        TEST_RUN(final_camera_validation);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);
         TEST_RUN(nested_animated_shape);

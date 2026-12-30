@@ -2657,6 +2657,7 @@ pub fn defaultScreenWindow(full_res: Point2i, frame_aspect_ratio: Float) Bounds2
 /// Parse a RealisticCamera `.dat` lens file (ignoring `#` comments and whitespace).
 /// Returns an owned slice of `4 * n_elements` floats: (curvature_radius_mm, thickness_mm, eta, aperture_diam_mm).
 pub fn parseLensDat(allocator: std.mem.Allocator, data: []const u8) ![]Float {
+    if (std.mem.indexOfScalar(u8, data, 0) != null) return FilmError.InvalidLensData;
     var vals: std.ArrayList(Float) = .empty;
     errdefer vals.deinit(allocator);
 
@@ -2671,13 +2672,10 @@ pub fn parseLensDat(allocator: std.mem.Allocator, data: []const u8) ![]Float {
         const tok_start = pos;
         while (pos < data.len and !isAsciiWs(data[pos]) and data[pos] != '#') pos += 1;
         const token = data[tok_start..pos];
-        if (std.fmt.parseFloat(Float, token)) |v| {
-            if (m.cfIsfinite(v)) {
-                try vals.append(allocator, v);
-            }
-        } else |_| {
-            // Skip unrecognized token (matching C parser tolerance)
-        }
+        // Skipping a bad field would shift the rest of the lens stack.
+        const v = std.fmt.parseFloat(Float, token) catch return FilmError.InvalidLensData;
+        if (!m.cfIsfinite(v)) return FilmError.InvalidLensData;
+        try vals.append(allocator, v);
     }
 
     if (vals.items.len == 0 or (vals.items.len % 4) != 0) {
@@ -2687,7 +2685,7 @@ pub fn parseLensDat(allocator: std.mem.Allocator, data: []const u8) ![]Float {
 }
 
 inline fn isAsciiWs(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+    return c == ' ' or (c >= '\t' and c <= '\r');
 }
 
 const FrontElement = struct {

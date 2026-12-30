@@ -1370,6 +1370,75 @@ entry:
   ret i1 %read
 }
 
+@n_camera_errors = private unnamed_addr constant [31 x i8] c"phase7/final_camera_validation\00"
+@p_bad_lens = private unnamed_addr constant [22 x i8] c"build/p7_bad_lens.dat\00"
+@s_bad_lens = private unnamed_addr constant [21 x i8] c"50 5 1.5 30\0A0 2 1.0\0A\00"
+@s_bad_token = private unnamed_addr constant [18 x i8] c"50 5 junk 1.5 30\0A\00"
+@s_correct_lens = private unnamed_addr constant [42 x i8] c"50 5 1.5 20 # front\0A-50 2 1 20\0A0 45 0 16\0A\00"
+@s_cam_closed = private unnamed_addr constant [137 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ACamera \22perspective\22 \22float shutteropen\22 1 \22float shutterclose\22 1\0AWorldBegin\0A\00"
+@s_cam_reversed = private unnamed_addr constant [119 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ACamera \22orthographic\22 \22float shutterclose\22 -0.5\0AWorldBegin\0A\00"
+@s_cam_missing = private unnamed_addr constant [90 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ACamera \22realistic\22\0AWorldBegin\0A\00"
+@s_cam_empty = private unnamed_addr constant [111 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ACamera \22realistic\22 \22string lensfile\22 \22\22\0AWorldBegin\0A\00"
+@s_cam_absent = private unnamed_addr constant [134 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ACamera \22realistic\22 \22string lensfile\22 \22no-such-camera-lens.dat\22\0AWorldBegin\0A\00"
+@s_cam_broken = private unnamed_addr constant [126 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ACamera \22realistic\22 \22string lensfile\22 \22p7_bad_lens.dat\22\0AWorldBegin\0A\00"
+@s_cam_scale = private unnamed_addr constant [148 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AActiveTransform EndTime Scale 1 0 1 ActiveTransform All\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_raw = private unnamed_addr constant [183 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AActiveTransform EndTime Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1] ActiveTransform All\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_singular = private unnamed_addr constant [186 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All\0ACamera \22orthographic\22\0AWorldBegin\0A\00"
+@s_cam_replaced = private unnamed_addr constant [308 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ACamera \22realistic\22 \22string lensfile\22 \22no-such-camera-lens.dat\22\0ACamera \22perspective\22 \22float shutteropen\22 1 \22float shutterclose\22 1\0AActiveTransform EndTime Scale 1 0 1 ActiveTransform All\0ACamera \22perspective\22\0AIdentity\0ACamera \22orthographic\22\0AWorldBegin\0A\00"
+
+define internal void @camera_rejected(ptr %sc, ptr %text) nounwind {
+entry:
+  call void @pbrt_scene_init(ptr %sc)
+  %written = call i32 @test_write_scene(ptr @p_source, ptr %text)
+  %saved = icmp ne i32 %written, 0
+  call void @p7_chk(i1 %saved)
+  %parsed = call i32 @pbrt_parse_scene_in_space(ptr @p_source, ptr %sc, i32 0)
+  %removed = call i32 @lml_fs_remove(ptr @p_source)
+  %rejected = icmp eq i32 %parsed, 0
+  call void @p7_chk(i1 %rejected)
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+define internal void @test_p7_camera_validation() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p7_begin(ptr @n_camera_errors)
+  %saved = call i32 @test_write_scene(ptr @p_bad_lens, ptr @s_bad_lens)
+  %written = icmp ne i32 %saved, 0
+  call void @p7_chk(i1 %written)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_closed)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_reversed)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_missing)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_empty)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_absent)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_broken)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_scale)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_raw)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_singular)
+  %invalid = call i32 @test_write_scene(ptr @p_bad_lens, ptr @s_bad_token)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_broken)
+  %replaced = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_replaced, i32 0)
+  call void @pbrt_scene_free(ptr %sc)
+  ; More failed loads than available lens slots must not block a valid one.
+  br label %retry
+retry:
+  %i = phi i32 [ 0, %entry ], [ %i1, %retry ]
+  %id = call i32 @pbrt_realistic_lens_load_mask(ptr @p_bad_lens, float 16.0, float 2.0, float 35.0, ptr null)
+  %rejected = icmp slt i32 %id, 0
+  call void @p7_chk(i1 %rejected)
+  %i1 = add nuw nsw i32 %i, 1
+  %done = icmp eq i32 %i1, 17
+  br i1 %done, label %valid, label %retry
+valid:
+  %good = call i32 @test_write_scene(ptr @p_bad_lens, ptr @s_correct_lens)
+  %ready = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_broken, i32 0)
+  call void @pbrt_scene_free(ptr %sc)
+  %removed = call i32 @lml_fs_remove(ptr @p_bad_lens)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @motion_close(float %actual, float %expect) nounwind {
 entry:
   %d = fsub float %actual, %expect
@@ -3886,6 +3955,7 @@ entry:
   call void @test_p7_trajectory()
   call void @test_p7_mis_order()
   call void @test_p7_balance()
+  call void @test_p7_camera_validation()
   call void @test_p7_camera_metadata()
   call void @test_p7_motion()
   call void @test_p7_ply_edges()

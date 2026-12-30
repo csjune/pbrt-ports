@@ -529,7 +529,7 @@ pub const Quaternion = struct {
     }
 };
 
-pub fn decomposeTransform(xf: *const Transform) struct { T: Vec3, R: Mat4, S: Mat4 } {
+pub fn decomposeTransform(xf: *const Transform) struct { T: Vec3, R: Mat4, S: Mat4, valid: bool } {
     const T = Vec3.init(xf.m.m[0][3], xf.m.m[1][3], xf.m.m[2][3]);
     var M = xf.m;
     for (0..3) |i| {
@@ -539,9 +539,13 @@ pub fn decomposeTransform(xf: *const Transform) struct { T: Vec3, R: Mat4, S: Ma
     M.m[3][3] = 1.0;
 
     var R = M;
+    var valid = true;
     var count: usize = 0;
     while (count < 100) : (count += 1) {
-        const R_it = R.transpose().inverse() orelse break;
+        const R_it = R.transpose().inverse() orelse {
+            valid = false;
+            break;
+        };
         var R_next = Mat4.identity();
         var norm_diff: Float = 0.0;
         for (0..4) |i| {
@@ -555,9 +559,9 @@ pub fn decomposeTransform(xf: *const Transform) struct { T: Vec3, R: Mat4, S: Ma
         R = R_next;
         if (norm_diff <= 0.0001) break;
     }
-    const R_inv = R.inverse() orelse Mat4.identity();
-    const S = sceneMatrixProduct(R_inv, M);
-    return .{ .T = T, .R = R, .S = S };
+    const R_inv = R.inverse();
+    const S = sceneMatrixProduct(R_inv orelse Mat4.identity(), M);
+    return .{ .T = T, .R = R, .S = S, .valid = valid and R_inv != null };
 }
 
 pub const AnimatedTransform = struct {
@@ -567,6 +571,7 @@ pub const AnimatedTransform = struct {
     end_time: Float = 1,
     is_animated: bool = false,
     has_rotation: bool = false,
+    decomposition_failed: bool = false,
     T: [2]Vec3 = .{ Vec3.zero(), Vec3.zero() },
     R: [2]Quaternion = .{ Quaternion.identity(), Quaternion.identity() },
     S: [2]Mat4 = .{ Mat4.identity(), Mat4.identity() },
@@ -600,6 +605,7 @@ pub const AnimatedTransform = struct {
             .end_time = t1,
             .is_animated = true,
             .has_rotation = has_rot,
+            .decomposition_failed = !d0.valid or !d1.valid,
             .T = .{ d0.T, d1.T },
             .R = .{ r0, r1 },
             .S = .{ d0.S, d1.S },

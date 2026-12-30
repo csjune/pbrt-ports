@@ -29,7 +29,7 @@ PbrtQuaternion pbrt_quat_norm(PbrtQuaternion q);
 PbrtQuaternion pbrt_quat_slerp(Float t, PbrtQuaternion q1, PbrtQuaternion q2);
 PbrtQuaternion pbrt_quat_from_transform(const Transform *xf);
 Transform      pbrt_transform_from_quat(PbrtQuaternion q);
-void           pbrt_transform_decompose(const Transform *xf, Vec3f *T, Mat4 *R, Mat4 *S);
+bool           pbrt_transform_decompose(const Transform *xf, Vec3f *T, Mat4 *R, Mat4 *S);
 Transform      pbrt_transform_rotate_from_to(Vec3f from, Vec3f to);
 
 typedef struct PbrtAnimatedTransform {
@@ -39,6 +39,7 @@ typedef struct PbrtAnimatedTransform {
     Float            end_time;
     bool           is_animated;
     bool           has_rotation;
+    bool           decomposition_failed;
     Vec3f          T[2];
     PbrtQuaternion R[2];
     Mat4           S[2];

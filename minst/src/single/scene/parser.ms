@@ -2673,7 +2673,7 @@ fn snapshot_render_space(ctx: usize, state: usize) -> bool {
     let world = mem.stack(animated.SIZE, 16)
     let render = mem.stack(animated.SIZE, 16)
     if !animated.init(world, start, finish, t0, t1) || !animated.camera_frame(world, mode, render, frame) {
-        args_log.err_value(mem.literal("Camera transform cannot be decomposed.\n"))
+        directive_error(ctx + layout.PBRT_PARSE_CTX_CAMERA_LOCATION, mem.literal("Camera transform cannot be decomposed.\n"))
         return false
     }
 
@@ -2843,12 +2843,12 @@ fn commit_camera_film(ctx: usize) -> i32 {
     let cs1 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_CLOSE)
     let exposure = cs1 - cs0
     if !(exposure > 0.0) {
-        args_log.err_value(mem.literal("Camera shutter does not open. shutterclose must exceed shutteropen.\n"))
+        directive_error(ctx + layout.PBRT_PARSE_CTX_CAMERA_LOCATION, mem.literal("Camera shutter does not open. shutterclose must exceed shutteropen.\n"))
         return 0
     }
     let camera_error = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_ERROR)
     if camera_error != 0 {
-        args_log.err_value(camera_error)
+        directive_error(ctx + layout.PBRT_PARSE_CTX_CAMERA_LOCATION, camera_error)
         return 0
     }
     let render_from_camera: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
@@ -2979,7 +2979,7 @@ fn commit_camera_film(ctx: usize) -> i32 {
         let mask = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_APERTURE_PATH)
         let lens = realistic_cam.realistic_lens_load_mask(file, aperture, focus, diagonal, mask)
         if lens < 0 {
-            args_log.err_value(mem.literal("Could not read realistic camera lensfile.\n"))
+            directive_error(ctx + layout.PBRT_PARSE_CTX_CAMERA_LOCATION, mem.literal("Could not read realistic camera lensfile.\n"))
             return 0
         }
         ck = lens + 3
@@ -6213,11 +6213,11 @@ fn keep_integrator(sc: usize, kind: i32, name: usize, pl: usize) -> bool {
     return keep_integrator_text(sc + layout.PBRT_SCENE_FUNCTION_IMAGE, image)
 }
 
-// The lexer has already consumed "Integrator". Save a prefix before leaving
-// the input stream, since the final directive may come from a nested file.
-fn keep_integrator_location(ctx: usize, path: usize, lex: usize) -> bool {
+// The lexer has consumed the directive. Save its source prefix before
+// leaving this input stream, including when it belongs to a nested file.
+fn keep_directive_location(slot: usize, path: usize, lex: usize, length: i64) -> bool {
     let source = mem.load_usize(lex + layout.PBRT_LEX_BUFFER)
-    let start = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - 10
+    let start = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - length
     var line: i64 = 1
     var column: i64 = 1
     var i: i64 = 0
@@ -6243,18 +6243,21 @@ fn keep_integrator_location(ctx: usize, path: usize, lex: usize) -> bool {
         ffi.lml_buf_free(buf)
         return false
     }
-    let slot = ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION
     ffi.lml_free(mem.load_usize(slot))
     mem.store_usize(slot, mem.load_usize(buf + layout.LML_BYTE_BUF_DATA))
     return true
 }
 
-fn integrator_error(ctx: usize, message: usize) -> i32 {
-    let location = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION)
+fn directive_error(slot: usize, message: usize) {
+    let location = mem.load_usize(slot)
     if location != 0 {
         args_log.err_value(location)
     }
     args_log.err_value(message)
+}
+
+fn integrator_error(ctx: usize, message: usize) -> i32 {
+    directive_error(ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION, message)
     return 0
 }
 
@@ -6916,6 +6919,10 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             }
                             let e_cam: i32 = ffi.lml_str_eq(dir, mem.literal("Camera"))
                             if e_cam != 0 {
+                                if !keep_directive_location(ctx + layout.PBRT_PARSE_CTX_CAMERA_LOCATION, path, lex, 6) {
+                                    exit_tok_loop = 1
+                                    break
+                                }
                                 let cam_t: usize = consume_string_arena(lex, arena)
                                 lexer.pl_parse_arena(lex, pl, arena)
                                 if mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD) != 0 || !snapshot_render_space(ctx, cur_state(ctx)) {
@@ -6993,7 +7000,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     if e_in == 0 {
                                         continue
                                     }
-                                    if !keep_integrator_location(ctx, path, lex) {
+                                    if !keep_directive_location(ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION, path, lex, 10) {
                                         exit_tok_loop = 1
                                         break
                                     }
@@ -7522,6 +7529,7 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
     } else {
         final_ok = ok_value
     }
+    ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_LOCATION))
     var parsed: i32 = 0
     if final_ok != 0 {
         resolve_seeds(ctx, scene_2)

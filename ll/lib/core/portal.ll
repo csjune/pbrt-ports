@@ -4,6 +4,14 @@
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
 %struct.Frame = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
+%struct.SquareMatrix4 = type { [4 x <4 x float>] }
+%struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
+%struct.PbrtLight = type {
+  i32, %struct.Transform, %struct.Vec3f, float,
+  %struct.Vec3f, %struct.Vec3f, float, float,
+  i32, i32, i32, ptr, ptr, ptr, %struct.Vec3f, float,
+  [4 x float], i32, ptr
+}
 %struct.Portal = type { i32, %struct.Frame, ptr, ptr }
 %struct.PortalSample = type { %struct.Vec3f, float, %struct.Vec3f }
 %struct.PortalMap = type { %struct.Vec2f, float }
@@ -15,6 +23,7 @@ declare ptr @lml_alloc_zero(i64)
 declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32) memory(read)
 declare float @lml_next_float_down(float) nounwind memory(none)
 declare float @lml_next_float_up(float) nounwind memory(none)
+declare float @pbrt_diff_of_products(float, float, float, float) nounwind memory(none)
 declare float @pbrt_gamma(i32) nounwind memory(none)
 declare float @llvm.fabs.f32(float)
 declare float @llvm.sqrt.f32(float)
@@ -834,6 +843,90 @@ done:
   %ok = icmp eq i64 %cell, %first
   %result = select i1 %ok, float %value, float -1.0
   ret float %result
+}
+
+define internal i1 @brackets(float %a, float %b) nounwind memory(none) alwaysinline {
+entry:
+  %a_lo = fcmp ole float %a, 0.0
+  %a_hi = fcmp oge float %a, 0.0
+  %b_lo = fcmp ole float %b, 0.0
+  %b_hi = fcmp oge float %b, 0.0
+  %forward = and i1 %a_lo, %b_hi
+  %reverse = and i1 %a_hi, %b_lo
+  %ok = or i1 %forward, %reverse
+  ret i1 %ok
+}
+
+; Test the complete line. The scene disk can lie between the aperture
+; and a valid first scatter, so the crossing may have negative t.
+define dso_local i1 @pbrt_portal_contains_emission_line(ptr %light, %struct.Vec3f %p, %struct.Vec3f %toward) nounwind memory(read) {
+entry:
+  %data_ptr = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
+  %points_ptr = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %data = load ptr, ptr %data_ptr, align 8
+  %points = load ptr, ptr %points_ptr, align 8
+  %fr_ptr = getelementptr %struct.Portal, ptr %data, i64 0, i32 1
+  %fr = load %struct.Frame, ptr %fr_ptr, align 4
+  %p2 = getelementptr %struct.Vec3f, ptr %points, i64 2
+  %v0 = load %struct.Vec3f, ptr %points, align 4
+  %v2 = load %struct.Vec3f, ptr %p2, align 4
+  %pa = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v0, %struct.Vec3f %p)
+  %pb = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %p)
+  %d = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %toward)
+  %dz = extractvalue %struct.Vec3f %d, 2
+  %forward = fcmp ogt float %dz, 0.0
+  br i1 %forward, label %test, label %miss
+test:
+  %a = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %pa)
+  %b = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %pb)
+  %dx = extractvalue %struct.Vec3f %d, 0
+  %dy = extractvalue %struct.Vec3f %d, 1
+  %ax = extractvalue %struct.Vec3f %a, 0
+  %ay = extractvalue %struct.Vec3f %a, 1
+  %az = extractvalue %struct.Vec3f %a, 2
+  %bx = extractvalue %struct.Vec3f %b, 0
+  %by = extractvalue %struct.Vec3f %b, 1
+  %bz = extractvalue %struct.Vec3f %b, 2
+  %x0 = call float @pbrt_diff_of_products(float %dx, float %az, float %ax, float %dz)
+  %x1 = call float @pbrt_diff_of_products(float %dx, float %bz, float %bx, float %dz)
+  %y0 = call float @pbrt_diff_of_products(float %dy, float %az, float %ay, float %dz)
+  %y1 = call float @pbrt_diff_of_products(float %dy, float %bz, float %by, float %dz)
+  %x = call i1 @brackets(float %x0, float %x1)
+  %y = call i1 @brackets(float %y0, float %y1)
+  %ok = and i1 %x, %y
+  ret i1 %ok
+miss:
+  ret i1 false
+}
+
+; Null interfaces do not count. Only the first real medium or surface
+; scatter has to lie on the receiving side of the aperture.
+define dso_local i1 @pbrt_portal_accepts_first_scatter(ptr %light, %struct.Vec3f %p) nounwind memory(read) {
+entry:
+  %kind = load i32, ptr %light, align 4
+  %portal = icmp eq i32 %kind, 8
+  br i1 %portal, label %test, label %accept
+accept:
+  ret i1 true
+test:
+  %data_ptr = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
+  %points_ptr = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %data = load ptr, ptr %data_ptr, align 8
+  %points = load ptr, ptr %points_ptr, align 8
+  %fr_ptr = getelementptr %struct.Portal, ptr %data, i64 0, i32 1
+  %fr = load %struct.Frame, ptr %fr_ptr, align 4
+  %p2 = getelementptr %struct.Vec3f, ptr %points, i64 2
+  %v0 = load %struct.Vec3f, ptr %points, align 4
+  %v2 = load %struct.Vec3f, ptr %p2, align 4
+  %pa = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v0, %struct.Vec3f %p)
+  %pb = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %p)
+  %z = extractvalue %struct.Frame %fr, 2
+  %za = call float @pbrt_vec3_dot(%struct.Vec3f %pa, %struct.Vec3f %z)
+  %zb = call float @pbrt_vec3_dot(%struct.Vec3f %pb, %struct.Vec3f %z)
+  %a = fcmp ogt float %za, 0.0
+  %b = fcmp ogt float %zb, 0.0
+  %ok = and i1 %a, %b
+  ret i1 %ok
 }
 
 define internal <4 x float> @window(%struct.Frame %fr, ptr %points, %struct.Vec3f %p, i1 %full) nounwind memory(read) {

@@ -88,6 +88,7 @@
 %struct.SimpleRenderCtx = type { ptr, float, %struct.PbrtCamMinDiff }
 %struct.LightPathCtx = type { ptr, ptr, float, float, %struct.PbrtCamMinDiff }
 
+declare i1 @pbrt_portal_accepts_first_scatter(ptr, %struct.Vec3f) nounwind memory(read)
 declare i1 @pbrt_force_diffuse_enabled(ptr) nounwind memory(argmem: read)
 declare void @pbrt_prepare_diffuse(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, ptr) nounwind
 
@@ -1763,7 +1764,13 @@ iface_pass:
 
 chk_d:
   %hit_max = icmp sge i32 %depth, %max_depth
-  br i1 %hit_max, label %done, label %connect_cam
+  br i1 %hit_max, label %done, label %check_depth
+check_depth:
+  %first_scatter = icmp eq i32 %depth, 0
+  br i1 %first_scatter, label %check_portal, label %connect_cam
+check_portal:
+  %passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %lt, %struct.Vec3f %si_p)
+  br i1 %passes, label %connect_cam, label %done
 
 connect_cam:
   %f17_lp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17

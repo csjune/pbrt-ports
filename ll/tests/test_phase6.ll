@@ -4121,6 +4121,7 @@ entry:
   call void @t_p6_medium_emission()
   call void @t_p6_light_scale()
   call void @t_p6_portal_spectra()
+  call void @t_p6_portal_lines()
   call void @t_p6_blackbody_emission()
   call void @t_p6_e2e()
   call void @t_p6_hot_blp()
@@ -4404,6 +4405,107 @@ sample_edge:
   call void @check_sampled_portal(ptr %sc, ptr %ls, ptr %lights, ptr %cam, ptr %le, float %h, float %b, float %eps)
   br label %done
 done:
+  ret void
+}
+
+%struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32, %struct.Vec3f, %struct.Vec2f }
+@t_portal_lines = private unnamed_addr constant [29 x i8] c"phase6/portal_emission_lines\00"
+declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
+declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr, %struct.Vec2f)
+declare i32 @pbrt_spec_is_black(<4 x float>)
+declare i1 @pbrt_portal_accepts_first_scatter(ptr, %struct.Vec3f) nounwind memory(read)
+
+define internal void @t_p6_portal_lines() nounwind {
+entry:
+  %light = alloca %struct.PbrtLight, align 32
+  %img = alloca %struct.PbrtImage, align 8
+  %les = alloca %struct.LightLeSample, align 32
+  %pp = alloca float, align 8
+  %pd = alloca float, align 8
+  call void @p6_begin(ptr @t_portal_lines)
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 32
+  store %struct.PbrtImage zeroinitializer, ptr %img, align 8
+  store i32 8, ptr %light, align 4
+  %scale = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 3
+  %radius = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 6
+  %aux = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 11
+  %data = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 12
+  %pts = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 13
+  %ctr = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 14
+  store float 1.0, ptr %scale, align 4
+  store float 0.5, ptr %radius, align 4
+  store ptr %img, ptr %aux, align 8
+  store ptr @unit_portal, ptr %data, align 8
+  store ptr @clipped_quad, ptr %pts, align 8
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %outside = call float @lml_next_float_up(float 1.0)
+  %negative = fneg float %outside
+  %inside = call float @lml_next_float_down(float 1.0)
+  br label %draw
+
+; A ray starting at z=0.5 crosses the z=1 aperture at negative t.
+; Test its corner, then move just one axis one ULP beyond the edge.
+draw:
+  %i = phi i32 [ 0, %entry ], [ %next, %draw ]
+  %hit = icmp eq i32 %i, 0
+  %miss_x = icmp eq i32 %i, 1
+  %miss_y = icmp eq i32 %i, 2
+  %x = select i1 %miss_x, float %outside, float 1.0
+  %y = select i1 %miss_y, float %negative, float -1.0
+  %center = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float 0.0)
+  store %struct.Vec3f %center, ptr %ctr, align 4
+  %drawn = call i32 @pbrt_light_sample_le(ptr %light, ptr null, %struct.Vec2f { float 0.5, float 0.5 }, %struct.Vec2f { float 0.5, float 0.5 }, float 0.0, <4 x float> %lams, ptr %les)
+  %valid = icmp ne i32 %drawn, 0
+  call void @p6_check(i1 %valid)
+  %L = load <4 x float>, ptr %les, align 16
+  %blk = call i32 @pbrt_spec_is_black(<4 x float> %L)
+  %lit = icmp eq i32 %blk, 0
+  %correct = icmp eq i1 %lit, %hit
+  call void @p6_check(i1 %correct)
+  %po = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 1
+  %dir = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 2
+  %p = load %struct.Vec3f, ptr %po, align 4
+  %d = load %struct.Vec3f, ptr %dir, align 4
+  %px = extractvalue %struct.Vec3f %p, 0
+  %py = extractvalue %struct.Vec3f %p, 1
+  %pz = extractvalue %struct.Vec3f %p, 2
+  %dz = extractvalue %struct.Vec3f %d, 2
+  %x_ok = fcmp oeq float %px, %x
+  %y_ok = fcmp oeq float %py, %y
+  %z_ok = fcmp oeq float %pz, 0.5
+  %dir_ok = fcmp oeq float %dz, -1.0
+  call void @p6_check(i1 %x_ok)
+  call void @p6_check(i1 %y_ok)
+  call void @p6_check(i1 %z_ok)
+  call void @p6_check(i1 %dir_ok)
+  call void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %p, %struct.Vec3f zeroinitializer, %struct.Vec3f %d, i32 0, ptr %pp, ptr %pd, %struct.Vec2f zeroinitializer)
+  %pp_s = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 4
+  %pd_s = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 5
+  %sp = load float, ptr %pp_s, align 4
+  %sd = load float, ptr %pd_s, align 4
+  %vp = load float, ptr %pp, align 4
+  %vd = load float, ptr %pd, align 4
+  %pos_gt = fcmp ogt float %vp, 0.0
+  %dir_gt = fcmp ogt float %vd, 0.0
+  %pos_eq = fcmp oeq float %vp, %sp
+  %dir_eq = fcmp oeq float %vd, %sd
+  call void @p6_check(i1 %pos_gt)
+  call void @p6_check(i1 %dir_gt)
+  call void @p6_check(i1 %pos_eq)
+  call void @p6_check(i1 %dir_eq)
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, 3
+  br i1 %more, label %draw, label %scatter
+scatter:
+  %on = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %below = insertvalue %struct.Vec3f zeroinitializer, float %inside, 2
+  %at_plane = call i1 @pbrt_portal_accepts_first_scatter(ptr %light, %struct.Vec3f %on)
+  %reject = xor i1 %at_plane, true
+  %behind = call i1 @pbrt_portal_accepts_first_scatter(ptr %light, %struct.Vec3f %below)
+  call void @p6_check(i1 %reject)
+  call void @p6_check(i1 %behind)
+  call void @p6_end()
   ret void
 }
 

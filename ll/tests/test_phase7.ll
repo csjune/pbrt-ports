@@ -726,6 +726,75 @@ entry:
   ret void
 }
 
+@n_portal_scatter = private unnamed_addr constant [28 x i8] c"phase7/portal_first_scatter\00"
+@scatter_case_0 = private unnamed_addr constant [299 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [1 1 1] \22point3 portal\22 [-1 -1 1 -1 1 1 1 1 1 1 -1 1]\0AAttributeBegin\0AMaterial \22diffuse\22\0AShape \22disk\22 \22float height\22 2 \22float radius\22 4\0AAttributeEnd\0AMaterial \22diffuse\22\0AShape \22disk\22 \22float radius\22 4\0A\00"
+@scatter_case_1 = private unnamed_addr constant [301 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [1 1 1] \22point3 portal\22 [-1 -1 1 -1 1 1 1 1 1 1 -1 1]\0AAttributeBegin\0AMaterial \22interface\22\0AShape \22disk\22 \22float height\22 2 \22float radius\22 4\0AAttributeEnd\0AMaterial \22diffuse\22\0AShape \22disk\22 \22float radius\22 4\0A\00"
+@scatter_case_2 = private unnamed_addr constant [442 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22spectrum sigma_a\22 [360 0 830 0] \22spectrum sigma_s\22 [360 4 830 4]\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [1 1 1] \22point3 portal\22 [-1 -1 1 -1 1 1 1 1 1 1 -1 1]\0AAttributeBegin\0AMaterial \22interface\22\0AMediumInterface \22fog\22 \22\22\0AShape \22disk\22 \22float height\22 2 \22float radius\22 4\0AAttributeEnd\0AMaterial \22diffuse\22\0AShape \22disk\22 \22float radius\22 4\0A\00"
+@scatter_case_3 = private unnamed_addr constant [442 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22spectrum sigma_a\22 [360 0 830 0] \22spectrum sigma_s\22 [360 4 830 4]\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [1 1 1] \22point3 portal\22 [-1 -1 3 -1 1 3 1 1 3 1 -1 3]\0AAttributeBegin\0AMaterial \22interface\22\0AMediumInterface \22fog\22 \22\22\0AShape \22disk\22 \22float height\22 2 \22float radius\22 4\0AAttributeEnd\0AMaterial \22diffuse\22\0AShape \22disk\22 \22float radius\22 4\0A\00"
+
+declare i32 @pbrt_bdpt_gen_light_subpath(ptr, ptr, <4 x float>, ptr, ptr, ptr, i32, ptr, ptr, float, float)
+define internal float @portal_center_1d(ptr %ctx) nounwind memory(none) {
+entry:
+  ret float 0.5
+}
+
+define internal %struct.Vec2f @portal_center_2d(ptr %ctx) nounwind memory(none) {
+entry:
+  ret %struct.Vec2f { float 0.5, float 0.5 }
+}
+
+; Trace just one axial light subpath, stopping after the first scatter.
+define internal void @check_portal_scatter(ptr %text, float %plane, i32 %expected, i32 %kind) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %path = alloca [2 x %struct.BDPTVertex], align 32
+  %loaded = call i1 @p7_parse_scene(ptr %sc, ptr %text, i32 0)
+  br i1 %loaded, label %finish, label %done
+finish:
+  %status = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %status, 0
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %trace, label %done
+trace:
+  %ls = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 22
+  store [2 x %struct.BDPTVertex] zeroinitializer, ptr %path, align 32
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %n = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, <4 x float> %lams, ptr null, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
+  %count_ok = icmp eq i32 %n, %expected
+  call void @p7_chk(i1 %count_ok)
+  %index = sub i32 %expected, 1
+  %last = getelementptr %struct.BDPTVertex, ptr %path, i32 %index
+  %actual = load i32, ptr %last, align 4
+  %matches = icmp eq i32 %kind, %actual
+  call void @p7_chk(i1 %matches)
+  %has_point = icmp eq i32 %expected, 2
+  br i1 %has_point, label %point, label %done
+point:
+  %pz = getelementptr %struct.BDPTVertex, ptr %last, i64 0, i32 7, i32 2
+  %z = load float, ptr %pz, align 4
+  %behind = fcmp olt float %z, %plane
+  call void @p7_chk(i1 %behind)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+define internal void @test_p7_portal_scatter() nounwind {
+entry:
+  call void @p7_begin(ptr @n_portal_scatter)
+  call void @pbrt_colorspace_init_builtins()
+  ; The top disk is at z=2. A null boundary passes through, but a
+  ; diffuse surface or an actual fog scatter must be behind the portal.
+  call void @check_portal_scatter(ptr @scatter_case_0, float 1.0, i32 1, i32 1)
+  call void @check_portal_scatter(ptr @scatter_case_1, float 1.0, i32 2, i32 2)
+  call void @check_portal_scatter(ptr @scatter_case_2, float 1.0, i32 1, i32 1)
+  call void @check_portal_scatter(ptr @scatter_case_3, float 3.0, i32 2, i32 3)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_medium() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -4103,6 +4172,7 @@ entry:
   call void @test_p7_hero()
   call void @test_p7_final_surface()
   call void @test_p7_medium()
+  call void @test_p7_portal_scatter()
   call void @test_p7_unit()
   call void @test_p7_rotation()
   call void @test_p7_trajectory()

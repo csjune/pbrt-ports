@@ -18,6 +18,7 @@ use render.film_aux
 use render.film_camera
 use render.light_setup
 use render.lights
+use render.portal
 use render.materials
 use render.media
 use render.realistic_cam
@@ -773,7 +774,8 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
         let off2_u: rec.Vec3f = linalg_shims.vec3_scale(ndir_u, rad_u)
         let pos_u: rec.Vec3f = linalg_shims.vec3_add(pdisk_u, off2_u)
         let ppos_u: f64 = 1.0 / (3.141592653589793 * (rad_u * rad_u))
-        out_L = L_u
+        // Keep the full-disk proposal and PDFs even for a blocked line.
+        out_L = if kind == 8 && !portal.contains_emission_line(light, pos_u, ndir_u) { rec.zero_f64x4() } else { L_u }
         out_p = pos_u
         out_d = dir_u
         out_n = rec.zero_vec3f()
@@ -1654,7 +1656,7 @@ fn bdpt_geometry(v0: usize, v1: usize) -> f64 {
 // Trace bounces starting at path[1..max_verts-1]; path[0] is already initialized.
 // Returns total vertex count in path (1 + bounces).
 // Alwaysinline core specialized for direct sampler_get_1d/2d (BDPT) and generic callbacks (MLT).
-fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, fn_1d: usize, fn_2d: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> i32 {
+fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, fn_1d: usize, fn_2d: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let projected_ray: usize = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
     if !(max_verts > 1) {
@@ -1707,6 +1709,9 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Ve
                 let vertex = path + idx as usize * layout.BDPT_VERTEX_SIZE
                 let previous = vertex - layout.BDPT_VERTEX_SIZE
                 let p = codec.read_vec3f(point)
+                if emitter != 0 && idx == 1 && !portal.accepts_first_scatter(emitter, p) {
+                    return idx
+                }
                 let wo = linalg_shims.vec3_neg(rd)
                 let g = mem.load_f64(med + layout.PBRT_MEDIUM_G)
                 mem.fill(vertex, 0, layout.BDPT_VERTEX_SIZE)
@@ -1831,6 +1836,9 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Ve
             mat_id = mat_id0
         }
         let si_p: rec.Vec3f = codec.read_vec3f(si)
+        if emitter != 0 && idx == 1 && !portal.accepts_first_scatter(emitter, si_p) {
+            return idx
+        }
         let si_pe: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)
         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
@@ -1987,13 +1995,13 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Ve
     }
 }
 
-fn bdpt_random_walk_direct(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> i32 {
-    let r: i32 = bdpt_random_walk_core(sc, lams, ro0, rd0, samp_ctx, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), beta0, pdf0, max_verts, mode, path, cam_md, diff_scale, ray_diff)
+fn bdpt_random_walk_direct(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
+    let r: i32 = bdpt_random_walk_core(sc, lams, ro0, rd0, samp_ctx, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), beta0, pdf0, max_verts, mode, path, cam_md, diff_scale, ray_diff, emitter)
     return r
 }
 
-fn bdpt_random_walk_generic(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, fn_1d: usize, fn_2d: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> i32 {
-    let r: i32 = bdpt_random_walk_core(sc, lams, ro0, rd0, samp_ctx, fn_1d, fn_2d, beta0, pdf0, max_verts, mode, path, cam_md, diff_scale, ray_diff)
+fn bdpt_random_walk_generic(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, fn_1d: usize, fn_2d: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
+    let r: i32 = bdpt_random_walk_core(sc, lams, ro0, rd0, samp_ctx, fn_1d, fn_2d, beta0, pdf0, max_verts, mode, path, cam_md, diff_scale, ray_diff, emitter)
     return r
 }
 
@@ -2038,10 +2046,10 @@ fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_c
     }
     var n: i32 = 0
     if use_direct {
-        let nd: i32 = bdpt_random_walk_direct(sc, lams, ro, rd, samp_ctx, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff)
+        let nd: i32 = bdpt_random_walk_direct(sc, lams, ro, rd, samp_ctx, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff, 0)
         n = nd
     } else {
-        let ng: i32 = bdpt_random_walk_generic(sc, lams, ro, rd, samp_ctx, fn_1d, fn_2d, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff)
+        let ng: i32 = bdpt_random_walk_generic(sc, lams, ro, rd, samp_ctx, fn_1d, fn_2d, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff, 0)
         n = ng
     }
     return n
@@ -2144,10 +2152,10 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f64, lams: rec.
     let beta0 = vec.fdiv_f64x4(emitted, splat4(pl_pos * le_pd))
     var nv: i32 = 0
     if use_direct {
-        let nvd: i32 = bdpt_random_walk_direct(sc, lams, ro_start, le_d, samp_ctx, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0)
+        let nvd: i32 = bdpt_random_walk_direct(sc, lams, ro_start, le_d, samp_ctx, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0, lt)
         nv = nvd
     } else {
-        let nvg: i32 = bdpt_random_walk_generic(sc, lams, ro_start, le_d, samp_ctx, fn_1d, fn_2d, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0)
+        let nvg: i32 = bdpt_random_walk_generic(sc, lams, ro_start, le_d, samp_ctx, fn_1d, fn_2d, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0, lt)
         nv = nvg
     }
     if is_inf_l == 0 {

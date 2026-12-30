@@ -141,6 +141,8 @@
   <4 x float>, <4 x float>, <4 x float>,
   ptr, float, %struct.Vec3f
 }
+declare i1 @pbrt_portal_accepts_first_scatter(ptr, %struct.Vec3f) nounwind memory(read)
+declare i1 @pbrt_portal_contains_emission_line(ptr, %struct.Vec3f, %struct.Vec3f) nounwind memory(read)
 declare %struct.Vec3f @pbrt_direct_light_origin(ptr captures(none), ptr captures(none), i32) nounwind memory(argmem: read)
 declare i32 @pbrt_bsdf_prepare(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>, i32, ptr)
 
@@ -1525,7 +1527,7 @@ le_unif_inf:
   br label %sky_disk
 sky_disk:
   %dir_u = phi %struct.Vec3f [ %dir_ui, %le_unif_inf ], [ %dir_ptl, %le_portal ]
-  %L_u = phi <4 x float> [ %l_ui, %le_unif_inf ], [ %l_ptl, %le_portal ]
+  %L_sky = phi <4 x float> [ %l_ui, %le_unif_inf ], [ %l_ptl, %le_portal ]
   %pdir_u = phi float [ f0x3DA2F983, %le_unif_inf ], [ %pd_portal, %le_portal ]
   %rad_u0 = load float, ptr %f6, align 4
   %rad_u_ok = fcmp ogt float %rad_u0, 0.0
@@ -1545,6 +1547,15 @@ sky_disk:
   %r2_u = fmul float %rad_u, %rad_u
   %pr2_u = fmul float f0x40490FDB, %r2_u
   %ppos_u = fdiv float 1.0, %pr2_u
+  ; Keep the full-disk proposal and both PDFs even for a blocked line.
+  %is_portal = icmp eq i32 %kind, 8
+  br i1 %is_portal, label %sky_check, label %sky_ready
+sky_check:
+  %passes = call i1 @pbrt_portal_contains_emission_line(ptr %light, %struct.Vec3f %pos_u, %struct.Vec3f %ndir_u)
+  %L_window = select i1 %passes, <4 x float> %L_sky, <4 x float> zeroinitializer
+  br label %sky_ready
+sky_ready:
+  %L_u = phi <4 x float> [ %L_sky, %sky_disk ], [ %L_window, %sky_check ]
   br label %store_out
 
 le_img_inf:
@@ -1583,14 +1594,14 @@ li_ok:
   br label %store_out
 
 store_out:
-  %out_L = phi <4 x float> [ %L_p, %le_point ], [ %L_s, %le_spot ], [ %L_d, %le_distant ], [ %L_a, %la_fin ], [ %L_u, %sky_disk ], [ %L_i, %li_ok ], [ %L_pr, %lpr_fin ], [ %L_gn, %lgn_emit ]
-  %out_p = phi %struct.Vec3f [ %pos_p, %le_point ], [ %pos_s, %le_spot ], [ %pos_d, %le_distant ], [ %pl_a, %la_fin ], [ %pos_u, %sky_disk ], [ %pos_i, %li_ok ], [ %pos_pr, %lpr_fin ], [ %pos_gn, %lgn_emit ]
-  %out_d = phi %struct.Vec3f [ %dir_p, %le_point ], [ %dir_s, %le_spot ], [ %dir_d, %le_distant ], [ %dir_a, %la_fin ], [ %dir_u, %sky_disk ], [ %dir_i, %li_ok ], [ %dir_pr, %lpr_fin ], [ %dir_gn, %lgn_emit ]
-  %out_n = phi %struct.Vec3f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %nl_a, %la_fin ], [ zeroinitializer, %sky_disk ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
-  %out_pp = phi float [ 1.0, %le_point ], [ 1.0, %le_spot ], [ %ppos_d, %le_distant ], [ %ppos_a, %la_fin ], [ %ppos_u, %sky_disk ], [ %ppos_i, %li_ok ], [ 1.0, %lpr_fin ], [ 1.0, %lgn_emit ]
-  %out_pd = phi float [ f0x3DA2F983, %le_point ], [ %pdir_s, %le_spot ], [ 1.0, %le_distant ], [ %pdir_a, %la_fin ], [ %pdir_u, %sky_disk ], [ %pdir_i, %li_ok ], [ %pdir_pr, %lpr_fin ], [ %pdir_gn, %lgn_emit ]
-  %out_hn = phi i32 [ 0, %le_point ], [ 0, %le_spot ], [ 0, %le_distant ], [ 1, %la_fin ], [ 0, %sky_disk ], [ 0, %li_ok ], [ 0, %lpr_fin ], [ 0, %lgn_emit ]
-  %out_uv = phi %struct.Vec2f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %uv_val, %la_fin ], [ zeroinitializer, %sky_disk ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
+  %out_L = phi <4 x float> [ %L_p, %le_point ], [ %L_s, %le_spot ], [ %L_d, %le_distant ], [ %L_a, %la_fin ], [ %L_u, %sky_ready ], [ %L_i, %li_ok ], [ %L_pr, %lpr_fin ], [ %L_gn, %lgn_emit ]
+  %out_p = phi %struct.Vec3f [ %pos_p, %le_point ], [ %pos_s, %le_spot ], [ %pos_d, %le_distant ], [ %pl_a, %la_fin ], [ %pos_u, %sky_ready ], [ %pos_i, %li_ok ], [ %pos_pr, %lpr_fin ], [ %pos_gn, %lgn_emit ]
+  %out_d = phi %struct.Vec3f [ %dir_p, %le_point ], [ %dir_s, %le_spot ], [ %dir_d, %le_distant ], [ %dir_a, %la_fin ], [ %dir_u, %sky_ready ], [ %dir_i, %li_ok ], [ %dir_pr, %lpr_fin ], [ %dir_gn, %lgn_emit ]
+  %out_n = phi %struct.Vec3f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %nl_a, %la_fin ], [ zeroinitializer, %sky_ready ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
+  %out_pp = phi float [ 1.0, %le_point ], [ 1.0, %le_spot ], [ %ppos_d, %le_distant ], [ %ppos_a, %la_fin ], [ %ppos_u, %sky_ready ], [ %ppos_i, %li_ok ], [ 1.0, %lpr_fin ], [ 1.0, %lgn_emit ]
+  %out_pd = phi float [ f0x3DA2F983, %le_point ], [ %pdir_s, %le_spot ], [ 1.0, %le_distant ], [ %pdir_a, %la_fin ], [ %pdir_u, %sky_ready ], [ %pdir_i, %li_ok ], [ %pdir_pr, %lpr_fin ], [ %pdir_gn, %lgn_emit ]
+  %out_hn = phi i32 [ 0, %le_point ], [ 0, %le_spot ], [ 0, %le_distant ], [ 1, %la_fin ], [ 0, %sky_ready ], [ 0, %li_ok ], [ 0, %lpr_fin ], [ 0, %lgn_emit ]
+  %out_uv = phi %struct.Vec2f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %uv_val, %la_fin ], [ zeroinitializer, %sky_ready ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
 
   %o0 = getelementptr %struct.LightLeSample, ptr %out_s, i64 0, i32 0
   %o1 = getelementptr %struct.LightLeSample, ptr %out_s, i64 0, i32 1
@@ -2945,7 +2956,7 @@ ret0:
 ; Trace bounces starting at path[1..max_verts-1]; path[0] is already initialized.
 ; Returns total vertex count in path (1 + bounces).
 ; Alwaysinline core specialized for direct @pbrt_sampler_get_1d/2d (BDPT) and generic callbacks (MLT).
-define internal i32 @bdpt_random_walk_core(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff) nounwind alwaysinline {
+define internal i32 @bdpt_random_walk_core(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind alwaysinline {
 entry:
   %rng = alloca %struct.PbrtRNG, align 8
   %med_weight = alloca <4 x float>, align 32
@@ -3024,6 +3035,14 @@ scatter:
   %med_vertex = getelementptr %struct.BDPTVertex, ptr %path, i32 %idx
   %med_prev = getelementptr %struct.BDPTVertex, ptr %med_vertex, i64 -1
   %med_p = load %struct.Vec3f, ptr %med_point, align 4
+  %med_light = icmp ne ptr %emitter, null
+  %med_first = icmp eq i32 %idx, 1
+  %med_gate = and i1 %med_light, %med_first
+  br i1 %med_gate, label %check_medium, label %record_medium
+check_medium:
+  %med_passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %emitter, %struct.Vec3f %med_p)
+  br i1 %med_passes, label %record_medium, label %done_cur
+record_medium:
   %med_wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %med_g_p = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 8
   %med_g = load float, ptr %med_g_p, align 4
@@ -3190,6 +3209,14 @@ do_bump:
 record_surf:
   %mat_id = phi i32 [ %mat_id0, %material ], [ %mat_id_rm, %resolve_mix ], [ %mat_id_r, %apply_bump ], [ %mat_id_r, %do_bump ]
   %si_p = load %struct.Vec3f, ptr %si, align 4
+  %surf_light = icmp ne ptr %emitter, null
+  %surf_first = icmp eq i32 %idx, 1
+  %surf_gate = and i1 %surf_light, %surf_first
+  br i1 %surf_gate, label %check_surface, label %record_surface
+check_surface:
+  %surf_passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %emitter, %struct.Vec3f %si_p)
+  br i1 %surf_passes, label %record_surface, label %done_cur
+record_surface:
   %si_pe_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
   %si_wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
   %si_n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
@@ -3272,9 +3299,9 @@ force_matte:
   %cached = insertvalue %struct.TextureDiffs zeroinitializer, <4 x float> %rho, 0
   br label %record_bsdf
 record_bsdf:
-  %active_mats = phi ptr [ %replacement, %force_matte ], [ %mats, %record_surf ]
-  %active_id = phi i32 [ 0, %force_matte ], [ %mat_id, %record_surf ]
-  %foot = phi %struct.TextureDiffs [ %cached, %force_matte ], [ %uvd, %record_surf ]
+  %active_mats = phi ptr [ %replacement, %force_matte ], [ %mats, %record_surface ]
+  %active_id = phi i32 [ 0, %force_matte ], [ %mat_id, %record_surface ]
+  %foot = phi %struct.TextureDiffs [ %cached, %force_matte ], [ %uvd, %record_surface ]
   %saved_uv = extractvalue %struct.TextureDiffs %foot, 0
   %saved_dx = extractvalue %struct.TextureDiffs %foot, 1
   %saved_dy = extractvalue %struct.TextureDiffs %foot, 2
@@ -3371,15 +3398,15 @@ done_inc:
   ret i32 %idx_next
 }
 
-define internal i32 @bdpt_random_walk_direct(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff) nounwind {
+define internal i32 @bdpt_random_walk_direct(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind {
 entry:
-  %r = call i32 @bdpt_random_walk_core(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %samp_ctx, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff)
+  %r = call i32 @bdpt_random_walk_core(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %samp_ctx, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr %emitter)
   ret i32 %r
 }
 
-define internal i32 @bdpt_random_walk_generic(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff) nounwind {
+define internal i32 @bdpt_random_walk_generic(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind {
 entry:
-  %r = call i32 @bdpt_random_walk_core(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff)
+  %r = call i32 @bdpt_random_walk_core(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr %emitter)
   ret i32 %r
 }
 
@@ -3452,10 +3479,10 @@ density:
   %pdir = phi float [ %evaluated, %evaluate ], [ %cached, %init ]
   br i1 %use_direct, label %walk_d, label %walk_g
 walk_d:
-  %nd = call i32 @bdpt_random_walk_direct(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %samp_ctx, <4 x float> %one4, float %pdir, i32 %max_verts, i32 0, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff)
+  %nd = call i32 @bdpt_random_walk_direct(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %samp_ctx, <4 x float> %one4, float %pdir, i32 %max_verts, i32 0, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr null)
   br label %walk_done
 walk_g:
-  %ng = call i32 @bdpt_random_walk_generic(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %one4, float %pdir, i32 %max_verts, i32 0, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff)
+  %ng = call i32 @bdpt_random_walk_generic(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %one4, float %pdir, i32 %max_verts, i32 0, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr null)
   br label %walk_done
 walk_done:
   %n = phi i32 [ %nd, %walk_d ], [ %ng, %walk_g ]
@@ -3604,10 +3631,10 @@ start_walk:
 
   br i1 %use_direct, label %walk_d, label %walk_g
 walk_d:
-  %nvd = call i32 @bdpt_random_walk_direct(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro_start, %struct.Vec3f %le_d, ptr %samp_ctx, <4 x float> %beta0, float %le_pd, i32 %max_verts, i32 1, ptr %path, ptr %cam_md, float %diff_scale, ptr null)
+  %nvd = call i32 @bdpt_random_walk_direct(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro_start, %struct.Vec3f %le_d, ptr %samp_ctx, <4 x float> %beta0, float %le_pd, i32 %max_verts, i32 1, ptr %path, ptr %cam_md, float %diff_scale, ptr null, ptr %lt)
   br label %walk_done
 walk_g:
-  %nvg = call i32 @bdpt_random_walk_generic(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro_start, %struct.Vec3f %le_d, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %le_pd, i32 %max_verts, i32 1, ptr %path, ptr %cam_md, float %diff_scale, ptr null)
+  %nvg = call i32 @bdpt_random_walk_generic(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro_start, %struct.Vec3f %le_d, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %le_pd, i32 %max_verts, i32 1, ptr %path, ptr %cam_md, float %diff_scale, ptr null, ptr %lt)
   br label %walk_done
 walk_done:
   %nv = phi i32 [ %nvd, %walk_d ], [ %nvg, %walk_g ]

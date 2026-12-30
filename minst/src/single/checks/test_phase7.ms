@@ -299,6 +299,52 @@ fn check_light_radius(lt: usize, exponent: i32) {
 
 // Trace single segments, without connecting a path to the film. Both
 // absorbing intervals have length five, one starting behind an interface.
+fn portal_center_1d(ctx: usize) -> f32 {
+    return 0.5
+}
+
+fn portal_center_2d(ctx: usize) -> rec.Vec2f {
+    return rec.Vec2f { x: 0.5, y: 0.5 }
+}
+
+// Trace just one axial light subpath, stopping after the first scatter.
+fn check_portal_scatter(text: usize, plane: f32, expected: i32, kind: i32) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let file = mem.literal("build/p7_portal_ray.pbrt")
+    scene.scene_init(sc)
+    let loaded = scene_files.write_text(file, text) != 0 && parser.parse_scene_file(file, sc) != 0
+    ffi.lml_fs_remove(file)
+    let ready = loaded && scene.scene_finalize(sc) != 0
+    p7_chk(ready)
+    if ready {
+        let ls = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
+        let path = mem.stack(416, 32) // 2 * BDPT_VERTEX_SIZE
+        mem.fill(path, 0, 2 * layout.BDPT_VERTEX_SIZE)
+        let lams = spectrum.swl_sample_visible(0.5).lambda
+        let n = bdpt.bdpt_gen_light_subpath(sc, ls, 0.0, lams, 0, mem.function(portal_center_1d), mem.function(portal_center_2d), 2, path, 0, 1.0)
+        p7_chk(n == expected)
+        let last = path + (expected - 1) as usize * layout.BDPT_VERTEX_SIZE
+        p7_chk(mem.load_i32(last + layout.BDPT_VERTEX_KIND) == kind)
+        if expected == 2 {
+            let p = codec.read_vec3f(last + layout.BDPT_VERTEX_POSITION)
+            p7_chk(p.z < plane)
+        }
+    }
+    scene.scene_free(sc)
+}
+
+fn test_p7_portal_scatter() {
+    p7_begin(mem.literal("phase7/portal_first_scatter"))
+    rgb2spec_init.colorspace_init_builtins()
+    // The top disk is at z=2. A null boundary passes through, but a
+    // diffuse surface or an actual fog scatter must be behind the portal.
+    check_portal_scatter(mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1] \"point3 portal\" [-1 -1 1 -1 1 1 1 1 1 1 -1 1]\nAttributeBegin\nMaterial \"diffuse\"\nShape \"disk\" \"float height\" 2 \"float radius\" 4\nAttributeEnd\nMaterial \"diffuse\"\nShape \"disk\" \"float radius\" 4\n"), 1.0, 1, 1)
+    check_portal_scatter(mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1] \"point3 portal\" [-1 -1 1 -1 1 1 1 1 1 1 -1 1]\nAttributeBegin\nMaterial \"interface\"\nShape \"disk\" \"float height\" 2 \"float radius\" 4\nAttributeEnd\nMaterial \"diffuse\"\nShape \"disk\" \"float radius\" 4\n"), 1.0, 2, 2)
+    check_portal_scatter(mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"spectrum sigma_a\" [360 0 830 0] \"spectrum sigma_s\" [360 4 830 4]\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1] \"point3 portal\" [-1 -1 1 -1 1 1 1 1 1 1 -1 1]\nAttributeBegin\nMaterial \"interface\"\nMediumInterface \"fog\" \"\"\nShape \"disk\" \"float height\" 2 \"float radius\" 4\nAttributeEnd\nMaterial \"diffuse\"\nShape \"disk\" \"float radius\" 4\n"), 1.0, 1, 1)
+    check_portal_scatter(mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"spectrum sigma_a\" [360 0 830 0] \"spectrum sigma_s\" [360 4 830 4]\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1] \"point3 portal\" [-1 -1 3 -1 1 3 1 1 3 1 -1 3]\nAttributeBegin\nMaterial \"interface\"\nMediumInterface \"fog\" \"\"\nShape \"disk\" \"float height\" 2 \"float radius\" 4\nAttributeEnd\nMaterial \"diffuse\"\nShape \"disk\" \"float radius\" 4\n"), 3.0, 2, 3)
+    p7_end()
+}
+
 fn test_p7_medium() {
     p7_begin(mem.literal("phase7/bdpt_medium_tracking"))
     rgb2spec_init.colorspace_init_builtins()
@@ -2158,6 +2204,7 @@ pub fn test_phase7_all() {
     test_p7_hero()
     test_p7_final_surface()
     test_p7_medium()
+    test_p7_portal_scatter()
     test_p7_unit()
     test_p7_trajectory()
     test_p7_mis_order()

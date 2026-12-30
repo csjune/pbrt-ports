@@ -17,6 +17,7 @@ use render.film_aux
 use render.film_camera
 use render.light_setup
 use render.lights
+use render.portal
 use render.materials
 use render.ray_interaction
 use scene.scene
@@ -118,8 +119,8 @@ fn sppm_to_grid(p: rec.Vec3f, bounds: rec.Bounds3f, grid_res: usize, out_ix: usi
 // The same visible point can cover several cells in one hash bucket.
 fn sppm_same_cell(node: usize, gx: i32, gy: i32, gz: i32) -> bool {
     return mem.load_i32(node + layout.SPPM_GRID_NODE_X) == gx &&
-        mem.load_i32(node + layout.SPPM_GRID_NODE_Y) == gy &&
-        mem.load_i32(node + layout.SPPM_GRID_NODE_Z) == gz
+    mem.load_i32(node + layout.SPPM_GRID_NODE_Y) == gy &&
+    mem.load_i32(node + layout.SPPM_GRID_NODE_Z) == gz
 }
 
 fn normal(x: f32) -> bool {
@@ -850,7 +851,8 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
             let ul0: rec.Vec2f = vec.with_vec2f_1(ul0_0, u0y)
             let ul1_0: rec.Vec2f = rec.Vec2f { x: u1x, y: 0.0 }
             let ul1: rec.Vec2f = vec.with_vec2f_1(ul1_0, u1y)
-            let ok_le: i32 = bdpt.light_sample_le(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, meshes, ul0, ul1, pick.b, lams, les)
+            let lt = lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE
+            let ok_le: i32 = bdpt.light_sample_le(lt, meshes, ul0, ul1, pick.b, lams, les)
             if ok_le != 0 {
                 let le_L: rec.F32x4 = codec.read_f32x4(les)
                 let le_p: rec.Vec3f = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_POINT)
@@ -1037,6 +1039,9 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
                             let iro: rec.Vec3f = iray.origin
                             ro = iro
                             continue
+                        }
+                        if depth == 0 && !portal.accepts_first_scatter(lt, si_p) {
+                            break
                         }
                         if (mem.load_i32(mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS) & 65280) != 0 {
                             photon_swl = spectrum.swl_terminate_secondary(photon_swl)

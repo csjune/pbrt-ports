@@ -278,6 +278,43 @@ fn invert(sat: usize, n: i64, bounds: rec.F32x4, total: f32, u: f32, axis: i32, 
     return value
 }
 
+// Test the complete emission line. The scene disk can lie between the
+// aperture and a valid first scatter, so the crossing may have negative t.
+fn brackets(a: f32, b: f32) -> bool {
+    return (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0)
+}
+
+pub fn contains_emission_line(light: usize, origin: rec.Vec3f, toward: rec.Vec3f) -> bool {
+    let data_value = mem.load_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION)
+    let points = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
+    let data_record = codec.read_portal(data_value)
+    let fr = data_record.frame
+    let d = linalg_shims.frame_to_local(fr, toward)
+    if !(d.z > 0.0) { return false }
+    let pa = linalg_shims.vec3_sub(codec.read_vec3f(points), origin)
+    let pb = linalg_shims.vec3_sub(codec.read_vec3f(points + 2 as usize * layout.VEC3F_SIZE), origin)
+    let a = linalg_shims.frame_to_local(fr, pa)
+    let b = linalg_shims.frame_to_local(fr, pb)
+    let ax = float_bits.diff_of_products(d.x, a.z, a.x, d.z)
+    let bx = float_bits.diff_of_products(d.x, b.z, b.x, d.z)
+    let ay = float_bits.diff_of_products(d.y, a.z, a.y, d.z)
+    let by = float_bits.diff_of_products(d.y, b.z, b.y, d.z)
+    return brackets(ax, bx) && brackets(ay, by)
+}
+
+// A null interface is not a scatter. Apply this only at the first real
+// surface or medium vertex, before any direction change.
+pub fn accepts_first_scatter(light: usize, p: rec.Vec3f) -> bool {
+    if mem.load_i32(light + layout.PBRT_LIGHT_KIND) != 8 { return true }
+    let data_value = mem.load_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION)
+    let points = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
+    let data_record = codec.read_portal(data_value)
+    let axis_z = data_record.frame.z
+    let a = linalg_shims.vec3_sub(codec.read_vec3f(points), p)
+    let b = linalg_shims.vec3_sub(codec.read_vec3f(points + 2 as usize * layout.VEC3F_SIZE), p)
+    return linalg_shims.vec3_dot(a, axis_z) > 0.0 && linalg_shims.vec3_dot(b, axis_z) > 0.0
+}
+
 fn window(fr: rec.Frame, points: usize, p: rec.Vec3f, full: bool) -> rec.F32x4 {
     if full {
         return rec.F32x4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 }
@@ -363,7 +400,7 @@ fn reproject(fr: rec.Frame, box: rec.F32x4, n: f32, sx: f32, sy: f32, emitted: b
     let error = float_bits.gamma(8) + ffi.fabs_f32(linalg_shims.vec3_dot(fr.x, fr.y))
     let z = linalg_shims.vec3_dot(fr.z, d.wi)
     if z > 0.0 && !near_edge(sx, box.x, box.z, n, error / z) && !near_edge(sy, box.y, box.w, n, error / z) {
-        return PortalDraw { uv: uv, dir: d }
+        return PortalDraw { uv, dir: d }
     }
 
     // Correct the projected residual first. If rounding stalls, try the
@@ -387,7 +424,7 @@ fn reproject(fr: rec.Frame, box: rec.F32x4, n: f32, sx: f32, sy: f32, emitted: b
                 let jac = if emitted { ray.jacobian } else { direct.jacobian }
                 d = rec.PortalDir { wi: d.wi, jacobian: jac }
             }
-            return PortalDraw { uv: uv, dir: d }
+            return PortalDraw { uv, dir: d }
         }
         if k == 9 { break }
         let px = if valid && my == 0 { 0.0 as f32 } else { error * n }
@@ -402,7 +439,7 @@ fn reproject(fr: rec.Frame, box: rec.F32x4, n: f32, sx: f32, sy: f32, emitted: b
         }
         k = k + 1
     }
-    return PortalDraw { uv: uv, dir: rec.zero_portal_dir() }
+    return PortalDraw { uv, dir: rec.zero_portal_dir() }
 }
 
 // SampleLe, PDF_Le and BDPT emission use the full map.

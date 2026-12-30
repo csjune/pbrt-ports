@@ -121,6 +121,7 @@
   i32, i32, i32, float, ptr, ptr, %struct.PbrtCamMinDiff, float
 }
 
+declare i1 @pbrt_portal_accepts_first_scatter(ptr, %struct.Vec3f) nounwind memory(read)
 declare ptr @lml_alloc_zero(i64)
 declare ptr @lml_alloc(i64)
 declare i64 @llvm.umin.i64(i64, i64)
@@ -1768,7 +1769,13 @@ ph_after_mix:
   %mp = phi ptr [ %mp0, %ph_chk_iface ], [ %mp_prm, %ph_res_mix_ok ]
   %mk = phi i32 [ %mk0, %ph_chk_iface ], [ %mk_prm, %ph_res_mix_ok ]
   %is_iface = icmp eq i32 %mk, 6
-  br i1 %is_iface, label %iface_pass, label %bounce_photon
+  br i1 %is_iface, label %iface_pass, label %check_depth
+check_depth:
+  %first_scatter = icmp eq i32 %depth, 0
+  br i1 %first_scatter, label %check_portal, label %bounce_photon
+check_portal:
+  %passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %lt, %struct.Vec3f %si_p)
+  br i1 %passes, label %bounce_photon, label %ph_next
 
 iface_pass:
   %iray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd)

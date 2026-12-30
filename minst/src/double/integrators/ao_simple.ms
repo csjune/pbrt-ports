@@ -16,6 +16,7 @@ use render.film_aux
 use render.film_camera
 use render.light_setup
 use render.lights
+use render.portal
 use render.materials
 use render.ray_interaction
 use runtime.args_log
@@ -1186,6 +1187,9 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
             if visit_after_mix {
                 if mk != 6 {
                     if depth >= max_depth {
+                        break
+                    }
+                    if depth == 0 && !portal.accepts_first_scatter(lt, si_p) {
                         break
                     }
                     let f17_l: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)

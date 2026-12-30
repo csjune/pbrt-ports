@@ -2407,6 +2407,7 @@ pub fn test_phase6_all() {
     t_p6_medium_emission()
     t_p6_light_scale()
     t_p6_portal_spectra()
+    t_p6_portal_lines()
     t_p6_blackbody_emission()
     t_p6_e2e()
     t_p6_hot_blp()
@@ -2578,6 +2579,49 @@ fn check_portal_mis(portal_light: usize, centered: bool, mixed: bool) {
     if centered && !mixed {
         check_sampled_portal(sc, ls, lights_data, cam, le, h, b, eps)
     }
+}
+
+fn t_p6_portal_lines() {
+    p6_begin(mem.literal("phase6/portal_emission_lines"))
+    let light = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let les = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let pp = mem.stack(8, 8)
+    let pd = mem.stack(8, 8)
+    mem.fill(light, 0, layout.PBRT_LIGHT_SIZE)
+    mem.fill(img, 0, layout.PBRT_IMAGE_SIZE)
+    mem.store_i32(light, 8)
+    mem.store_f64(light + layout.PBRT_LIGHT_SCALE, 1.0)
+    mem.store_f64(light + layout.PBRT_LIGHT_P0, 0.5)
+    mem.store_usize(light + layout.PBRT_LIGHT_AUX, img)
+    mem.store_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION, fixtures.unit_portal())
+    mem.store_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION, fixtures.clipped_quad())
+    let swl = spectrum.swl_sample_visible(0.5)
+    let mid = rec.Vec2f { x: 0.5, y: 0.5 }
+    let outside = ffi.lml_next_double_up(1.0)
+    let inside = ffi.lml_next_double_down(1.0)
+    // A ray starting at z=0.5 crosses the z=1 aperture at negative t.
+    // Test its corner, then move just one axis one ULP beyond the edge.
+    var i: i32 = 0
+    while i < 3 {
+        let x = if i == 1 { outside } else { 1.0 as f64 }
+        let y = if i == 2 { -outside } else { -1.0 as f64 }
+        codec.write_vec3f(light + layout.PBRT_LIGHT_SCENE_CENTER, linalg_shims.vec3_make(x, y, 0.0))
+        let drawn = bdpt.light_sample_le(light, 0, mid, mid, 0.0, swl.lambda, les)
+        p6_check(drawn != 0)
+        let p = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_POINT)
+        let d = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_DIRECTION)
+        let black = spectrum.spec_is_black(codec.read_f64x4(les))
+        p6_check((black == 0) == (i == 0))
+        p6_check(p.x == x && p.y == y && p.z == 0.5 && d.z == -1.0)
+        bdpt.light_pdf_le(light, p, rec.zero_vec3f(), d, 0, pp, pd, rec.zero_vec2f())
+        p6_check(mem.load_f64(pp) > 0.0 && mem.load_f64(pp) == mem.load_f64(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF))
+        p6_check(mem.load_f64(pd) > 0.0 && mem.load_f64(pd) == mem.load_f64(les + layout.LIGHT_LE_SAMPLE_DIRECTION_PDF))
+        i = i + 1
+    }
+    p6_check(!portal.accepts_first_scatter(light, linalg_shims.vec3_make(0.0, 0.0, 1.0)))
+    p6_check(portal.accepts_first_scatter(light, linalg_shims.vec3_make(0.0, 0.0, inside)))
+    p6_end()
 }
 
 fn check_portal_emission() {

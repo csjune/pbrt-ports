@@ -1972,9 +1972,12 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, la
             sa_h = sa_ihd
             ss_h = ss_ihd
         }
-        let st_h0: rec.F32x4 = vec.fadd_f32x4(sa_h, ss_h)
+        // A homogeneous majorant must match the point sampler even when
+        // summing the unscaled coefficients first would round it down.
         let vs_h: rec.F32x4 = splat4(sscale)
-        let st_h: rec.F32x4 = vec.fmul_f32x4(st_h0, vs_h)
+        let sa_hs: rec.F32x4 = vec.fmul_f32x4(sa_h, vs_h)
+        let ss_hs: rec.F32x4 = vec.fmul_f32x4(ss_h, vs_h)
+        let st_h: rec.F32x4 = vec.fadd_f32x4(sa_hs, ss_hs)
         mem.store_i32(i0, 0)
         mem.store_i32(i1, 0)
         mem.store_f32(i2, 0.0 as f32)

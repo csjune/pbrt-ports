@@ -3030,9 +3030,12 @@ ih_dyn:
 ih_got:
   %sa_h = phi <4 x float> [ %sa_ihb, %ih_baked ], [ %sa_ihd, %ih_dyn ]
   %ss_h = phi <4 x float> [ %ss_ihb, %ih_baked ], [ %ss_ihd, %ih_dyn ]
-  %st_h0 = fadd <4 x float> %sa_h, %ss_h
+  ; Use the same separately rounded coefficients as the point sampler.
+  ; Summing before scaling can even round the majorant below extinction.
   %vs_h = call <4 x float> @splat4(float %sscale)
-  %st_h = fmul <4 x float> %st_h0, %vs_h
+  %sa_hs = fmul <4 x float> %sa_h, %vs_h
+  %ss_hs = fmul <4 x float> %ss_h, %vs_h
+  %st_h = fadd <4 x float> %sa_hs, %ss_hs
   store i32 0, ptr %i0, align 4
   store i32 0, ptr %i1, align 4
   store float 0.0, ptr %i2, align 4

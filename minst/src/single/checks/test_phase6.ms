@@ -799,6 +799,19 @@ fn p6_check_medium_curve(med: usize) {
         let ray = media.medium_sample_point_ray(med, p, d, 0.0, wl, 0, 0, cache)
         p6_check(vec.and_all(vec.oeq_f32x4_to_flagx4(ray.sigma_a, props.sigma_a)))
         p6_check(vec.and_all(vec.oeq_f32x4_to_flagx4(ray.sigma_s, props.sigma_s)))
+
+        // At 635 nm, adding the separately scaled 3/8 and 5/8 exceeds
+        // the scale by one ULP in both precisions.
+        let old_scale = mem.load_f32(med + layout.PBRT_MEDIUM_SIGMA_SCALE)
+        let scale: f32 = 1.0 as f32 / 517.0 as f32
+        mem.store_f32(med + layout.PBRT_MEDIUM_SIGMA_SCALE, scale)
+        let scaled = media.medium_sample_point(med, p, wl)
+        let scaled_t = vec.fadd_f32x4(scaled.sigma_a, scaled.sigma_s)
+        p6_check(scaled_t.z > scale)
+        media.medium_iter_init(med, p, d, 0.25, wl, iter)
+        let seg2 = media.medium_iter_next(iter)
+        p6_check(vec.and_all(vec.oeq_f32x4_to_flagx4(seg2.sigma_maj, scaled_t)))
+        mem.store_f32(med + layout.PBRT_MEDIUM_SIGMA_SCALE, old_scale)
         if baked {
             break
         }

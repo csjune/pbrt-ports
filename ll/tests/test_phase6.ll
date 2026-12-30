@@ -2589,6 +2589,27 @@ sample:
   %cached = and <4 x i1> %ca_ok, %cs_ok
   %cache_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cached)
   call void @p6_check(i1 %cache_ok)
+
+  ; At 635 nm the unscaled coefficients are 3/8 and 5/8. For scale 1/517
+  ; rounding their products separately adds one ULP in both precisions.
+  %scale_ptr = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 6
+  %old_scale = load float, ptr %scale_ptr, align 4
+  %scale = fdiv float 1.0, 517.0
+  store float %scale, ptr %scale_ptr, align 4
+  %scaled = call %struct.MediumProps @pbrt_medium_sample_point(ptr %med, %struct.Vec3f %p, <4 x float> %wl)
+  %scaled_a = extractvalue %struct.MediumProps %scaled, 0
+  %scaled_s = extractvalue %struct.MediumProps %scaled, 1
+  %scaled_t = fadd <4 x float> %scaled_a, %scaled_s
+  %third = extractelement <4 x float> %scaled_t, i32 2
+  %higher = fcmp ogt float %third, %scale
+  call void @p6_check(i1 %higher)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %p, %struct.Vec3f %d, float 0.25, <4 x float> %wl, ptr %iter)
+  %seg2 = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %maj2 = extractvalue %struct.MajorantSeg %seg2, 2
+  %scaled_c = fcmp oeq <4 x float> %maj2, %scaled_t
+  %scaled_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %scaled_c)
+  call void @p6_check(i1 %scaled_ok)
+  store float %old_scale, ptr %scale_ptr, align 4
   br i1 %baked, label %done, label %bake
 bake:
   call void @pbrt_medium_bake(ptr %med)

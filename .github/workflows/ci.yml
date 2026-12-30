@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       v4_parity:
-        description: "Build upstream v4 and run 48-case synthetic path parity"
+        description: "Build upstream v4 and run synthetic path parity"
         type: boolean
         default: false
 
@@ -332,7 +332,7 @@ jobs:
           set -euo pipefail
           python3 tools/gen_tables.py ../v4o/src/pbrt/util
 
-      - name: Build all 7 CLIs, run all 15 unit tests, and verify Zero-CRT
+      - name: Build all 7 CLIs, run unit tests, and verify Zero-CRT
         working-directory: c
         run: |
           set -euo pipefail
@@ -802,9 +802,8 @@ jobs:
           build/pspec --help >/dev/null
           build/nanovdb2pbrt --help >/dev/null
           (build/cyhair2pbrt 2>&1 || true) | grep -q 'usage: cyhair2pbrt'
-          build/rgb2spec_opt 16 /tmp/zig_ci_r2s.bin sRGB
-          test -s /tmp/zig_ci_r2s.bin
-          rm -f /tmp/zig_ci_r2s.bin
+          PBRT_ZIG_RGB2SPEC_OPT="$PWD/build/rgb2spec_opt" \
+            python3 -m unittest discover -s ../tools -p test_parity.py -k test_cpu_fitter_rounding
 
       - name: Build all 7 CLIs + unit tests, verify Zero-CRT, and run CLI parity (FP64)
         working-directory: zig
@@ -1125,7 +1124,7 @@ jobs:
         working-directory: c
         run: python tools/gen_tables.py ../v4o/src/pbrt/util
 
-      - name: Build all 7 CLIs, run 15 unit tests, and verify Zero-CRT
+      - name: Build all 7 CLIs, run unit tests, and verify Zero-CRT
         working-directory: c
         run: |
           set -euo pipefail

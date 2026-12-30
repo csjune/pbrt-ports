@@ -102,7 +102,12 @@ jobs:
             v4o=true
             cpp=true
           fi
-          changed '^data/math/(angles64|log64|kernels64)\.h$' && c=true || true
+          changed '^data/math/(cpu/|(angles64|log64|kernels64)\.h$)' && c=true || true
+          if [ "$WORKFLOW_FILE" = ci.yml ] && changed '^tools/check_function\.py$'; then
+            c=true
+            ll=true
+            zig=true
+          fi
           if changed '^tools/gen_sampling_f64\.py$'; then
             c=true
             zig=true

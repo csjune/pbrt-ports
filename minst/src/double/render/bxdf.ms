@@ -1467,7 +1467,7 @@ fn mat_load_roughness_layer(mp: usize, bflags: i32, layer: i32, textures: usize,
         let slopes: rec.TrowbridgeReitz = eval_roughness_axes(a.a, a.b, ru_fb, a.c, remap, textures, p, face_idx, uv, footprint, ns)
         return slopes
     }
-    let kind: i32 = mem.load_i32(mp)
+    let kind: i32 = surface_kind(mem.load_i32(mp))
     if kind == 1 || kind == 2 {
         let aniso: rec.TrowbridgeReitz = mat_load_tr0_aniso(mp, bflags)
         return aniso

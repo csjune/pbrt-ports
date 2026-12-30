@@ -140,10 +140,8 @@ declare %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f)
 declare float @pbrt_cosine_hemisphere_pdf(float)
-declare float @pbrt_tr_roughness_to_alpha(float)
 declare float @pbrt_tr_d(%struct.TrowbridgeReitz, %struct.Vec3f)
 declare float @pbrt_tr_lambda(%struct.TrowbridgeReitz, %struct.Vec3f)
-declare float @pbrt_tr_g(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_tr_d_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec2f)
 declare <4 x float> @pbrt_rgb_to_albedo_spec4(%struct.Vec3f, <4 x float>)
@@ -1932,7 +1930,7 @@ done:
 ; Evaluate exact TabulatedBSSRDF parameters (table, sigma_t, rho, optional rhoEff) for SubsurfaceMaterial
 ; Mode 0 (f3 == 0): sigma_a/sigma_s directly (or preset * scale)
 ; Mode 1 (f3 == 1): reflectance/mfp via SubsurfaceFromDiffuse (InvertCatmullRom)
-define internal ptr @bss_eval_tabulated_params(ptr readonly captures(none) %mat, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams, ptr writeonly captures(none) %out_sigma_t, ptr writeonly captures(none) %out_rho, ptr captures(none) %out_rho_eff) nounwind {
+define dso_local ptr @pbrt_bssrdf_eval_tabulated_params(ptr readonly captures(none) %mat, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams, ptr writeonly captures(none) %out_sigma_t, ptr writeonly captures(none) %out_rho, ptr captures(none) %out_rho_eff) nounwind {
 entry:
   %sa_tmp = alloca <4 x float>, align 16
   %ss_tmp = alloca <4 x float>, align 16
@@ -2085,340 +2083,11 @@ ret_tbl:
   ret ptr %tbl
 }
 
-; Build TrowbridgeReitz honoring mat.f12 (remaproughness)
-define internal %struct.TrowbridgeReitz @bss_make_tr(float %ru, float %rv, i32 %remap) nounwind memory(none) {
-entry:
-  %rm_b = and i32 %remap, 1
-  %do_r = icmp ne i32 %rm_b, 0
-  %rau = call float @pbrt_tr_roughness_to_alpha(float %ru)
-  %rav = call float @pbrt_tr_roughness_to_alpha(float %rv)
-  %au0 = select i1 %do_r, float %rau, float %ru
-  %av0 = select i1 %do_r, float %rav, float %rv
-  %au1 = call float @bss_clamp_nan(float %au0, float 0.0, float 1.0)
-  %av1 = call float @bss_clamp_nan(float %av0, float 0.0, float 1.0)
-  %am = call float @llvm.maxnum.f32(float %au1, float %av1)
-  %rough = fcmp oge float %am, f0x3A83126F
-  %au_c = call float @bss_clamp_nan(float %au1, float f0x38D1B717, float 1.0)
-  %av_c = call float @bss_clamp_nan(float %av1, float f0x38D1B717, float 1.0)
-  %au = select i1 %rough, float %au_c, float %au1
-  %av = select i1 %rough, float %av_c, float %av1
-  %t0 = insertvalue %struct.TrowbridgeReitz undef, float %au, 0
-  %t1 = insertvalue %struct.TrowbridgeReitz %t0, float %av, 1
-  ret %struct.TrowbridgeReitz %t1
-}
-
-; Load pre-baked TR alpha from f16[0..1] when f17 bit 3 (8) is set, with dynamic fallback
-define internal %struct.TrowbridgeReitz @bss_load_tr(ptr %mat, i32 %bflags, float %ru, float %rv, i32 %remap) nounwind memory(read) alwaysinline {
-entry:
-  %hb = and i32 %bflags, 8
-  %is_b = icmp ne i32 %hb, 0
-  br i1 %is_b, label %bk, label %dyn
-bk:
-  %bep = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 16
-  %ev = load <4 x float>, ptr %bep, align 4
-  %ax = extractelement <4 x float> %ev, i32 0
-  %ay = extractelement <4 x float> %ev, i32 1
-  %t0 = insertvalue %struct.TrowbridgeReitz undef, float %ax, 0
-  %t1 = insertvalue %struct.TrowbridgeReitz %t0, float %ay, 1
-  ret %struct.TrowbridgeReitz %t1
-dyn:
-  %r = call %struct.TrowbridgeReitz @bss_make_tr(float %ru, float %rv, i32 %remap)
-  ret %struct.TrowbridgeReitz %r
-}
-
-; ============================================================================
-; SubsurfaceMaterial BSDF (Dielectric specular + Burley diffuse fallback)
-; Used by non-probe integrators (wavefront/bdpt/sppm/ao) and unit tests
-; ============================================================================
-
 define internal <4 x float> @splat4_b(float %v) nounwind memory(none) alwaysinline {
 entry:
   %v0 = insertelement <4 x float> undef, float %v, i32 0
   %v1 = shufflevector <4 x float> %v0, <4 x float> undef, <4 x i32> zeroinitializer
   ret <4 x float> %v1
-}
-
-define dso_local <4 x float> @pbrt_subsurface_f_tex(ptr %mat, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams) nounwind {
-entry:
-  %st_a = alloca <4 x float>, align 16
-  %rho_a = alloca <4 x float>, align 16
-  %rd_a = alloca <4 x float>, align 16
-  %m_null = icmp eq ptr %mat, null
-  br i1 %m_null, label %ret0, label %chk_h
-chk_h:
-  %woz = extractvalue %struct.Vec3f %wo, 2
-  %wiz = extractvalue %struct.Vec3f %wi, 2
-  %prod = fmul float %woz, %wiz
-  %same = fcmp ogt float %prod, 0.0
-  br i1 %same, label %eval, label %ret0
-ret0:
-  ret <4 x float> zeroinitializer
-
-eval:
-  %p0p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 7
-  %p1p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 8
-  %p2p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
-  %rmp = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
-  %ru = load float, ptr %p0p, align 4
-  %rv = load float, ptr %p1p, align 4
-  %eta_raw = load float, ptr %p2p, align 4
-  %eta = call float @bss_safe_eta(float %eta_raw)
-  %remap = load i32, ptr %rmp, align 4
-
-  %tbl_f = call ptr @bss_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %ns, <4 x float> %lams, ptr %st_a, ptr %rho_a, ptr %rd_a)
-  %Rd = load <4 x float>, ptr %rd_a, align 16
-
-  %cwo = call float @llvm.fabs.f32(float %woz)
-  %cwi = call float @llvm.fabs.f32(float %wiz)
-  %Fo = call float @pbrt_fresnel_dielectric(float %cwo, float %eta)
-  %Fi = call float @pbrt_fresnel_dielectric(float %cwi, float %eta)
-  %inv_eta = fdiv float 1.0, %eta
-  %fm1 = call float @pbrt_fresnel_moment1(float %inv_eta)
-  %c0.mul = fmul float -2.0, %fm1
-  %c0 = fadd float 1.0, %c0.mul
-  %c_norm = call float @llvm.maxnum.f32(float %c0, float f0x38D1B717)
-  %to = fsub float 1.0, %Fo
-  %ti = fsub float 1.0, %Fi
-  %toti = fmul float %to, %ti
-  %dfac0 = fdiv float %toti, %c_norm
-  %dfac = fmul float %dfac0, f0x3EA2F983 ; / pi
-  %vdf = call <4 x float> @splat4_b(float %dfac)
-  %f_diff = fmul <4 x float> %Rd, %vdf
-
-  ; Microfacet specular lobe if rough
-  %bfp_f = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 17
-  %bflags_f = load i32, ptr %bfp_f, align 4
-  %tr = call %struct.TrowbridgeReitz @bss_load_tr(ptr %mat, i32 %bflags_f, float %ru, float %rv, i32 %remap)
-  %au = extractvalue %struct.TrowbridgeReitz %tr, 0
-  %av = extractvalue %struct.TrowbridgeReitz %tr, 1
-  %am = call float @llvm.maxnum.f32(float %au, float %av)
-  %smooth = fcmp ult float %am, f0x3A83126F
-  br i1 %smooth, label %ret_diff, label %add_spec
-ret_diff:
-  ret <4 x float> %f_diff
-
-add_spec:
-  %wx = extractvalue %struct.Vec3f %wo, 0
-  %wy = extractvalue %struct.Vec3f %wo, 1
-  %ix = extractvalue %struct.Vec3f %wi, 0
-  %iy = extractvalue %struct.Vec3f %wi, 1
-  %hx = fadd float %wx, %ix
-  %hy = fadd float %wy, %iy
-  %hz = fadd float %woz, %wiz
-  %h2a = fmul float %hx, %hx
-  %h2b.mul = fmul float %hy, %hy
-  %h2b = fadd float %h2a, %h2b.mul
-  %h2.mul = fmul float %hz, %hz
-  %h2 = fadd float %h2b, %h2.mul
-  %hl = call float @llvm.sqrt.f32(float %h2)
-  %hz_ok = fcmp ogt float %hl, 0.0
-  %den_s0 = fmul float 4.0, %cwo
-  %den_s = fmul float %den_s0, %cwi
-  %den_ok = fcmp ogt float %den_s, 0.0
-  %sp_ok = and i1 %hz_ok, %den_ok
-  br i1 %sp_ok, label %eval_spec, label %ret_diff
-eval_spec:
-  %ihl = fdiv float 1.0, %hl
-  %n_s = fcmp olt float %hz, 0.0
-  %s_sgn = select i1 %n_s, float -1.0, float 1.0
-  %sc_h = fmul float %ihl, %s_sgn
-  %hxn = fmul float %hx, %sc_h
-  %hyn = fmul float %hy, %sc_h
-  %hzn = fmul float %hz, %sc_h
-  %wm = call %struct.Vec3f @pbrt_vec3_make(float %hxn, float %hyn, float %hzn)
-  %D = call float @pbrt_tr_d(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wm)
-  %G = call float @pbrt_tr_g(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec3f %wi)
-  %dwm0 = fmul float %wx, %hxn
-  %dwm1.mul = fmul float %wy, %hyn
-  %dwm1 = fadd float %dwm0, %dwm1.mul
-  %dwm.mul = fmul float %woz, %hzn
-  %dwm = fadd float %dwm1, %dwm.mul
-  %adwm = call float @llvm.fabs.f32(float %dwm)
-  %F = call float @pbrt_fresnel_dielectric(float %adwm, float %eta)
-  %num_s = fmul float %D, %G
-  %num_sf = fmul float %num_s, %F
-  %fs_v = fdiv float %num_sf, %den_s
-  %vfs = call <4 x float> @splat4_b(float %fs_v)
-  %ftot = fadd <4 x float> %f_diff, %vfs
-  ret <4 x float> %ftot
-}
-
-define dso_local <4 x float> @pbrt_subsurface_f(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams) nounwind {
-entry:
-  %r = call <4 x float> @pbrt_subsurface_f_tex(ptr %mat, ptr null, %struct.Vec3f zeroinitializer, i32 -1, %struct.Vec2f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
-  ret <4 x float> %r
-}
-
-define dso_local float @pbrt_subsurface_pdf(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %wi) nounwind memory(read) {
-entry:
-  %m_null = icmp eq ptr %mat, null
-  br i1 %m_null, label %ret0, label %chk_h
-chk_h:
-  %woz = extractvalue %struct.Vec3f %wo, 2
-  %wiz = extractvalue %struct.Vec3f %wi, 2
-  %prod = fmul float %woz, %wiz
-  %same = fcmp ogt float %prod, 0.0
-  br i1 %same, label %eval, label %ret0
-ret0:
-  ret float 0.0
-eval:
-  %p0p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 7
-  %p1p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 8
-  %p2p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
-  %rmp = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
-  %ru = load float, ptr %p0p, align 4
-  %rv = load float, ptr %p1p, align 4
-  %eta_raw = load float, ptr %p2p, align 4
-  %eta = call float @bss_safe_eta(float %eta_raw)
-  %remap = load i32, ptr %rmp, align 4
-  %cwo = call float @llvm.fabs.f32(float %woz)
-  %cwi = call float @llvm.fabs.f32(float %wiz)
-  %p_spec = call float @pbrt_fresnel_dielectric(float %cwo, float %eta)
-  %p_diff = fsub float 1.0, %p_spec
-  %cos_pdf = call float @pbrt_cosine_hemisphere_pdf(float %cwi)
-  %bfp_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 17
-  %bflags_p = load i32, ptr %bfp_p, align 4
-  %tr = call %struct.TrowbridgeReitz @bss_load_tr(ptr %mat, i32 %bflags_p, float %ru, float %rv, i32 %remap)
-  %au = extractvalue %struct.TrowbridgeReitz %tr, 0
-  %av = extractvalue %struct.TrowbridgeReitz %tr, 1
-  %am = call float @llvm.maxnum.f32(float %au, float %av)
-  %smooth = fcmp ult float %am, f0x3A83126F
-  br i1 %smooth, label %ret_d, label %mix_p
-ret_d:
-  %pd = fmul float %p_diff, %cos_pdf
-  ret float %pd
-mix_p:
-  %wx = extractvalue %struct.Vec3f %wo, 0
-  %wy = extractvalue %struct.Vec3f %wo, 1
-  %ix = extractvalue %struct.Vec3f %wi, 0
-  %iy = extractvalue %struct.Vec3f %wi, 1
-  %hx = fadd float %wx, %ix
-  %hy = fadd float %wy, %iy
-  %hz = fadd float %woz, %wiz
-  %h2a = fmul float %hx, %hx
-  %h2b.mul = fmul float %hy, %hy
-  %h2b = fadd float %h2a, %h2b.mul
-  %h2.mul = fmul float %hz, %hz
-  %h2 = fadd float %h2b, %h2.mul
-  %hl = call float @llvm.sqrt.f32(float %h2)
-  %ok_h = fcmp ogt float %hl, 0.0
-  br i1 %ok_h, label %eval_sp, label %ret_d
-eval_sp:
-  %ihl = fdiv float 1.0, %hl
-  %n_s = fcmp olt float %hz, 0.0
-  %s_sgn = select i1 %n_s, float -1.0, float 1.0
-  %sc_h = fmul float %ihl, %s_sgn
-  %hxn = fmul float %hx, %sc_h
-  %hyn = fmul float %hy, %sc_h
-  %hzn = fmul float %hz, %sc_h
-  %wm = call %struct.Vec3f @pbrt_vec3_make(float %hxn, float %hyn, float %hzn)
-  %dwm = call float @pbrt_tr_d_wm(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec3f %wm)
-  %dot0 = fmul float %wx, %hxn
-  %dot1.mul = fmul float %wy, %hyn
-  %dot1 = fadd float %dot0, %dot1.mul
-  %dot.mul = fmul float %woz, %hzn
-  %dot = fadd float %dot1, %dot.mul
-  %adot = call float @llvm.fabs.f32(float %dot)
-  %d4 = fmul float 4.0, %adot
-  %d4_ok = fcmp ogt float %d4, 0.0
-  br i1 %d4_ok, label %eval_sp_ok, label %ret_d
-eval_sp_ok:
-  %sp_pdf = fdiv float %dwm, %d4
-  %t0 = fmul float %p_spec, %sp_pdf
-  %tot.mul = fmul float %p_diff, %cos_pdf
-  %tot = fadd float %t0, %tot.mul
-  ret float %tot
-}
-
-define dso_local %struct.BSDFSample @pbrt_subsurface_sample_tex(ptr %mat, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, <4 x float> %lams) nounwind {
-entry:
-  %m_null = icmp eq ptr %mat, null
-  br i1 %m_null, label %ret_fail, label %go
-go:
-  %woz = extractvalue %struct.Vec3f %wo, 2
-  %cwo = call float @llvm.fabs.f32(float %woz)
-  %p0p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 7
-  %p1p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 8
-  %p2p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
-  %rmp = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
-  %ru = load float, ptr %p0p, align 4
-  %rv = load float, ptr %p1p, align 4
-  %eta_raw = load float, ptr %p2p, align 4
-  %eta = call float @bss_safe_eta(float %eta_raw)
-  %remap = load i32, ptr %rmp, align 4
-  %F = call float @pbrt_fresnel_dielectric(float %cwo, float %eta)
-  %pick_spec = fcmp olt float %uc, %F
-  br i1 %pick_spec, label %do_spec, label %do_diff
-
-do_spec:
-  %bfp_s = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 17
-  %bflags_s = load i32, ptr %bfp_s, align 4
-  %tr = call %struct.TrowbridgeReitz @bss_load_tr(ptr %mat, i32 %bflags_s, float %ru, float %rv, i32 %remap)
-  %au = extractvalue %struct.TrowbridgeReitz %tr, 0
-  %av = extractvalue %struct.TrowbridgeReitz %tr, 1
-  %am = call float @llvm.maxnum.f32(float %au, float %av)
-  %smooth = fcmp ult float %am, f0x3A83126F
-  br i1 %smooth, label %spec_delta, label %spec_rough
-
-spec_delta:
-  %cwo_ok = fcmp ogt float %cwo, 0.0
-  %f_pos = fcmp ogt float %F, 0.0
-  %sd_ok = and i1 %cwo_ok, %f_pos
-  br i1 %sd_ok, label %spec_delta_go, label %ret_fail
-spec_delta_go:
-  %wx = extractvalue %struct.Vec3f %wo, 0
-  %wy = extractvalue %struct.Vec3f %wo, 1
-  %nwx = fneg float %wx
-  %nwy = fneg float %wy
-  %wi_d = call %struct.Vec3f @pbrt_vec3_make(float %nwx, float %nwy, float %woz)
-  %fc_d = fdiv float %F, %cwo
-  %vfc_d = call <4 x float> @splat4_b(float %fc_d)
-  %r0 = insertvalue %struct.BSDFSample undef, <4 x float> %vfc_d, 0
-  %r1 = insertvalue %struct.BSDFSample %r0, %struct.Vec3f %wi_d, 1
-  %r2 = insertvalue %struct.BSDFSample %r1, float %F, 2
-  %r3 = insertvalue %struct.BSDFSample %r2, i32 5, 3 ; reflection | specular
-  %r4 = insertvalue %struct.BSDFSample %r3, float 1.0, 4
-  ret %struct.BSDFSample %r4
-
-spec_rough:
-  %wm = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec2f %u)
-  %wi_r = call %struct.Vec3f @pbrt_reflect(%struct.Vec3f %wo, %struct.Vec3f %wm)
-  %wrz = extractvalue %struct.Vec3f %wi_r, 2
-  %s_ok = fmul float %woz, %wrz
-  %ok_r = fcmp ogt float %s_ok, 0.0
-  br i1 %ok_r, label %eval_ret, label %ret_fail
-
-do_diff:
-  %wi_c0 = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f %u)
-  %neg_wo = fcmp olt float %woz, 0.0
-  %wcz = extractvalue %struct.Vec3f %wi_c0, 2
-  %nwcz = fneg float %wcz
-  %wcz_f = select i1 %neg_wo, float %nwcz, float %wcz
-  %wi_c = insertvalue %struct.Vec3f %wi_c0, float %wcz_f, 2
-  br label %eval_ret
-
-eval_ret:
-  %wi_fin = phi %struct.Vec3f [ %wi_r, %spec_rough ], [ %wi_c, %do_diff ]
-  %f_v = call <4 x float> @pbrt_subsurface_f_tex(ptr %mat, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns, %struct.Vec3f %wo, %struct.Vec3f %wi_fin, <4 x float> %lams)
-  %pdf_v = call float @pbrt_subsurface_pdf(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %wi_fin)
-  %ok_p = fcmp ogt float %pdf_v, 0.0
-  br i1 %ok_p, label %emit, label %ret_fail
-emit:
-  %e0 = insertvalue %struct.BSDFSample undef, <4 x float> %f_v, 0
-  %e1 = insertvalue %struct.BSDFSample %e0, %struct.Vec3f %wi_fin, 1
-  %e2 = insertvalue %struct.BSDFSample %e1, float %pdf_v, 2
-  %e3 = insertvalue %struct.BSDFSample %e2, i32 1, 3 ; reflection (non-specular)
-  %e4 = insertvalue %struct.BSDFSample %e3, float 1.0, 4
-  ret %struct.BSDFSample %e4
-
-ret_fail:
-  ret %struct.BSDFSample zeroinitializer
-}
-
-define dso_local %struct.BSDFSample @pbrt_subsurface_sample(ptr %mat, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, <4 x float> %lams) nounwind {
-entry:
-  %r = call %struct.BSDFSample @pbrt_subsurface_sample_tex(ptr %mat, ptr null, %struct.Vec3f zeroinitializer, i32 -1, %struct.Vec2f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, <4 x float> %lams)
-  ret %struct.BSDFSample %r
 }
 
 ; ============================================================================
@@ -2743,7 +2412,7 @@ load_entry:
   %euv = load %struct.Vec2f, ptr %euv_p, align 4
   %etri = load i32, ptr %etri_p, align 4
 
-  %tbl = call ptr @bss_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f %po, i32 %etri, %struct.Vec2f %euv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams, ptr %st_a, ptr %rho_a, ptr null)
+  %tbl = call ptr @pbrt_bssrdf_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f %po, i32 %etri, %struct.Vec2f %euv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams, ptr %st_a, ptr %rho_a, ptr null)
   %tbl_ok = icmp ne ptr %tbl, null
   br i1 %tbl_ok, label %sample_hero, label %ret0
 

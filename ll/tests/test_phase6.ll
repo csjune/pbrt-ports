@@ -855,6 +855,7 @@ entry:
 
 define internal void @t_p6_mats() nounwind {
 entry:
+  %sss_prep = alloca %struct.PbrtPreparedBSDF, align 32
   %sa = alloca %struct.Vec3f, align 4
   %ss = alloca %struct.Vec3f, align 4
   %mats = alloca [5 x %struct.PbrtMaterial], align 8
@@ -1027,9 +1028,27 @@ entry:
   call void @p6_check(i1 %ks0)
   call void @p6_check(i1 %ks1)
   call void @p6_check(i1 %ks2)
+  ; A transmissive surface sample must reach the separate BSSRDF probe.
+  %ss_direction = extractvalue %struct.BSDFSample %ss_s, 1, 2
+  %ss_trans = fcmp olt float %ss_direction, 0.0
+  call void @p6_check(i1 %ss_trans)
+  %ss_prepared = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 3, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i32 0, ptr %sss_prep)
+  %ss_ready = icmp eq i32 %ss_prepared, 1
+  call void @p6_check(i1 %ss_ready)
+  %ss_cached = call %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr %sss_prep, %struct.Vec3f %ns, %struct.Vec3f %dpdu, float 0.5, %struct.Vec2f %uv, <4 x float> %lams, i32 0)
+  %ss_cached_pdf = extractvalue %struct.BSDFSample %ss_cached, 2
+  %ss_same = fcmp oeq float %ss_cached_pdf, %sp_ss
+  call void @p6_check(i1 %ss_same)
   ; Smooth Subsurface at grazing wo=(1,0,0) must not produce Inf/NaN
   store float 0.0, ptr %m3_r0, align 4
   store float 0.0, ptr %m3_r1, align 4
+  %ss_f_smooth = call <4 x float> @pbrt_bsdf_f_ex(ptr %mats, i32 3, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %ss_pdf_smooth = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 3, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %ss_avg_smooth = call float @pbrt_spec_avg(<4 x float> %ss_f_smooth)
+  %ss_black = fcmp oeq float %ss_avg_smooth, 0.0
+  %ss_delta = fcmp oeq float %ss_pdf_smooth, 0.0
+  call void @p6_check(i1 %ss_black)
+  call void @p6_check(i1 %ss_delta)
   %wo_gz = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
   %ss_gz = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 3, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo_gz, float 0.0, %struct.Vec2f %uv, <4 x float> %lams)
   %ss_gz_f = extractvalue %struct.BSDFSample %ss_gz, 0
@@ -2564,12 +2583,14 @@ done:
 
 @t_sss_scale = private unnamed_addr constant [33 x i8] c"phase6/subsurface_spectral_scale\00"
 @s_sss_scale = private unnamed_addr constant [33 x i8] c"tests/data/subsurface-scale.pbrt\00"
-declare <4 x float> @pbrt_subsurface_f(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare ptr @pbrt_bssrdf_eval_tabulated_params(ptr, ptr, %struct.Vec3f, i32, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>, ptr, ptr, ptr)
 
 ; Scaling the RGB coefficients first changes the fitted spectrum. Verify the
 ; inputs to both material modes and that the fitted spectrum uses the scale.
 define internal void @t_p6_subsurface_scale() nounwind {
 entry:
+  %sigma = alloca <4 x float>, align 32
+  %rho = alloca <4 x float>, align 32
   %sc = alloca %struct.PbrtScene, align 32
   call void @p6_begin(ptr @t_sss_scale)
   call void @pbrt_scene_init(ptr %sc)
@@ -2606,11 +2627,14 @@ evaluate:
   call void @pbrt_material_bake(ptr %preset, ptr null, i32 0)
   %z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %wl = fadd <4 x float> zeroinitializer, <float 510.0, float 560.0, float 610.0, float 660.0>
-  %baked = call <4 x float> @pbrt_subsurface_f(ptr %preset, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl)
-  %dynamic = call <4 x float> @pbrt_subsurface_f(ptr %direct, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl)
+  %baked_table = call ptr @pbrt_bssrdf_eval_tabulated_params(ptr %preset, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, ptr %sigma, ptr %rho, ptr null)
+  %baked = load <4 x float>, ptr %sigma, align 32
+  %dynamic_table = call ptr @pbrt_bssrdf_eval_tabulated_params(ptr %direct, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, ptr %sigma, ptr %rho, ptr null)
+  %dynamic = load <4 x float>, ptr %sigma, align 32
   %scale_p = getelementptr %struct.PbrtMaterial, ptr %preset, i64 0, i32 10
   store float 0.0, ptr %scale_p, align 4
-  %disabled = call <4 x float> @pbrt_subsurface_f(ptr %preset, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl)
+  %disabled_table = call ptr @pbrt_bssrdf_eval_tabulated_params(ptr %preset, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, ptr %sigma, ptr %rho, ptr null)
+  %disabled = load <4 x float>, ptr %sigma, align 32
   %a = extractelement <4 x float> %baked, i32 0
   %b = extractelement <4 x float> %dynamic, i32 0
   %c = extractelement <4 x float> %disabled, i32 0

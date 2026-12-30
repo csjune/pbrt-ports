@@ -146,11 +146,6 @@ declare float @pbrt_proc_tex_eval_float_face(ptr, i32, %struct.Vec3f, %struct.Ve
 declare %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32)
 declare float @pbrt_proc_tex_eval_float_diff(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32)
 declare ptr @pbrt_bssrdf_table_get_or_create(float, float)
-declare <4 x float> @pbrt_subsurface_f(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
-declare <4 x float> @pbrt_subsurface_f_tex(ptr, ptr, %struct.Vec3f, i32, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, <4 x float>)
-declare float @pbrt_subsurface_pdf(ptr, %struct.Vec3f, %struct.Vec3f)
-declare %struct.BSDFSample @pbrt_subsurface_sample(ptr, %struct.Vec3f, float, %struct.Vec2f, <4 x float>)
-declare %struct.BSDFSample @pbrt_subsurface_sample_tex(ptr, ptr, %struct.Vec3f, i32, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>)
 declare <4 x float> @pbrt_measured_bsdf_f(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare float @pbrt_measured_bsdf_pdf(ptr, %struct.Vec3f, %struct.Vec3f)
 declare <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, ptr)
@@ -3761,6 +3756,16 @@ ret_orig:
   ret %struct.TrowbridgeReitz %tr
 }
 
+; SubsurfaceMaterial::GetBxDF returns a dielectric interface. The
+; integrator evaluates the separate BSSRDF after transmission.
+define internal i32 @surface_kind(ptr readonly captures(none) %mp) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %material = load i32, ptr %mp, align 4
+  %subsurface = icmp eq i32 %material, 10
+  %surface = select i1 %subsurface, i32 2, i32 %material
+  ret i32 %surface
+}
+
 define internal i32 @mat_is_pure_delta_rec(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg, i32 %depth) nounwind memory(read) {
 entry:
   %bad0 = icmp eq ptr %mats, null
@@ -4245,7 +4250,7 @@ dyn:
   br i1 %use_axes, label %axes, label %iso
 iso:
   ; Bare conductors and dielectrics store scalar U and V in fields 7/8.
-  %kind = load i32, ptr %mp, align 4
+  %kind = call i32 @surface_kind(ptr %mp)
   %surface_id = sub i32 %kind, 1
   %bare = icmp ult i32 %surface_id, 2
   br i1 %bare, label %plain, label %coated
@@ -4491,7 +4496,7 @@ entry:
 go:
   %m64 = zext nneg i32 %mat_id to i64
   %mp = getelementptr inbounds %struct.PbrtMaterial, ptr %mats, i64 %m64
-  %kind = load i32, ptr %mp, align 4
+  %kind = call i32 @surface_kind(ptr %mp)
   %want_pdf = icmp ne ptr %out_pdf, null
 
   ; Fast no-frame dispatch first: Interface(6)/ThinDielectric(8)/Mix(9)/Diffuse(0)/DiffuseTransmission(3)
@@ -4513,7 +4518,6 @@ build_frame:
     i32 4, label %m_cdiff
     i32 5, label %m_ccond
     i32 7, label %m_hair
-    i32 10, label %m_sss
     i32 11, label %m_meas
   ]
 
@@ -4575,16 +4579,6 @@ mx_st_pdf:
   br label %mx_ret
 mx_ret:
   ret <4 x float> %mf_r
-
-m_sss:
-  %f_sss = call <4 x float> @pbrt_subsurface_f_tex(ptr %mp, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
-  br i1 %want_pdf, label %sss_p, label %sss_ret
-sss_p:
-  %p_sss = call float @pbrt_subsurface_pdf(ptr %mp, %struct.Vec3f %wo, %struct.Vec3f %wi)
-  store float %p_sss, ptr %out_pdf, align 4
-  br label %sss_ret
-sss_ret:
-  ret <4 x float> %f_sss
 
 m_meas:
   %f_ms = call <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr %mp, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams, ptr %out_pdf)
@@ -4855,7 +4849,7 @@ entry:
 go:
   %m64 = zext nneg i32 %mat_id to i64
   %mp = getelementptr inbounds %struct.PbrtMaterial, ptr %mats, i64 %m64
-  %kind = load i32, ptr %mp, align 4
+  %kind = call i32 @surface_kind(ptr %mp)
 
   ; Fast no-frame dispatch first
   switch i32 %kind, label %build_frame [
@@ -4876,7 +4870,6 @@ build_frame:
     i32 4, label %p_cdiff
     i32 5, label %p_ccond
     i32 7, label %p_hair
-    i32 10, label %p_sss
     i32 11, label %p_meas
   ]
 
@@ -4918,10 +4911,6 @@ pmx_fin:
   %pm_tot.mul = fmul float %pamt, %pb_r
   %pm_tot = fadd float %pm0, %pm_tot.mul
   ret float %pm_tot
-
-p_sss:
-  %p_ss = call float @pbrt_subsurface_pdf(ptr %mp, %struct.Vec3f %wo, %struct.Vec3f %wi)
-  ret float %p_ss
 
 p_meas:
   %p_ms = call float @pbrt_measured_bsdf_pdf(ptr %mp, %struct.Vec3f %wo, %struct.Vec3f %wi)
@@ -5070,7 +5059,7 @@ entry:
 go:
   %m64 = zext nneg i32 %mat_id to i64
   %mp = getelementptr inbounds %struct.PbrtMaterial, ptr %mats, i64 %m64
-  %kind = load i32, ptr %mp, align 4
+  %kind = call i32 @surface_kind(ptr %mp)
 
   ; Fast no-frame dispatch first: Interface(6) and Mix(9)
   switch i32 %kind, label %build_frame [
@@ -5095,7 +5084,6 @@ sample_kind:
     i32 5, label %s_ccond
     i32 7, label %s_hair
     i32 8, label %s_tdiel
-    i32 10, label %s_sss
     i32 11, label %s_meas
   ]
 
@@ -5161,10 +5149,6 @@ sm_ret_spec:
   %rs0 = insertvalue %struct.BSDFSample %sm_res, <4 x float> %sm_f1, 0
   %rs1 = insertvalue %struct.BSDFSample %rs0, float %sm_p1, 2
   ret %struct.BSDFSample %rs1
-
-s_sss:
-  %ss_s = call %struct.BSDFSample @pbrt_subsurface_sample_tex(ptr %mp, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, <4 x float> %lams)
-  br label %to_world
 
 s_meas:
   %ms_s = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mp, %struct.Vec3f %wo, %struct.Vec2f %u, <4 x float> %lams)
@@ -5352,7 +5336,7 @@ scc_go:
   br label %to_world
 
 to_world:
-  %bs = phi %struct.BSDFSample [ %sd4, %s_diff ], [ %sc_s, %s_cond_go ], [ %se_s, %s_diel ], [ %sample_dt, %s_dtrans ], [ %scd_s, %s_cdiff ], [ %scc_s, %scc_go ], [ %sh_sb, %s_hair_bk ], [ %sh_sd, %s_hair_dyn ], [ %std_s, %s_tdiel ], [ %ss_s, %s_sss ], [ %ms_s, %s_meas ]
+  %bs = phi %struct.BSDFSample [ %sd4, %s_diff ], [ %sc_s, %s_cond_go ], [ %se_s, %s_diel ], [ %sample_dt, %s_dtrans ], [ %scd_s, %s_cdiff ], [ %scc_s, %scc_go ], [ %sh_sb, %s_hair_bk ], [ %sh_sd, %s_hair_dyn ], [ %std_s, %s_tdiel ], [ %ms_s, %s_meas ]
   br i1 %local_sample, label %local_result, label %world_result
 local_result:
   ret %struct.BSDFSample %bs
@@ -5648,7 +5632,7 @@ entry:
 go:
   %m64 = zext nneg i32 %mat_id to i64
   %mp = getelementptr inbounds %struct.PbrtMaterial, ptr %mats, i64 %m64
-  %kind = load i32, ptr %mp, align 4
+  %kind = call i32 @surface_kind(ptr %mp)
   switch i32 %kind, label %ret_no [
     i32 0, label %p_diff
     i32 1, label %build_frame
@@ -6414,13 +6398,12 @@ entry:
   %prep = alloca %struct.PbrtPreparedBSDF, align 16
   %idx = zext nneg i32 %mat_id to i64
   %mp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %idx
-  %kind = load i32, ptr %mp, align 4
+  %kind = call i32 @surface_kind(ptr %mp)
   switch i32 %kind, label %reflect [
     i32 2, label %dielectric
     i32 0, label %diffuse
     i32 3, label %diffuse
     i32 8, label %thin
-    i32 10, label %dielectric
   ]
 reflect:
   ret i32 1

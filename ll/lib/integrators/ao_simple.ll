@@ -105,7 +105,7 @@ declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
-declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f) memory(none)
 
@@ -273,8 +273,10 @@ consume_rho:
 sample_direction:
   %n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %ng = load %struct.Vec3f, ptr %n_p, align 4
-  %nrd = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd0)
-  %n = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %ng, %struct.Vec3f %nrd)
+  %d_ng = call float @pbrt_dot_normal(%struct.Vec3f %rd0, %struct.Vec3f %ng)
+  %flip_ng = fcmp ogt float %d_ng, 0.0
+  %ng_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %ng)
+  %n = select i1 %flip_ng, %struct.Vec3f %ng_neg, %struct.Vec3f %ng
   %u = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   br i1 %use_cos, label %samp_cos, label %samp_unif
 
@@ -306,7 +308,7 @@ trace_ao:
   br i1 %vis, label %unocc, label %ret0
 
 unocc:
-  %cos_t = call float @pbrt_vec3_dot(%struct.Vec3f %wi, %struct.Vec3f %n)
+  %cos_t = call float @pbrt_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %n)
   %pos_c = fcmp ogt float %cos_t, 0.0
   br i1 %pos_c, label %eval_illum, label %ret0
 

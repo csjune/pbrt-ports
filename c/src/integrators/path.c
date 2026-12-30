@@ -1856,7 +1856,7 @@ static SampledSpectrum ao_li(const PbrtScene *scene,
         }
 
         /* True geometric normal (not shading normal), matching pbrt-v4 AOIntegrator */
-        Vec3f n = v3_face_forward(si.n, v3_neg(rd.ray.d));
+        Vec3f n = v3_dot_normal(rd.ray.d, si.n) > 0 ? v3_neg(si.n) : si.n;
         Vec2f u = pbrt_sampler_get_2d(sampler);
         Vec3f wi_local;
         Float pdf;
@@ -1876,7 +1876,7 @@ static SampledSpectrum ao_li(const PbrtScene *scene,
         Ray ao_ray = pbrt_spawn_ray(si.p, si.p_err, si.n, si.time, wi, -1);
         ++(*ray_count);
         if (!pbrt_scene_intersect_p(scene, ao_ray, rctx->ao_max_dist, PBRT_ALPHA_U_HASH)) {
-            Float cos_w = v3_dot(wi, n);
+            Float cos_w = v3_dot_normal(wi, n);
             if (cos_w <= PBRT_F(0.0)) return spec_zero();
             SampledSpectrum ill = pbrt_illuminant_sample(rctx->ao_space, swl);
             /* Keep v4's rounding at each spectral product and the final division. */

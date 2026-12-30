@@ -2001,7 +2001,7 @@ fn aoLi(
         }
 
         // True geometric normal (not shading normal), matching pbrt-v4 AOIntegrator
-        const n = si.n.faceForward(rd.ray.d.neg());
+        const n = if (Vec3.dotNormal(rd.ray.d, si.n) > 0) si.n.neg() else si.n;
         const u = sampler.get2D();
         var wi_local: Vec3 = undefined;
         var pdf: Float = undefined;
@@ -2020,7 +2020,7 @@ fn aoLi(
         const ao_ray = vm.spawnRay(si.p, si.p_err, si.n, si.time, wi, -1);
         ray_count.* += 1;
         if (!scene.intersectPAlpha(ao_ray, rctx.ao_max_dist, shapes.alpha_u_hash)) {
-            const cos_w = Vec3.dot(wi, n);
+            const cos_w = Vec3.dotNormal(wi, n);
             if (cos_w <= 0.0) return spec.specZero();
             const ill = spec.illuminantSample(rctx.ao_space, swl);
             // Keep v4's rounding at each spectral product and the final division.

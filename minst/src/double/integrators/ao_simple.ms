@@ -91,8 +91,7 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, il:
         film_camera.sampler_get_2d(samp)
     }
     let ng: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
-    let nrd: rec.Vec3f = linalg_shims.vec3_neg(rd0)
-    let n: rec.Vec3f = linalg_shims.vec3_face_forward(ng, nrd)
+    let n = if linalg_shims.dot_normal(rd0, ng) > 0.0 { linalg_shims.vec3_neg(ng) } else { ng }
     let u: rec.Vec2f = film_camera.sampler_get_2d(samp)
     var wi_loc: rec.Vec3f = rec.zero_vec3f()
     var pdf: f64 = 0.0
@@ -117,7 +116,7 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, il:
     if occ != 0 {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
-    let cos_t: f64 = linalg_shims.vec3_dot(wi, n)
+    let cos_t: f64 = linalg_shims.dot_normal(wi, n)
     if !(cos_t > 0.0) {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }

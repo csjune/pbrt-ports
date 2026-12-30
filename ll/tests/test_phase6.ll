@@ -3259,7 +3259,7 @@ done:
 @s_illuminance_file = private unnamed_addr constant [35 x i8] c"tests/data/portal-illuminance.pbrt\00"
 ; CPU v4 scales for a one-pixel portal, zero map, uniform source and env.exr with/without a portal.
 @illuminance_scale_ref = private constant [5 x float] [
-  float f0x3CC5FCA7, float f0x3C3FA887, float f0x3DC5FC9E, float f0x3DE24132, float f0x3DE24132
+  float f0x3CCD72E5, float f0x3C3FA887, float f0x3DCD72DD, float f0x3DE24132, float f0x3DE24132
 ]
 
 define internal void @t_p6_portal_illuminance() nounwind {

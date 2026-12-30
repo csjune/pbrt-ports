@@ -1898,9 +1898,9 @@ fn t_p6_portal_illuminance() {
         let first = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
         let scale = first + layout.PBRT_LIGHT_SCALE
         let stride = layout.PBRT_LIGHT_SIZE
-        p6_check(mem.load_f64(scale) == 0.024168311188638294)
+        p6_check(mem.load_f64(scale) == 0.025079192119460521)
         p6_check(mem.load_f64(scale + stride) == 0.011697888096037209)
-        p6_check(mem.load_f64(scale + 2 * stride) == 0.096673242351133337)
+        p6_check(mem.load_f64(scale + 2 * stride) == 0.1003167669516012)
         p6_check(mem.load_f64(scale + 3 * stride) == 0.11047576999346063)
         p6_check(mem.load_f64(scale + 4 * stride) == 0.11047576999346063)
     }

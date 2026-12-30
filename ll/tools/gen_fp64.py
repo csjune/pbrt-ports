@@ -1939,9 +1939,9 @@ def patch_test_phase6_ll(text: str) -> str:
 
     # Exact CPU v4 scales from the sRGB illuminant and light parameters.
     for promoted, expected in (
-        ("f0x3F98BF94E0000000", "f0x3F98BF93E89E7767"),
+        ("f0x3F99AE5CA0000000", "f0x3F99AE5C17DA4CDF"),
         ("f0x3F87F510E0000000", "f0x3F87F50FF6701F78"),
-        ("f0x3FB8BF93C0000000", "f0x3FB8BF93DE4BE0DC"),
+        ("f0x3FB9AE5BA0000000", "f0x3FB9AE5C114C2E41"),
         ("f0x3FBC482640000000", "f0x3FBC4823DB1F511F"),
         ("f0x3F832A73E0000000", "f0x3F832A732B8CE5FA"),
         ("f0x3FDEB1AAC0000000", "f0x3FDEB1A9B271222E"),

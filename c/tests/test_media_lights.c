@@ -1230,6 +1230,27 @@ static void test_portal_blackbody_xyz(void) {
 #endif
 }
 
+// A 7x7 floating-point map that distinguishes v4's channel accumulation
+// from rounding once per pixel even in an FP32 build.
+static void test_infinite_image_illuminance(void) {
+    f32 values[7 * 7 * 3];
+    for (i32 y = 0; y < 7; ++y)
+        for (i32 x = 0; x < 7; ++x)
+            for (i32 c = 0; c < 3; ++c)
+                values[3 * (7 * y + x) + c] = (1 + (1 + 3*x + 5*y + 11*c) % 32) / 32.f;
+    CImage im = { .width = 7, .height = 7, .n_channels = 3, .fmt = CIMG_FMT_FLOAT,
+                  .pixels_f32 = values };
+    const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+    PbrtSpecParam ill = pbrt_spec_param_named(cs->illuminant_id);
+    Float ke = pbrt_light_image_illuminance(&im, cs);
+    Float scale = (1 / pbrt_spec_param_to_photometric(&ill)) * (23 / ke);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(scale == 0.12473756609268845);
+#else
+    EXPECT_TRUE(scale == 0.1247376874089241f);
+#endif
+}
+
 static void test_image_light_normalization(void) {
     // The same two-sided sphere and 13 x 7 sRGB map as the v4 power fixture.
     // The non-square raster also distinguishes float screen fractions from
@@ -3883,6 +3904,7 @@ int c_main(int argc, char **argv) {
 
     TEST_RUN(point_distant_spot_lights);
     TEST_RUN(portal_blackbody_xyz);
+    TEST_RUN(infinite_image_illuminance);
     TEST_RUN(image_light_normalization);
     TEST_RUN(byte_light_radiance);
     TEST_RUN(point_light_scale_order);

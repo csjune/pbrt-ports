@@ -5972,6 +5972,25 @@ test "infinite light endpoint rounds the displacement before addition" {
     try std.testing.expectEqual(@as(Float, 0), point.x);
 }
 
+test "infinite image illuminance accumulates each channel in double precision" {
+    // This 7x7 map distinguishes a per-pixel RGB sum even in an FP32 build.
+    var values: [7 * 7 * 3]f32 = undefined;
+    for (0..7) |y| {
+        for (0..7) |x| {
+            for (0..3) |c| {
+                const value = 1 + (1 + 3 * x + 5 * y + 11 * c) % 32;
+                values[3 * (7 * y + x) + c] = @as(f32, @floatFromInt(value)) / 32;
+            }
+        }
+    }
+    const im = Image{ .width = 7, .height = 7, .n_channels = 3, .fmt = .float, .pixels_f32 = &values };
+    const cs = spec.getColorSpace(.srgb);
+    const ill = SpecParam.named(cs.illuminant_id);
+    const ke = lightImageIlluminance(&im, cs);
+    const scale = (1 / ill.toPhotometric()) * (23 / ke);
+    try std.testing.expectEqual(@as(Float, if (Float == f64) 0.12473756609268845 else 0.1247376874089241), scale);
+}
+
 test "image light normalization uses renderer-precision channels and the stored Y map" {
     const t = std.testing;
     // Same two-sided sphere and 13 x 7 sRGB map as the v4 power fixture.

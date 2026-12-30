@@ -668,17 +668,37 @@ TEST(ImageInfiniteLight, IlluminanceChannelOrderAndAreaIlluminant) {
     for (auto *p : pvRef)
         delete p;
 
-    auto evalInf = [&](const std::string &fn) {
+    auto createInf = [&](const std::string &fn, Float target) {
         ParsedParameterVector pv{makeParamS("filename", fn),
-                                 makeParamF("float", "illuminance", 10.f)};
+                                 makeParamF("float", "illuminance", target)};
         ParameterDictionary d(pv, RGBColorSpace::sRGB);
         Light l = Light::Create("infinite", d, Transform(), camT, nullptr, nullptr,
                                 Allocator());
-        Float v = l.Le(upRay, lambda)[0];
         for (auto *p : pv)
             delete p;
-        return v;
+        return l;
     };
+    auto evalInf = [&](const std::string &fn) {
+        return createInf(fn, 10).Le(upRay, lambda)[0];
+    };
+
+    // RGB sums rounded once per pixel change the 23 lux scale in both precisions.
+    Image map(PixelFormat::Float, {7, 7}, {"R", "G", "B"});
+    for (int y = 0; y < 7; ++y)
+        for (int x = 0; x < 7; ++x)
+            for (int c = 0; c < 3; ++c)
+                map.SetChannel({x, y}, c, (1 + (1 + 3 * x + 5 * y + 11 * c) % 32) / 32.f);
+    const std::string path = "infinite_illuminance_cpp.pfm";
+    ASSERT_TRUE(map.Write(path));
+    Light actual = createInf(path, 23);
+    RemoveFile(path);
+    constexpr Float scale = sizeof(Float) == 4 ? .1247376874089241f : .12473756609268845;
+    ImageInfiniteLight expected(Transform(), std::move(map), RGBColorSpace::sRGB, scale,
+                                path, Allocator());
+    SampledSpectrum got = actual.Le(upRay, lambda), ref = expected.Le(upRay, lambda);
+    for (int c = 0; c < NSpectrumSamples; ++c)
+        EXPECT_EQ(got[c], ref[c]);
+
     Float leImg = evalInf(pUnif);
     EXPECT_NEAR(leImg, leRef, leRef * 0.01f);
 

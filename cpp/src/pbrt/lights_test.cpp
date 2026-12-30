@@ -110,6 +110,38 @@ TEST(PortalLight, EmissionCrossesApertureBeforeScattering) {
     }
 }
 
+TEST(PortalLight, ResolvesDistantApertureEdges) {
+    // At the centre of the sampling disk, o = -radius * d. For a power
+    // of two the line crosses the origin exactly. Both corner offsets
+    // can nevertheless round to -o, even on a line missing by a full width.
+    Float large = sizeof(Float) == 4 ? 0x1p30 : 0x1p59;
+    auto lambda = SampledWavelengths::SampleUniform(.25f);
+    for (Float radius : {Float(1), large}) {
+        Float h = radius / large;
+        for (bool rotated : {false, true}) {
+            auto corner = [=](Float x, Float y) {
+                return rotated ? Point3f(3 * x, 4 * x, y) : Point3f(x, y, 0);
+            };
+            for (int side : {-2, -1, 0, 1}) {
+                Float lo = side * h, hi = (side + 1) * h;
+                Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+                for (int c = 0; c < 3; ++c)
+                    image.SetChannel({0, 0}, c, 1);
+                PortalImageInfiniteLight portal(
+                    Transform(), std::move(image), RGBColorSpace::sRGB, 1, "unit",
+                    {corner(lo, -h), corner(lo, h), corner(hi, h), corner(hi, -h)}, {});
+                portal.Preprocess(Bounds3f({0, 0, -radius}, {0, 0, radius}));
+                auto sample = portal.SampleLe({.625f, .5f}, {.5f, .5f}, lambda, 0);
+                ASSERT_TRUE(bool(sample));
+                EXPECT_EQ(sample->ray(radius), Point3f());
+                EXPECT_GT(sample->pdfPos, 0);
+                EXPECT_GT(sample->pdfDir, 0);
+                EXPECT_EQ(sample->L[0] > 0, lo <= 0 && hi >= 0);
+            }
+        }
+    }
+}
+
 TEST(PortalLight, DirectAndEmissionDensitiesUseDifferentWindows) {
     Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
     for (int c = 0; c < 3; ++c)

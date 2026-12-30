@@ -1422,6 +1422,29 @@ PBRT_CPU_GPU bool PortalImageInfiniteLight::CrossesPortal(const Ray &ray) const 
         return false;
     Vector3f a = portalFrame.ToLocal(portal[0] - ray.o);
     Vector3f b = portalFrame.ToLocal(portal[2] - ray.o);
+    // When rounding the corner offsets could lose half the available
+    // precision across an opening, form the determinant before projecting.
+    // (w.x * a.z - w.z * a.x) = dot(cross(w, p-o), cross(frame.x, frame.z)).
+    // Retain the subtraction residual, or a distant origin can make both
+    // edges round to the same point and turn a miss into a boundary hit.
+    Float width = std::min(std::abs(a.x - b.x), std::abs(a.y - b.y));
+    Float extent = MaxComponentValue(Abs(a)) + MaxComponentValue(Abs(b));
+    if (width <= std::sqrt(gamma(8)) * extent) {
+        auto offsetCross = [&](Point3f p) {
+            Vector3f residual;
+            for (int j = 0; j < 3; ++j)
+                residual[j] = TwoSum(p[j], -ray.o[j]).err;
+            return Cross(-ray.d, p - ray.o) + Cross(-ray.d, residual);
+        };
+        Vector3f ca = offsetCross(portal[0]), cb = offsetCross(portal[2]);
+        for (int i = 0; i < 2; ++i) {
+            Vector3f n = Cross(i == 0 ? portalFrame.x : portalFrame.y, portalFrame.z);
+            Float da = Dot(ca, n), db = Dot(cb, n);
+            if (!((da <= 0 && db >= 0) || (da >= 0 && db <= 0)))
+                return false;
+        }
+        return true;
+    }
     for (int i = 0; i < 2; ++i) {
         Float da = DifferenceOfProducts(d[i], a.z, a[i], d.z);
         Float db = DifferenceOfProducts(d[i], b.z, b[i], d.z);

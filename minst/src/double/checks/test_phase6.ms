@@ -1275,6 +1275,41 @@ fn p6_check_conductor(mats: usize, index: i32, eta_name: usize, interface: f64) 
 
 // Normalize with the color space's illuminant before applying power or
 // illuminance. Covers default white, explicit RGB and an area light.
+// Compare SamplePoint emission at 477.5 nm and the shadow path in all lanes.
+fn check_medium_point(mediums: usize, i: usize, x: f64, expected: f64) -> f64 {
+    let med = mediums + i * layout.PBRT_MEDIUM_SIZE
+    let p = rec.Vec3f { x, y: 0.5, z: 0.5 }
+    let wavelengths = rec.F64x4 { x: 477.5, y: 595.0, z: 712.5, w: 830.0 }
+    let props = media.medium_sample_point(med, p, wavelengths)
+    p6_check(props.le.x == expected)
+    let shadow = media.medium_sample_sigma_t_ray(med, p, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }, 0.0, wavelengths, 0, 0)
+    let sigma = vec.fadd_f64x4(props.sigma_a, props.sigma_s)
+    p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(shadow, sigma)))
+    return props.sigma_a.x
+}
+
+fn t_p6_medium_emission() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    p6_begin(mem.literal("phase6/medium_emission"))
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/medium-emission.pbrt"), sc)
+    let parsed = status != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA) == 7
+    p6_check(parsed)
+    if parsed {
+        let mediums = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA)
+        check_medium_point(mediums, 0, 0.25, 0.027901373614518395 as f64)
+        check_medium_point(mediums, 1, 0.5, 0.7021512433707309 as f64)
+        check_medium_point(mediums, 2, 0.40625, 1.4063800848504449 as f64)
+        check_medium_point(mediums, 3, 0.5, 0.14782640652152226 as f64)
+        check_medium_point(mediums, 4, 0.5, 0.04619802116792912 as f64)
+        check_medium_point(mediums, 5, 0.5, 0.12633716530693306 as f64)
+        let sa = check_medium_point(mediums, 6, 0.40625, 0.010232925714801538 as f64)
+        p6_check(sa == 0.2672052903760237 as f64)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_light_scale() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     p6_begin(mem.literal("phase6/photometric_light_scale"))
@@ -1806,6 +1841,7 @@ pub fn test_phase6_all() {
     t_p6_disp_fmt()
     t_p6_multiple_inputs()
     t_p6_rgb_spaces()
+    t_p6_medium_emission()
     t_p6_light_scale()
     t_p6_blackbody_emission()
     t_p6_e2e()

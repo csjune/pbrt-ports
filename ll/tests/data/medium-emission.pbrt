@@ -1,0 +1,20 @@
+Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+WorldBegin
+MakeNamedMedium "thermal" "string type" "uniformgrid"
+    "integer nx" 2 "integer ny" 1 "integer nz" 1
+    "float density" [0.3125 0.9375] "float temperature" [2400 3600] "float temperaturecutoff" 100
+MakeNamedMedium "thermal-scaled" "string type" "uniformgrid"
+    "integer nx" 2 "integer ny" 1 "integer nz" 1
+    "float density" [0.3125 0.9375] "float temperature" [2400 3600] "float temperatureoffset" 100
+    "float Lescale" [2 6]
+MakeNamedMedium "rgb" "string type" "rgbgrid"
+    "integer nx" 2 "integer ny" 1 "integer nz" 1
+    "rgb sigma_a" [0.1875 0.25 0.3125 0.1875 0.25 0.3125]
+    "rgb Le" [0.875 0.3125 0.1875 0.125 0.5 0.9375] "float Lescale" 3
+MakeNamedMedium "white" "string type" "homogeneous" "rgb Le" [1 1 1] "float Lescale" 13.5
+MakeNamedMedium "planck" "string type" "homogeneous" "blackbody Le" 2500 "float Lescale" 13.5
+MakeNamedMedium "spectrum" "string type" "homogeneous" "spectrum Le" [360 1 830 1] "float Lescale" 13.5
+MakeNamedMedium "uniform-scaled" "string type" "uniformgrid"
+    "integer nx" 2 "integer ny" 1 "integer nz" 1
+    "float density" [0.3125 0.9375] "rgb sigma_a" [0.1875 0.25 0.3125] "float scale" 1.8125
+    "rgb Le" [0.875 0.3125 0.1875] "float Lescale" [3 7]

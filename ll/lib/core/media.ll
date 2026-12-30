@@ -37,7 +37,8 @@
 ;   9: temp_offset, 10: temp_scale
 ;  11: nx, 12: ny, 13: nz
 ;  14: density_ptr (float*), 15: temp_ptr (float*), 16: lescale_ptr (float*)
-;  17: rgb_sa_ptr (Vec3f*), 18: rgb_ss_ptr (Vec3f*), 19: rgb_le_ptr (Vec3f*)
+;  17: rgb_sa_ptr (Vec3f*), 18: rgb_ss_ptr (Vec3f*)
+;  19: owned RGBGrid Le voxels or borrowed dense emission values for kinds 0/1
 ;  20: maj_grid_ptr (float[16*16*16])
 ;  21: is_emissive (i32)
 ;  22: cloud_density, 23: cloud_wispiness, 24: cloud_freq
@@ -765,6 +766,15 @@ ld:
   ret <4 x float> %spec
 }
 
+; Each RGBIlluminantSpectrum voxel includes the illuminant before filtering.
+define internal <4 x float> @grid_illum_lerp4(float %x, <4 x float> %a, <4 x float> %b, <4 x float> %il) nounwind memory(none) alwaysinline {
+entry:
+  %left = fmul <4 x float> %a, %il
+  %right = fmul <4 x float> %b, %il
+  %value = call <4 x float> @lerp4(float %x, <4 x float> %left, <4 x float> %right)
+  ret <4 x float> %value
+}
+
 define internal <4 x float> @grid_poly4_lookup_spec4(ptr captures(none) %rgb_space, ptr noalias captures(none) %polys, i32 %nx, i32 %ny, i32 %nz, %struct.Vec3f %p, <4 x float> %lams, i32 %is_illum) nounwind memory(read) {
 entry:
   %vn = icmp eq ptr %polys, null
@@ -778,6 +788,15 @@ entry:
 ret0:
   ret <4 x float> zeroinitializer
 go:
+  %do_il = icmp ne i32 %is_illum, 0
+  br i1 %do_il, label %read_il, label %lookup
+read_il:
+  %ilp = getelementptr %struct.RGBColorSpace, ptr %rgb_space, i64 0, i32 6
+  %il = load ptr, ptr %ilp, align 8
+  %spectrum = call <4 x float> @pbrt_densely_sampled_eval4(ptr %il, <4 x float> %lams)
+  br label %lookup
+lookup:
+  %vil = phi <4 x float> [ %spectrum, %read_il ], [ splat (float 1.0), %go ]
   %px = extractvalue %struct.Vec3f %p, 0
   %py = extractvalue %struct.Vec3f %p, 1
   %pz = extractvalue %struct.Vec3f %p, 2
@@ -854,14 +873,14 @@ fast_in:
   %f101 = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %q101, <4 x float> %lams)
   %f011 = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %q011, <4 x float> %lams)
   %f111 = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %q111, <4 x float> %lams)
-  %fd00 = call <4 x float> @lerp4(float %dx, <4 x float> %f000, <4 x float> %f100)
-  %fd10 = call <4 x float> @lerp4(float %dx, <4 x float> %f010, <4 x float> %f110)
-  %fd01 = call <4 x float> @lerp4(float %dx, <4 x float> %f001, <4 x float> %f101)
-  %fd11 = call <4 x float> @lerp4(float %dx, <4 x float> %f011, <4 x float> %f111)
+  %fd00 = call <4 x float> @grid_illum_lerp4(float %dx, <4 x float> %f000, <4 x float> %f100, <4 x float> %vil)
+  %fd10 = call <4 x float> @grid_illum_lerp4(float %dx, <4 x float> %f010, <4 x float> %f110, <4 x float> %vil)
+  %fd01 = call <4 x float> @grid_illum_lerp4(float %dx, <4 x float> %f001, <4 x float> %f101, <4 x float> %vil)
+  %fd11 = call <4 x float> @grid_illum_lerp4(float %dx, <4 x float> %f011, <4 x float> %f111, <4 x float> %vil)
   %fd0 = call <4 x float> @lerp4(float %dy, <4 x float> %fd00, <4 x float> %fd10)
   %fd1 = call <4 x float> @lerp4(float %dy, <4 x float> %fd01, <4 x float> %fd11)
   %fres = call <4 x float> @lerp4(float %dz, <4 x float> %fd0, <4 x float> %fd1)
-  br label %fin_illum
+  ret <4 x float> %fres
 
 slow_bd:
   %ix1 = add i32 %ix, 1
@@ -875,27 +894,14 @@ slow_bd:
   %v101 = call <4 x float> @grid_poly4_at(ptr %polys, i32 %nx, i32 %ny, i32 %nz, i32 %ix1, i32 %iy, i32 %iz1, <4 x float> %lams)
   %v011 = call <4 x float> @grid_poly4_at(ptr %polys, i32 %nx, i32 %ny, i32 %nz, i32 %ix, i32 %iy1, i32 %iz1, <4 x float> %lams)
   %v111 = call <4 x float> @grid_poly4_at(ptr %polys, i32 %nx, i32 %ny, i32 %nz, i32 %ix1, i32 %iy1, i32 %iz1, <4 x float> %lams)
-  %d00 = call <4 x float> @lerp4(float %dx, <4 x float> %v000, <4 x float> %v100)
-  %d10 = call <4 x float> @lerp4(float %dx, <4 x float> %v010, <4 x float> %v110)
-  %d01 = call <4 x float> @lerp4(float %dx, <4 x float> %v001, <4 x float> %v101)
-  %d11 = call <4 x float> @lerp4(float %dx, <4 x float> %v011, <4 x float> %v111)
+  %d00 = call <4 x float> @grid_illum_lerp4(float %dx, <4 x float> %v000, <4 x float> %v100, <4 x float> %vil)
+  %d10 = call <4 x float> @grid_illum_lerp4(float %dx, <4 x float> %v010, <4 x float> %v110, <4 x float> %vil)
+  %d01 = call <4 x float> @grid_illum_lerp4(float %dx, <4 x float> %v001, <4 x float> %v101, <4 x float> %vil)
+  %d11 = call <4 x float> @grid_illum_lerp4(float %dx, <4 x float> %v011, <4 x float> %v111, <4 x float> %vil)
   %d0 = call <4 x float> @lerp4(float %dy, <4 x float> %d00, <4 x float> %d10)
   %d1 = call <4 x float> @lerp4(float %dy, <4 x float> %d01, <4 x float> %d11)
   %sres = call <4 x float> @lerp4(float %dz, <4 x float> %d0, <4 x float> %d1)
-  br label %fin_illum
-
-fin_illum:
-  %base = phi <4 x float> [ %fres, %fast_in ], [ %sres, %slow_bd ]
-  %do_il = icmp ne i32 %is_illum, 0
-  br i1 %do_il, label %mul_il, label %ret_base
-mul_il:
-  %ilp = getelementptr %struct.RGBColorSpace, ptr %rgb_space, i64 0, i32 6
-  %il = load ptr, ptr %ilp, align 8
-  %vil = call <4 x float> @pbrt_densely_sampled_eval4(ptr %il, <4 x float> %lams)
-  %ires = fmul <4 x float> %base, %vil
-  ret <4 x float> %ires
-ret_base:
-  ret <4 x float> %base
+  ret <4 x float> %sres
 }
 
 ; ============================================================================
@@ -1844,7 +1850,9 @@ free_raw:
   call void @lml_free(ptr %p16)
   call void @lml_free(ptr %p17)
   call void @lml_free(ptr %p18)
-  call void @lml_free(ptr %p19)
+  %owns_le = icmp eq i32 %kind, 2
+  %raw_le = select i1 %owns_le, ptr %p19, ptr null
+  call void @lml_free(ptr %raw_le)
   call void @lml_free(ptr %p20)
   ret void
 }
@@ -2294,11 +2302,13 @@ do_ug:
   %nz_u = load i32, ptr %nzp_u, align 4
   %dptr_u = load ptr, ptr %dp_u, align 8
   %dens = call float @grid_f32_lookup(ptr %dptr_u, i32 %nx_u, i32 %ny_u, i32 %nz_u, %struct.Vec3f %po_u)
-  %d_sc = fmul float %dens, %sscale
-  %d_pos = fcmp ogt float %d_sc, 0.0
+  %positive_density = fcmp ogt float %dens, 0.0
+  %positive_scale = fcmp ogt float %sscale, 0.0
+  %d_pos = and i1 %positive_density, %positive_scale
   br i1 %d_pos, label %ug_eval_s, label %ret_zero
 ug_eval_s:
-  %vd_sc = call <4 x float> @splat4(float %d_sc)
+  %vs_u = call <4 x float> @splat4(float %sscale)
+  %vd_u = call <4 x float> @splat4(float %dens)
   %bp_u = call ptr @med_get_baked(ptr %med, i32 1)
   %hb_u = icmp ne ptr %bp_u, null
   br i1 %hb_u, label %ug_s_baked, label %ug_s_dyn
@@ -2309,8 +2319,10 @@ ug_s_baked:
   %pu_ss = load <4 x float>, ptr %bu3, align 16
   %sa_ub = call <4 x float> @medium_dense_poly(<4 x float> %pu_sa, <4 x float> %lams)
   %ss_ub = call <4 x float> @medium_dense_poly(<4 x float> %pu_ss, <4 x float> %lams)
-  %sa_ubs = fmul <4 x float> %sa_ub, %vd_sc
-  %ss_ubs = fmul <4 x float> %ss_ub, %vd_sc
+  %sa_ubs_base = fmul <4 x float> %sa_ub, %vs_u
+  %sa_ubs = fmul <4 x float> %sa_ubs_base, %vd_u
+  %ss_ubs_base = fmul <4 x float> %ss_ub, %vs_u
+  %ss_ubs = fmul <4 x float> %ss_ubs_base, %vd_u
   %st_ub = fadd <4 x float> %sa_ubs, %ss_ubs
   ret <4 x float> %st_ub
 ug_s_dyn:
@@ -2320,8 +2332,10 @@ ug_s_dyn:
   %ss_rgb_u = load %struct.Vec3f, ptr %f4_u, align 4
   %sa_u0 = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb_u, <4 x float> %lams)
   %ss_u0 = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb_u, <4 x float> %lams)
-  %sa_uds = fmul <4 x float> %sa_u0, %vd_sc
-  %ss_uds = fmul <4 x float> %ss_u0, %vd_sc
+  %sa_uds_base = fmul <4 x float> %sa_u0, %vs_u
+  %sa_uds = fmul <4 x float> %sa_uds_base, %vd_u
+  %ss_uds_base = fmul <4 x float> %ss_u0, %vs_u
+  %ss_uds = fmul <4 x float> %ss_uds_base, %vd_u
   %st_ud = fadd <4 x float> %sa_uds, %ss_uds
   ret <4 x float> %st_ud
 
@@ -2508,6 +2522,14 @@ homo_got:
   %is_em_h = icmp ne i32 %em_h, 0
   br i1 %is_em_h, label %homo_le, label %homo_fin
 homo_le:
+  %table_h_p = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 19
+  %table_h = load ptr, ptr %table_h_p, align 8
+  %dense_h = icmp ne ptr %table_h, null
+  br i1 %dense_h, label %le_h_dense, label %le_h_rgb
+le_h_dense:
+  %le_h_tab = call <4 x float> @pbrt_densely_sampled_eval4(ptr %table_h, <4 x float> %lams)
+  br label %homo_le_sc
+le_h_rgb:
   br i1 %hb_h, label %homo_le_b, label %homo_le_d
 homo_le_b:
   %bh4 = getelementptr %struct.MedBaked, ptr %bp_h, i64 0, i32 4
@@ -2520,7 +2542,7 @@ homo_le_d:
   %le_hd0 = call <4 x float> @pbrt_illuminant_in_space(ptr %space_le, %struct.Vec3f %le_rgb, <4 x float> %le_hd0_nm)
   br label %homo_le_sc
 homo_le_sc:
-  %le_h0 = phi <4 x float> [ %le_hb0, %homo_le_b ], [ %le_hd0, %homo_le_d ]
+  %le_h0 = phi <4 x float> [ %le_hb0, %homo_le_b ], [ %le_hd0, %homo_le_d ], [ %le_h_tab, %le_h_dense ]
   %vl_h = call <4 x float> @splat4(float %lscale)
   %le_hv = fmul <4 x float> %le_h0, %vl_h
   br label %homo_fin
@@ -2555,7 +2577,8 @@ do_ug:
   %d_pos = fcmp ogt float %d_sc, 0.0
   br i1 %d_pos, label %ug_eval_s, label %ug_got_s
 ug_eval_s:
-  %vd_sc = call <4 x float> @splat4(float %d_sc)
+  %vs_u = call <4 x float> @splat4(float %sscale)
+  %vd_u = call <4 x float> @splat4(float %dens)
   br i1 %hb_u, label %ug_s_baked, label %ug_s_dyn
 ug_s_baked:
   %bu2 = getelementptr %struct.MedBaked, ptr %bp_u, i64 0, i32 2
@@ -2564,14 +2587,18 @@ ug_s_baked:
   %pu_ss = load <4 x float>, ptr %bu3, align 16
   %sa_ub = call <4 x float> @medium_dense_poly(<4 x float> %pu_sa, <4 x float> %lams)
   %ss_ub = call <4 x float> @medium_dense_poly(<4 x float> %pu_ss, <4 x float> %lams)
-  %sa_ubs = fmul <4 x float> %sa_ub, %vd_sc
-  %ss_ubs = fmul <4 x float> %ss_ub, %vd_sc
+  %sa_ubs_base = fmul <4 x float> %sa_ub, %vs_u
+  %sa_ubs = fmul <4 x float> %sa_ubs_base, %vd_u
+  %ss_ubs_base = fmul <4 x float> %ss_ub, %vs_u
+  %ss_ubs = fmul <4 x float> %ss_ubs_base, %vd_u
   br label %ug_got_s
 ug_s_dyn:
   %sa_u0 = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
   %ss_u0 = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
-  %sa_uds = fmul <4 x float> %sa_u0, %vd_sc
-  %ss_uds = fmul <4 x float> %ss_u0, %vd_sc
+  %sa_uds_base = fmul <4 x float> %sa_u0, %vs_u
+  %sa_uds = fmul <4 x float> %sa_uds_base, %vd_u
+  %ss_uds_base = fmul <4 x float> %ss_u0, %vs_u
+  %ss_uds = fmul <4 x float> %ss_uds_base, %vd_u
   br label %ug_got_s
 ug_got_s:
   %sa_u = phi <4 x float> [ zeroinitializer, %do_ug ], [ %sa_ubs, %ug_s_baked ], [ %sa_uds, %ug_s_dyn ]
@@ -2588,25 +2615,8 @@ ug_lsc_g:
   %lsc_gv = call float @grid_f32_lookup(ptr %lptr_u, i32 %nx_u, i32 %ny_u, i32 %nz_u, %struct.Vec3f %po_u)
   br label %ug_lsc_ok
 ug_lsc_c:
-  ; Match pbrt-v4 GridMedium default SampledGrid<Float>({LeNorm}, 1, 1, 1).Lookup(p)
-  %ux_c = extractvalue %struct.Vec3f %po_u, 0
-  %uy_c = extractvalue %struct.Vec3f %po_u, 1
-  %uz_c = extractvalue %struct.Vec3f %po_u, 2
-  %dx_c0 = fsub float %ux_c, 0.5
-  %dy_c0 = fsub float %uy_c, 0.5
-  %dz_c0 = fsub float %uz_c, 0.5
-  %ax_c = call float @llvm.fabs.f32(float %dx_c0)
-  %ay_c = call float @llvm.fabs.f32(float %dy_c0)
-  %az_c = call float @llvm.fabs.f32(float %dz_c0)
-  %wx_c0 = fsub float 1.0, %ax_c
-  %wy_c0 = fsub float 1.0, %ay_c
-  %wz_c0 = fsub float 1.0, %az_c
-  %wx_c = call float @llvm.maxnum.f32(float 0.0, float %wx_c0)
-  %wy_c = call float @llvm.maxnum.f32(float 0.0, float %wy_c0)
-  %wz_c = call float @llvm.maxnum.f32(float 0.0, float %wz_c0)
-  %wxy_c = fmul float %wx_c, %wy_c
-  %wxyz_c = fmul float %wxy_c, %wz_c
-  %lsc_cv = fmul float %lscale, %wxyz_c
+  ; LeNorm is itself a 1x1x1 grid with a zero border.
+  %lsc_cv = call float @grid_f32_lookup(ptr %f7, i32 1, i32 1, i32 1, %struct.Vec3f %po_u)
   br label %ug_lsc_ok
 ug_lsc_ok:
   %lsc_v = phi float [ %lsc_gv, %ug_lsc_g ], [ %lsc_cv, %ug_lsc_c ]
@@ -2631,6 +2641,14 @@ ug_bb:
   %le_bb = fmul <4 x float> %bb, %vlsc_b
   br label %ug_fin
 ug_le_spec:
+  %table_u_p = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 19
+  %table_u = load ptr, ptr %table_u_p, align 8
+  %dense_u = icmp ne ptr %table_u, null
+  br i1 %dense_u, label %le_u_dense, label %le_u_rgb
+le_u_dense:
+  %le_u_tab = call <4 x float> @pbrt_densely_sampled_eval4(ptr %table_u, <4 x float> %lams)
+  br label %ug_le_sc
+le_u_rgb:
   br i1 %hb_u, label %ug_le_b, label %ug_le_d
 ug_le_b:
   %bu4 = getelementptr %struct.MedBaked, ptr %bp_u, i64 0, i32 4
@@ -2643,7 +2661,7 @@ ug_le_d:
   %les_d = call <4 x float> @pbrt_illuminant_in_space(ptr %space_le, %struct.Vec3f %le_rgb, <4 x float> %les_d_nm)
   br label %ug_le_sc
 ug_le_sc:
-  %les0 = phi <4 x float> [ %les_b, %ug_le_b ], [ %les_d, %ug_le_d ]
+  %les0 = phi <4 x float> [ %les_b, %ug_le_b ], [ %les_d, %ug_le_d ], [ %le_u_tab, %le_u_dense ]
   %vlsc_s = call <4 x float> @splat4(float %lsc_v)
   %le_sp = fmul <4 x float> %les0, %vlsc_s
   br label %ug_fin

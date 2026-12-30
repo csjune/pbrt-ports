@@ -4562,8 +4562,6 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
     let arr_cnt: usize = mem.stack(4, 4)
     let pre_sa: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let pre_ss: usize = mem.stack(layout.VEC3F_SIZE, 8)
-    let sp_nf: usize = mem.stack(4, 4)
-    let sp_nm: usize = mem.stack(4, 4)
     let sc: usize = mem.load_usize(ctx)
     let st: usize = cur_state(ctx)
     render_object_transform(ctx, st + layout.PBRT_GFX_STATE_TRANSFORM, ctm)
@@ -4591,6 +4589,7 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
     let f13: usize = med + layout.PBRT_MEDIUM_NZ
     let f14: usize = med + layout.PBRT_MEDIUM_DENSITY
     let f15: usize = med + layout.PBRT_MEDIUM_TEMPERATURE
+    let f16: usize = med + layout.PBRT_MEDIUM_EMISSION_SCALE
     let f17: usize = med + layout.PBRT_MEDIUM_SIGMA_A_GRID
     let f18: usize = med + layout.PBRT_MEDIUM_SIGMA_S_GRID
     let f19: usize = med + layout.PBRT_MEDIUM_LE_GRID
@@ -4623,10 +4622,8 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
         mem.store_i32(f0, 1)
         let sa_u: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), one)
         let ss_u: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), one)
-        let le_u: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("Le"), zero)
         codec.write_vec3f(f3, sa_u)
         codec.write_vec3f(f4, ss_u)
-        codec.write_vec3f(f5, le_u)
         let nx_u: i32 = lexer.pl_get_int(pl, mem.literal("nx"), 1)
         let ny_u: i32 = lexer.pl_get_int(pl, mem.literal("ny"), 1)
         let nz_u: i32 = lexer.pl_get_int(pl, mem.literal("nz"), 1)
@@ -4648,7 +4645,8 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
         mem.store_i32(f11, nx_u)
         mem.store_i32(f12, ny_u)
         mem.store_i32(f13, nz_u)
-        let toff_u: f64 = lexer.pl_get_float(pl, mem.literal("temperatureoffset"), 0.0)
+        let tcut_u = lexer.pl_get_float(pl, mem.literal("temperaturecutoff"), 0.0)
+        let toff_u = lexer.pl_get_float(pl, mem.literal("temperatureoffset"), tcut_u)
         let tsc_u: f64 = lexer.pl_get_float(pl, mem.literal("temperaturescale"), 1.0)
         mem.store_f64(f9, toff_u)
         mem.store_f64(f10, tsc_u)
@@ -4673,10 +4671,24 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
                 mem.store_i32(f21, 1)
             }
         }
-        let pLe_u: usize = lexer.pl_find(pl, mem.literal("Le"))
-        if pLe_u != 0 {
-            mem.store_i32(f21, 1)
-            mem.store_f64(f7, lsc_v * 0.009358310476829782)
+        // Temperature emission has unit normalization when no Le is given.
+        mem.store_f64(f7, 1.0)
+        parse_medium_emission(sc, pl, rgb_cs, med, 1.0)
+        let norm = mem.load_f64(f7)
+        let scales = lexer.pl_get_floats(pl, mem.literal("Lescale"), arr_cnt)
+        let count = mem.load_i32(arr_cnt)
+        if scales != 0 && count > 1 && count as i64 == nvox_u64 {
+            let dst = ffi.lml_alloc_zero_with_hugepage_hint(dbytes_u)
+            if dst != 0 {
+                var k: usize = 0
+                while k < count as usize {
+                    mem.store_f64(dst + k * 8, mem.load_f64(scales + k * 8) * norm)
+                    k += 1
+                }
+                mem.store_usize(f16, dst)
+            }
+        } else if count == 1 {
+            mem.store_f64(f7, lsc_v * norm)
         }
         media.medium_build_majorant(med)
     } else {
@@ -4734,7 +4746,6 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
                     mem.copy(dst_ler, lef_r, rbytes as usize)
                     mem.store_usize(f19, dst_ler)
                     mem.store_i32(f21, 1)
-                    mem.store_f64(f7, lsc_v * 0.009358310476829782)
                 }
             }
             media.medium_build_majorant(med)
@@ -4803,7 +4814,9 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
                     let pLe_nv: usize = lexer.pl_find(pl, mem.literal("Le"))
                     if pLe_nv != 0 {
                         mem.store_i32(f21, 1)
-                        mem.store_f64(f7, lsc_v * 0.009358310476829782)
+                        if mem.load_usize(f15) == 0 {
+                            mem.store_f64(f7, light_illuminant_scale(rgb2_cs, lsc_v))
+                        }
                     }
                     media.medium_build_majorant(med)
                 } else {
@@ -4833,65 +4846,9 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
                         sa_h = sa_h0
                         ss_h = ss_h0
                     }
-                    var visit_homo_no_le: bool = false
                     codec.write_vec3f(f3, sa_h)
                     codec.write_vec3f(f4, ss_h)
-                    let pLe_h: usize = lexer.pl_find(pl, mem.literal("Le"))
-                    if pLe_h != 0 {
-                        let le_raw: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("Le"), zero)
-                        let lm0: f64 = ffi.maxnum_f64(le_raw.x, le_raw.y)
-                        let lmax: f64 = ffi.maxnum_f64(lm0, le_raw.z)
-                        if lmax > 0.0 {
-                            mem.store_i32(f21, 1)
-                            let le_k: i32 = mem.load_i32(pLe_h)
-                            if le_k == 0 {
-                                codec.write_vec3f(f5, one)
-                                mem.store_f64(f7, lsc_v * 0.009358310476829782)
-                            } else {
-                                var visit_homo_le_cie: bool = false
-                                codec.write_vec3f(f5, le_raw)
-                                if le_k == 8 {
-                                    let sp_s: usize = mem.load_usize(pLe_h + layout.PBRT_PARAM_SVAL)
-                                    if sp_s != 0 {
-                                        mem.store_i32(sp_nf, 0)
-                                        mem.store_i32(sp_nm, 0)
-                                        let sp_pairs: usize = spectrum_data.find_named_spectrum(sp_s, sp_nf, sp_nm)
-                                        let sp_nfv: i32 = mem.load_i32(sp_nf)
-                                        let sp_nmv: i32 = mem.load_i32(sp_nm)
-                                        if sp_nmv != 0 {
-                                            visit_homo_le_cie = true
-                                        } else {
-                                            let sp_yv: f64 = spectrum.spectrum_pairs_to_y(sp_pairs, sp_nfv)
-                                            let sp_yok: bool = sp_yv > 0.0
-                                            let sp_sc_f: f64 = if sp_yok { lsc_v / (sp_yv * 106.856895) } else { lsc_v }
-                                            mem.store_f64(f7, sp_sc_f)
-                                        }
-                                    } else {
-                                        let pr_c: i32 = mem.load_i32(pLe_h + layout.PBRT_PARAM_COUNT)
-                                        let pr_f: usize = mem.load_usize(pLe_h + layout.PBRT_PARAM_FVALS)
-                                        let pr_yv: f64 = spectrum.spectrum_pairs_to_y(pr_f, pr_c)
-                                        let pr_yok: bool = pr_yv > 0.0
-                                        let pr_sc_f: f64 = if pr_yok { lsc_v / (pr_yv * 106.856895) } else { lsc_v }
-                                        mem.store_f64(f7, pr_sc_f)
-                                    }
-                                } else {
-                                    visit_homo_le_cie = true
-                                }
-                                if visit_homo_le_cie {
-                                    mem.store_f64(f7, lsc_v * 0.009358310476829782)
-                                }
-                            }
-                        } else {
-                            visit_homo_no_le = true
-                        }
-                    } else {
-                        visit_homo_no_le = true
-                    }
-                    if visit_homo_no_le {
-                        codec.write_vec3f(f5, zero)
-                        mem.store_i32(f21, 0)
-                        mem.store_f64(f7, lsc_v)
-                    }
+                    parse_medium_emission(sc, pl, rgb_cs, med, lsc_v)
                 }
             }
         }
@@ -5014,6 +4971,56 @@ fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f64, rgbp
     mem.store_usize(source, space)
     mem.store_i32(tag, 0)
     return true
+}
+
+// Homogeneous and scalar grids borrow sampled spectra from the scene.
+// The RGB grid owns its emission voxels in the same pointer slot.
+fn parse_medium_emission(sc: usize, pl: usize, cs: usize, med: usize, scale: f64) {
+    let name = mem.literal("Le")
+    let param = lexer.pl_find(pl, name)
+    if param == 0 {
+        return
+    }
+    let rgbp = med + layout.PBRT_MEDIUM_LE_RGB
+    let scalep = med + layout.PBRT_MEDIUM_LE_SCALE
+    let emission = med + layout.PBRT_MEDIUM_IS_EMISSIVE
+    var table: usize = 0
+    if mem.load_i32(param) == 0 {
+        // A scalar Le denotes a flat spectrum independent of the RGB illuminant.
+        let value = lexer.pl_get_float(pl, name, 0.0)
+        let pairs = mem.stack(4 * 8, 8)
+        mem.store_f64(pairs, 360.0)
+        mem.store_f64(pairs + 8, value)
+        mem.store_f64(pairs + 2 * 8, 830.0)
+        mem.store_f64(pairs + 3 * 8, value)
+        table = scene.scene_emission_pairs(sc, pairs, 4, 0)
+        if table == 0 {
+            return
+        }
+        let y = mem.load_f64(table + layout.PBRT_EMISSION_LUMINANCE)
+        if !(y > 0.0) {
+            return
+        }
+        mem.store_f64(scalep, scale / y)
+    } else {
+        let source = mem.stack(8, 8)
+        let tag = mem.stack(4, 4)
+        if !parse_emission(sc, pl, name, cs, scale, rgbp, scalep, source, tag) {
+            return
+        }
+        if mem.load_i32(tag) != 2 {
+            let rgb = codec.read_vec3f(rgbp)
+            if rgb.x > 0.0 || rgb.y > 0.0 || rgb.z > 0.0 {
+                mem.store_i32(emission, 1)
+            }
+            return
+        }
+        table = mem.load_usize(source)
+    }
+    mem.store_usize(med + layout.PBRT_MEDIUM_LE_GRID, table + layout.PBRT_EMISSION_VALUES)
+    if mem.load_f64(scalep) > 0.0 {
+        mem.store_i32(emission, 1)
+    }
 }
 
 fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
@@ -6179,10 +6186,7 @@ fn parse_accelerator(sc: usize, name: usize, pl: usize) -> bool {
     let kd: bool = ffi.lml_str_eq(name, mem.literal("kdtree")) != 0
     let method: usize = lexer.pl_get_str(pl, mem.literal("splitmethod"), mem.literal("sah"))
     var kind: i32 = 0
-    if kd { kind = 1 }
-    else if ffi.lml_str_eq(name, mem.literal("hlbvh")) != 0 || ffi.lml_str_eq(method, mem.literal("hlbvh")) != 0 { kind = 2 }
-    else if ffi.lml_str_eq(method, mem.literal("equal")) != 0 { kind = 3 }
-    else if ffi.lml_str_eq(method, mem.literal("middle")) != 0 { kind = 4 }
+    if kd { kind = 1 } else if ffi.lml_str_eq(name, mem.literal("hlbvh")) != 0 || ffi.lml_str_eq(method, mem.literal("hlbvh")) != 0 { kind = 2 } else if ffi.lml_str_eq(method, mem.literal("equal")) != 0 { kind = 3 } else if ffi.lml_str_eq(method, mem.literal("middle")) != 0 { kind = 4 }
     let limit: i32 = if kd { lexer.pl_get_int(pl, mem.literal("maxprims"), 1) } else { lexer.pl_get_int(pl, mem.literal("maxnodeprims"), 4) }
     let depth: i32 = lexer.pl_get_int(pl, mem.literal("maxdepth"), -1)
     let isect: i32 = lexer.pl_get_int(pl, mem.literal("intersectcost"), 5)

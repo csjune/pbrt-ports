@@ -1619,6 +1619,19 @@ def patch_test_phase6_ll(text: str) -> str:
     s = keep_raw_f32_align1_stores(text)
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
     s = must_replace(s, "  %k_sz64 = icmp eq i64 %hsz, 64", "  %k_sz64 = icmp uge i64 %hsz, 64", "test_phase6.ll HotBLP sizeof")
+    # Medium emission at 477.5 nm and the absorption coefficient after filtering.
+    for promoted, expected in (
+        ("f0x3F9C922FC0000000", "f0x3F9C922D7CC05782"),
+        ("f0x3FE6780640000000", "f0x3FE67805E263EFD4"),
+        ("f0x3FF6808980000000", "f0x3FF680886762DA96"),
+        ("f0x3FC2EBFA80000000", "f0x3FC2EBF9C6BF60B9"),
+        ("f0x3FA7A74620000000", "f0x3FA7A7445C1CC27C"),
+        ("f0x3FC02BD1C0000000", "f0x3FC02BD0F4A19DA4"),
+        ("f0x3F84F50280000000", "f0x3F84F5000A4CBD16"),
+        ("f0x3FD119E420000000", "f0x3FD119E437DEECD6"),
+    ):
+        s = must_replace(s, promoted, expected, "test_phase6.ll medium spectra")
+
     # Exact CPU v4 scales from the sRGB illuminant and light parameters.
     for promoted, expected in (
         ("f0x3F832A73E0000000", "f0x3F832A732B8CE5FA"),

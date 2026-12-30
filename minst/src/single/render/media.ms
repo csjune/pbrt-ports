@@ -414,6 +414,11 @@ fn grid_poly4_at(polys: usize, nx: i32, ny: i32, nz: i32, x: i32, y: i32, z: i32
     return spec
 }
 
+// RGBIlluminantSpectrum includes the illuminant in each voxel before filtering.
+fn grid_illum_lerp4(x: f32, a: rec.F32x4, b: rec.F32x4, il: rec.F32x4) -> rec.F32x4 {
+    return lerp4(x, vec.fmul_f32x4(a, il), vec.fmul_f32x4(b, il))
+}
+
 fn grid_poly4_lookup_spec4(rgb_space: usize, polys: usize, nx: i32, ny: i32, nz: i32, p: rec.Vec3f, lams: rec.F32x4, is_illum: i32) -> rec.F32x4 {
     let vn: bool = polys == 0
     let bx: bool = nx <= 0
@@ -447,6 +452,11 @@ fn grid_poly4_lookup_spec4(rgb_space: usize, polys: usize, nx: i32, ny: i32, nz:
     let in_x: bool = ix as u32 < nxm1 as u32
     let in_y: bool = iy as u32 < nym1 as u32
     let in_z: bool = iz as u32 < nzm1 as u32
+    var vil = splat4(1.0 as f32)
+    if is_illum != 0 {
+        let il = mem.load_usize(rgb_space + layout.RGB_COLOR_SPACE_ILLUMINANT)
+        vil = spectrum.densely_sampled_eval4(il, lams)
+    }
     var base: rec.F32x4 = rec.zero_f32x4()
     if (in_x && in_y) && in_z {
         let nx64: i64 = nx as u32 as i64
@@ -476,10 +486,10 @@ fn grid_poly4_lookup_spec4(rgb_space: usize, polys: usize, nx: i32, ny: i32, nz:
         let f101: rec.F32x4 = spectrum.rgb_poly4_eval(q101, lams)
         let f011: rec.F32x4 = spectrum.rgb_poly4_eval(q011, lams)
         let f111: rec.F32x4 = spectrum.rgb_poly4_eval(q111, lams)
-        let fd00: rec.F32x4 = lerp4(dx, f000, f100)
-        let fd10: rec.F32x4 = lerp4(dx, f010, f110)
-        let fd01: rec.F32x4 = lerp4(dx, f001, f101)
-        let fd11: rec.F32x4 = lerp4(dx, f011, f111)
+        let fd00: rec.F32x4 = grid_illum_lerp4(dx, f000, f100, vil)
+        let fd10: rec.F32x4 = grid_illum_lerp4(dx, f010, f110, vil)
+        let fd01: rec.F32x4 = grid_illum_lerp4(dx, f001, f101, vil)
+        let fd11: rec.F32x4 = grid_illum_lerp4(dx, f011, f111, vil)
         let fd0: rec.F32x4 = lerp4(dy, fd00, fd10)
         let fd1: rec.F32x4 = lerp4(dy, fd01, fd11)
         let fres: rec.F32x4 = lerp4(dz, fd0, fd1)
@@ -496,21 +506,16 @@ fn grid_poly4_lookup_spec4(rgb_space: usize, polys: usize, nx: i32, ny: i32, nz:
         let v101: rec.F32x4 = grid_poly4_at(polys, nx, ny, nz, ix1, iy, iz1, lams)
         let v011: rec.F32x4 = grid_poly4_at(polys, nx, ny, nz, ix, iy1, iz1, lams)
         let v111: rec.F32x4 = grid_poly4_at(polys, nx, ny, nz, ix1, iy1, iz1, lams)
-        let d00: rec.F32x4 = lerp4(dx, v000, v100)
-        let d10: rec.F32x4 = lerp4(dx, v010, v110)
-        let d01: rec.F32x4 = lerp4(dx, v001, v101)
-        let d11: rec.F32x4 = lerp4(dx, v011, v111)
+        let d00: rec.F32x4 = grid_illum_lerp4(dx, v000, v100, vil)
+        let d10: rec.F32x4 = grid_illum_lerp4(dx, v010, v110, vil)
+        let d01: rec.F32x4 = grid_illum_lerp4(dx, v001, v101, vil)
+        let d11: rec.F32x4 = grid_illum_lerp4(dx, v011, v111, vil)
         let d0: rec.F32x4 = lerp4(dy, d00, d10)
         let d1: rec.F32x4 = lerp4(dy, d01, d11)
         let sres: rec.F32x4 = lerp4(dz, d0, d1)
         base = sres
     }
-    if is_illum == 0 {
-        return base
-    }
-    let il: usize = mem.load_usize(rgb_space + layout.RGB_COLOR_SPACE_ILLUMINANT)
-    let vil: rec.F32x4 = spectrum.densely_sampled_eval4(il, lams)
-    return vec.fmul_f32x4(base, vil)
+    return base
 }
 
 fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
@@ -1116,7 +1121,9 @@ pub fn medium_free(med: usize) {
     ffi.lml_free(p16)
     ffi.lml_free(p17)
     ffi.lml_free(p18)
-    ffi.lml_free(p19)
+    if kind == 2 {
+        ffi.lml_free(p19)
+    }
     ffi.lml_free(p20)
 }
 
@@ -1402,26 +1409,27 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
             let nz_u: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NZ)
             let dptr_u: usize = mem.load_usize(med + layout.PBRT_MEDIUM_DENSITY)
             let dens: f32 = grid_f32_lookup(dptr_u, nx_u, ny_u, nz_u, po_u)
-            let d_sc: f32 = dens * sscale
-            if !(d_sc > 0.0 as f32) {
+            let positive = dens > 0.0 as f32 && sscale > 0.0 as f32
+            if !positive {
                 return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
             }
-            let vd_sc: rec.F32x4 = splat4(d_sc)
+            let vd_u = splat4(dens)
+            let vs_u = splat4(sscale)
             let bp_u: usize = med_get_baked(med, 1)
             if bp_u != 0 {
                 let pu_sa: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_SIGMA_A)
                 let pu_ss: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_SIGMA_S)
                 let sa_ub: rec.F32x4 = medium_dense_poly(pu_sa, lams)
                 let ss_ub: rec.F32x4 = medium_dense_poly(pu_ss, lams)
-                let sa_ubs: rec.F32x4 = vec.fmul_f32x4(sa_ub, vd_sc)
-                return vec.fadd_f32x4(sa_ubs, vec.fmul_f32x4(ss_ub, vd_sc))
+                let sa_ubs: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(sa_ub, vs_u), vd_u)
+                return vec.fadd_f32x4(sa_ubs, vec.fmul_f32x4(vec.fmul_f32x4(ss_ub, vs_u), vd_u))
             }
             let sa_rgb_u: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_A_RGB)
             let ss_rgb_u: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB)
             let sa_u0: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb_u, lams)
             let ss_u0: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb_u, lams)
-            let sa_uds: rec.F32x4 = vec.fmul_f32x4(sa_u0, vd_sc)
-            return vec.fadd_f32x4(sa_uds, vec.fmul_f32x4(ss_u0, vd_sc))
+            let sa_uds: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(sa_u0, vs_u), vd_u)
+            return vec.fadd_f32x4(sa_uds, vec.fmul_f32x4(vec.fmul_f32x4(ss_u0, vs_u), vd_u))
         }
         2 => {
             let bnd_r: rec.Bounds3f = codec.read_bounds3f(f2)
@@ -1559,27 +1567,28 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
             let tptr_u: usize = mem.load_usize(med + layout.PBRT_MEDIUM_TEMPERATURE)
             let lptr_u: usize = mem.load_usize(med + layout.PBRT_MEDIUM_EMISSION_SCALE)
             let dens: f32 = grid_f32_lookup(dptr_u, nx_u, ny_u, nz_u, po_u)
-            let d_sc: f32 = dens * sscale
+            let positive = dens > 0.0 as f32 && sscale > 0.0 as f32
             let bp_u: usize = med_get_baked(med, 1)
             let hb_u: bool = bp_u != 0
             var sa_u: rec.F32x4 = rec.zero_f32x4()
             var ss_u: rec.F32x4 = rec.zero_f32x4()
-            if d_sc > 0.0 as f32 {
-                let vd_sc: rec.F32x4 = splat4(d_sc)
+            if positive {
+                let vd_u = splat4(dens)
+                let vs_u = splat4(sscale)
                 if hb_u {
                     let pu_sa: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_SIGMA_A)
                     let pu_ss: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_SIGMA_S)
                     let sa_ub: rec.F32x4 = medium_dense_poly(pu_sa, lams)
                     let ss_ub: rec.F32x4 = medium_dense_poly(pu_ss, lams)
-                    let sa_ubs: rec.F32x4 = vec.fmul_f32x4(sa_ub, vd_sc)
-                    let ss_ubs: rec.F32x4 = vec.fmul_f32x4(ss_ub, vd_sc)
+                    let sa_ubs: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(sa_ub, vs_u), vd_u)
+                    let ss_ubs: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(ss_ub, vs_u), vd_u)
                     sa_u = sa_ubs
                     ss_u = ss_ubs
                 } else {
                     let sa_u0: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb, lams)
                     let ss_u0: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb, lams)
-                    let sa_uds: rec.F32x4 = vec.fmul_f32x4(sa_u0, vd_sc)
-                    let ss_uds: rec.F32x4 = vec.fmul_f32x4(ss_u0, vd_sc)
+                    let sa_uds: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(sa_u0, vs_u), vd_u)
+                    let ss_uds: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(ss_u0, vs_u), vd_u)
                     sa_u = sa_uds
                     ss_u = ss_uds
                 }
@@ -1595,20 +1604,8 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
                     let lsc_gv: f32 = grid_f32_lookup(lptr_u, nx_u, ny_u, nz_u, po_u)
                     lsc_v = lsc_gv
                 } else {
-                    let dx_c0: f32 = po_u.x - 0.5 as f32
-                    let dy_c0: f32 = po_u.y - 0.5 as f32
-                    let dz_c0: f32 = po_u.z - 0.5 as f32
-                    let ax_c: f32 = ffi.fabs_f32(dx_c0)
-                    let ay_c: f32 = ffi.fabs_f32(dy_c0)
-                    let az_c: f32 = ffi.fabs_f32(dz_c0)
-                    let wx_c0: f32 = 1.0 as f32 - ax_c
-                    let wy_c0: f32 = 1.0 as f32 - ay_c
-                    let wz_c0: f32 = 1.0 as f32 - az_c
-                    let wx_c: f32 = ffi.maxnum_f32(0.0 as f32, wx_c0)
-                    let wy_c: f32 = ffi.maxnum_f32(0.0 as f32, wy_c0)
-                    let wz_c: f32 = ffi.maxnum_f32(0.0 as f32, wz_c0)
-                    let lsc_cv: f32 = lscale * ((wx_c * wy_c) * wz_c)
-                    lsc_v = lsc_cv
+                    // LeNorm is a one-cell grid with a zero border.
+                    lsc_v = grid_f32_lookup(med + layout.PBRT_MEDIUM_LE_SCALE, 1, 1, 1, po_u)
                 }
                 if lsc_v > 0.0 as f32 {
                     if tptr_u != 0 {
@@ -1626,7 +1623,10 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
                         }
                     } else {
                         var les0: rec.F32x4 = rec.zero_f32x4()
-                        if hb_u {
+                        let dense = mem.load_usize(med + layout.PBRT_MEDIUM_LE_GRID)
+                        if dense != 0 {
+                            les0 = spectrum.densely_sampled_eval4(dense, lams)
+                        } else if hb_u {
                             let pu_le: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_LE)
                             let les_b_nm: rec.F32x4 = spectrum.tabulated_nm(lams)
                             let les_b: rec.F32x4 = spectrum.rgb_poly4_illum_eval_in_space(space_le, pu_le, les_b_nm)
@@ -1803,7 +1803,10 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
             var le_h: rec.F32x4 = rec.zero_f32x4()
             if em_h != 0 {
                 var le_h0: rec.F32x4 = rec.zero_f32x4()
-                if hb_h {
+                let dense = mem.load_usize(med + layout.PBRT_MEDIUM_LE_GRID)
+                if dense != 0 {
+                    le_h0 = spectrum.densely_sampled_eval4(dense, lams)
+                } else if hb_h {
                     let ph_le: rec.F32x4 = codec.read_f32x4(bp_h + layout.MED_BAKED_LE)
                     let le_hb0_nm: rec.F32x4 = spectrum.tabulated_nm(lams)
                     let le_hb0: rec.F32x4 = spectrum.rgb_poly4_illum_eval_in_space(space_le, ph_le, le_hb0_nm)

@@ -2125,6 +2125,65 @@ done:
   ret void
 }
 
+@t_med_emit = private unnamed_addr constant [23 x i8] c"phase6/medium_emission\00"
+@s_med_emit = private unnamed_addr constant [32 x i8] c"tests/data/medium-emission.pbrt\00"
+declare <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr)
+
+; Compare SamplePoint emission at 477.5 nm, including dense spectral rounding,
+; and verify that the shadow path samples the same extinction in every lane.
+define internal float @check_medium_point(ptr %media, i64 %i, float %x, float %expected) nounwind {
+entry:
+  %med = getelementptr %struct.PbrtMedium, ptr %media, i64 %i
+  %p = insertvalue %struct.Vec3f { float 0.0, float 0.5, float 0.5 }, float %x, 0
+  %mp = call %struct.MediumProps @pbrt_medium_sample_point(ptr %med, %struct.Vec3f %p, <4 x float> <float 477.5, float 595.0, float 712.5, float 830.0>)
+  %le = extractvalue %struct.MediumProps %mp, 2
+  %first = extractelement <4 x float> %le, i32 0
+  %same = fcmp oeq float %first, %expected
+  call void @p6_check(i1 %same)
+  %a = extractvalue %struct.MediumProps %mp, 0
+  %b = extractvalue %struct.MediumProps %mp, 1
+  %sigma = fadd <4 x float> %a, %b
+  %shadow = call <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr %med, %struct.Vec3f %p, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 0.0, <4 x float> <float 477.5, float 595.0, float 712.5, float 830.0>, ptr null, ptr null)
+  %eq = fcmp oeq <4 x float> %sigma, %shadow
+  %bits = bitcast <4 x i1> %eq to i4
+  %consistent = icmp eq i4 %bits, -1
+  call void @p6_check(i1 %consistent)
+  %sa = extractelement <4 x float> %a, i32 0
+  ret float %sa
+}
+
+define internal void @t_p6_medium_emission() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_med_emit)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_med_emit, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 24
+  %n = load i32, ptr %np, align 4
+  %count_ok = icmp eq i32 %n, 7
+  %parsed = and i1 %ok, %count_ok
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %inspect, label %done
+inspect:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 23
+  %media = load ptr, ptr %mp, align 8
+  %a0 = call float @check_medium_point(ptr %media, i64 0, float 0.25, float f0x3CE4917E)
+  %a1 = call float @check_medium_point(ptr %media, i64 1, float 0.5, float f0x3F33C032)
+  %a2 = call float @check_medium_point(ptr %media, i64 2, float 0.40625, float f0x3FB4044C)
+  %a3 = call float @check_medium_point(ptr %media, i64 3, float 0.5, float f0x3E175FD4)
+  %a4 = call float @check_medium_point(ptr %media, i64 4, float 0.5, float f0x3D3D3A31)
+  %a5 = call float @check_medium_point(ptr %media, i64 5, float 0.5, float f0x3E015E8E)
+  %a6 = call float @check_medium_point(ptr %media, i64 6, float 0.40625, float f0x3C27A814)
+  %sa_ok = fcmp oeq float %a6, f0x3E88CF21
+  call void @p6_check(i1 %sa_ok)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 @t_light_scale = private unnamed_addr constant [31 x i8] c"phase6/photometric_light_scale\00"
 @s_scale_file = private unnamed_addr constant [28 x i8] c"tests/data/light-scale.pbrt\00"
 @scale_ref = private constant [6 x float] [
@@ -2983,6 +3042,7 @@ entry:
   call void @t_p6_nvdb_med()
   call void @t_p6_disp_fmt()
   call void @t_p6_rgb_spaces()
+  call void @t_p6_medium_emission()
   call void @t_p6_light_scale()
   call void @t_p6_blackbody_emission()
   call void @t_p6_e2e()

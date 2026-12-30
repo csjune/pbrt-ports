@@ -6866,8 +6866,6 @@ entry:
   %arr_cnt = alloca i32, align 4
   %pre_sa = alloca %struct.Vec3f, align 4
   %pre_ss = alloca %struct.Vec3f, align 4
-  %sp_nf = alloca i32, align 4
-  %sp_nm = alloca i32, align 4
   %sc = load ptr, ptr %ctx, align 8
   %st = call ptr @cur_state(ptr %ctx)
   %current = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 0
@@ -6973,84 +6971,15 @@ homo_got_sig:
   %ss_h = phi %struct.Vec3f [ %pss_v, %homo_use_pre ], [ %ss_h0, %homo_no_pre ]
   store %struct.Vec3f %sa_h, ptr %f3, align 4
   store %struct.Vec3f %ss_h, ptr %f4, align 4
-  %pLe_h = call ptr @pbrt_pl_find(ptr %pl, ptr @k_Le)
-  %has_pleh = icmp ne ptr %pLe_h, null
-  br i1 %has_pleh, label %homo_chk_le, label %homo_no_le
-homo_chk_le:
-  %le_raw = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_Le, %struct.Vec3f %zero)
-  %lrx = extractvalue %struct.Vec3f %le_raw, 0
-  %lry = extractvalue %struct.Vec3f %le_raw, 1
-  %lrz = extractvalue %struct.Vec3f %le_raw, 2
-  %lm0 = call float @llvm.maxnum.f32(float %lrx, float %lry)
-  %lmax = call float @llvm.maxnum.f32(float %lm0, float %lrz)
-  %le_act = fcmp ogt float %lmax, 0.0
-  br i1 %le_act, label %homo_norm_le, label %homo_no_le
-homo_no_le:
-  store %struct.Vec3f %zero, ptr %f5, align 4
-  store i32 0, ptr %f21, align 4
-  store float %lsc_v, ptr %f7, align 4
-  br label %reg_med
-homo_norm_le:
-  store i32 1, ptr %f21, align 4
-  %le_k = load i32, ptr %pLe_h, align 4
-  %le_is_flt = icmp eq i32 %le_k, 0
-  br i1 %le_is_flt, label %homo_le_flt, label %homo_le_chk_sp
-homo_le_flt:
-  ; ConstantSpectrum(c): Y = c * CIE_Y_integral, so normalize Le to (1,1,1) and scale by 1/CIE_Y_integral.
-  store %struct.Vec3f %one, ptr %f5, align 4
-  %lsc_cf = fmul float %lsc_v, f0x3C195399
-  store float %lsc_cf, ptr %f7, align 4
-  br label %reg_med
-homo_le_chk_sp:
-  store %struct.Vec3f %le_raw, ptr %f5, align 4
-  %le_is_sp = icmp eq i32 %le_k, 8
-  br i1 %le_is_sp, label %homo_le_sp, label %homo_le_cie
-homo_le_sp:
-  %sp_s_p = getelementptr %struct.PbrtParam, ptr %pLe_h, i64 0, i32 5
-  %sp_s = load ptr, ptr %sp_s_p, align 8
-  %has_sps = icmp ne ptr %sp_s, null
-  br i1 %has_sps, label %homo_le_sp_nm, label %homo_le_sp_pr
-homo_le_sp_nm:
-  store i32 0, ptr %sp_nf, align 4
-  store i32 0, ptr %sp_nm, align 4
-  %sp_pairs = call ptr @pbrt_find_named_spectrum(ptr %sp_s, ptr %sp_nf, ptr %sp_nm)
-  %sp_nfv = load i32, ptr %sp_nf, align 4
-  %sp_nmv = load i32, ptr %sp_nm, align 4
-  %sp_is_nm = icmp ne i32 %sp_nmv, 0
-  br i1 %sp_is_nm, label %homo_le_cie, label %homo_le_sp_y
-homo_le_sp_y:
-  %sp_yv = call float @pbrt_spectrum_pairs_to_y(ptr %sp_pairs, i32 %sp_nfv)
-  %sp_yok = fcmp ogt float %sp_yv, 0.0
-  %sp_den = fmul float %sp_yv, f0x42D5B6BB ; CIE_Y_integral
-  %sp_sc = fdiv float %lsc_v, %sp_den
-  %sp_sc_f = select i1 %sp_yok, float %sp_sc, float %lsc_v
-  store float %sp_sc_f, ptr %f7, align 4
-  br label %reg_med
-homo_le_sp_pr:
-  %pr_cp = getelementptr %struct.PbrtParam, ptr %pLe_h, i64 0, i32 2
-  %pr_fp = getelementptr %struct.PbrtParam, ptr %pLe_h, i64 0, i32 3
-  %pr_c = load i32, ptr %pr_cp, align 4
-  %pr_f = load ptr, ptr %pr_fp, align 8
-  %pr_yv = call float @pbrt_spectrum_pairs_to_y(ptr %pr_f, i32 %pr_c)
-  %pr_yok = fcmp ogt float %pr_yv, 0.0
-  %pr_den = fmul float %pr_yv, f0x42D5B6BB
-  %pr_sc = fdiv float %lsc_v, %pr_den
-  %pr_sc_f = select i1 %pr_yok, float %pr_sc, float %lsc_v
-  store float %pr_sc_f, ptr %f7, align 4
-  br label %reg_med
-homo_le_cie:
-  %lsc_h_norm = fmul float %lsc_v, f0x3C195399 ; / CIE_Y_integral
-  store float %lsc_h_norm, ptr %f7, align 4
+  call void @parse_medium_emission(ptr %sc, ptr %pl, ptr %rgb_cs, ptr %med, float %lsc_v)
   br label %reg_med
 
 do_ug:
   store i32 1, ptr %f0, align 4
   %sa_u = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %one)
   %ss_u = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %one)
-  %le_u = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_Le, %struct.Vec3f %zero)
   store %struct.Vec3f %sa_u, ptr %f3, align 4
   store %struct.Vec3f %ss_u, ptr %f4, align 4
-  store %struct.Vec3f %le_u, ptr %f5, align 4
   %nx_u = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_nx, i32 1)
   %ny_u = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_ny, i32 1)
   %nz_u = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_nz, i32 1)
@@ -7082,7 +7011,8 @@ ug_fill:
   store i32 %nx_u, ptr %f11, align 4
   store i32 %ny_u, ptr %f12, align 4
   store i32 %nz_u, ptr %f13, align 4
-  %toff_u = call float @pbrt_pl_get_float(ptr %pl, ptr @k_tempoff, float 0.0)
+  %tcut_u = call float @pbrt_pl_get_float(ptr %pl, ptr @k_tempcutoff, float 0.0)
+  %toff_u = call float @pbrt_pl_get_float(ptr %pl, ptr @k_tempoff, float %tcut_u)
   %tsc_u = call float @pbrt_pl_get_float(ptr %pl, ptr @k_tempscale, float 1.0)
   store float %toff_u, ptr %f9, align 4
   store float %tsc_u, ptr %f10, align 4
@@ -7119,13 +7049,41 @@ ug_cp_t_ok:
   store i32 1, ptr %f21, align 4
   br label %ug_chk_le
 ug_chk_le:
-  %pLe_u = call ptr @pbrt_pl_find(ptr %pl, ptr @k_Le)
-  %has_leu = icmp ne ptr %pLe_u, null
-  br i1 %has_leu, label %ug_set_le, label %ug_build
-ug_set_le:
-  store i32 1, ptr %f21, align 4
-  %lsc_u_norm = fmul float %lsc_v, f0x3C195399
-  store float %lsc_u_norm, ptr %f7, align 4
+  ; In the absence of Le, temperature emission has unit normalization.
+  store float 1.0, ptr %f7, align 4
+  call void @parse_medium_emission(ptr %sc, ptr %pl, ptr %rgb_cs, ptr %med, float 1.0)
+  %le_norm = load float, ptr %f7, align 4
+  %lef_u = call ptr @pbrt_pl_get_floats(ptr %pl, ptr @k_Lescale, ptr %arr_cnt)
+  %lec_u = load i32, ptr %arr_cnt, align 4
+  %lec_u64 = sext i32 %lec_u to i64
+  %has_le_grid = icmp ne ptr %lef_u, null
+  %full_le_grid = icmp eq i64 %lec_u64, %nvox_u64
+  %multiple = icmp sgt i32 %lec_u, 1
+  %valid_le = and i1 %has_le_grid, %full_le_grid
+  %le_grid = and i1 %valid_le, %multiple
+  br i1 %le_grid, label %ug_alloc_le, label %ug_le_single
+ug_le_single:
+  %scalar = icmp eq i32 %lec_u, 1
+  %single_scale = select i1 %scalar, float %lsc_v, float 1.0
+  %normalized = fmul float %single_scale, %le_norm
+  store float %normalized, ptr %f7, align 4
+  br label %ug_build
+ug_alloc_le:
+  %dst_le = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %dbytes_u)
+  %le_grid_ok = icmp ne ptr %dst_le, null
+  br i1 %le_grid_ok, label %ug_copy_le, label %ug_build
+ug_copy_le:
+  %le_i = phi i64 [ 0, %ug_alloc_le ], [ %le_next, %ug_copy_le ]
+  %src = getelementptr float, ptr %lef_u, i64 %le_i
+  %dst = getelementptr float, ptr %dst_le, i64 %le_i
+  %value = load float, ptr %src, align 4
+  %scaled = fmul float %value, %le_norm
+  store float %scaled, ptr %dst, align 4
+  %le_next = add nuw nsw i64 %le_i, 1
+  %more = icmp ult i64 %le_next, %nvox_u64
+  br i1 %more, label %ug_copy_le, label %ug_store_le
+ug_store_le:
+  store ptr %dst_le, ptr %f16, align 8
   br label %ug_build
 ug_build:
   call void @pbrt_medium_build_majorant(ptr %med)
@@ -7218,8 +7176,6 @@ rg_cp_le_ok:
   call void @llvm.memcpy.p0.p0.i64(ptr %dst_ler, ptr %lef_r, i64 %rbytes, i1 false)
   store ptr %dst_ler, ptr %f19, align 8
   store i32 1, ptr %f21, align 4
-  %lsc_r_norm = fmul float %lsc_v, f0x3C195399 ; / CIE_Y_integral
-  store float %lsc_r_norm, ptr %f7, align 4
   br label %rg_build
 
 rg_build:
@@ -7305,7 +7261,10 @@ nv_chk_le:
   br i1 %has_lenv, label %nv_set_le, label %nv_build
 nv_set_le:
   store i32 1, ptr %f21, align 4
-  %lsc_nv_n = fmul float %lsc_v, f0x3C195399
+  %temp_grid = load ptr, ptr %f15, align 8
+  %thermal = icmp ne ptr %temp_grid, null
+  %le_rgb_norm = call float @light_illuminant_scale(ptr %rgb2_cs, float %lsc_v)
+  %lsc_nv_n = select i1 %thermal, float %lsc_v, float %le_rgb_norm
   store float %lsc_nv_n, ptr %f7, align 4
   br label %nv_build
 nv_build:
@@ -7452,6 +7411,77 @@ rgb:
   ret i1 true
 fail:
   ret i1 false
+}
+
+; Homogeneous and scalar grids borrow dense spectra from the scene's
+; emission cache. RGB sources continue to use the medium's baked polynomial.
+define internal void @parse_medium_emission(ptr %sc, ptr %pl, ptr %cs, ptr %med, float %scale) nounwind {
+entry:
+  %source = alloca ptr, align 8
+  %tag = alloca i32, align 4
+  %pairs = alloca [4 x float], align 8
+  %rgbp = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 5
+  %scalep = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 7
+  %lep = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 19
+  %emit = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 21
+  %param = call ptr @pbrt_pl_find(ptr %pl, ptr @k_Le)
+  %present = icmp ne ptr %param, null
+  br i1 %present, label %check, label %done
+check:
+  %kind = load i32, ptr %param, align 4
+  %constant = icmp eq i32 %kind, 0
+  br i1 %constant, label %scalar, label %spectrum
+scalar:
+  ; Preserve float Le as a flat spectrum, independent of the RGB illuminant.
+  %value = call float @pbrt_pl_get_float(ptr %pl, ptr @k_Le, float 0.0)
+  %p1 = getelementptr float, ptr %pairs, i64 1
+  %p2 = getelementptr float, ptr %pairs, i64 2
+  %p3 = getelementptr float, ptr %pairs, i64 3
+  store float 360.0, ptr %pairs, align 4
+  store float %value, ptr %p1, align 4
+  store float 830.0, ptr %p2, align 4
+  store float %value, ptr %p3, align 4
+  %flat = call ptr @pbrt_scene_emission_pairs(ptr %sc, ptr %pairs, i32 4, i32 0)
+  %ok = icmp ne ptr %flat, null
+  br i1 %ok, label %normalize, label %done
+normalize:
+  %yp = getelementptr %struct.PbrtEmission, ptr %flat, i64 0, i32 2
+  %y = load float, ptr %yp, align 4
+  %positive = fcmp ogt float %y, 0.0
+  br i1 %positive, label %normalize_flat, label %done
+normalize_flat:
+  %norm = fdiv float %scale, %y
+  store float %norm, ptr %scalep, align 4
+  br label %table
+spectrum:
+  %parsed = call i1 @parse_emission(ptr %sc, ptr %pl, ptr @k_Le, ptr %cs, float %scale, ptr %rgbp, ptr %scalep, ptr %source, ptr %tag)
+  br i1 %parsed, label %resolved, label %done
+resolved:
+  %type = load i32, ptr %tag, align 4
+  %src = load ptr, ptr %source, align 8
+  %dense = icmp eq i32 %type, 2
+  br i1 %dense, label %table, label %rgb
+table:
+  %t = phi ptr [ %flat, %normalize_flat ], [ %src, %resolved ]
+  %values = getelementptr %struct.PbrtEmission, ptr %t, i64 0, i32 4
+  store ptr %values, ptr %lep, align 8
+  %effective = load float, ptr %scalep, align 4
+  %active = fcmp ogt float %effective, 0.0
+  br i1 %active, label %enable, label %done
+rgb:
+  %v = load %struct.Vec3f, ptr %rgbp, align 4
+  %r = extractvalue %struct.Vec3f %v, 0
+  %g = extractvalue %struct.Vec3f %v, 1
+  %b = extractvalue %struct.Vec3f %v, 2
+  %rg = call float @llvm.maxnum.f32(float %r, float %g)
+  %max = call float @llvm.maxnum.f32(float %rg, float %b)
+  %any = fcmp ogt float %max, 0.0
+  br i1 %any, label %enable, label %done
+enable:
+  store i32 1, ptr %emit, align 4
+  br label %done
+done:
+  ret void
 }
 
 define internal i1 @handle_light(ptr %ctx, ptr %ltype, ptr %pl) nounwind {

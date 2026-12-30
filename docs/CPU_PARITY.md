@@ -264,10 +264,12 @@ three and interpreted the next 64 bits as a double. Stale bits could synthesize
 a nonzero near distance and reject a valid child. This was a pre-existing
 width mismatch, not a reason to revert the sampling kernels.
 
-Zero-extend the lane to i128 and store it at the full element width. No stack
-clearing workaround, traversal reordering or epsilon. The [generated IR
-check](../ll/tests/check_fp64_keys.py) runs in `make -C ll FLOAT_AS_DOUBLE=1 test`;
-CI additionally checks both images vs v4. At 32 spp the MAEs changed from
+The initial fix zero-extended the lane to i128 and stored the full element.
+The current traversal keeps eight FP64 near distances separate from a queue
+of eight one-byte child masks. A single hit zero-extends its mask to the full
+64-bit queue. The [generated IR check](../ll/tests/check_fp64_keys.py) runs in
+`make -C ll FLOAT_AS_DOUBLE=1 test` and covers both root-leaf paths. CI
+additionally checks both images against v4. At 32 spp the MAEs changed from
 `0.004127812` and `0.000205500` to `2.46251e-9` and `6.85304e-10`. On the
 same `tabvolpatha` repro, x86-64-v3 Memcheck errors went from 17,202 in two
 contexts to zero, without suppressions. The native CPU uses instructions

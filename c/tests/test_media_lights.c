@@ -1673,6 +1673,46 @@ static Vec3f synth_env_img(i32 x, i32 y, i32 w, i32 h) {
     return vec3(bright + spot, PBRT_F(0.8) * bright + PBRT_F(0.5) * spot, PBRT_F(0.5) * bright);
 }
 
+static void test_portal_window_precision(void) {
+    // A bright column outside the window must not erase a unit column inside.
+    const Float values[] = {0x1p26, 1, 0x1p26, 1};
+    PbrtWindowedPC2D dist;
+    pbrt_wpc2d_init(&dist, values, 2, 2);
+    Bounds2f right = bounds2f_make(vec2(0.5, 0), vec2(1, 1));
+    Bounds2f inner = bounds2f_make(vec2(0.625, 0.25), vec2(0.875, 0.75));
+    EXPECT_TRUE(pbrt_sat_integral(&dist.sat, right) == 0.5);
+    EXPECT_TRUE(pbrt_sat_integral(&dist.sat, inner) == 0.125);
+    Vec2f sample = {0};
+    Float pdf = 0;
+    EXPECT_TRUE(pbrt_wpc2d_sample(&dist, vec2(0.25, 0.25), right, &sample, &pdf));
+    EXPECT_TRUE(sample.x == 0.625 && sample.y == 0.25 && pdf == 2);
+    EXPECT_TRUE(pbrt_wpc2d_pdf(&dist, sample, right) == pdf);
+    pbrt_wpc2d_destroy(&dist);
+
+    // A one-texel map seen through the central half of each axis has
+    // density 4 in image space. Evaluate its Jacobian on the supplied wi.
+    f32 texel[] = {1, 1, 1};
+    CImage image = {.width = 1, .height = 1, .n_channels = 3,
+                    .fmt = CIMG_FMT_FLOAT, .colorspace = CIMG_CS_SRGB, .pixels_f32 = texel};
+    Vec3f corners[4] = {vec3(-1, -1, -1), vec3(1, -1, -1),
+                        vec3(1, 1, -1), vec3(-1, 1, -1)};
+    PbrtLight l;
+    bool ready = pbrt_light_init_portal_infinite(&l, xf_identity(), &image,
+                                                pbrt_colorspace_get(PBRT_CS_SRGB), 1, corners);
+    EXPECT_TRUE(ready);
+    if (!ready) return;
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), 0);
+    Bounds2f window = bounds2f_make(vec2(0.25, 0.25), vec2(0.75, 0.75));
+    Float density = pbrt_wpc2d_pdf(&l.portal_distrib, vec2(0.5, 0.5), window);
+    EXPECT_NEAR_F32(density, 4, PBRT_F(1e-6));
+    for (i32 i = 1; i <= 16; ++i) {
+        Vec3f wi = v3_norm(vec3((Float)i / 32, 0.25, -1));
+        Float jac = (PBRT_PI * PBRT_PI) * (1 - wi.y * wi.y) * (1 - wi.x * wi.x) / -wi.z;
+        EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, wi, false) == density / jac);
+    }
+    pbrt_light_destroy(&l);
+}
+
 static void test_portal_image_infinite_light(void) {
     const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.38));
@@ -3179,6 +3219,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(uniform_infinite_light);
     TEST_RUN(image_infinite_rounded_uv);
     TEST_RUN(image_infinite_light_real_exr);
+    TEST_RUN(portal_window_precision);
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(triangle_medium_vertex);
     TEST_RUN(patch_light_rounding);

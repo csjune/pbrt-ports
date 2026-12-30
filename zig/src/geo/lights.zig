@@ -326,8 +326,9 @@ pub const WindowedPiecewiseConstant2D = struct {
 
         const nxf: Float = @floatFromInt(self.nx);
         const inv_nx = 1.0 / nxf;
-        var cx0 = m.cfFloor(p.x * nxf) * inv_nx;
-        var cx1 = m.cfCeil(p.x * nxf) * inv_nx;
+        // Compute each edge directly to avoid rounding into an adjacent column.
+        var cx0 = m.cfFloor(p.x * nxf) / nxf;
+        var cx1 = m.cfCeil(p.x * nxf) / nxf;
         if (cx0 == cx1) {
             if (cx1 < 1.0) cx1 = types.fmin(1.0, cx1 + inv_nx) else cx0 = types.fmax(0.0, cx0 - inv_nx);
         }
@@ -3210,7 +3211,8 @@ pub const PortalImageInfiniteLight = struct {
     }
 
     fn directionPdf(self: *const PortalImageInfiniteLight, ref: Vec3, wi: Vec3, bdpt_origin: bool) Float {
-        const mapped = self.imageFromRender(wi.norm()) orelse return 0.0;
+        // PDF_Li receives a unit vector. Preserve it for the projected Jacobian.
+        const mapped = self.imageFromRender(wi) orelse return 0.0;
         if (!(mapped.duv_dw > 0.0)) return 0.0;
         const b = self.imageBounds(ref) orelse return 0.0;
         const dens = if (bdpt_origin)
@@ -4860,6 +4862,38 @@ test "Point, Distant, Spot, Projection, Goniometric lights" {
     try t.expectApproxEqRel(gonio_le.pdf_dir, gonio_pdf.pdf_dir, 1e-4);
     try t.expectApproxEqRel(@as(Float, 2.0 * 4.0 * types.pi * 1.25), gonio.phi(&swl)[0], 1e-5);
     try t.expect(gonio.bounds() != null);
+}
+
+test "Portal window keeps dim columns and evaluates the incident Jacobian" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const values = [_]Float{ 0x1p26, 1, 0x1p26, 1 };
+    var dist = try WindowedPiecewiseConstant2D.init(alloc, &values, 2, 2);
+    defer dist.deinit(alloc);
+    const right = Bounds2{ .pmin = Vec2.init(0.5, 0), .pmax = Vec2.init(1, 1) };
+    const inner = Bounds2{ .pmin = Vec2.init(0.625, 0.25), .pmax = Vec2.init(0.875, 0.75) };
+    try t.expectEqual(@as(Float, 0.5), dist.sat.integral(right));
+    try t.expectEqual(@as(Float, 0.125), dist.sat.integral(inner));
+    const sampled = dist.sample(Vec2.init(0.25, 0.25), right).?;
+    try t.expectEqual(Vec2.init(0.625, 0.25), sampled.p);
+    try t.expectEqual(@as(Float, 2), sampled.pdf);
+    try t.expectEqual(sampled.pdf, dist.pdf(sampled.p, right));
+
+    // The central half of each axis has a uniform image-space density of 4.
+    var texel = [_]f32{ 1, 1, 1 };
+    const image = Image{ .width = 1, .height = 1, .n_channels = 3, .fmt = .float, .colorspace = .srgb, .pixels_f32 = &texel };
+    const corners = [4]Vec3{ Vec3.init(-1, -1, -1), Vec3.init(1, -1, -1), Vec3.init(1, 1, -1), Vec3.init(-1, 1, -1) };
+    var light = try PortalImageInfiniteLight.init(alloc, Transform.identity(), &image, null, 1.0, corners);
+    defer light.deinit(alloc);
+    const ctx = LightSampleContext.point(Vec3.init(0, 0, 0), 0);
+    const window = Bounds2{ .pmin = Vec2.init(0.25, 0.25), .pmax = Vec2.init(0.75, 0.75) };
+    const density = light.portal_distrib.pdf(Vec2.init(0.5, 0.5), window);
+    try t.expectApproxEqAbs(@as(Float, 4), density, 1e-6);
+    for (1..17) |i| {
+        const wi = Vec3.init(@as(Float, @floatFromInt(i)) / 32, 0.25, -1).norm();
+        const jac = (types.pi * types.pi) * (1 - wi.y * wi.y) * (1 - wi.x * wi.x) / -wi.z;
+        try t.expectEqual(density / jac, light.pdfLi(ctx, wi));
+    }
 }
 
 test "UniformInfinite, ImageInfinite (rounded UV + compensated) & PortalImageInfinite lights" {

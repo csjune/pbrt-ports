@@ -293,8 +293,10 @@ bool pbrt_wpc2d_sample(const PbrtWindowedPC2D *w, Vec2f u, Bounds2f b,
     p.x = wpc2d_sample_bisect_x(&w->sat, b, b_int, u.x, w->nx);
 
     Float inv_nx = PBRT_F(1.0) / (Float)w->nx;
-    Float cx0 = cf_floor(p.x * (Float)w->nx) * inv_nx;
-    Float cx1 = cf_ceil(p.x * (Float)w->nx) * inv_nx;
+    // Divide each cell edge directly. Multiplying by a rounded reciprocal
+    // can include the next column when the map width is not a power of two.
+    Float cx0 = cf_floor(p.x * (Float)w->nx) / (Float)w->nx;
+    Float cx1 = cf_ceil(p.x * (Float)w->nx) / (Float)w->nx;
     if (cx0 == cx1) {
         if (cx1 < PBRT_F(1.0)) cx1 = cf_min(PBRT_F(1.0), cx1 + inv_nx);
         else            cx0 = cf_max(PBRT_F(0.0), cx0 - inv_nx);
@@ -2328,7 +2330,9 @@ static Float portal_direction_pdf(const PbrtLight *l, Vec3f ref, Vec3f wi, bool 
     Float duv_dw;
     Vec2f uv;
     Bounds2f b;
-    if (!portal_image_from_render(l, v3_norm(wi), &uv, &duv_dw) || !(duv_dw > PBRT_F(0.0)) ||
+    // PDF_Li receives a unit direction. Renormalizing it perturbs the
+    // projected Jacobian, especially near the edge of the portal.
+    if (!portal_image_from_render(l, wi, &uv, &duv_dw) || !(duv_dw > PBRT_F(0.0)) ||
         !portal_image_bounds(l, ref, &b))
         return PBRT_F(0.0);
     const PbrtWindowedPC2D *dist = &l->portal_distrib;

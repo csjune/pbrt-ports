@@ -32,6 +32,15 @@ and signs of zero, not merely the manifest. The ACES file is named
 - [v4o](../../v4o/CMakeLists.txt): converted by [bin_to_rgbspectrum_cpp.py](../../tools/bin_to_rgbspectrum_cpp.py) (opt-out: `-DPBRT_REGENERATE_RGB_TO_SPECTRUM_TABLES=ON`).
 
 The standalone `rgb2spec_opt` programs use separate multiply and add operations
-in the fit. The host and Zero-CRT cube roots are **not** bit-equivalent. Compare
-outputs within each family (`v4/v4o/cs` and `c/ll/cpp/zig`) separately. Do not
-substitute a locally regenerated Zero-CRT table for the shared reference data.
+in the fit and a fixed cube root in the CIE Lab transform. The fitter keeps the
+rounding used to generate the shipped data even when the renderer uses a more
+accurate cube root. Check the 16³ sRGB digest and all four complete 64³ fits
+from C, Zig, LL and Minst without replacing the shipped files.
+
+```sh
+PBRT_FULL_RGB_FITTERS=c,zig,ll,minst python3 -m unittest discover -s tools -p test_parity.py \
+    -k test_cpu_fitter_rounding -k test_full_rgb_fitters
+```
+
+Set `PBRT_C_RGB2SPEC_OPT`, `PBRT_ZIG_RGB2SPEC_OPT`, `PBRT_LL_RGB2SPEC_OPT` or
+`PBRT_MINST_RGB2SPEC_OPT` to the path of a different executable to test it.

@@ -18,6 +18,16 @@ from check_sppm import check_deposits
 from parity_cases import audit_cases
 
 
+def fitted_table_executable(port):
+    root = Path(__file__).resolve().parent.parent
+    directory = root / port
+    if port == 'll':
+        directory /= 'apps/rgb2spec_opt'
+    name = 'rgb2spec_opt.exe' if os.name == 'nt' else 'rgb2spec_opt'
+    key = f'PBRT_{port.upper()}_RGB2SPEC_OPT'
+    return key, Path(os.environ.get(key, directory / 'build' / name))
+
+
 def fitted_table_digest(path, resolution):
     """Hash the decoded table in the shared little-endian binary format."""
     n, values = load(path)
@@ -326,22 +336,39 @@ class ParityTests(unittest.TestCase):
         # Two fitters calling the same host cbrt can agree on the wrong table.
         # Pin the 16³ sRGB fit independently of both programs and C++ formatting.
         expected = '9f399d45e13f19e9b81c4ac3efc1f13ad8eee3f433590e0d17c99d8caa61c0a1'
-        root = Path(__file__).resolve().parent.parent
-        binary = 'rgb2spec_opt.exe' if os.name == 'nt' else 'rgb2spec_opt'
         found = False
-        for port in ('v4', 'v4o'):
-            key = f'PBRT_{port.upper()}_RGB2SPEC_OPT'
-            exe = Path(os.environ.get(key, root / port / 'build' / binary))
+        for port in ('v4', 'v4o', 'c', 'zig', 'll', 'minst'):
+            key, exe = fitted_table_executable(port)
             if key not in os.environ and not exe.is_file():
                 continue
             found = True
             with self.subTest(port=port), tempfile.TemporaryDirectory() as base:
                 self.assertTrue(exe.is_file(), f'missing {exe}')
-                out = Path(base) / 'srgb.cpp'
+                out = Path(base) / ('srgb.cpp' if port in ('v4', 'v4o') else 'srgb.bin')
                 subprocess.run([str(exe), '16', str(out), 'sRGB'], check=True, timeout=120)
                 self.assertEqual(fitted_table_digest(out, 16), expected)
         if not found:
-            self.skipTest('no local v4 or v4o rgb2spec_opt')
+            self.skipTest('no local CPU rgb2spec_opt')
+
+    def test_full_rgb_fitters(self):
+        # A fresh fit must match every coefficient, including the sign of zero.
+        # Opt in because fitting four 64³ tables is a long-running CPU test.
+        ports = os.environ.get('PBRT_FULL_RGB_FITTERS')
+        if not ports:
+            self.skipTest('set PBRT_FULL_RGB_FITTERS=c,zig to verify complete fits')
+        root = Path(__file__).resolve().parent.parent
+        for port in ports.split(','):
+            self.assertIn(port, ('c', 'zig', 'll', 'minst'))
+            _, exe = fitted_table_executable(port)
+            self.assertTrue(exe.is_file(), f'missing {exe}')
+            for gamut in ('sRGB', 'DCI_P3', 'REC2020', 'ACES2065_1'):
+                with self.subTest(port=port, gamut=gamut), tempfile.TemporaryDirectory() as base:
+                    name = f'rgbspectrum_{gamut.lower()}.bin'
+                    out = Path(base) / name
+                    subprocess.run([str(exe), '64', str(out), gamut], check=True, timeout=600)
+                    reference = root / 'data/rgbspectrum' / name
+                    self.assertEqual(fitted_table_digest(out, 64),
+                                     hashlib.sha256(reference.read_bytes()).hexdigest())
 
     def test_tables_against_cpu_reference(self):
         # SHA256SUMS alone only checks that payload and manifest were updated

@@ -1926,27 +1926,31 @@ static void test_instance_point_bounds(void) {
     const Float unit = 0x1p-21f;
 #endif
     // The exact inverse translation preserves the ray. The hit still carries position error.
-    for (i32 i = 0; i <= 1; ++i) {
-        PbrtBVHInstance inst = { .blas = &blas, .render_from_obj = xf_translate(vec3(0,0,i)),
+    for (i32 i = 0; i <= 2; ++i) {
+        Float s = i == 2 ? 2 : 1;
+        Transform xf = i == 2 ? xf_scale(1,1,s) : xf_translate(vec3(0,0,i));
+        PbrtBVHInstance inst = { .blas = &blas, .render_from_obj = xf,
                                  .material_override = -1, .area_light_override = -1 };
         pbrt_bvh_builder_init(&bb);
         pbrt_bvh_builder_add_instance(&bb, &inst);
         PbrtBVH tlas = {};
         EXPECT_TRUE(pbrt_bvh_build(&bb, &tlas));
         pbrt_bvh_builder_destroy(&bb);
-        Ray r = ray_make(vec3(.25f, .25f, 2+i), vec3(0,0,-1), 0, -1);
+        Ray r = ray_make(vec3(.25f, .25f, 2*s + (i == 1)), vec3(0,0,-s), 0, -1);
         SurfaceInteraction si = {};
         Float t = 0;
         EXPECT_TRUE(pbrt_bvh_intersect(&tlas, r, 8, nullptr, nullptr, 0, &si, &t));
         EXPECT_TRUE(t == 1);
         EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, r, t, nullptr, nullptr, 0));
         EXPECT_TRUE(!pbrt_bvh_intersect_p(&tlas, r, pbrt_next_float_down(t), nullptr, nullptr, 0));
-        EXPECT_TRUE(si.p_err.z == (i ? 2.375f : 1.6875f) * unit);
+        EXPECT_TRUE(si.p_err.z == (i == 1 ? 2.375f : 1.6875f) * s * unit);
         EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, r, 8, nullptr, nullptr, 0));
         EXPECT_TRUE(!pbrt_bvh_intersect_p(&tlas, r, .5f, nullptr, nullptr, 0));
-        // An outer identity instance must preserve the closed upper limit.
+        // Non-unit scale shifts both origins. Both shifts must be restored.
         inst.blas = &tlas;
-        inst.render_from_obj = xf_identity();
+        inst.render_from_obj = xf_scale(1,1,s);
+        r.o.z *= s;
+        r.d.z *= s;
         pbrt_bvh_builder_init(&bb);
         pbrt_bvh_builder_add_instance(&bb, &inst);
         PbrtBVH nested = {};
@@ -1955,7 +1959,10 @@ static void test_instance_point_bounds(void) {
         EXPECT_TRUE(pbrt_bvh_intersect(&nested, r, 8, nullptr, nullptr, 0, &si, &t));
         EXPECT_TRUE(t == 1);
         EXPECT_TRUE(pbrt_bvh_intersect_p(&nested, r, t, nullptr, nullptr, 0));
-        EXPECT_TRUE(!pbrt_bvh_intersect_p(&nested, r, pbrt_next_float_down(t), nullptr, nullptr, 0));
+        Float before = pbrt_next_float_down(t);
+        EXPECT_TRUE(pbrt_bvh_intersect(&nested, r, t, nullptr, nullptr, 0, &si, &t));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&nested, r, before, nullptr, nullptr, 0));
+        EXPECT_TRUE(!pbrt_bvh_intersect(&nested, r, before, nullptr, nullptr, 0, &si, &t));
         pbrt_bvh_destroy(&nested);
         pbrt_bvh_destroy(&tlas);
     }

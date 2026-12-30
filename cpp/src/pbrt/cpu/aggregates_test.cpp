@@ -247,17 +247,27 @@ TEST(BVHAggregate, InstanceParentParameter) {
         EXPECT_EQ(5, hit->tHit);
     }
 
-    // Nested identity instances must preserve the same closed upper limit.
-    TransformedPrimitive inner(&nearFace, &id);
-    BVHAggregate middle({&inner});
-    TransformedPrimitive outer(&middle, &id);
-    BVHAggregate nested({&outer});
-    Ray shortRay({0, 0, 2}, {0, 0, -1});
-    auto hit = nested.Intersect(shortRay, Infinity);
-    ASSERT_TRUE(bool(hit));
-    EXPECT_EQ(1, hit->tHit);
-    EXPECT_TRUE(nested.IntersectP(shortRay, hit->tHit));
-    EXPECT_FALSE(nested.IntersectP(shortRay, NextFloatDown(hit->tHit)));
+    // Non-unit scale shifts both origins. Both shifts must be restored.
+    for (Float s : {Float(1), Float(2)}) {
+        Transform scale = Scale(1, 1, s);
+        TransformedPrimitive inner(&nearFace, &scale);
+        BVHAggregate middle({&inner});
+        TransformedPrimitive outer(&middle, &scale);
+        BVHAggregate nested({&outer});
+        Ray shortRay({0, 0, 2 * s * s}, {0, 0, -s * s});
+        Float first, second, limit = 1;
+        Ray local = TransformGeometryRay(scale.GetInverseMatrix(), shortRay, &limit, &first);
+        TransformGeometryRay(scale.GetInverseMatrix(), local, &limit, &second);
+        EXPECT_EQ(s != 1, first > 0 && second > 0);
+        auto hit = nested.Intersect(shortRay, Infinity);
+        ASSERT_TRUE(bool(hit));
+        EXPECT_EQ(1, hit->tHit);
+        EXPECT_TRUE(nested.IntersectP(shortRay, hit->tHit));
+        EXPECT_TRUE(bool(nested.Intersect(shortRay, hit->tHit)));
+        Float before = NextFloatDown(hit->tHit);
+        EXPECT_FALSE(nested.IntersectP(shortRay, before));
+        EXPECT_FALSE(bool(nested.Intersect(shortRay, before)));
+    }
 }
 
 TEST(Curve, ScaledRayEndpoint) {

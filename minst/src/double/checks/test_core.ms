@@ -136,13 +136,13 @@ fn test_tri_zero_plane() {
 }
 
 // Even an identity instance must enclose the transformed hit.
-fn test_instance_hit_bounds(mirror: bool) {
+fn test_instance_hit_bounds(mirror: bool, sz: f64) {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 16)
     let blas: usize = mem.stack(layout.PBRT_BVH_SIZE, 16)
     let tlas: usize = mem.stack(layout.PBRT_BVH_SIZE, 16)
     let inst: usize = mem.stack(layout.PBRT_INSTANCE_SIZE, 32)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
-    let name: usize = if mirror { mem.literal("core/instance_mirror") } else { mem.literal("core/instance_hit_bounds") }
+    let name: usize = if sz > 1.0 { mem.literal("core/instance_scaled") } else if mirror { mem.literal("core/instance_mirror") } else { mem.literal("core/instance_hit_bounds") }
     c_begin(name)
     codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: fixtures.inst_coords(), normals: 0, uv: 0, indices: fixtures.inst_idx(), mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 })
     let brc: i32 = bvh.bvh_build(blas, mesh, 1)
@@ -152,15 +152,15 @@ fn test_instance_hit_bounds(mirror: bool) {
         codec.write_pbrt_instance(inst, rec.zero_pbrt_instance())
         mem.store_usize(inst, blas)
         let sx: f64 = if mirror { -1.0 } else { 1.0 }
-        linalg_shims.xform_scale(sx, 1.0, 1.0, inst + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT)
+        linalg_shims.xform_scale(sx, 1.0, sz, inst + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT)
         mem.store_usize(inst + layout.PBRT_INSTANCE_MOTION, 0)
         mem.store_i32(inst + layout.PBRT_INSTANCE_SWAPS_HANDEDNESS, mirror as i32)
         let trc: i32 = bvh.bvh_build_ex(tlas, 0, 0, 0, 0, 0, 0, inst, 1, 0)
         let ok_value: bool = trc != 0
         c_check(ok_value)
         if ok_value {
-            let ro: rec.Vec3f = linalg_shims.vec3_make(sx * 0.25, 0.25, 2.0)
-            let rd: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+            let ro: rec.Vec3f = linalg_shims.vec3_make(sx * 0.25, 0.25, sz * 2.0)
+            let rd: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -sz)
             let any_value: i32 = bvh.bvh_intersect_p(tlas, ro, rd, 8.0)
             c_check(any_value != 0)
             let near: i32 = bvh.bvh_intersect_p(tlas, ro, rd, 0.5)
@@ -171,7 +171,7 @@ fn test_instance_hit_bounds(mirror: bool) {
             if found {
                 let next: f64 = ffi.lml_next_double_up(1.0)
                 let ulp: f64 = next - 1.0
-                let want_e: f64 = 6.75 * ulp
+                let want_e: f64 = 6.75 * ulp * sz
                 let t: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_T)
                 let e: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_ERROR + layout.VEC3F_Z)
                 let same_t: bool = t == 1.0
@@ -183,18 +183,22 @@ fn test_instance_hit_bounds(mirror: bool) {
                 let before = ffi.lml_next_double_down(t)
                 c_check(bvh.bvh_intersect_p(tlas, ro, rd, t) == 1)
                 c_check(bvh.bvh_intersect_p(tlas, ro, rd, before) == 0)
-                // The outer identity instance must preserve the closed upper limit.
+                // Non-unit scale shifts both origins. Both shifts must be restored.
                 let nested = mem.stack(layout.PBRT_BVH_SIZE, 16)
                 let outer = mem.stack(layout.PBRT_INSTANCE_SIZE, 16)
                 codec.write_pbrt_instance(outer, rec.zero_pbrt_instance())
                 mem.store_usize(outer, tlas)
-                linalg_shims.xform_scale(1.0, 1.0, 1.0, outer + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT)
+                linalg_shims.xform_scale(1.0, 1.0, sz, outer + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT)
                 let nested_ok = bvh.bvh_build_ex(nested, 0, 0, 0, 0, 0, 0, outer, 1, 0) != 0
                 c_check(nested_ok)
                 if nested_ok {
-                    c_check(bvh.bvh_intersect(nested, ro, rd, 1.0, si) != 0)
+                    let no = linalg_shims.vec3_make(ro.x, ro.y, ro.z * sz)
+                    let nd = linalg_shims.vec3_make(rd.x, rd.y, rd.z * sz)
+                    c_check(bvh.bvh_intersect(nested, no, nd, 1.0, si) != 0)
                     c_check(mem.load_f64(si + layout.SURFACE_INTERACTION_T) == 1.0)
-                    c_check(bvh.bvh_intersect_p(nested, ro, rd, before) == 0)
+                    c_check(bvh.bvh_intersect_p(nested, no, nd, before) == 0)
+                    c_check(bvh.bvh_intersect_p(nested, no, nd, 1.0) != 0)
+                    c_check(bvh.bvh_intersect(nested, no, nd, before, si) == 0)
                     bvh.bvh_free(nested)
                 }
             }
@@ -4629,8 +4633,9 @@ pub fn test_core_all() {
     rgb2spec_init.colorspace_init_builtins()
     test_tri_zero_plane()
     test_bvh()
-    test_instance_hit_bounds(false)
-    test_instance_hit_bounds(true)
+    test_instance_hit_bounds(false, 1.0)
+    test_instance_hit_bounds(true, 1.0)
+    test_instance_hit_bounds(false, 2.0)
     test_bvh_workers()
     test_compact_meshes()
     test_bsdf_all6()

@@ -6630,30 +6630,36 @@ test "identity instance preserves the ray and encloses the hit" {
     var blas = try bb.buildConsume(alloc);
     defer blas.deinit(alloc);
     const unit: Float = if (types.float_as_double) 0x1p-50 else 0x1p-21;
-    for ([_]Float{ 0, 1 }) |z| {
-        const inst = BVHInstance{ .blas = &blas, .render_from_obj = Transform.translate(Vec3.init(0, 0, z)) };
+    for ([_]Float{ 0, 1, 0 }, [_]Float{ 1, 1, 2 }) |z, s| {
+        const xf = if (s == 1) Transform.translate(Vec3.init(0, 0, z)) else Transform.scale(1, 1, s);
+        const inst = BVHInstance{ .blas = &blas, .render_from_obj = xf };
         var tb = BVHBuilder.init();
         _ = try tb.addInstance(alloc, &inst);
         var tlas = try tb.buildConsume(alloc);
         defer tlas.deinit(alloc);
-        const ray = Ray.init(Vec3.init(0.25, 0.25, 2 + z), Vec3.init(0, 0, -1), 0, -1);
+        var ray = Ray.init(Vec3.init(0.25, 0.25, 2 * s + z), Vec3.init(0, 0, -s), 0, -1);
         const hit = tlas.intersect(ray, 8, null, null, 0) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(Float, 1), hit.t_hit);
         try t.expect(tlas.intersectP(ray, hit.t_hit, null, null, 0));
         try t.expect(!tlas.intersectP(ray, vm.nextFloatDown(hit.t_hit), null, null, 0));
-        try t.expectEqual((if (z == 0) @as(Float, 1.6875) else 2.375) * unit, hit.si.p_err.z);
+        try t.expectEqual((if (z == 0) @as(Float, 1.6875) else 2.375) * s * unit, hit.si.p_err.z);
         try t.expect(tlas.intersectP(ray, 8, null, null, 0));
         try t.expect(!tlas.intersectP(ray, 0.5, null, null, 0));
 
-        // An outer identity instance must preserve the closed upper limit.
+        // Non-unit scale shifts both origins. Both shifts must be restored.
+        ray.o.z *= s;
+        ray.d.z *= s;
         var outer = BVHBuilder.init();
-        _ = try outer.addInstance(alloc, &.{ .blas = &tlas, .render_from_obj = Transform.identity() });
+        _ = try outer.addInstance(alloc, &.{ .blas = &tlas, .render_from_obj = Transform.scale(1, 1, s) });
         var nested = try outer.buildConsume(alloc);
         defer nested.deinit(alloc);
         const second = nested.intersect(ray, 8, null, null, 0) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(Float, 1), second.t_hit);
         try t.expect(nested.intersectP(ray, second.t_hit, null, null, 0));
-        try t.expect(!nested.intersectP(ray, vm.nextFloatDown(second.t_hit), null, null, 0));
+        try t.expect(nested.intersect(ray, second.t_hit, null, null, 0) != null);
+        const before = vm.nextFloatDown(second.t_hit);
+        try t.expect(!nested.intersectP(ray, before, null, null, 0));
+        try t.expect(nested.intersect(ray, before, null, null, 0) == null);
     }
 }
 

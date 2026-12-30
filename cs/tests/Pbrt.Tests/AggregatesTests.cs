@@ -423,14 +423,26 @@ public class AggregatesTests
             }
         }
 
-        TransformedPrimitive inner = new(faces[1], id);
-        BVHAggregate middle = new([inner]);
-        BVHAggregate nested = new([new TransformedPrimitive(middle, id)]);
-        Ray shortRay = new(new Point3f(0, 0, 2), new Vector3f(0, 0, -1));
-        Assert.True(nested.TryIntersect(shortRay, Infinity, out var nestedHit));
-        Assert.Equal(1, nestedHit.tHit);
-        Assert.True(nested.IntersectP(shortRay, nestedHit.tHit));
-        Assert.False(nested.IntersectP(shortRay, NextFloatDown(nestedHit.tHit)));
+        // Non-unit scale shifts both origins. Both shifts must be restored.
+        foreach (Float s in new Float[] { 1, 2 })
+        {
+            Transform scale = Scale(1, 1, s);
+            TransformedPrimitive inner = new(faces[1], scale);
+            BVHAggregate middle = new([inner]);
+            BVHAggregate nested = new([new TransformedPrimitive(middle, scale)]);
+            Ray shortRay = new(new Point3f(0, 0, 2 * s * s), new Vector3f(0, 0, -s * s));
+            Float limit = 1;
+            Ray local = scale.ApplyInverseGeometryRay(shortRay, ref limit, out Float first);
+            scale.ApplyInverseGeometryRay(local, ref limit, out Float second);
+            Assert.Equal(s != 1, first > 0 && second > 0);
+            Assert.True(nested.TryIntersect(shortRay, Infinity, out var nestedHit));
+            Assert.Equal(1, nestedHit.tHit);
+            Assert.True(nested.IntersectP(shortRay, nestedHit.tHit));
+            Assert.True(nested.TryIntersect(shortRay, nestedHit.tHit, out _));
+            Float before = NextFloatDown(nestedHit.tHit);
+            Assert.False(nested.IntersectP(shortRay, before));
+            Assert.False(nested.TryIntersect(shortRay, before, out _));
+        }
     }
 
     [Fact]

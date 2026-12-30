@@ -1644,6 +1644,12 @@ fn stageSampleMedium(
 // 9. Stage 4: Escaped Rays (Infinite Lights with #557-Safe MIS)
 // ============================================================================
 
+// Escaped rays weight the path by the light choice before the directional
+// PDF. Area hits combine the two scalar densities first.
+fn escapedDensity(r_u: SampledSpectrum, r_l: SampledSpectrum, pmf: Float, pdf_li: Float) Float {
+    return spec.specAvg(r_u + (r_l * spec.specSplat(pmf)) * spec.specSplat(pdf_li));
+}
+
 fn stageEscapedRays(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
     const scene = ctx.scene;
     const eq = &st.escaped_q;
@@ -1677,8 +1683,7 @@ fn stageEscapedRays(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
                 // #557-safe local r_l_light: NEVER mutate r_l across multiple infinite lights!
                 const pmf: Float = if (scene.light_sampler) |*lsampler| lsampler.pmf(prev_ctx, lid) else 0.0;
                 const pdf_li = light.pdfLi(prev_ctx, rd, true);
-                const r_l_light = r_l * spec.specSplat(pmf * pdf_li);
-                const denom = spec.specAvg(r_u + r_l_light);
+                const denom = escapedDensity(r_u, r_l, pmf, pdf_li);
                 if (denom > 0.0 and math.cfIsfinite(denom)) {
                     L_acc = L_acc + (beta * Le) / spec.specSplat(denom);
                 }
@@ -2845,6 +2850,12 @@ fn verifyFilmFiniteAndPositive(scene: *const sc.Scene, splat_scale: Float) !stru
 }
 
 test "wavefront boundary parameters and normalized medium weights" {
+    // Two infinite lights and one bounded branch give a choice PMF of 1/3.
+    const third: Float = 1.0 / 3.0;
+    const density = escapedDensity(spec.specZero(), spec.specSplat(7), third, 0.75);
+    try std.testing.expectEqual((7 * third) * 0.75, density);
+    try std.testing.expect(density != 1.75);
+
     // A blocker just above the decimal value 0.9999 is visible in FP64.
     const limit: Float = 1.0 - wf_shadow_eps;
     try std.testing.expectEqual(@as(Float, if (Float == f64) 0x1.fff2e48e9p-1 else 0x1.fff2e4p-1), limit);

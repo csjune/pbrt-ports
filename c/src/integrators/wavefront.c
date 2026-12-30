@@ -1162,8 +1162,7 @@ static void wf_stage_escaped_rays(const WfRenderCtx *ctx, PbrtTileWavefrontState
                 /* #557-safe local r_l_light: NEVER mutate r_l across multiple infinite lights! */
                 Float pmf    = pbrt_light_sampler_pmf(&scene->light_sampler, prev_ctx, lid);
                 Float pdf_li = pbrt_light_pdf_li(light, prev_ctx, rd, true);
-                SampledSpectrum r_l_light = r_l * spec_splat(pmf * pdf_li);
-                Float denom = spec_avg(r_u + r_l_light);
+                Float denom = wf_escaped_density(r_u, r_l, pmf, pdf_li);
                 if (denom > PBRT_F(0.0) && cf_isfinite(denom))
                     L_acc = L_acc + (beta * Le) / spec_splat(denom);
             }

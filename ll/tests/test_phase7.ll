@@ -129,6 +129,7 @@ declare void @lml_img_free(ptr)
 
 ; Reference PathIntegrator + Phase 7 Integrators
 declare float @pbrt_render_path_film(ptr)
+declare float @pbrt_wavefront_escaped_density(<4 x float>, <4 x float>, float, float)
 declare float @pbrt_wavefront_area_pdf(ptr, ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare <4 x float> @pbrt_random_walk_unwind(ptr, i32, <4 x float>)
 declare i32 @pbrt_wavefront_dimensions_per_bounce(ptr)
@@ -2466,6 +2467,15 @@ entry:
   %one = shufflevector <4 x float> <float 1.0, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
   %num = shufflevector <4 x float> <float 7.0, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
   %quarter = shufflevector <4 x float> <float 0.25, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
+  ; Two infinite lights and one bounded branch give a choice PMF of 1/3.
+  %third = fdiv float 1.0, 3.0
+  %chosen = fmul float 7.0, %third
+  %expected = fmul float %chosen, 0.75
+  %density = call float @pbrt_wavefront_escaped_density(<4 x float> zeroinitializer, <4 x float> %num, float %third, float 0.75)
+  %order_ok = fcmp oeq float %density, %expected
+  %grouping = fcmp one float %density, 1.75
+  call void @p7_chk(i1 %order_ok)
+  call void @p7_chk(i1 %grouping)
   %vac = call <4 x float> @pbrt_wavefront_shadow_weight(<4 x float> %num, <4 x float> %one, float 3.0, i1 true)
   %trk = call <4 x float> @pbrt_wavefront_shadow_weight(<4 x float> %num, <4 x float> %one, float 3.0, i1 false)
   %vac0 = extractelement <4 x float> %vac, i32 0

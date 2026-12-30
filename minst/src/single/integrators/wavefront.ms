@@ -383,6 +383,10 @@ fn wf_stage_intersect(sc: usize, states: usize, ray_q: usize, n_rays: i32, med_q
                 mem.store_i32(hq + layout.WF_HIT_ITEM_MEDIUM, med_id)
                 mem.store_i32(hq + layout.WF_HIT_ITEM_HIT, 1)
             } else {
+                // Portal emission uses the actual ray origin. This terminal
+                // path no longer needs the launch point for area MIS.
+                let state = states + pid as usize * layout.WF_PATH_STATE_SIZE
+                codec.write_vec3f(state + layout.WF_PATH_STATE_PREVIOUS_ORIGIN, ro)
                 let nms: i32 = mem.load_i32(n_miss_p)
                 mem.store_i32(n_miss_p, nms + 1)
                 mem.store_i32(miss_q + nms as i64 as usize * 4, pid)
@@ -786,6 +790,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
                         mem.store_i32(n_hit_p, nh + 1)
                         mem.copy(hit_q + nh as i64 as usize * layout.WF_HIT_ITEM_SIZE, mq, layout.WF_HIT_ITEM_SIZE as i64 as usize)
                     } else {
+                        codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_ORIGIN, ro)
                         let nms: i32 = mem.load_i32(n_miss_p)
                         mem.store_i32(n_miss_p, nms + 1)
                         mem.store_i32(miss_q + nms as i64 as usize * 4, pid)
@@ -796,6 +801,14 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
         let i1: i32 = i + 1
         i = i1
     }
+}
+
+// Escaped rays weight the path by the light choice before the directional
+// PDF. Area hits combine the two scalar densities first.
+pub fn escaped_density(ru: rec.F32x4, rl: rec.F32x4, pmf: f32, pdf_li: f32) -> f32 {
+    let chosen = vec.fmul_f32x4(rl, wf_splat4(pmf))
+    let weighted = vec.fmul_f32x4(chosen, wf_splat4(pdf_li))
+    return spectrum.spec_avg(vec.fadd_f32x4(ru, weighted))
 }
 
 fn wf_stage_eval_miss(sc: usize, states: usize, miss_q: usize, n_miss: i32) {
@@ -828,14 +841,15 @@ fn wf_stage_eval_miss(sc: usize, states: usize, miss_q: usize, n_miss: i32) {
         let local_prev_n: rec.Vec3f = codec.read_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_N)
         let rd: rec.Vec3f = codec.read_vec3f(st + layout.WF_PATH_STATE_RAY_DIFFERENTIALS)
         var ii: i32 = 0
-        var Lc: rec.F32x4 = L0
+        let ro = codec.read_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_ORIGIN)
+        var Lc = rec.zero_f32x4()
         while !(ii >= n_inf) {
             let ilid: i32 = mem.load_i32(inf_ids + ii as i64 as usize * 4)
             let il_ge0: bool = ilid >= 0
             var Lc1: rec.F32x4 = rec.zero_f32x4()
             if il_ge0 && (ilid < n_lights) {
                 let ilt: usize = lights_2 + ilid as i64 as usize * layout.PBRT_LIGHT_SIZE
-                let Le: rec.F32x4 = lights.light_le_ray(ilt, local_prev_p, rd, lams)
+                let Le: rec.F32x4 = lights.light_le_ray(ilt, ro, rd, lams)
                 let ib: i32 = spectrum.spec_is_black(Le)
                 if ib != 0 {
                     Lc1 = Lc
@@ -848,9 +862,7 @@ fn wf_stage_eval_miss(sc: usize, states: usize, miss_q: usize, n_miss: i32) {
                     } else {
                         let pl: f32 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n, ilid)
                         let lpdf: f32 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1, rec.zero_vec2f())
-                        let vpl: rec.F32x4 = wf_splat4(pl * lpdf)
-                        let den1: f32 = spectrum.spec_avg(vec.fadd_f32x4(ru, vec.fmul_f32x4(rl, vpl)))
-                        den = den1
+                        den = escaped_density(ru, rl, pl, lpdf)
                     }
                     if den > 0.0 as f32 {
                         let vden: rec.F32x4 = wf_splat4(den)
@@ -867,7 +879,8 @@ fn wf_stage_eval_miss(sc: usize, states: usize, miss_q: usize, n_miss: i32) {
             ii = ii1
             Lc = Lc1
         }
-        codec.write_f32x4(L_p, Lc)
+        // Sum the environment lights before adding the earlier bounces.
+        codec.write_f32x4(L_p, vec.fadd_f32x4(L0, Lc))
         let i1: i32 = i + 1
         i = i1
     }

@@ -10,6 +10,13 @@ PBRT_INLINE void wf_prepare_surface_hit(SurfaceInteraction *si, Ray ray) {
         si->medium_inside = si->medium_outside = ray.medium_id;
 }
 
+/* Escaped rays weight the path by the light choice before the directional
+ * PDF. Area hits combine the two scalar densities first. */
+PBRT_INLINE Float wf_escaped_density(SampledSpectrum r_u, SampledSpectrum r_l,
+                                     Float pmf, Float pdf_li) {
+    return spec_avg(r_u + (r_l * spec_splat(pmf)) * spec_splat(pdf_li));
+}
+
 /* The intersection point can differ from ray(tHit) after refinement.
  * Shadow transmittance stops at that point. Preserve a finite ratio even
  * when either squared length is subnormal or overflowing. */

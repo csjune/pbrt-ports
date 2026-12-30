@@ -660,6 +660,10 @@ push_hit:
   br label %next
 
 push_miss:
+  ; Portal emission is evaluated at the escaped ray's actual origin.
+  ; This terminal path no longer needs the launch point for area MIS.
+  %miss_o = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 20
+  store %struct.Vec3f %ro, ptr %miss_o, align 4
   %nms = load i32, ptr %n_miss_p, align 4
   %nms1 = add i32 %nms, 1
   store i32 %nms1, ptr %n_miss_p, align 4
@@ -1157,6 +1161,10 @@ unsc_hit:
   br label %item_next
 
 unsc_miss:
+  ; Portal emission is evaluated at the escaped ray's actual origin.
+  ; This terminal path no longer needs the launch point for area MIS.
+  %miss_o = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 20
+  store %struct.Vec3f %ro, ptr %miss_o, align 4
   %nms = load i32, ptr %n_miss_p, align 4
   %nms1 = add nuw nsw i32 %nms, 1
   store i32 %nms1, ptr %n_miss_p, align 4
@@ -1176,6 +1184,19 @@ ret:
 ; ============================================================================
 ; Stage 4: EvaluateMiss (Infinite Lights)
 ; ============================================================================
+
+; Escaped rays weight the path by the light choice before the directional
+; PDF. Area hits combine the two scalar densities first.
+define dso_local float @pbrt_wavefront_escaped_density(<4 x float> %ru, <4 x float> %rl, float %pmf, float %pdf_li) nounwind memory(none) {
+entry:
+  %choice = call <4 x float> @wf_splat4(float %pmf)
+  %direction = call <4 x float> @wf_splat4(float %pdf_li)
+  %chosen = fmul <4 x float> %rl, %choice
+  %weighted = fmul <4 x float> %chosen, %direction
+  %sum = fadd <4 x float> %ru, %weighted
+  %den = call float @pbrt_spec_avg(<4 x float> %sum)
+  ret float %den
+}
 
 define internal void @wf_stage_eval_miss(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %states, ptr noalias readonly captures(none) %miss_q, i32 %n_miss) nounwind {
 entry:
@@ -1228,12 +1249,14 @@ step:
   %depth = load i32, ptr %dp_p, align 4
   %prev_p = load %struct.Vec3f, ptr %pp_p, align 4
   %prev_n = load %struct.Vec3f, ptr %pn_p, align 4
+  %ro_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 20
+  %ro = load %struct.Vec3f, ptr %ro_p, align 4
   %rd = load %struct.Vec3f, ptr %rd_p, align 4
   br label %inf_loop
 
 inf_loop:
   %ii = phi i32 [ 0, %step ], [ %ii1, %inf_next ]
-  %Lc = phi <4 x float> [ %L0, %step ], [ %Lc1, %inf_next ]
+  %Lc = phi <4 x float> [ zeroinitializer, %step ], [ %Lc1, %inf_next ]
   %id = icmp sge i32 %ii, %n_inf
   br i1 %id, label %store_L, label %inf_step
 
@@ -1248,7 +1271,7 @@ inf_step:
 inf_eval:
   %il64 = sext i32 %ilid to i64
   %ilt = getelementptr %struct.PbrtLight, ptr %lights, i64 %il64
-  %Le = call <4 x float> @pbrt_light_le_ray(ptr %ilt, %struct.Vec3f %prev_p, %struct.Vec3f %rd, <4 x float> %lams)
+  %Le = call <4 x float> @pbrt_light_le_ray(ptr %ilt, %struct.Vec3f %ro, %struct.Vec3f %rd, <4 x float> %lams)
   %ib = call i32 @pbrt_spec_is_black(<4 x float> %Le)
   %is_ib = icmp ne i32 %ib, 0
   br i1 %is_ib, label %inf_next, label %inf_w
@@ -1264,11 +1287,7 @@ nomis:
 mis:
   %pl = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, i32 %ilid)
   %lpdf = call float @pbrt_light_pdf_li(ptr %ilt, %struct.Vec3f %prev_p, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, %struct.Vec3f %rd, i32 1, %struct.Vec2f zeroinitializer)
-  %pdfl = fmul float %pl, %lpdf
-  %vpl = call <4 x float> @wf_splat4(float %pdfl)
-  %rlw = fmul <4 x float> %rl, %vpl
-  %rsum = fadd <4 x float> %ru, %rlw
-  %den1 = call float @pbrt_spec_avg(<4 x float> %rsum)
+  %den1 = call float @pbrt_wavefront_escaped_density(<4 x float> %ru, <4 x float> %rl, float %pl, float %lpdf)
   br label %inf_add
 inf_add:
   %den = phi float [ %den0, %nomis ], [ %den1, %mis ]
@@ -1286,7 +1305,9 @@ inf_next:
   br label %inf_loop
 
 store_L:
-  store <4 x float> %Lc, ptr %L_p, align 16
+  ; Sum the environment lights before adding the earlier bounces.
+  %total = fadd <4 x float> %L0, %Lc
+  store <4 x float> %total, ptr %L_p, align 16
   br label %next
 
 next:

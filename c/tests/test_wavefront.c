@@ -650,6 +650,12 @@ static void test_wavefront_medium_position(void) {
 }
 
 static void test_wavefront_medium_weights(void) {
+    // Two infinite lights and one bounded branch give a choice PMF of 1/3.
+    Float third = PBRT_F(1.0) / 3;
+    Float density = wf_escaped_density(spec_zero(), spec_splat(7), third, 0.75);
+    EXPECT_TRUE(density == (7 * third) * PBRT_F(0.75));
+    EXPECT_TRUE(density != PBRT_F(1.75));
+
     /* The CPU literal is binary32 before subtracting it from Float(1).
        A blocker in the narrow interval above 0.9999 is visible in FP64. */
     const Float limit = PBRT_F(1.0) - PBRT_SHADOW_EPS;

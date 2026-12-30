@@ -1245,6 +1245,11 @@ fn test_p7_wavefront() {
     let one = rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
     let num = rec.F64x4 { x: 7.0, y: 7.0, z: 7.0, w: 7.0 }
     let quarter = rec.F64x4 { x: 0.25, y: 0.25, z: 0.25, w: 0.25 }
+    // Two infinite lights and one bounded branch give a choice PMF of 1/3.
+    let third = 1.0 as f64 / 3.0 as f64
+    let density = wavefront.escaped_density(rec.zero_f64x4(), num, third, 0.75)
+    p7_chk(density == (7.0 * third) * 0.75)
+    p7_chk(density != 1.75)
     let vacuum = wavefront.shadow_weight(num, one, 3.0, true)
     let tracked = wavefront.shadow_weight(num, one, 3.0, false)
     p7_chk(vacuum.x == num.x / 3.0)

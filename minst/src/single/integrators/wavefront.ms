@@ -385,16 +385,15 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
         let depth: i32 = mem.load_i32(dp_p)
         let si_t: f32 = mem.load_f32((mq + layout.WF_HIT_ITEM_INTERACTION) + layout.SURFACE_INTERACTION_T)
         let tmax0: f32 = if is_hit { si_t } else { mem.f32_from_bits(0x7f800000) }
-        let rd_len_sq = media.majorant_len_sq(rd)
-        let rd_bad: bool = !(rd_len_sq > 0.0 as f32)
+        let rd_size = media.medium_direction_size(rd)
         let mid_ok0: bool = med_id >= 0
         let mid_ok1: bool = med_id < n_media
         let mid_ok2: bool = media_2 != 0
-        if !(rd_bad || !((mid_ok0 && mid_ok1) && mid_ok2)) {
-            let rd_len: f32 = ffi.sqrt_f32(rd_len_sq)
-            if rd_len > 0.0 as f32 {
-                let rd_n = media.majorant_unit(rd, rd_len)
-                let tmax_m: f32 = tmax0 * rd_len
+        if (mid_ok0 && mid_ok1) && mid_ok2 {
+            if rd_size > 0.0 as f32 {
+                let segment = media.normalize_majorant_ray(rd, tmax0)
+                let rd_n = segment.d
+                let tmax_m = segment.t_max
                 let px = mem.load_i32(st + layout.WF_PATH_STATE_PIXEL_X)
                 let py = mem.load_i32(st + layout.WF_PATH_STATE_PIXEL_Y)
                 let seed = mem.load_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED)
@@ -1244,15 +1243,15 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                 var lro: rec.Vec3f = lro0
                 var lrd: rec.Vec3f = lrd0
                 var lmed: i32 = lmed0
-                var ltm: f32 = ltm0
+                let ltm: f32 = ltm0
                 var T_ray: rec.F32x4 = one4
                 var rl_t: rec.F32x4 = one4
                 var ru_t: rec.F32x4 = one4
                 var rng_ok: bool = false
                 var exit_tr_loop: i32 = 0
                 loop {
-                    let d2 = media.majorant_len_sq(lrd)
-                    if !(d2 > 0.0 as f32) {
+                    let dsize = media.medium_direction_size(lrd)
+                    if !(dsize > 0.0 as f32) {
                         T_fin = T_ray
                         rl_f0 = rl_t
                         ru_f0 = ru_t
@@ -1280,11 +1279,6 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                     var ru_after_med: rec.F32x4 = rec.zero_f32x4()
                     var rng_after_med: bool = false
                     if has_media && (hmed0 && (lmed < n_media)) {
-                        let dlen: f32 = ffi.sqrt_f32(d2)
-                        if !(dlen > 0.0 as f32) {
-                            exit_tr_loop = 1
-                            break
-                        }
                         if !rng_ok {
                             // The path state may already have advanced to the next bounce.
                             let depth = mem.load_i32(sh + layout.WF_SHADOW_ITEM_DEPTH)
@@ -1293,14 +1287,14 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                             let seed = mem.load_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED)
                             sampling.seed_shadow_rng(rng, lro0, lrd0, px, py, sample_index, depth, seed)
                         }
-                        let lrd_u = media.majorant_unit(lrd, dlen)
                         var end = ltm
                         if is_shit {
                             let hit = codec.read_vec3f(s_si + layout.SURFACE_INTERACTION_P)
-                            let delta = linalg_shims.vec3_sub(hit, lro)
-                            end = ffi.sqrt_f32(media.majorant_len_sq(delta)) / dlen
+                            end = media.shadow_boundary_parameter(lro, lrd, hit)
                         }
-                        let seg_tmax = end * dlen
+                        let segment = media.normalize_majorant_ray(lrd, end)
+                        let lrd_u = segment.d
+                        let seg_tmax = segment.t_max
                         let med_ptr: usize = media_2 + lmed as i64 as usize * layout.PBRT_MEDIUM_SIZE
                         let sh_cached_med: i32 = mem.load_i32(tile_acc_med)
                         if lmed != sh_cached_med {
@@ -1481,11 +1475,9 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                     let lro_n: rec.Vec3f = nr_sh.origin
                     let lrd_n: rec.Vec3f = nr_sh.direction
                     let lmed_n: i32 = nr_sh.medium
-                    let ltm_n: f32 = mem.load_f32(ltmax_a)
                     lro = lro_n
                     lrd = lrd_n
                     lmed = lmed_n
-                    ltm = ltm_n
                     T_ray = T_after_med
                     rl_t = rl_after_med
                     ru_t = ru_after_med
@@ -1517,14 +1509,14 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
         if visit_tr_done {
             let vpl: rec.F32x4 = wf_splat4(p_light)
             let vsp: rec.F32x4 = wf_splat4(scat_pdf)
-            let rl_f: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(rl_f0, r_p), vpl)
-            let ru_f: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(ru_f0, r_p), vsp)
+            let rl_f: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(r_p, vpl), rl_f0)
+            let ru_f: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(r_p, vsp), ru_f0)
             let is_dl: bool = is_dl_i != 0
             let mvec: rec.F32x4 = if is_dl { rl_f } else { vec.fadd_f32x4(rl_f, ru_f) }
             let den: f32 = spectrum.spec_avg(mvec)
             if den > 0.0 as f32 {
                 let vden: rec.F32x4 = wf_splat4(den)
-                let ld_c: rec.F32x4 = vec.fdiv_f32x4(vec.fmul_f32x4(Ld_num, T_fin), vden)
+                let ld_c: rec.F32x4 = vec.fmul_f32x4(Ld_num, vec.fdiv_f32x4(T_fin, vden))
                 let L_old: rec.F32x4 = codec.read_f32x4(L_p)
                 codec.write_f32x4(L_p, vec.fadd_f32x4(L_old, ld_c))
             }

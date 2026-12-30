@@ -7,6 +7,9 @@ use formats.image_io
 use formats.nanovdb
 use formats.ptex
 use numeric.linalg_shims
+use numeric.sampling
+use render.film_camera
+use render.media
 use std.native as mem
 use tables.fixtures
 
@@ -353,6 +356,82 @@ fn nvdb_make_test_file(codec_value: i16, g1: usize, g2: usize, out_len: usize) -
     return fbuf
 }
 
+fn check_majorant_range(length: f32) {
+    let d = rec.Vec3f { x: 0.0, y: length, z: 0.0 }
+    let hit = rec.Vec3f { x: 0.0, y: 0.5 as f32 * length, z: 0.0 }
+    ie_check(media.shadow_boundary_parameter(rec.zero_vec3f(), d, hit) == 0.5 as f32)
+    ie_check(media.shadow_boundary_parameter(hit, d, hit) == 0.0 as f32)
+    let mr = media.normalize_majorant_ray(d, 1.0 as f32 / length)
+    ie_check(mr.d.y == 1.0 as f32)
+    ie_check(mr.t_max == 1.0 as f32)
+}
+
+// The origin maps to voxel (1,1,1). Its y and z faces coincide.
+fn nvdb_tracking_checks(grid: usize, acc: usize) {
+    let med = mem.stack(layout.PBRT_MEDIUM_SIZE, 16)
+    let rng = mem.stack(layout.PBRT_RNG_SIZE, 8)
+    let rng_ref = mem.stack(layout.PBRT_RNG_SIZE, 8)
+    let L = mem.stack(16, 16)
+    let rl = mem.stack(16, 16)
+    let t = mem.stack(4, 4)
+    let g = mem.stack(4, 4)
+    let tr = mem.stack(4, 4)
+    let out_rl = mem.stack(4, 4)
+    let out_ru = mem.stack(4, 4)
+    mem.fill(med, 0, layout.PBRT_MEDIUM_SIZE)
+    mem.store_i32(med + layout.PBRT_MEDIUM_KIND, 4)
+    ffi.lml_xform_identity(med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM)
+    codec.write_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS, nanovdb.nanovdb_world_bounds_f32(grid))
+    codec.write_vec3f(med + layout.PBRT_MEDIUM_SIGMA_A_RGB, rec.Vec3f { x: 0.25, y: 0.25, z: 0.25 })
+    codec.write_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB, rec.Vec3f { x: 0.75, y: 0.75, z: 0.75 })
+    mem.store_f32(med + layout.PBRT_MEDIUM_SIGMA_SCALE, 1.0)
+    mem.store_f32(med + layout.PBRT_MEDIUM_G, 0.125)
+    mem.store_usize(med + layout.PBRT_MEDIUM_DENSITY, grid)
+    media.medium_build_majorant(med)
+    media.medium_bake(med)
+    let ro = rec.Vec3f { x: 1.5, y: 0.5, z: 0.5 }
+    let rd = rec.Vec3f { x: 0.0, y: 0.7071067811865476, z: 0.7071067811865476 }
+    let lam = rec.F32x4 { x: 550.0, y: 550.0, z: 550.0, w: 550.0 }
+    let one = rec.F32x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    codec.write_f32x4(L, rec.zero_f32x4())
+    codec.write_f32x4(rl, one)
+    mem.store_f32(t, -1.0)
+    mem.store_f32(g, -1.0)
+    let tiny = 4.0 as f32 * mem.f32_from_bits(0x00800000)
+    check_majorant_range(tiny)
+    check_majorant_range(1.0 as f32 / tiny)
+    check_majorant_range(8.0)
+    // An exact endpoint cannot select a zero-probability null event.
+    ie_check(media.medium_event_mode(0.25, 0.75, 1.0, 1.0) == 1)
+    // Wavefront uses its prefetched variate at the immediate event.
+    sampling.seed_medium_rng(rng, 0.25, 0.75)
+    sampling.seed_medium_rng(rng_ref, 0.25, 0.75)
+    let sc = media.medium_nvdb_delta_track_achrom_emit(med, ro, rd, 0.03125, 0.0, 0.3125, acc, 0, rng, lam, 0, one, one, L, t, rl, g)
+    film_camera.rng_uniform_f32(rng_ref)
+    ie_check(sc == 1)
+    ie_check(mem.load_f32(t) == 0.0 as f32)
+    ie_check(mem.load_f32(g) == 0.125 as f32)
+    ie_check(mem.load_i64(rng_ref) == mem.load_i64(rng))
+    // A null event prefetches the next mode and updates the MIS weight.
+    sampling.seed_medium_rng(rng, 0.25, 0.75)
+    let nc = media.medium_nvdb_delta_track_achrom_emit(med, ro, rd, 0.03125, 0.0, 0.96875, acc, 0, rng, lam, 0, one, one, L, t, rl, g)
+    film_camera.rng_uniform_f32(rng_ref)
+    film_camera.rng_uniform_f32(rng_ref)
+    ie_check(nc == 0)
+    ie_check(mem.load_i64(rng_ref) == mem.load_i64(rng))
+    ie_check(mem.load_f32(rl) > 1.0 as f32)
+    // Two simultaneous crossings yield three positive-majorant segments
+    // including one zero-length segment, plus the initial draw.
+    sampling.seed_medium_rng(rng, 0.25, 0.75)
+    let hit = media.medium_nvdb_ratio_track_achrom(med, ro, rd, 0.09375, acc, rng, 1.0, 1.0, 1.0, tr, out_rl, out_ru)
+    film_camera.rng_uniform_f32(rng_ref)
+    ie_check(hit == 1)
+    ie_check(mem.load_i64(rng_ref) == mem.load_i64(rng))
+    ie_check(mem.load_f32(tr) == 1.0 as f32)
+    mem.store_usize(med + layout.PBRT_MEDIUM_DENSITY, 0)
+    media.medium_free(med)
+}
+
 fn t_nanovdb() {
     let grid: usize = mem.stack(layout.PBRT_NANO_VDB_GRID_SIZE, 8)
     let acc: usize = mem.stack(layout.PBRT_NANO_VDB_ACCESSOR_SIZE, 8)
@@ -467,6 +546,7 @@ fn t_nanovdb() {
             ie_check(kwti0)
             ie_check(kwti1)
             ie_check(kwti2)
+            nvdb_tracking_checks(grid, acc)
             // Non-fused Z-Y-X interpolation in the leaf and across a tile edge.
             let pt_leaf: rec.Vec3f = linalg_shims.vec3_make(1.6256052255630493 as f32, 2.746554136276245 as f32, 3.8999485969543457 as f32)
             let val_leaf: f32 = nanovdb.nanovdb_sample_trilinear_index_with_accessor(acc, pt_leaf)

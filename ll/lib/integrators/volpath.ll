@@ -146,35 +146,6 @@ declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @llvm.fma.f32(float, float, float)
 
-; The majorant event position determines the light ray. Compute the length
-; once with the CPU reference reduction; do not multiply by its reciprocal.
-define internal float @majorant_len_sq(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
-entry:
-  %x = extractvalue %struct.Vec3f %v, 0
-  %y = extractvalue %struct.Vec3f %v, 1
-  %z = extractvalue %struct.Vec3f %v, 2
-  %yy = fmul float %y, %y
-  %xy_product = fmul float %x, %x
-  %xy = fadd float %xy_product, %yy
-  %len2_product = fmul float %z, %z
-  %len2 = fadd float %len2_product, %xy
-  ret float %len2
-}
-
-define internal %struct.Vec3f @majorant_unit(%struct.Vec3f %v, float %len) nounwind memory(none) alwaysinline {
-entry:
-  %x = extractvalue %struct.Vec3f %v, 0
-  %y = extractvalue %struct.Vec3f %v, 1
-  %z = extractvalue %struct.Vec3f %v, 2
-  %nx = fdiv float %x, %len
-  %ny = fdiv float %y, %len
-  %nz = fdiv float %z, %len
-  %a = insertvalue %struct.Vec3f poison, float %nx, 0
-  %b = insertvalue %struct.Vec3f %a, float %ny, 1
-  %c = insertvalue %struct.Vec3f %b, float %nz, 2
-  ret %struct.Vec3f %c
-}
-
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -211,6 +182,8 @@ declare %struct.MediumProps @pbrt_medium_sample_point_ray(ptr, %struct.Vec3f, %s
 declare %struct.MajorantSeg @pbrt_medium_iter_next(ptr)
 declare i32 @pbrt_medium_nvdb_ratio_track(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, <4 x float>, <4 x float>, <4 x float>, ptr, ptr)
 declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, <4 x float>, ptr, ptr, ptr, ptr)
+declare float @pbrt_medium_direction_size(%struct.Vec3f) nounwind memory(none)
+declare { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f, float) nounwind memory(none)
 declare i32 @pbrt_medium_event_mode(float, float, float, float) nounwind memory(none)
 
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
@@ -637,8 +610,8 @@ tr_loop:
   %ru_t = phi <4 x float> [ %one4, %sh_start ], [ %ru_after_med, %tr_adv_spawn ]
   %rng_ready = phi i1 [ false, %sh_start ], [ %rng_after_med, %tr_adv_spawn ]
 
-  %d2 = call float @majorant_len_sq(%struct.Vec3f %lrd)
-  %d_ok = fcmp ogt float %d2, 0.0
+  %dsize = call float @pbrt_medium_direction_size(%struct.Vec3f %lrd)
+  %d_ok = fcmp ogt float %dsize, 0.0
   br i1 %d_ok, label %tr_isect, label %tr_done
 
 tr_isect:
@@ -674,10 +647,6 @@ rt_med:
   %st_fp = getelementptr inbounds %struct.SurfaceInteraction, ptr %s_si, i64 0, i32 8
   %st_hit = load float, ptr %st_fp, align 4
   %seg_tmax_raw = select i1 %is_shit, float %st_hit, float %ltm
-  %dlen = call float @llvm.sqrt.f32(float %d2)
-  %dlen_bad = fcmp ule float %dlen, 0.0
-  br i1 %dlen_bad, label %ret0, label %rt_med_ok
-rt_med_ok:
   br i1 %rng_ready, label %rt_rng_ok, label %rt_seed_rng
 rt_seed_rng:
   ; Consume two ordered dimensions only on the first unblocked medium
@@ -687,8 +656,9 @@ rt_seed_rng:
   call void @pbrt_seed_medium_rng(ptr %rng, float %u_sh0, float %u_sh1)
   br label %rt_rng_ok
 rt_rng_ok:
-  %lrd_unit = call %struct.Vec3f @majorant_unit(%struct.Vec3f %lrd, float %dlen)
-  %seg_tmax_n = fmul float %seg_tmax_raw, %dlen
+  %sh_mr = call { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f %lrd, float %seg_tmax_raw)
+  %lrd_unit = extractvalue { %struct.Vec3f, float } %sh_mr, 0
+  %seg_tmax_n = extractvalue { %struct.Vec3f, float } %sh_mr, 1
   %lm64 = sext i32 %lmed to i64
   %med_ptr = getelementptr %struct.PbrtMedium, ptr %media, i64 %lm64
   %sh_cached_med = load i32, ptr %tile_acc_med, align 4
@@ -1129,8 +1099,8 @@ bounce_loop:
   %rd = phi %struct.Vec3f [ %rd0, %entry ], [ %wi_med_sc, %med_scatter_next ], [ %rd, %iface_pass ], [ %nrd_surf, %diff_next ]
   %med_id = phi i32 [ %med0, %entry ], [ %med_id, %med_scatter_next ], [ %imed_next, %iface_pass ], [ %nmed_surf, %diff_next ]
 
-  %rd_len_sq = call float @majorant_len_sq(%struct.Vec3f %rd)
-  %rd_bad = fcmp ule float %rd_len_sq, 0.0
+  %rd_size = call float @pbrt_medium_direction_size(%struct.Vec3f %rd)
+  %rd_bad = fcmp ule float %rd_size, 0.0
   br i1 %rd_bad, label %ret_cur_L, label %trace_ray
 ret_cur_L:
   ret <4 x float> %L
@@ -1150,12 +1120,9 @@ sample_med:
   %si_t_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
   %si_t = load float, ptr %si_t_p, align 4
   %tmax_m0 = select i1 %is_hit, float %si_t, float f0x7F800000
-  %rd_len = call float @llvm.sqrt.f32(float %rd_len_sq)
-  %rl_bad = fcmp ule float %rd_len, 0.0
-  br i1 %rl_bad, label %ret_cur_L, label %sample_med_ok
-sample_med_ok:
-  %rd_n = call %struct.Vec3f @majorant_unit(%struct.Vec3f %rd, float %rd_len)
-  %tmax_m = fmul float %tmax_m0, %rd_len
+  %mr = call { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f %rd, float %tmax_m0)
+  %rd_n = extractvalue { %struct.Vec3f, float } %mr, 0
+  %tmax_m = extractvalue { %struct.Vec3f, float } %mr, 1
 
   %u_h0 = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_h1 = call float @pbrt_sampler_get_1d(ptr %samp)

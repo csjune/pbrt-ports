@@ -166,12 +166,10 @@ declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
-declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
-declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 
 declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
 declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr)
@@ -235,6 +233,10 @@ declare %struct.MediumProps @pbrt_medium_sample_point_ray(ptr, %struct.Vec3f, %s
 declare %struct.MajorantSeg @pbrt_medium_iter_next(ptr)
 declare i32 @pbrt_medium_nvdb_ratio_track(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, <4 x float>, <4 x float>, <4 x float>, ptr, ptr)
 declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, <4 x float>, ptr, ptr, ptr, ptr)
+declare float @pbrt_medium_direction_size(%struct.Vec3f) nounwind memory(none)
+declare { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f, float) nounwind memory(none)
+declare float @pbrt_shadow_boundary_parameter(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
+declare %struct.Vec3f @pbrt_ray_at(%struct.Vec3f, %struct.Vec3f, float) nounwind memory(none)
 declare i32 @pbrt_medium_event_mode(float, float, float, float) nounwind memory(none)
 
 ; ============================================================================
@@ -614,8 +616,8 @@ item_start:
   %si_tp = getelementptr inbounds %struct.SurfaceInteraction, ptr %m5, i64 0, i32 8
   %si_t = load float, ptr %si_tp, align 4
   %tmax0 = select i1 %is_hit, float %si_t, float f0x7F800000
-  %rd_len_sq = call float @pbrt_vec3_len_sq(%struct.Vec3f %rd)
-  %rd_bad = fcmp ule float %rd_len_sq, 0.0
+  %rd_size = call float @pbrt_medium_direction_size(%struct.Vec3f %rd)
+  %rd_bad = fcmp ule float %rd_size, 0.0
   %mid_ok0 = icmp sge i32 %med_id, 0
   %mid_ok1 = icmp slt i32 %med_id, %n_media
   %mid_ok2 = icmp ne ptr %media, null
@@ -625,12 +627,9 @@ item_start:
   %skip_item = or i1 %rd_bad, %mid_bad
   br i1 %skip_item, label %item_next, label %item_go
 item_go:
-  %rd_len = call float @llvm.sqrt.f32(float %rd_len_sq)
-  %rl_bad = fcmp ule float %rd_len, 0.0
-  br i1 %rl_bad, label %item_next, label %item_go2
-item_go2:
-  %rd_n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rd)
-  %tmax_m = fmul float %tmax0, %rd_len
+  %mr = call { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f %rd, float %tmax0)
+  %rd_n = extractvalue { %struct.Vec3f, float } %mr, 0
+  %tmax_m = extractvalue { %struct.Vec3f, float } %mr, 1
 
   ; The hit queue still carries the unscaled ray and its intersection t.
   ; Sampling this medium must not consume any surface sampler dimensions.
@@ -1836,7 +1835,7 @@ step:
   %lrd0 = load %struct.Vec3f, ptr %f2, align 4
   %ltm0 = load float, ptr %f3, align 4
   %lmed0 = load i32, ptr %f4, align 4
-  %ls_pl = load %struct.Vec3f, ptr %f5, align 4
+  %ls_pl = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %lro0, %struct.Vec3f %lrd0, float %ltm0)
   %Ld_num = load <4 x float>, ptr %f6, align 16
   %r_p = load <4 x float>, ptr %f7, align 16
   %p_light = load float, ptr %f8, align 4
@@ -1876,18 +1875,17 @@ tr_loop:
   %lro = phi %struct.Vec3f [ %lro0, %vol_sh ], [ %lro_n, %tr_adv_spawn ]
   %lrd = phi %struct.Vec3f [ %lrd0, %vol_sh ], [ %lrd_n, %tr_adv_spawn ]
   %lmed = phi i32 [ %lmed0, %vol_sh ], [ %lmed_n, %tr_adv_spawn ]
-  %ltm = phi float [ %ltm0, %vol_sh ], [ %ltm_n, %tr_adv_spawn ]
   %T_ray = phi <4 x float> [ %one4, %vol_sh ], [ %T_after_med, %tr_adv_spawn ]
   %rl_t = phi <4 x float> [ %one4, %vol_sh ], [ %rl_after_med, %tr_adv_spawn ]
   %ru_t = phi <4 x float> [ %one4, %vol_sh ], [ %ru_after_med, %tr_adv_spawn ]
   %rng_ok = phi i1 [ false, %vol_sh ], [ %rng_after_med, %tr_adv_spawn ]
 
-  %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %lrd)
-  %dok = fcmp ogt float %d2, 0.0
+  %dsize = call float @pbrt_medium_direction_size(%struct.Vec3f %lrd)
+  %dok = fcmp ogt float %dsize, 0.0
   br i1 %dok, label %tr_isect, label %tr_done
 
 tr_isect:
-  %shit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %lro, %struct.Vec3f %lrd, float %ltm, ptr %s_si)
+  %shit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %lro, %struct.Vec3f %lrd, float %ltm0, ptr %s_si)
   %is_shit = icmp ne i32 %shit, 0
   br i1 %is_shit, label %chk_opq, label %chk_sh_med
 
@@ -1915,13 +1913,13 @@ chk_sh_med:
   br i1 %hmed, label %rt_med, label %tr_after_med
 
 rt_med:
-  %st_fp = getelementptr inbounds %struct.SurfaceInteraction, ptr %s_si, i64 0, i32 8
-  %st_hit = load float, ptr %st_fp, align 4
-  %seg_tmax_r = select i1 %is_shit, float %st_hit, float %ltm
-  %dlen = call float @llvm.sqrt.f32(float %d2)
-  %dlen_bad = fcmp ule float %dlen, 0.0
-  br i1 %dlen_bad, label %next, label %rt_med_ok
+  br i1 %is_shit, label %rt_boundary, label %rt_med_ok
+rt_boundary:
+  %boundary_p = load %struct.Vec3f, ptr %s_si, align 4
+  %boundary_t = call float @pbrt_shadow_boundary_parameter(%struct.Vec3f %lro, %struct.Vec3f %lrd, %struct.Vec3f %boundary_p)
+  br label %rt_med_ok
 rt_med_ok:
+  %seg_tmax_r = phi float [ %ltm0, %rt_med ], [ %boundary_t, %rt_boundary ]
   br i1 %rng_ok, label %rt_med_go, label %rt_seed_rng
 rt_seed_rng:
   %xp = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 0
@@ -1933,8 +1931,9 @@ rt_seed_rng:
   call void @pbrt_seed_shadow_rng(ptr %rng, %struct.Vec3f %lro0, %struct.Vec3f %lrd0, i32 %x, i32 %y, i32 %sample_idx, i32 %depth, i32 %seed)
   br label %rt_med_go
 rt_med_go:
-  %lrd_u = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %lrd)
-  %seg_tmax = fmul float %seg_tmax_r, %dlen
+  %sh_mr = call { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f %lrd, float %seg_tmax_r)
+  %lrd_u = extractvalue { %struct.Vec3f, float } %sh_mr, 0
+  %seg_tmax = extractvalue { %struct.Vec3f, float } %sh_mr, 1
   %lm64 = sext i32 %lmed to i64
   %med_ptr = getelementptr inbounds %struct.PbrtMedium, ptr %media, i64 %lm64
   %sh_cached_med = load i32, ptr %tile_acc_med, align 4
@@ -2109,7 +2108,6 @@ tr_adv_spawn:
   %lro_n = extractvalue %struct.Ray %nr_sh, 0
   %lrd_n = extractvalue %struct.Ray %nr_sh, 1
   %lmed_n = extractvalue %struct.Ray %nr_sh, 3
-  %ltm_n = load float, ptr %ltmax_a, align 4
   br label %tr_loop
 
 tr_done:
@@ -2119,10 +2117,10 @@ tr_done:
 
   %vpl = call <4 x float> @wf_splat4(float %p_light)
   %vsp = call <4 x float> @wf_splat4(float %scat_pdf)
-  %rlp0 = fmul <4 x float> %rl_f0, %r_p
-  %rl_f = fmul <4 x float> %rlp0, %vpl
-  %rup0 = fmul <4 x float> %ru_f0, %r_p
-  %ru_f = fmul <4 x float> %rup0, %vsp
+  %rlp0 = fmul <4 x float> %r_p, %vpl
+  %rl_f = fmul <4 x float> %rlp0, %rl_f0
+  %rup0 = fmul <4 x float> %r_p, %vsp
+  %ru_f = fmul <4 x float> %rup0, %ru_f0
 
   %is_dl = icmp ne i32 %is_dl_i, 0
   %rsum = fadd <4 x float> %rl_f, %ru_f
@@ -2133,8 +2131,8 @@ tr_done:
 
 acc_ld:
   %vden = call <4 x float> @wf_splat4(float %den)
-  %num_t = fmul <4 x float> %Ld_num, %T_fin
-  %ld_c = fdiv <4 x float> %num_t, %vden
+  %tr_weight = fdiv <4 x float> %T_fin, %vden
+  %ld_c = fmul <4 x float> %Ld_num, %tr_weight
   %L_old = load <4 x float>, ptr %L_p, align 16
   %L_new = fadd <4 x float> %L_old, %ld_c
   store <4 x float> %L_new, ptr %L_p, align 16

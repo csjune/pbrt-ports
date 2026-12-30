@@ -34,6 +34,57 @@ pub fn majorant_unit(v: rec.Vec3f, len_value: f32) -> rec.Vec3f {
     return c
 }
 
+pub type MajorantRay {
+    pub d: rec.Vec3f
+    pub t_max: f32
+}
+
+pub fn medium_direction_size(v: rec.Vec3f) -> f32 {
+    return ffi.maxnum_f32(ffi.fabs_f32(v.x), ffi.maxnum_f32(ffi.fabs_f32(v.y), ffi.fabs_f32(v.z)))
+}
+
+fn majorant_needs_scale(len2: f32) -> bool {
+    return len2 < mem.f32_from_bits(0x00800000) || len2 == mem.f32_from_bits(0x7f800000)
+}
+
+// Preserve the physical length when a finite direction loses its length
+// during squaring. For ordinary rays keep the original rounding sequence.
+pub fn normalize_majorant_ray(d: rec.Vec3f, t_max: f32) -> MajorantRay {
+    var direction = d
+    var limit = t_max
+    var len2 = majorant_len_sq(d)
+    if majorant_needs_scale(len2) {
+        let scale = medium_direction_size(d)
+        if scale == 0.0 as f32 {
+            return MajorantRay { d, t_max: 0.0 }
+        }
+        direction = majorant_unit(d, scale)
+        limit = limit * scale
+        len2 = majorant_len_sq(direction)
+    }
+    let len = ffi.sqrt_f32(len2)
+    return MajorantRay { d: majorant_unit(direction, len), t_max: limit * len }
+}
+
+// Wavefront uses the refined hit position, including on transparent
+// boundaries whose squared distance cannot be represented.
+pub fn shadow_boundary_parameter(o: rec.Vec3f, d: rec.Vec3f, hit: rec.Vec3f) -> f32 {
+    let delta = linalg_shims.vec3_sub(o, hit)
+    let p2 = majorant_len_sq(delta)
+    let d2 = majorant_len_sq(d)
+    if majorant_needs_scale(p2) || majorant_needs_scale(d2) {
+        let ps = medium_direction_size(delta)
+        let ds = medium_direction_size(d)
+        if ps == 0.0 as f32 || ds == 0.0 as f32 {
+            return 0.0
+        }
+        let pl = ffi.sqrt_f32(majorant_len_sq(majorant_unit(delta, ps)))
+        let dl = ffi.sqrt_f32(majorant_len_sq(majorant_unit(d, ds)))
+        return (ps / ds) * (pl / dl)
+    }
+    return ffi.sqrt_f32(p2) / ffi.sqrt_f32(d2)
+}
+
 fn splat4(v: f32) -> rec.F32x4 {
     let a: rec.F32x4 = rec.F32x4 { x: v, y: 0.0, z: 0.0, w: 0.0 }
     let b: rec.F32x4 = vec.swizzle_f32x4_0_0_0_0(a, rec.zero_f32x4())
@@ -2341,7 +2392,7 @@ type NvdbStep {
 }
 
 fn nvdb_begin(u: f32) -> NvdbStep {
-    return NvdbStep { t: 0.0, t_exit: 0.0, maj: 0.0, u: u, tr: 1.0 }
+    return NvdbStep { t: 0.0, t_exit: 0.0, maj: 0.0, u, tr: 1.0 }
 }
 
 // Even coincident cell crossings consume a distance variate when the
@@ -2356,7 +2407,7 @@ fn nvdb_next(iter: usize, rng: usize, state: NvdbStep) -> NvdbStep {
         if maj == 0.0 as f32 {
             let seg = medium_iter_next(iter)
             if seg.valid == 0 {
-                return NvdbStep { t: 0.0, t_exit: 0.0, maj: 0.0, u: u, tr: tr }
+                return NvdbStep { t: 0.0, t_exit: 0.0, maj: 0.0, u, tr }
             }
             if !(seg.sigma_maj.x > 0.0 as f32 && seg.sigma_maj.x < mem.f32_from_bits(0x7f800000)) {
                 continue
@@ -2369,9 +2420,9 @@ fn nvdb_next(iter: usize, rng: usize, state: NvdbStep) -> NvdbStep {
         u = film_camera.rng_uniform_f32(rng)
         let hit = tn < t_exit
         let stop = if hit { tn } else { t_exit }
-        tr = tr * spectrum.fast_exp(-(stop - t) * maj)
+        tr = tr * spectrum.fast_exp(- (stop - t) * maj)
         if hit {
-            return NvdbStep { t: tn, t_exit: t_exit, maj: maj, u: u, tr: tr }
+            return NvdbStep { t: tn, t_exit, maj, u, tr }
         }
         maj = 0.0
     }

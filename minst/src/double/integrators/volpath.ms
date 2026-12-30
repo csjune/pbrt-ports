@@ -325,8 +325,8 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
         var rng_ready: bool = false
         var exit_tr_loop: i32 = 0
         loop {
-            let d2: f64 = media.majorant_len_sq(lrd)
-            if !(d2 > 0.0) {
+            let dsize = media.medium_direction_size(lrd)
+            if !(dsize > 0.0) {
                 T_fin = T_ray
                 rl_fin0 = rl_t
                 ru_fin0 = ru_t
@@ -358,11 +358,6 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
             if (has_med0 && has_med1) && has_med2 {
                 let st_hit: f64 = mem.load_f64(s_si + layout.SURFACE_INTERACTION_T)
                 let seg_tmax_raw: f64 = if is_shit { st_hit } else { ltm }
-                let dlen: f64 = ffi.sqrt_f64(d2)
-                if !(dlen > 0.0) {
-                    exit_tr_loop = 1
-                    break
-                }
                 if !rng_ready {
                     // A vacuum or opaque blocker consumes no shadow samples.
                     // Keep this stream across the remaining medium boundaries.
@@ -370,8 +365,9 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
                     let u1 = film_camera.sampler_get_1d(samp)
                     sampling.seed_medium_rng(rng, u0, u1)
                 }
-                let lrd_unit: rec.Vec3f = media.majorant_unit(lrd, dlen)
-                let seg_tmax_n: f64 = seg_tmax_raw * dlen
+                let segment = media.normalize_majorant_ray(lrd, seg_tmax_raw)
+                let lrd_unit = segment.d
+                let seg_tmax_n = segment.t_max
                 let med_ptr: usize = media_2 + lmed as i64 as usize * layout.PBRT_MEDIUM_SIZE
                 let sh_cached_med: i32 = mem.load_i32(tile_acc_med)
                 if lmed != sh_cached_med {
@@ -742,8 +738,8 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
     var L_after_sss_nee: rec.F64x4 = rec.zero_f64x4()
     var L_cur_surf: rec.F64x4 = rec.zero_f64x4()
     loop {
-        let rd_len_sq: f64 = media.majorant_len_sq(rd)
-        if !(rd_len_sq > 0.0) {
+        let rd_size = media.medium_direction_size(rd)
+        if !(rd_size > 0.0) {
             exit_bounce_loop = 0
             break
         }
@@ -755,13 +751,9 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
         if (in_med0 && in_med1) && in_med2 {
             let si_t: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_T)
             let tmax_m0: f64 = if is_hit { si_t } else { mem.f64_from_bits(0x7ff0000000000000) }
-            let rd_len: f64 = ffi.sqrt_f64(rd_len_sq)
-            if !(rd_len > 0.0) {
-                exit_bounce_loop = 0
-                break
-            }
-            let rd_n: rec.Vec3f = media.majorant_unit(rd, rd_len)
-            let tmax_m: f64 = tmax_m0 * rd_len
+            let segment = media.normalize_majorant_ray(rd, tmax_m0)
+            let rd_n = segment.d
+            let tmax_m = segment.t_max
             let u_h0: f64 = film_camera.sampler_get_1d(samp)
             let u_h1: f64 = film_camera.sampler_get_1d(samp)
             sampling.seed_medium_rng(rng, u_h0, u_h1)

@@ -692,6 +692,153 @@ done:
   ret ptr %fbuf
 }
 
+%struct.SquareMatrix4 = type { [4 x <4 x float>] }
+%struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
+%struct.PbrtMedium = type {
+  i32, %struct.Transform, %struct.Bounds3f,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float, float, float, float,
+  i32, i32, i32,
+  ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+  i32, float, float, float, [3 x ptr]
+}
+
+declare void @lml_xform_identity(ptr) nounwind
+declare void @pbrt_seed_medium_rng(ptr, float, float) nounwind
+declare float @pbrt_rng_uniform_f32(ptr) nounwind
+declare void @pbrt_medium_build_majorant(ptr) nounwind
+declare void @pbrt_medium_bake(ptr) nounwind
+declare void @pbrt_medium_free(ptr) nounwind
+declare i32 @pbrt_medium_event_mode(float, float, float, float) nounwind memory(none)
+declare i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, float, float, float, ptr, ptr, ptr) nounwind
+declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, <4 x float>, ptr, ptr, ptr, ptr) nounwind
+
+declare { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f, float) nounwind memory(none)
+declare float @pbrt_shadow_boundary_parameter(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
+
+; Squaring d can lose its length while this ray still travels one unit.
+define internal void @check_majorant_range(float %length) nounwind {
+entry:
+  %half = fmul float %length, 0.5
+  %limit = fdiv float 1.0, %length
+  %d = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float %length, float 0.0)
+  %hit = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float %half, float 0.0)
+  %t = call float @pbrt_shadow_boundary_parameter(%struct.Vec3f zeroinitializer, %struct.Vec3f %d, %struct.Vec3f %hit)
+  %boundary = fcmp oeq float %t, 0.5
+  call void @ie_check(i1 %boundary)
+  %t0 = call float @pbrt_shadow_boundary_parameter(%struct.Vec3f %hit, %struct.Vec3f %d, %struct.Vec3f %hit)
+  %at_origin = fcmp oeq float %t0, 0.0
+  call void @ie_check(i1 %at_origin)
+  %mr = call { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f %d, float %limit)
+  %y = extractvalue { %struct.Vec3f, float } %mr, 0, 1
+  %dist = extractvalue { %struct.Vec3f, float } %mr, 1
+  %unit = fcmp oeq float %y, 1.0
+  %one = fcmp oeq float %dist, 1.0
+  call void @ie_check(i1 %unit)
+  call void @ie_check(i1 %one)
+  ret void
+}
+
+; Use the same sparse grid for shadow and wavefront probes.
+; The origin maps to voxel (1,1,1). Its y and z faces coincide.
+define internal void @nvdb_tracking_checks(ptr %grid, ptr %acc) nounwind {
+entry:
+  %med = alloca %struct.PbrtMedium, align 32
+  %rng = alloca [2 x i64], align 8
+  %ref = alloca [2 x i64], align 8
+  %L = alloca <4 x float>, align 32
+  %rl = alloca <4 x float>, align 32
+  %t = alloca float, align 8
+  %g = alloca float, align 8
+  %tr = alloca float, align 8
+  %out_rl = alloca float, align 8
+  %out_ru = alloca float, align 8
+  store %struct.PbrtMedium zeroinitializer, ptr %med, align 32
+  %xf = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 1
+  %bounds = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 2
+  %a = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 3
+  %s = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 4
+  %scale = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 6
+  %phase = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 8
+  %density = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
+  store i32 4, ptr %med, align 4
+  call void @lml_xform_identity(ptr %xf)
+  %b = call %struct.Bounds3f @pbrt_nanovdb_world_bounds_f32(ptr %grid)
+  store %struct.Bounds3f %b, ptr %bounds, align 4
+  store %struct.Vec3f {float 0.25, float 0.25, float 0.25}, ptr %a, align 4
+  store %struct.Vec3f {float 0.75, float 0.75, float 0.75}, ptr %s, align 4
+  store float 1.0, ptr %scale, align 4
+  store float 0.125, ptr %phase, align 4
+  store ptr %grid, ptr %density, align 8
+  call void @pbrt_medium_build_majorant(ptr %med)
+  call void @pbrt_medium_bake(ptr %med)
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 1.5, float 0.5, float 0.5)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float f0x3F3504F3, float f0x3F3504F3)
+  %lam = insertelement <4 x float> <float 550.0, float 550.0, float 550.0, float 550.0>, float 550.0, i32 0
+  %one = insertelement <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, float 1.0, i32 0
+  store <4 x float> zeroinitializer, ptr %L, align 32
+  store <4 x float> %one, ptr %rl, align 32
+  store float -1.0, ptr %t, align 8
+  store float -1.0, ptr %g, align 8
+  %tiny = fmul float 4.0, f0x00800000
+  %huge = fdiv float 1.0, %tiny
+  call void @check_majorant_range(float %tiny)
+  call void @check_majorant_range(float %huge)
+  call void @check_majorant_range(float 8.0)
+  ; An exact endpoint cannot select a zero-probability null event.
+  %edge = call i32 @pbrt_medium_event_mode(float 0.25, float 0.75, float 1.0, float 1.0)
+  %edge_ok = icmp eq i32 %edge, 1
+  call void @ie_check(i1 %edge_ok)
+  ; u=0 yields an immediate event. Wavefront uses the prefetched mode.
+  call void @pbrt_seed_medium_rng(ptr %rng, float 0.25, float 0.75)
+  call void @pbrt_seed_medium_rng(ptr %ref, float 0.25, float 0.75)
+  %sc = call i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.03125, float 0.0, float 0.3125, ptr %acc, ptr null, ptr %rng, <4 x float> %lam, i32 0, <4 x float> %one, <4 x float> %one, ptr %L, ptr %t, ptr %rl, ptr %g)
+  %one_draw = call float @pbrt_rng_uniform_f32(ptr %ref)
+  %r1 = load i64, ptr %ref, align 8
+  %s1 = load i64, ptr %rng, align 8
+  %sc_rng = icmp eq i64 %r1, %s1
+  %sc_ok = icmp eq i32 %sc, 1
+  %st = load float, ptr %t, align 8
+  %sg = load float, ptr %g, align 8
+  %sc_t = fcmp oeq float %st, 0.0
+  %sc_g = fcmp oeq float %sg, 0.125
+  call void @ie_check(i1 %sc_ok)
+  call void @ie_check(i1 %sc_t)
+  call void @ie_check(i1 %sc_g)
+  call void @ie_check(i1 %sc_rng)
+  ; A null event draws both the next distance and the next mode.
+  call void @pbrt_seed_medium_rng(ptr %rng, float 0.25, float 0.75)
+  %nc = call i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.03125, float 0.0, float 0.96875, ptr %acc, ptr null, ptr %rng, <4 x float> %lam, i32 0, <4 x float> %one, <4 x float> %one, ptr %L, ptr %t, ptr %rl, ptr %g)
+  %draw2 = call float @pbrt_rng_uniform_f32(ptr %ref)
+  %draw3 = call float @pbrt_rng_uniform_f32(ptr %ref)
+  %r3 = load i64, ptr %ref, align 8
+  %s3 = load i64, ptr %rng, align 8
+  %null_rng = icmp eq i64 %r3, %s3
+  %null_ok = icmp eq i32 %nc, 0
+  %weight = load float, ptr %rl, align 4
+  %weighted = fcmp ogt float %weight, 1.0
+  call void @ie_check(i1 %null_ok)
+  call void @ie_check(i1 %null_rng)
+  call void @ie_check(i1 %weighted)
+  ; A shadow crossing two faces visits three segments including a
+  ; zero-length one. Its initial sample plus three steps use four draws.
+  call void @pbrt_seed_medium_rng(ptr %rng, float 0.25, float 0.75)
+  %hit = call i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.09375, ptr %acc, ptr %rng, float 1.0, float 1.0, float 1.0, ptr %tr, ptr %out_rl, ptr %out_ru)
+  %draw4 = call float @pbrt_rng_uniform_f32(ptr %ref)
+  %r4 = load i64, ptr %ref, align 8
+  %s4 = load i64, ptr %rng, align 8
+  %shadow_rng = icmp eq i64 %r4, %s4
+  %shadow_ok = icmp eq i32 %hit, 1
+  %tr0 = load float, ptr %tr, align 8
+  %unchanged = fcmp oeq float %tr0, 1.0
+  call void @ie_check(i1 %shadow_ok)
+  call void @ie_check(i1 %shadow_rng)
+  call void @ie_check(i1 %unchanged)
+  store ptr null, ptr %density, align 8
+  call void @pbrt_medium_free(ptr %med)
+  ret void
+}
+
 define internal void @t_nanovdb() nounwind {
 entry:
   %grid = alloca %struct.PbrtNanoVDBGrid, align 8
@@ -850,6 +997,7 @@ chk_bounds:
   call void @ie_check(i1 %kwti0)
   call void @ie_check(i1 %kwti1)
   call void @ie_check(i1 %kwti2)
+  call void @nvdb_tracking_checks(ptr %grid, ptr %acc)
 
   ; Probe both cached leaf and tile-edge interpolation. Rounding each
   ; product separately changes the final bit in both renderer precisions.

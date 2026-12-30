@@ -196,6 +196,126 @@ ret_null:
   ret ptr null
 }
 
+; The majorant event position determines the light ray. Compute the length
+; once with the CPU reference reduction; do not multiply by its reciprocal.
+define internal float @majorant_len_sq(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %yy = fmul float %y, %y
+  %xy_product = fmul float %x, %x
+  %xy = fadd float %xy_product, %yy
+  %len2_product = fmul float %z, %z
+  %len2 = fadd float %len2_product, %xy
+  ret float %len2
+}
+
+define internal %struct.Vec3f @majorant_unit(%struct.Vec3f %v, float %len) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %nx = fdiv float %x, %len
+  %ny = fdiv float %y, %len
+  %nz = fdiv float %z, %len
+  %a = insertvalue %struct.Vec3f poison, float %nx, 0
+  %b = insertvalue %struct.Vec3f %a, float %ny, 1
+  %c = insertvalue %struct.Vec3f %b, float %nz, 2
+  ret %struct.Vec3f %c
+}
+
+declare float @llvm.sqrt.f32(float)
+
+define dso_local float @pbrt_medium_direction_size(%struct.Vec3f %d) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %d, 0
+  %y = extractvalue %struct.Vec3f %d, 1
+  %z = extractvalue %struct.Vec3f %d, 2
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %xy = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %m = call float @llvm.maxnum.f32(float %xy, float %az)
+  ret float %m
+}
+
+define internal i1 @majorant_needs_scale(float %len2) nounwind memory(none) alwaysinline {
+entry:
+  %tiny = fcmp olt float %len2, f0x00800000
+  %huge = fcmp oeq float %len2, f0x7F800000
+  %rescale = or i1 %tiny, %huge
+  ret i1 %rescale
+}
+
+; A finite ray may lose its length when squared. Rescale only in that
+; range and preserve the order tMax *= scale, tMax *= length.
+define dso_local { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f %d, float %tmax) nounwind memory(none) alwaysinline {
+entry:
+  %d2 = call float @majorant_len_sq(%struct.Vec3f %d)
+  %rescale = call i1 @majorant_needs_scale(float %d2)
+  br i1 %rescale, label %check, label %normalize
+check:
+  %scale = call float @pbrt_medium_direction_size(%struct.Vec3f %d)
+  %zero = fcmp oeq float %scale, 0.0
+  br i1 %zero, label %empty, label %scaled
+empty:
+  ret { %struct.Vec3f, float } zeroinitializer
+scaled:
+  %ds = call %struct.Vec3f @majorant_unit(%struct.Vec3f %d, float %scale)
+  %ts = fmul float %tmax, %scale
+  %s2 = call float @majorant_len_sq(%struct.Vec3f %ds)
+  br label %normalize
+normalize:
+  %ray = phi %struct.Vec3f [ %d, %entry ], [ %ds, %scaled ]
+  %t = phi float [ %tmax, %entry ], [ %ts, %scaled ]
+  %len2 = phi float [ %d2, %entry ], [ %s2, %scaled ]
+  %len = call float @llvm.sqrt.f32(float %len2)
+  %tn = fmul float %t, %len
+  %dn = call %struct.Vec3f @majorant_unit(%struct.Vec3f %ray, float %len)
+  %r0 = insertvalue { %struct.Vec3f, float } poison, %struct.Vec3f %dn, 0
+  %r1 = insertvalue { %struct.Vec3f, float } %r0, float %tn, 1
+  ret { %struct.Vec3f, float } %r1
+}
+
+; Wavefront transmittance uses the refined surface interaction position.
+; Scale the two lengths separately when their squares lose range.
+define dso_local float @pbrt_shadow_boundary_parameter(%struct.Vec3f %o, %struct.Vec3f %d, %struct.Vec3f %hit) nounwind memory(none) alwaysinline {
+entry:
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %o, %struct.Vec3f %hit)
+  %p2 = call float @majorant_len_sq(%struct.Vec3f %delta)
+  %d2 = call float @majorant_len_sq(%struct.Vec3f %d)
+  %psmall = call i1 @majorant_needs_scale(float %p2)
+  %dsmall = call i1 @majorant_needs_scale(float %d2)
+  %rescale = or i1 %psmall, %dsmall
+  br i1 %rescale, label %check, label %normal
+normal:
+  %plen = call float @llvm.sqrt.f32(float %p2)
+  %dlen = call float @llvm.sqrt.f32(float %d2)
+  %t = fdiv float %plen, %dlen
+  ret float %t
+check:
+  %ps = call float @pbrt_medium_direction_size(%struct.Vec3f %delta)
+  %ds = call float @pbrt_medium_direction_size(%struct.Vec3f %d)
+  %pzero = fcmp oeq float %ps, 0.0
+  %dzero = fcmp oeq float %ds, 0.0
+  %empty = or i1 %pzero, %dzero
+  br i1 %empty, label %zero, label %scaled
+zero:
+  ret float 0.0
+scaled:
+  %sp = call %struct.Vec3f @majorant_unit(%struct.Vec3f %delta, float %ps)
+  %sd = call %struct.Vec3f @majorant_unit(%struct.Vec3f %d, float %ds)
+  %sp2 = call float @majorant_len_sq(%struct.Vec3f %sp)
+  %sd2 = call float @majorant_len_sq(%struct.Vec3f %sd)
+  %pl = call float @llvm.sqrt.f32(float %sp2)
+  %dl = call float @llvm.sqrt.f32(float %sd2)
+  %ratio = fdiv float %pl, %dl
+  %scale = fdiv float %ps, %ds
+  %result = fmul float %scale, %ratio
+  ret float %result
+}
+
 ; Bounds3f::Offset(p) = (p - pMin) / (pMax - pMin)
 define internal %struct.Vec3f @bounds_offset(%struct.Bounds3f %b, %struct.Vec3f %p) nounwind memory(none) alwaysinline {
 entry:

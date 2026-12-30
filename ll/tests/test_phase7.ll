@@ -127,6 +127,7 @@ declare void @lml_img_free(ptr)
 declare float @pbrt_render_path_film(ptr)
 declare i32 @pbrt_wavefront_dimensions_per_bounce(ptr)
 declare <4 x float> @pbrt_wavefront_survive_roulette(<4 x float>, <4 x float>, float, i1, float)
+declare void @pbrt_wavefront_prepare_surface(ptr, %struct.Vec3f, i32)
 declare %struct.Ray @pbrt_wavefront_shadow_continue(ptr, %struct.Vec3f, i32)
 declare <4 x float> @pbrt_wavefront_shadow_weight(<4 x float>, <4 x float>, float, i1)
 declare void @pbrt_render_wavefront_film(ptr)
@@ -2373,6 +2374,18 @@ entry:
   store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %n, align 4
   store i32 4, ptr %inside, align 4
   store i32 4, ptr %outside, align 4
+  %wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %wo_p, align 4
+  call void @pbrt_wavefront_prepare_surface(ptr %si, %struct.Vec3f { float 0.0, float 0.0, float -0.875 }, i32 -1)
+  %vac_wo = load %struct.Vec3f, ptr %wo_p, align 4
+  %vac_z = extractvalue %struct.Vec3f %vac_wo, 2
+  %vac_wo_ok = fcmp oeq float %vac_z, 1.0
+  call void @p7_chk(i1 %vac_wo_ok)
+  call void @pbrt_wavefront_prepare_surface(ptr %si, %struct.Vec3f { float 0.0, float 0.0, float -0.875 }, i32 7)
+  %med_wo = load %struct.Vec3f, ptr %wo_p, align 4
+  %med_z = extractvalue %struct.Vec3f %med_wo, 2
+  %restored = fcmp oeq float %med_z, 0.875
+  call void @p7_chk(i1 %restored)
   %ray = call %struct.Ray @pbrt_wavefront_shadow_continue(ptr %si, %struct.Vec3f { float 2.0, float 2.0, float 3.0625 }, i32 7)
   %oz = extractvalue %struct.Ray %ray, 0, 2
   %dz = extractvalue %struct.Ray %ray, 1, 2

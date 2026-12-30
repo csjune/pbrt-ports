@@ -1188,6 +1188,13 @@ fn test_p7_wavefront() {
     mem.store_i32(si + layout.SURFACE_INTERACTION_INSIDE, 4)
     mem.store_i32(si + layout.SURFACE_INTERACTION_OUTSIDE, 4)
     let target = linalg_shims.vec3_make(2.0, 2.0, 3.0625)
+    let wo_p = si + layout.SURFACE_INTERACTION_WO
+    let rd = linalg_shims.vec3_make(0.0, 0.0, -0.875)
+    codec.write_vec3f(wo_p, linalg_shims.vec3_make(0.0, 0.0, 1.0))
+    wavefront.prepare_surface(si, rd, -1)
+    p7_chk(codec.read_vec3f(wo_p).z == 1.0)
+    wavefront.prepare_surface(si, rd, 7)
+    p7_chk(codec.read_vec3f(wo_p).z == 0.875)
     let ray = wavefront.shadow_continue(si, target, 7)
     p7_chk(ray.origin.z > target.z && ray.direction.z == 0.0625)
     p7_chk(ray.medium == 7)

@@ -382,6 +382,22 @@ kill:
   ret <4 x float> zeroinitializer
 }
 
+; Shading after medium traversal uses -ray.d, even if intersection
+; transformed or normalized wo. Vacuum hits keep their surface direction.
+define dso_local void @pbrt_wavefront_prepare_surface(ptr %si, %struct.Vec3f %rd, i32 %medium) nounwind alwaysinline {
+entry:
+  call void @pbrt_si_inherit_medium(ptr %si, i32 %medium)
+  %tracked = icmp sge i32 %medium, 0
+  br i1 %tracked, label %restore, label %done
+restore:
+  %wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
+  %wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  store %struct.Vec3f %wo, ptr %wo_p, align 4
+  br label %done
+done:
+  ret void
+}
+
 ; Preserve the direction to the clipped point even when the origin moves past it.
 define dso_local %struct.Ray @pbrt_wavefront_shadow_continue(ptr %si, %struct.Vec3f %target, i32 %medium) nounwind alwaysinline {
 entry:
@@ -1651,7 +1667,7 @@ step_go:
   %rd = load %struct.Vec3f, ptr %h2, align 4
   %hit_med = load i32, ptr %h3, align 4
 
-  call void @pbrt_si_inherit_medium(ptr %si, i32 %hit_med)
+  call void @pbrt_wavefront_prepare_surface(ptr %si, %struct.Vec3f %rd, i32 %hit_med)
   br label %hit_med_ready
 hit_med_ready:
 
@@ -1727,7 +1743,8 @@ al_mis:
   %prev_ns = load %struct.Vec3f, ptr %prev_ns_slot, align 4
   %prev_n_al = load %struct.Vec3f, ptr %pn_p, align 4
   %pla = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n_al, i32 %al_id)
-  %lpdfa = call float @pbrt_path_area_pdf(ptr %alt, ptr %meshes, i32 %si_tri, %struct.Vec3f %prev_p, %struct.Vec3f %prev_ns, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec3f %rd, %struct.Vec2f %si_uv)
+  %area_wi = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %si_wo)
+  %lpdfa = call float @pbrt_path_area_pdf(ptr %alt, ptr %meshes, i32 %si_tri, %struct.Vec3f %prev_p, %struct.Vec3f %prev_ns, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec3f %area_wi, %struct.Vec2f %si_uv)
   %pdfla = fmul float %pla, %lpdfa
   %vpla = call <4 x float> @wf_splat4(float %pdfla)
   %rla = fmul <4 x float> %rl, %vpla

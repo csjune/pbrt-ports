@@ -73,6 +73,15 @@ pub fn dimensions_per_bounce(sc: usize) -> i32 {
     return 7
 }
 
+// Shading after medium traversal uses -ray.d, even if intersection
+// transformed or normalized wo. Vacuum hits keep their surface direction.
+pub fn prepare_surface(si: usize, rd: rec.Vec3f, medium: i32) {
+    ray_interaction.inherit_medium(si, medium)
+    if medium >= 0 {
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_WO, linalg_shims.vec3_neg(rd))
+    }
+}
+
 // Preserve the direction to the clipped point even when the origin moves past it.
 pub fn shadow_continue(si: usize, target: rec.Vec3f, medium: i32) -> rec.Ray {
     ray_interaction.inherit_medium(si, medium)
@@ -333,12 +342,6 @@ fn wf_stage_intersect(sc: usize, states: usize, ray_q: usize, n_rays: i32, med_q
             mem.store_i32(n_med_p, nm + 1)
             let mq: usize = med_q + nm as i64 as usize * layout.WF_HIT_ITEM_SIZE
             let hit_m: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), mq + layout.WF_HIT_ITEM_INTERACTION, ray_time)
-            // A surface reached through the medium queue uses -ray.d
-            // for both emission and BSDF evaluation (wavefront/media.cpp).
-            // Re-normalizing it can move the next medium sample to another ray.
-            if hit_m != 0 {
-                codec.write_vec3f(mq + layout.WF_HIT_ITEM_INTERACTION + layout.SURFACE_INTERACTION_WO, linalg_shims.vec3_neg(rd))
-            }
             mem.store_i32(mq + layout.WF_HIT_ITEM_PATH_ID, pid)
             codec.write_vec3f(mq + layout.WF_HIT_ITEM_ORIGIN, ro)
             codec.write_vec3f(mq + layout.WF_HIT_ITEM_DIRECTION, rd)
@@ -952,7 +955,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
         let pid: i32 = mem.load_i32(hq + layout.WF_HIT_ITEM_PATH_ID)
         let rd: rec.Vec3f = codec.read_vec3f(hq + layout.WF_HIT_ITEM_DIRECTION)
         let hit_med: i32 = mem.load_i32(hq + layout.WF_HIT_ITEM_MEDIUM)
-        ray_interaction.inherit_medium(si, hit_med)
+        prepare_surface(si, rd, hit_med)
         let st: usize = states + pid as i64 as usize * layout.WF_PATH_STATE_SIZE
         let path_time = mem.load_f32(st + layout.WF_PATH_STATE_TIME)
         let swl_p: usize = st + layout.WF_PATH_STATE_WAVELENGTHS
@@ -1002,7 +1005,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                     let local_prev_ns: rec.Vec3f = codec.read_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_NS)
                     let local_prev_n_al: rec.Vec3f = codec.read_vec3f(pn_p)
                     let pla: f32 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n_al, al_id)
-                    let lpdfa: f32 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd, si_uv)
+                    let lpdfa: f32 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, linalg_shims.vec3_neg(si_wo), si_uv)
                     let vpla: rec.F32x4 = wf_splat4(pla * lpdfa)
                     let den_a1: f32 = spectrum.spec_avg(vec.fadd_f32x4(ru, vec.fmul_f32x4(rl, vpla)))
                     den_a = den_a1

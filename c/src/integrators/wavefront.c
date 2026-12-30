@@ -641,7 +641,7 @@ static void wf_route_surface_hit(const WfRenderCtx *ctx, PbrtTileWavefrontState 
 
     /* Transparent "interface" boundary: skip without incrementing depth! */
     if (mk == PBRT_MAT_NONE) {
-        i32 next_med = (v3_dot_normal(ray.d, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside;
+        i32 next_med = si_get_medium(si, ray.d, ray.medium_id);
         Ray cont = pbrt_spawn_ray(si->p, si->p_err, si->n, ray.time, ray.d, next_med);
         wf_ray_q_push(next_rays, st->cap, cont, depth, pixel_idx,
                       beta, r_u, r_l, swl, eta_scale, flags, prev_ctx);
@@ -762,7 +762,7 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
             u8 flags = cur_rays->flags[i];
 
             if (PBRT_UNLIKELY(mk == PBRT_MAT_NONE)) {
-                i32 next_med = (v3_dot_normal(ray.d, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside;
+                i32 next_med = si_get_medium(si, ray.d, ray.medium_id);
                 Ray cont = pbrt_spawn_ray(si->p, si->p_err, si->n, ray.time, ray.d, next_med);
                 wf_ray_q_push(next_rays, st->cap, cont, depth, pidx,
                               cur_rays->beta[i], cur_rays->r_u[i], cur_rays->r_l[i],
@@ -1646,7 +1646,6 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
 
         SampledWavelengths swl = sq->swl[i];
         Vec3f p_target = ray_at(ray, t_max);
-        Vec3f orig_dir = ray.d;
 
         u64 path = wf_medium_path_seed(st->pixels.p_pixel[pidx], st->pixels.sample_idx[pidx],
                                        sq->depth[i], ctx->render_seed);
@@ -1707,15 +1706,7 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
             if (!hit || !spec_any_nonzero(T_ray))
                 break;
 
-            /* Cross transparent interface toward p_target (preserve ray.medium_id if non-transition) */
-            i32 next_med = (si.medium_inside != si.medium_outside)
-                           ? ((v3_dot_normal(ray.d, si.n) > PBRT_F(0.0)) ? si.medium_outside : si.medium_inside)
-                           : ray.medium_id;
-            Vec3f next_o = pbrt_offset_ray_origin(si.p, si.p_err, si.n, ray.d);
-            Vec3f next_d = v3_sub(p_target, next_o);
-            if (v3_dot(next_d, orig_dir) <= PBRT_F(0.0))
-                break;
-            ray = ray_make(next_o, next_d, ray.time, next_med);
+            ray = wf_shadow_continue(&si, p_target, ray.time, ray.medium_id);
         }
 
         if (spec_is_finite_and_nonzero(T_ray)) {

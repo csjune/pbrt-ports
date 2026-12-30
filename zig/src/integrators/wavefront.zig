@@ -842,7 +842,7 @@ fn routeSurfaceHit(
 
     // Transparent "interface" boundary: skip without incrementing depth!
     if (mk == .none) {
-        const next_med: i32 = if (Vec3.dotNormal(ray.d, si.n) > 0.0) si.medium_outside else si.medium_inside;
+        const next_med = si.getMedium(ray.d, ray.medium_id);
         const cont = vm.spawnRay(si.p, si.p_err, si.n, ray.time, ray.d, next_med);
         rayQPush(
             next_rays,
@@ -1054,7 +1054,7 @@ fn stageIntersect(
 
             if (mk == .none) {
                 @branchHint(.unlikely);
-                const next_med: i32 = if (Vec3.dotNormal(ray.d, si.n) > 0.0) si.medium_outside else si.medium_inside;
+                const next_med = si.getMedium(ray.d, ray.medium_id);
                 const cont = vm.spawnRay(si.p, si.p_err, si.n, ray.time, ray.d, next_med);
                 rayQPush(
                     next_rays,
@@ -1235,6 +1235,13 @@ inline fn shadowBoundaryParameter(o: Vec3, d: Vec3, hit: Vec3) Float {
         return (ps / ds) * (delta.div(ps).len() / d.div(ds).len());
     }
     return math.cfSqrt(p2) / math.cfSqrt(d2);
+}
+
+// SpawnRayTo(Point3f) offsets the origin after forming the direction.
+// A close target can lie inside the hit's error interval.
+inline fn shadowContinue(si: *const SurfaceInteraction, target: Vec3, time: Float, medium_id: i32) Ray {
+    const d = target.sub(si.p);
+    return vm.spawnRay(si.p, si.p_err, si.n, time, d, si.getMedium(d, medium_id));
 }
 
 inline fn sampleMediumMode(sa: Float, ss: Float, maj: Float, u: Float) usize {
@@ -2172,7 +2179,6 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
 
         const swl = sq.swl[idx];
         const p_target = ray.at(t_max);
-        const orig_dir = ray.d;
 
         const path = mediumPathSeed(st.pixels.p_pixel[pidx], st.pixels.sample_idx[pidx], sq.depth[idx], ctx.render_seed);
         var rng = PbrtRNG.init(hashVecSeed(ray.o), hashVecSeed(ray.d) ^ path);
@@ -2254,17 +2260,7 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
                 break;
             }
 
-            // Cross transparent interface toward p_target (preserve ray.medium_id if non-transition)
-            const next_med: i32 = if (hit_si.medium_inside != hit_si.medium_outside)
-                (if (Vec3.dotNormal(ray.d, hit_si.n) > 0.0) hit_si.medium_outside else hit_si.medium_inside)
-            else
-                ray.medium_id;
-            const next_o = vm.offsetRayOrigin(hit_si.p, hit_si.p_err, hit_si.n, ray.d);
-            const next_d = p_target.sub(next_o);
-            if (Vec3.dot(next_d, orig_dir) <= 0.0) {
-                break;
-            }
-            ray = Ray.init(next_o, next_d, ray.time, next_med);
+            ray = shadowContinue(&hit_si, p_target, ray.time, ray.medium_id);
         }
 
         if (specIsFiniteAndNonzero(T_ray)) {
@@ -2889,6 +2885,20 @@ test "wavefront boundary parameters and normalized medium weights" {
         try std.testing.expectEqual(@as(Float, 0), shadowBoundaryParameter(o, d, o));
         try std.testing.expectEqual(@as(Float, 0), shadowBoundaryParameter(o, o, d));
     }
+    var si = SurfaceInteraction{
+        .p = Vec3.init(1, 2, 3),
+        .p_err = Vec3.init(0, 0, 0.125),
+        .n = Vec3.init(0, 0, 1),
+        .medium_inside = 4,
+        .medium_outside = 4,
+    };
+    const target = Vec3.init(2, 2, 3.0625);
+    const ray = shadowContinue(&si, target, 0.5, 7);
+    try std.testing.expect(ray.o.z > target.z and ray.d.z == 0.0625);
+    try std.testing.expect(ray.time == 0.5 and ray.medium_id == 7);
+    si.medium_inside = 3;
+    try std.testing.expectEqual(@as(i32, 4), shadowContinue(&si, target, 0, 7).medium_id);
+    try std.testing.expectEqual(@as(i32, 3), shadowContinue(&si, o, 0, 7).medium_id);
     // Direct division is one ulp above multiplication by 1/maj.
     const maj: Float = if (Float == f64) 6 else 25;
     const u: Float = 5 * (1 / maj);

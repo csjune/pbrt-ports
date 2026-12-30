@@ -16,6 +16,14 @@ PBRT_INLINE Float wf_shadow_boundary_parameter(Vec3f o, Vec3f d, Vec3f hit) {
     return cf_sqrt(p2) / cf_sqrt(d2);
 }
 
+/* SpawnRayTo(Point3f) offsets the origin after forming the direction.
+ * A close target can lie inside the hit's error interval. */
+PBRT_INLINE Ray wf_shadow_continue(const SurfaceInteraction *si, Vec3f target,
+                                   Float time, i32 medium_id) {
+    Vec3f d = v3_sub(target, si->p);
+    return pbrt_spawn_ray(si->p, si->p_err, si->n, time, d, si_get_medium(si, d, medium_id));
+}
+
 PBRT_INLINE i32 wf_sample_medium_mode(Float sa, Float ss, Float maj, Float u) {
     Float pa = sa / maj, ps = ss / maj;
     Float weights[3] = {pa, ps, cf_max(0, 1 - pa - ps)};

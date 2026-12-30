@@ -674,6 +674,17 @@ static void test_wavefront_medium_weights(void) {
         EXPECT_TRUE(wf_shadow_boundary_parameter(o, d, o) == 0);
         EXPECT_TRUE(wf_shadow_boundary_parameter(o, o, d) == 0);
     }
+    SurfaceInteraction si = {
+        .p = vec3(1, 2, 3), .p_err = vec3(0, 0, PBRT_F(0.125)), .n = vec3(0, 0, 1),
+        .medium_inside = 4, .medium_outside = 4,
+    };
+    Vec3f target = vec3(2, 2, PBRT_F(3.0625));
+    Ray ray = wf_shadow_continue(&si, target, PBRT_F(0.5), 7);
+    EXPECT_TRUE(ray.o.z > target.z && ray.d.z == PBRT_F(0.0625));
+    EXPECT_TRUE(ray.time == PBRT_F(0.5) && ray.medium_id == 7);
+    si.medium_inside = 3;
+    EXPECT_TRUE(wf_shadow_continue(&si, target, 0, 7).medium_id == 4);
+    EXPECT_TRUE(wf_shadow_continue(&si, o, 0, 7).medium_id == 3);
     // Direct division is one ulp above multiplication by 1/maj.
     Float u = PBRT_F(5.0) * (PBRT_F(1.0) / maj);
     EXPECT_TRUE(wf_sample_medium_mode(5, 0, maj, u) == 0);

@@ -31,6 +31,7 @@
     "core/ray_interaction.ll",
     "core/shapes.ll",
     "core/intersection.ll",
+    "core/order.ll",
     "core/spherical_triangle.ll",
     "core/spherical_rectangle.ll",
     "core/shapes_ext.ll",

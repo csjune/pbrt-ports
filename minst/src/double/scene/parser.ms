@@ -6175,6 +6175,22 @@ fn validate_integrator(ctx: usize, sc: usize) -> i32 {
     return 1
 }
 
+fn parse_accelerator(sc: usize, name: usize, pl: usize) -> bool {
+    let kd: bool = ffi.lml_str_eq(name, mem.literal("kdtree")) != 0
+    let method: usize = lexer.pl_get_str(pl, mem.literal("splitmethod"), mem.literal("sah"))
+    var kind: i32 = 0
+    if kd { kind = 1 }
+    else if ffi.lml_str_eq(name, mem.literal("hlbvh")) != 0 || ffi.lml_str_eq(method, mem.literal("hlbvh")) != 0 { kind = 2 }
+    else if ffi.lml_str_eq(method, mem.literal("equal")) != 0 { kind = 3 }
+    else if ffi.lml_str_eq(method, mem.literal("middle")) != 0 { kind = 4 }
+    let limit: i32 = if kd { lexer.pl_get_int(pl, mem.literal("maxprims"), 1) } else { lexer.pl_get_int(pl, mem.literal("maxnodeprims"), 4) }
+    let depth: i32 = lexer.pl_get_int(pl, mem.literal("maxdepth"), -1)
+    let isect: i32 = lexer.pl_get_int(pl, mem.literal("intersectcost"), 5)
+    let traversal: i32 = lexer.pl_get_int(pl, mem.literal("traversalcost"), 1)
+    let bonus: f64 = lexer.pl_get_float(pl, mem.literal("emptybonus"), 0.5 as f64)
+    return scene.set_accelerator(sc, kind, limit, depth, isect, traversal, bonus)
+}
+
 fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
     let ctm_oi: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
     let imp_saved_st: usize = mem.stack(layout.PBRT_GFX_STATE_SIZE, 32)
@@ -6399,12 +6415,10 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 if e_ac != 0 {
                                     let ac_s: usize = consume_string_arena(lex, arena)
                                     lexer.pl_parse_arena(lex, pl, arena)
-                                    let ak_k: i32 = ffi.lml_str_eq(ac_s, mem.literal("kdtree"))
-                                    let ak_h: i32 = ffi.lml_str_eq(ac_s, mem.literal("hlbvh"))
-                                    let bak: bool = ak_k != 0
-                                    let bah: bool = ak_h != 0
-                                    let ak: i32 = if bah { 2 } else { bak as i32 }
-                                    mem.store_i32(sc + layout.PBRT_SCENE_ACCEL_KIND, ak)
+                                    if !parse_accelerator(sc, ac_s, pl) {
+                                        exit_tok_loop = 1
+                                        break
+                                    }
                                     visit_reset_arena = true
                                 } else {
                                     let e_ax: i32 = ffi.lml_str_eq(dir, mem.literal("ActiveTransform"))

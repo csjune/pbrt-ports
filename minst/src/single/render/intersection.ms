@@ -90,6 +90,10 @@ fn axis(v: rec.Vec3f, i: i32) -> f32 {
 // The first interval includes its far endpoint. Once a leaf has reported
 // a hit, the next leaf must begin strictly earlier.
 pub fn leaf_hit(box: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, t: f32, initial: bool) -> bool {
+    return ray_box(box, ro, rd, t, initial, 0, 0)
+}
+
+pub fn ray_box(box: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, t: f32, initial: bool, out_near: usize, out_far: usize) -> bool {
     let limit: f32 = if initial { ffi.lml_next_float_up(t) } else { t }
     let expand: f32 = 1.0 as f32 + 2.0 as f32 * float_bits.gamma(3)
     var lo: f32 = 0.0
@@ -113,6 +117,8 @@ pub fn leaf_hit(box: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, t: f32, initial
         }
         i = i + 1
     }
+    if out_near != 0 { mem.store_f32(out_near, lo) }
+    if out_far != 0 { mem.store_f32(out_far, hi) }
     return lo < limit && hi > 0.0 as f32
 }
 

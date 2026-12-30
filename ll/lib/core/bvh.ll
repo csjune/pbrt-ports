@@ -579,9 +579,24 @@ entry:
   ret float %r
 }
 
-; Fast Hoare 2-pointer partition of 32B-aligned bprims[start..end) by ((c2[dim] - c2min) * inv_ext) < thresh
-; Simultaneously computes exact <4 x float> (bmin, bmax, c2min, c2max) for both Left and Right children in 1 pass!
-define internal i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %split_thresh2, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx) nounwind alwaysinline {
+declare i32 @pbrt_non_sah_split(ptr, i32, i32, i32, i1, float, float) nounwind
+
+; Use the same normalized coordinate for both binning and partitioning.
+; The reciprocal of a small extent can overflow.
+define internal float @bucket(float %x, float %low, float %extent) nounwind alwaysinline memory(none) {
+entry:
+  %d = fsub float %x, %low
+  %unit = fdiv float %d, %extent
+  %b = fmul float 12.0, %unit
+  %a = call float @llvm.fabs.f32(float %b)
+  %finite = fcmp olt float %a, f0x7F800000
+  %greater = fcmp ogt float %x, %low
+  %fallback = select i1 %greater, float 12.0, float 0.0
+  %v = select i1 %finite, float %b, float %fallback
+  ret float %v
+}
+
+define internal i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %c2min, float %c2ext, float %thresh, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx) nounwind alwaysinline {
 entry:
   %inf_p = call <4 x float> @v4_inf_pos()
   %inf_n = call <4 x float> @v4_inf_neg()
@@ -626,7 +641,8 @@ lo_chk:
   %l_mn_z = insertelement <4 x float> %l_mn, float 0.0, i32 3
   %l_mx_z = insertelement <4 x float> %l_mx, float 0.0, i32 3
   %l_c2 = fadd <4 x float> %l_mn_z, %l_mx_z
-  %l_left = fcmp olt float %lca, %split_thresh2
+  %l_pos = call float @bucket(float %lca, float %c2min, float %c2ext)
+  %l_left = fcmp olt float %l_pos, %thresh
   br i1 %l_left, label %lo_adv, label %chk_cross
 
 lo_adv:
@@ -665,7 +681,8 @@ hi_chk:
   %r_mn_z = insertelement <4 x float> %r_mn, float 0.0, i32 3
   %r_mx_z = insertelement <4 x float> %r_mx, float 0.0, i32 3
   %r_c2 = fadd <4 x float> %r_mn_z, %r_mx_z
-  %r_left = fcmp olt float %rca, %split_thresh2
+  %r_pos = call float @bucket(float %rca, float %c2min, float %c2ext)
+  %r_left = fcmp olt float %r_pos, %thresh
   br i1 %r_left, label %do_swap, label %hi_adv
 
 hi_adv:
@@ -743,7 +760,7 @@ large:
   ret i32 %full
 }
 
-define internal i32 @bvh_build_rec(ptr %bprims, i32 %start, i32 %end, i32 %depth, i32 %leaf_stop, <4 x float> %bmin_in, <4 x float> %bmax_in, <4 x float> %c2min_in, <4 x float> %c2max_in, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p) nounwind {
+define internal i32 @bvh_build_rec(ptr %bprims, i32 %start, i32 %end, i32 %depth, i32 %policy, <4 x float> %bmin_in, <4 x float> %bmax_in, <4 x float> %c2min_in, <4 x float> %c2max_in, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p) nounwind {
 entry:
   %bk_min = alloca [12 x <4 x float>], align 16
   %bk_max = alloca [12 x <4 x float>], align 16
@@ -769,7 +786,10 @@ entry:
   %np_p = getelementptr %struct.LinearBVHNode, ptr %node_p, i64 0, i32 0
   store %struct.Bounds3f %box_n, ptr %np_p, align 4
 
-  %le_leaf = icmp sle i32 %n_prims, %leaf_stop
+  %one = icmp sle i32 %n_prims, 1
+  %surface = call float @box_sa_v4(<4 x float> %bmin_in, <4 x float> %bmax_in)
+  %flat_box = fcmp oeq float %surface, 0.0
+  %le_leaf = or i1 %one, %flat_box
   %deep_cap = icmp sge i32 %depth, 126
   %mk_leaf0 = or i1 %le_leaf, %deep_cap
   br i1 %mk_leaf0, label %make_leaf, label %chk_axis
@@ -783,6 +803,17 @@ chk_axis:
   br i1 %degen, label %make_leaf, label %chk_depth_bal
 
 chk_depth_bal:
+  %special = icmp slt i32 %policy, 0
+  br i1 %special, label %non_sah, label %sah_depth
+
+non_sah:
+  %middle = icmp eq i32 %policy, -2
+  %custom = call i32 @pbrt_non_sah_split(ptr %bprims, i32 %start, i32 %end, i32 %dim, i1 %middle, float %c2min, float %c2max)
+  call void @compute_bounds_v4(ptr %bprims, i32 %start, i32 %custom, ptr %lbmn_a, ptr %lbmx_a, ptr %lc2mn_a, ptr %lc2mx_a)
+  call void @compute_bounds_v4(ptr %bprims, i32 %custom, i32 %end, ptr %rbmn_a, ptr %rbmx_a, ptr %rc2mn_a, ptr %rc2mx_a)
+  br label %build_children
+
+sah_depth:
   ; D3-C1: Switch to balanced equal-counts splits at depth >= 64 so tree depth never exceeds 96 (< 128 stack)!
   %need_bal = icmp sge i32 %depth, 64
   br i1 %need_bal, label %equal_split, label %chk_two
@@ -867,7 +898,6 @@ init_b:
   br i1 %bk_m, label %init_b, label %fill_b
 
 fill_b:
-  %inv_ext = fdiv float 12.0, %c2ext
   %dim64 = zext i32 %dim to i64
   br label %fb_loop
 fb_loop:
@@ -885,8 +915,7 @@ fb_loop:
   %fmx = load <4 x float>, ptr %fp1, align 16
   %fmn_z = insertelement <4 x float> %fmn, float 0.0, i32 3
   %fmx_z = insertelement <4 x float> %fmx, float 0.0, i32 3
-  %fd = fsub float %fca, %c2min
-  %fpos = fmul float %fd, %inv_ext
+  %fpos = call float @bucket(float %fca, float %c2min, float %c2ext)
   %fp_ge0 = fcmp oge float %fpos, 0.0
   %fp0_c = select i1 %fp_ge0, float %fpos, float 0.0
   %fp_le11 = fcmp ole float %fp0_c, 11.0
@@ -965,7 +994,7 @@ bwd_loop:
   %cp_b = getelementptr inbounds [11 x float], ptr %costs, i64 0, i64 %ri
   %lc = load float, ptr %cp_b, align 4
   %tot_lr = fadd float %lc, %rcost
-  %better = fcmp olt float %tot_lr, %best_lr
+  %better = fcmp ole float %tot_lr, %best_lr
   %ri32 = trunc i64 %ri to i32
   %best_lr_n = select i1 %better, float %tot_lr, float %best_lr
   %best_s_loop = select i1 %better, i32 %ri32, i32 %best_split
@@ -980,20 +1009,16 @@ chk_split:
   %q = select i1 %sa_pos, float %q_raw, float 0.0
   %best_c_n = fadd float 0.5, %q
   %best_s_n = select i1 %sa_pos, i32 %best_s_loop, i32 10
-  ; maxPrimsInNode = 4: stop at leaf of 3..4 prims when SAH cost >= leaf_cost!
   %leaf_cost = sitofp i32 %n_prims to float
   %do_split0 = fcmp olt float %best_c_n, %leaf_cost
-  %must_split = icmp sgt i32 %n_prims, 4
+  %must_split = icmp sgt i32 %n_prims, %policy
   %do_split = or i1 %do_split0, %must_split
   br i1 %do_split, label %partition, label %make_leaf
 
 partition:
   %split_p1 = add i32 %best_s_n, 1
   %thresh = sitofp i32 %split_p1 to float
-  %bk_step = fdiv float %c2ext, 12.0
-  %st_off = fmul float %thresh, %bk_step
-  %split_thresh2 = fadd float %c2min, %st_off
-  %mid = call i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %split_thresh2, ptr %lbmn_a, ptr %lbmx_a, ptr %lc2mn_a, ptr %lc2mx_a, ptr %rbmn_a, ptr %rbmx_a, ptr %rc2mn_a, ptr %rc2mx_a)
+  %mid = call i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %c2min, float %c2ext, float %thresh, ptr %lbmn_a, ptr %lbmx_a, ptr %lc2mn_a, ptr %lc2mx_a, ptr %rbmn_a, ptr %rbmx_a, ptr %rc2mn_a, ptr %rc2mx_a)
   ; Guard degenerate partition where all prims fall on one side -> split halfway & compute bounds
   %bad_l = icmp eq i32 %mid, %start
   %bad_r = icmp eq i32 %mid, %end
@@ -1008,7 +1033,7 @@ part_degen:
   br label %build_children
 
 build_children:
-  %mid_f = phi i32 [ %mid, %partition ], [ %half_m, %part_degen ], [ %s1_32, %do_sw2 ], [ %s1_32, %no_sw2 ], [ %eq_mid, %equal_split ]
+  %mid_f = phi i32 [ %mid, %partition ], [ %half_m, %part_degen ], [ %s1_32, %do_sw2 ], [ %s1_32, %no_sw2 ], [ %eq_mid, %equal_split ], [ %custom, %non_sah ]
   %lbmn = load <4 x float>, ptr %lbmn_a, align 16
   %lbmx = load <4 x float>, ptr %lbmx_a, align 16
   %lc2mn = load <4 x float>, ptr %lc2mn_a, align 16
@@ -1019,8 +1044,8 @@ build_children:
   %rc2mx = load <4 x float>, ptr %rc2mx_a, align 16
   %depth1 = add i32 %depth, 1
   ; Build left child immediately at my_idx + 1, then right child at secondChildOffset!
-  %c_left = call i32 @bvh_build_rec(ptr %bprims, i32 %start, i32 %mid_f, i32 %depth1, i32 %leaf_stop, <4 x float> %lbmn, <4 x float> %lbmx, <4 x float> %lc2mn, <4 x float> %lc2mx, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p)
-  %c_right = call i32 @bvh_build_rec(ptr %bprims, i32 %mid_f, i32 %end, i32 %depth1, i32 %leaf_stop, <4 x float> %rbmn, <4 x float> %rbmx, <4 x float> %rc2mn, <4 x float> %rc2mx, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p)
+  %c_left = call i32 @bvh_build_rec(ptr %bprims, i32 %start, i32 %mid_f, i32 %depth1, i32 %policy, <4 x float> %lbmn, <4 x float> %lbmx, <4 x float> %lc2mn, <4 x float> %lc2mx, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p)
+  %c_right = call i32 @bvh_build_rec(ptr %bprims, i32 %mid_f, i32 %end, i32 %depth1, i32 %policy, <4 x float> %rbmn, <4 x float> %rbmx, <4 x float> %rc2mn, <4 x float> %rc2mx, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p)
 
   %off_p = getelementptr %struct.LinearBVHNode, ptr %node_p, i64 0, i32 1
   %cnt_p = getelementptr %struct.LinearBVHNode, ptr %node_p, i64 0, i32 2
@@ -1312,7 +1337,7 @@ entry:
   %nsl = load i32, ptr %c3, align 4
   %dim = load i32, ptr %c4, align 4
   %c2min = load float, ptr %c5, align 4
-  %inv_ext = load float, ptr %c6, align 4
+  %c2ext = load float, ptr %c6, align 4
   %slices = load ptr, ptr %c7, align 8
   %dim64 = zext i32 %dim to i64
   %n_tot = sub nsw i32 %end, %start
@@ -1368,8 +1393,7 @@ fb_loop:
   %fmx = load <4 x float>, ptr %fp1, align 16
   %fmn_z = insertelement <4 x float> %fmn, float 0.0, i32 3
   %fmx_z = insertelement <4 x float> %fmx, float 0.0, i32 3
-  %fd = fsub float %fca, %c2min
-  %fpos = fmul float %fd, %inv_ext
+  %fpos = call float @bucket(float %fca, float %c2min, float %c2ext)
   %fp_ge0 = fcmp oge float %fpos, 0.0
   %fp0_c = select i1 %fp_ge0, float %fpos, float 0.0
   %fp_le11 = fcmp ole float %fp0_c, 11.0
@@ -1430,7 +1454,6 @@ ret_eq:
   ret i32 1
 
 init_b_pre:
-  %inv_ext = fdiv float 12.0, %c2ext
   %dim64 = zext i32 %dim to i64
   br label %init_b
 
@@ -1461,8 +1484,7 @@ sfb_loop:
   %fmx = load <4 x float>, ptr %fp1, align 16
   %fmn_z = insertelement <4 x float> %fmn, float 0.0, i32 3
   %fmx_z = insertelement <4 x float> %fmx, float 0.0, i32 3
-  %fd = fsub float %fca, %c2min
-  %fpos = fmul float %fd, %inv_ext
+  %fpos = call float @bucket(float %fca, float %c2min, float %c2ext)
   %fp_ge0 = fcmp oge float %fpos, 0.0
   %fp0_c = select i1 %fp_ge0, float %fpos, float 0.0
   %fp_le11 = fcmp ole float %fp0_c, 11.0
@@ -1541,7 +1563,7 @@ bwd_loop:
   %cp_b = getelementptr inbounds [11 x float], ptr %costs, i64 0, i64 %ri
   %lc = load float, ptr %cp_b, align 4
   %tot_lr = fadd float %lc, %rcost
-  %better = fcmp olt float %tot_lr, %best_lr
+  %better = fcmp ole float %tot_lr, %best_lr
   %ri32 = trunc i64 %ri to i32
   %best_lr_n = select i1 %better, float %tot_lr, float %best_lr
   %best_s_loop = select i1 %better, i32 %ri32, i32 %best_split
@@ -1554,10 +1576,7 @@ do_part:
   %best_s_n = select i1 %sa_pos_t, i32 %best_s_loop, i32 10
   %split_p1 = add i32 %best_s_n, 1
   %thresh = sitofp i32 %split_p1 to float
-  %bk_step = fdiv float %c2ext, 12.0
-  %st_off = fmul float %thresh, %bk_step
-  %split_thresh2 = fadd float %c2min, %st_off
-  %mid = call i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %split_thresh2, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx)
+  %mid = call i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %c2min, float %c2ext, float %thresh, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx)
   %bad_l = icmp eq i32 %mid, %start
   %bad_r = icmp eq i32 %mid, %end
   %bad_m = or i1 %bad_l, %bad_r
@@ -1714,7 +1733,6 @@ ret_eq:
   ret i32 1
 
 par_bk:
-  %inv_ext = fdiv float 12.0, %c2ext
   ; nsl_bk = clamp(n_prims / 16384, 16, 64) for smooth P+E core work-stealing
   %nsl_raw = ashr i32 %n_prims, 14
   %nsl_lo = icmp slt i32 %nsl_raw, 16
@@ -1736,7 +1754,7 @@ par_bk:
   store i32 %nsl, ptr %kc3, align 4
   store i32 %dim, ptr %kc4, align 4
   store float %c2min, ptr %kc5, align 4
-  store float %inv_ext, ptr %kc6, align 4
+  store float %c2ext, ptr %kc6, align 4
   store ptr %k_outs, ptr %kc7, align 8
   call void @lml_parallel_for(i64 0, i64 %nsl64, i64 1, ptr @top_bucket_worker, ptr %k_ctx)
   br label %red_bk_outer
@@ -1827,7 +1845,7 @@ bwd_loop:
   %cp_b = getelementptr inbounds [11 x float], ptr %costs, i64 0, i64 %ri
   %lc = load float, ptr %cp_b, align 4
   %tot_lr = fadd float %lc, %rcost
-  %better = fcmp olt float %tot_lr, %best_lr
+  %better = fcmp ole float %tot_lr, %best_lr
   %ri32 = trunc i64 %ri to i32
   %best_lr_n = select i1 %better, float %tot_lr, float %best_lr
   %best_s_loop = select i1 %better, i32 %ri32, i32 %best_split
@@ -1840,11 +1858,8 @@ par_part_setup:
   %best_s_n = select i1 %sa_pos_t, i32 %best_s_loop, i32 10
   %split_p1 = add i32 %best_s_n, 1
   %thresh = sitofp i32 %split_p1 to float
-  %bk_step = fdiv float %c2ext, 12.0
-  %st_off = fmul float %thresh, %bk_step
-  %split_thresh2 = fadd float %c2min, %st_off
 
-  %mid = call i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %split_thresh2, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx)
+  %mid = call i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %c2min, float %c2ext, float %thresh, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx)
   %bad_l = icmp eq i32 %mid, %start
   %bad_r = icmp eq i32 %mid, %end
   %bad_m = or i1 %bad_l, %bad_r
@@ -1878,7 +1893,7 @@ entry:
   %task_top_ids = load ptr, ptr %c4, align 8
   %task_src = load ptr, ptr %c5, align 8
   %task_cnt = load ptr, ptr %c6, align 8
-  %leaf_stop = load i32, ptr %c7, align 4
+  %policy = load i32, ptr %c7, align 4
   %task_order = load ptr, ptr %c8, align 8
   %empty = icmp sge i64 %lo, %hi
   br i1 %empty, label %done, label %loop
@@ -1910,7 +1925,7 @@ loop:
   %base_node = add i32 512, %s2
   store i32 %base_node, ptr %local_nc, align 4
   store i32 %s, ptr %local_oc, align 4
-  %root_k = call i32 @bvh_build_rec(ptr %bprims, i32 %s, i32 %e, i32 %d, i32 %leaf_stop, <4 x float> %bmn, <4 x float> %bmx, <4 x float> %cmn, <4 x float> %cmx, ptr %tmp_nodes, ptr %local_nc, ptr %ordered, ptr %local_oc)
+  %root_k = call i32 @bvh_build_rec(ptr %bprims, i32 %s, i32 %e, i32 %d, i32 %policy, <4 x float> %bmn, <4 x float> %bmx, <4 x float> %cmn, <4 x float> %cmx, ptr %tmp_nodes, ptr %local_nc, ptr %ordered, ptr %local_oc)
   %end_node = load i32, ptr %local_nc, align 4
   %cnt_k = sub i32 %end_node, %base_node
   %ts_p = getelementptr i32, ptr %task_src, i64 %k
@@ -2032,6 +2047,14 @@ entry:
 }
 
 define dso_local i32 @pbrt_bvh_build_ex(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures) nounwind {
+entry:
+  %r = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures, i32 4)
+  ret i32 %r
+}
+
+; Positive values set the SAH primitive limit. -1 selects equal counts
+; and -2 selects midpoint splitting, both with a single-primitive stop.
+define dso_local i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures, i32 %policy) nounwind {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %raw_bprims = alloca ptr, align 8
@@ -2351,7 +2374,9 @@ choose_build:
   ; Do not stop early for pure triangles: SAH orders coincident hits
   ; before the final Tri8 collapse. Preserve the worker context layout.
   %big_bvh = icmp sge i32 %pii, 32768
-  %parallel = and i1 %big_bvh, %has_mt
+  %sah = icmp sgt i32 %policy, 0
+  %multi = and i1 %big_bvh, %has_mt
+  %parallel = and i1 %multi, %sah
   br i1 %parallel, label %run_par, label %run_ser
 
 run_ser:
@@ -2362,7 +2387,7 @@ run_ser:
   %r_cmx_s = load <4 x float>, ptr %root_c2mx_a, align 16
   store i32 0, ptr %node_cnt, align 4
   store i32 0, ptr %ord_cnt, align 4
-  %root_s = call i32 @bvh_build_rec(ptr %bprims, i32 0, i32 %pii, i32 0, i32 1, <4 x float> %r_bmn_s, <4 x float> %r_bmx_s, <4 x float> %r_cmn_s, <4 x float> %r_cmx_s, ptr %nodes, ptr %node_cnt, ptr %ordered, ptr %ord_cnt)
+  %root_s = call i32 @bvh_build_rec(ptr %bprims, i32 0, i32 %pii, i32 0, i32 %policy, <4 x float> %r_bmn_s, <4 x float> %r_bmx_s, <4 x float> %r_cmn_s, <4 x float> %r_cmx_s, ptr %nodes, ptr %node_cnt, ptr %ordered, ptr %ord_cnt)
   %raw_bp_s = load ptr, ptr %raw_bprims, align 8
   call void @lml_free(ptr %raw_bp_s)
   %nc_ser = load i32, ptr %node_cnt, align 4
@@ -2841,7 +2866,7 @@ launch_tasks_go:
   store ptr %task_top_ids, ptr %tc4, align 8
   store ptr %task_src, ptr %tc5, align 8
   store ptr %task_cnt, ptr %tc6, align 8
-  store i32 1, ptr %tc7, align 4
+  store i32 %policy, ptr %tc7, align 4
   store ptr %task_order, ptr %tc8, align 8
   %ntsk64 = sext i32 %ntsk to i64
   call void @lml_parallel_for(i64 0, i64 %ntsk64, i64 1, ptr @bvh_build_task_worker, ptr %task_ctx)

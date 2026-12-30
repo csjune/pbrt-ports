@@ -400,6 +400,13 @@ done:
 ; near plane must lie strictly before the current hit.
 define dso_local i1 @pbrt_leaf_hit(%struct.Bounds3f %box, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t, i1 %initial) nounwind memory(none) {
 entry:
+  %range = call { float, float, i1 } @pbrt_ray_box(%struct.Bounds3f %box, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t, i1 %initial)
+  %hit = extractvalue { float, float, i1 } %range, 2
+  ret i1 %hit
+}
+
+define dso_local { float, float, i1 } @pbrt_ray_box(%struct.Bounds3f %box, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t, i1 %initial) nounwind memory(none) {
+entry:
   %up = call float @lml_next_float_up(float %t)
   %limit = select i1 %initial, float %up, float %t
   %g = call float @pbrt_gamma(i32 3)
@@ -431,7 +438,10 @@ entry:
   %after = fcmp ogt float %hiz, 0.0
   %inside = and i1 %before, %after
   %hit = and i1 %ordered, %inside
-  ret i1 %hit
+  %r0 = insertvalue { float, float, i1 } poison, float %loz, 0
+  %r1 = insertvalue { float, float, i1 } %r0, float %hiz, 1
+  %range = insertvalue { float, float, i1 } %r1, i1 %hit, 2
+  ret { float, float, i1 } %range
 }
 
 define internal %struct.Vec3f @vertex(ptr readonly captures(none) %blk, i32 %vertex, i32 %lane) nounwind memory(read) alwaysinline {

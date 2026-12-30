@@ -8,6 +8,7 @@ use numeric.linalg_shims
 use render.accel_extra
 use render.curves
 use render.intersection
+use render.order
 use render.materials
 use render.shapes
 use render.shapes_ext
@@ -226,9 +227,15 @@ fn v3_axis(v: rec.Vec3f, ax: i32) -> f64 {
     return r
 }
 
-// Fast Hoare 2-pointer partition of 32B-aligned bprims[start..end) by ((c2[dim] - c2min) * inv_ext) < thresh
-// Simultaneously computes exact <4 x float> (bmin, bmax, c2min, c2max) for both Left and Right children in 1 pass.
-fn hoare_partition_bprims_bounds(bprims: usize, start: i32, end: i32, dim: i32, split_thresh2: f64, out_lbmn: usize, out_lbmx: usize, out_lc2mn: usize, out_lc2mx: usize, out_rbmn: usize, out_rbmx: usize, out_rc2mn: usize, out_rc2mx: usize) -> i32 {
+// Use the same normalized coordinate for both binning and partitioning.
+// The reciprocal of a small extent can overflow.
+fn bucket(x: f64, low: f64, extent: f64) -> f64 {
+    let f: f64 = 12.0 as f64 * ((x - low) / extent)
+    if ffi.fabs_f64(f) < mem.f64_from_bits(0x7ff0000000000000) { return f }
+    return if x > low { 12.0 as f64 } else { 0.0 as f64 }
+}
+
+fn hoare_partition_bprims_bounds(bprims: usize, start: i32, end: i32, dim: i32, c2min: f64, c2ext: f64, threshold: f64, out_lbmn: usize, out_lbmx: usize, out_lc2mn: usize, out_lc2mx: usize, out_rbmn: usize, out_rbmx: usize, out_rc2mn: usize, out_rc2mx: usize) -> i32 {
     let inf_p: rec.F64x4 = v4_inf_pos()
     let inf_n: rec.F64x4 = v4_inf_neg()
     let dim64: i64 = dim as u32 as i64
@@ -291,7 +298,7 @@ fn hoare_partition_bprims_bounds(bprims: usize, start: i32, end: i32, dim: i32, 
             l_mn_z = vec.with_f64x4_3(l_mn, 0.0)
             l_mx_z = vec.with_f64x4_3(l_mx, 0.0)
             l_c2 = vec.fadd_f64x4(l_mn_z, l_mx_z)
-            if !(lca < split_thresh2) {
+            if !(bucket(lca, c2min, c2ext) < threshold) {
                 exit_scan_lo = 1
                 break
             }
@@ -351,7 +358,7 @@ fn hoare_partition_bprims_bounds(bprims: usize, start: i32, end: i32, dim: i32, 
             r_mn_z = vec.with_f64x4_3(r_mn, 0.0)
             r_mx_z = vec.with_f64x4_3(r_mx, 0.0)
             r_c2 = vec.fadd_f64x4(r_mn_z, r_mx_z)
-            if rca < split_thresh2 {
+            if bucket(rca, c2min, c2ext) < threshold {
                 exit_scan_hi = 1
                 break
             }
@@ -428,7 +435,7 @@ fn leaf_count(address: usize) -> i32 {
     return (lo & 32767) | (hi << 15)
 }
 
-fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32, bmin_in: rec.F64x4, bmax_in: rec.F64x4, c2min_in: rec.F64x4, c2max_in: rec.F64x4, nodes: usize, node_cnt_p: usize, ordered: usize, ord_cnt_p: usize) -> i32 {
+fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, policy: i32, bmin_in: rec.F64x4, bmax_in: rec.F64x4, c2min_in: rec.F64x4, c2max_in: rec.F64x4, nodes: usize, node_cnt_p: usize, ordered: usize, ord_cnt_p: usize) -> i32 {
     let bk_min: usize = mem.stack(384, 32)
     let bk_max: usize = mem.stack(384, 32)
     let bk_cnt: usize = mem.stack(48, 16)
@@ -447,7 +454,7 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
     let box_n: rec.Bounds3f = v4_to_bounds3(bmin_in, bmax_in)
     let n_prims: i32 = end - start
     codec.write_bounds3f(node_p + layout.LINEAR_BVH_NODE_BOUNDS, box_n)
-    let le_leaf: bool = n_prims <= leaf_stop
+    let le_leaf: bool = n_prims <= 1 || box_sa_v4(bmin_in, bmax_in) == 0.0 as f64
     let deep_cap: bool = depth >= 126
     if !(le_leaf || deep_cap) {
         var visit_equal_split: bool = false
@@ -458,7 +465,12 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
         let c2ext: f64 = c2max - c2min
         var mid_f: i32 = 0
         if c2ext > 0.0 {
-            if depth >= 64 {
+            if policy < 0 {
+                mid_f = order.split(bprims, start, end, dim, policy == -2, c2min, c2max)
+                compute_bounds_v4(bprims, start, mid_f, lbmn_a, lbmx_a, lc2mn_a, lc2mx_a)
+                compute_bounds_v4(bprims, mid_f, end, rbmn_a, rbmx_a, rc2mn_a, rc2mx_a)
+                visit_build_children = true
+            } else if depth >= 64 {
                 visit_equal_split = true
             } else {
                 if n_prims == 2 {
@@ -522,7 +534,6 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
                         }
                         bk = bk1
                     }
-                    let inv_ext: f64 = 12.0 / c2ext
                     let dim64: i64 = dim as u32 as i64
                     var fi: i32 = start
                     loop {
@@ -536,7 +547,7 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
                         let fmx: rec.F64x4 = codec.read_f64x4(fp1)
                         let fmn_z: rec.F64x4 = vec.with_f64x4_3(fmn, 0.0)
                         let fmx_z: rec.F64x4 = vec.with_f64x4_3(fmx, 0.0)
-                        let fpos: f64 = (fca - c2min) * inv_ext
+                        let fpos: f64 = bucket(fca, c2min, c2ext)
                         let fp0_c: f64 = if fpos >= 0.0 { fpos } else { 0.0 }
                         let bid64: i64 = (if fp0_c <= 11.0 { fp0_c } else { 11.0 }) as i32 as u32 as i64
                         let smn_p: usize = bk_min + bid64 as usize * 32
@@ -614,7 +625,7 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
                         let rcost: f64 = rcnt_n as f64 * rsa
                         let lc: f64 = mem.load_f64(costs + ri as usize * 8)
                         let tot_lr: f64 = lc + rcost
-                        let better: bool = tot_lr < best_lr
+                        let better: bool = tot_lr <= best_lr
                         best_lr_n = if better { tot_lr } else { best_lr }
                         best_s_loop = if better { ri as i32 } else { best_split }
                         let ri1: i64 = ri - 1
@@ -632,8 +643,8 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
                     let best_c_n: f64 = 0.5 + (if sa_pos { best_lr_n / sa_total } else { 0.0 })
                     let best_s_n: i32 = if sa_pos { best_s_loop } else { 10 }
                     let do_split0: bool = best_c_n < n_prims as f64
-                    if do_split0 || (n_prims > 4) {
-                        let mid: i32 = hoare_partition_bprims_bounds(bprims, start, end, dim, c2min + ((best_s_n + 1) as f64 * (c2ext / 12.0)), lbmn_a, lbmx_a, lc2mn_a, lc2mx_a, rbmn_a, rbmx_a, rc2mn_a, rc2mx_a)
+                    if do_split0 || (n_prims > policy) {
+                        let mid: i32 = hoare_partition_bprims_bounds(bprims, start, end, dim, c2min, c2ext, (best_s_n + 1) as f64, lbmn_a, lbmx_a, lc2mn_a, lc2mx_a, rbmn_a, rbmx_a, rc2mn_a, rc2mx_a)
                         let bad_l: bool = mid == start
                         if bad_l || (mid == end) {
                             let half_m: i32 = start + (n_prims >> 1)
@@ -666,8 +677,8 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
             let rc2mn: rec.F64x4 = codec.read_f64x4(rc2mn_a)
             let rc2mx: rec.F64x4 = codec.read_f64x4(rc2mx_a)
             let depth1: i32 = depth + 1
-            bvh_build_rec(bprims, start, mid_f, depth1, leaf_stop, lbmn, lbmx, lc2mn, lc2mx, nodes, node_cnt_p, ordered, ord_cnt_p)
-            let c_right: i32 = bvh_build_rec(bprims, mid_f, end, depth1, leaf_stop, rbmn, rbmx, rc2mn, rc2mx, nodes, node_cnt_p, ordered, ord_cnt_p)
+            bvh_build_rec(bprims, start, mid_f, depth1, policy, lbmn, lbmx, lc2mn, lc2mx, nodes, node_cnt_p, ordered, ord_cnt_p)
+            let c_right: i32 = bvh_build_rec(bprims, mid_f, end, depth1, policy, rbmn, rbmx, rc2mn, rc2mx, nodes, node_cnt_p, ordered, ord_cnt_p)
             mem.store_i32(node_p + layout.LINEAR_BVH_NODE_OFFSET, c_right)
             mem.store_i16(node_p + layout.LINEAR_BVH_NODE_COUNT, 0)
             mem.store_u8(node_p + layout.LINEAR_BVH_NODE_AXIS, dim as u8)
@@ -880,7 +891,7 @@ fn top_bucket_worker(s_lo: i64, s_hi: i64, tid: i32, ctx: usize) {
     let nsl: i32 = mem.load_i32(ctx + layout.TOP_BUCKET_CTX_N_SLICES)
     let dim: i32 = mem.load_i32(ctx + layout.TOP_BUCKET_CTX_DIMENSION)
     let c2min: f64 = mem.load_f64(ctx + layout.TOP_BUCKET_CTX_CENTROID_MIN)
-    let inv_ext: f64 = mem.load_f64(ctx + layout.TOP_BUCKET_CTX_INVERSE_EXTENT)
+    let c2ext: f64 = mem.load_f64(ctx + layout.TOP_BUCKET_CTX_INVERSE_EXTENT)
     let slices: usize = mem.load_usize(ctx + layout.TOP_BUCKET_CTX_OUTPUTS)
     let dim64: i64 = dim as u32 as i64
     let n64: i64 = (end - start) as i64
@@ -923,7 +934,7 @@ fn top_bucket_worker(s_lo: i64, s_hi: i64, tid: i32, ctx: usize) {
                 let fmx: rec.F64x4 = codec.read_f64x4(fp1)
                 let fmn_z: rec.F64x4 = vec.with_f64x4_3(fmn, 0.0)
                 let fmx_z: rec.F64x4 = vec.with_f64x4_3(fmx, 0.0)
-                let fpos: f64 = (fca - c2min) * inv_ext
+                let fpos: f64 = bucket(fca, c2min, c2ext)
                 let fp0_c: f64 = if fpos >= 0.0 { fpos } else { 0.0 }
                 let bid64: i64 = (if fp0_c <= 11.0 { fp0_c } else { 11.0 }) as i32 as u32 as i64
                 let smn_p: usize = sl_mn + bid64 as usize * 32
@@ -967,7 +978,6 @@ fn bvh_top_split_ser(bprims: usize, start: i32, end: i32, bmin_in: rec.F64x4, bm
     if !(c2ext > 0.0) {
         return 0
     } else {
-        let inv_ext: f64 = 12.0 / c2ext
         let dim64: i64 = dim as u32 as i64
         var bk: i64 = 0
         var fi: i32 = 0
@@ -994,7 +1004,7 @@ fn bvh_top_split_ser(bprims: usize, start: i32, end: i32, bmin_in: rec.F64x4, bm
             let fmx: rec.F64x4 = codec.read_f64x4(fp1)
             let fmn_z: rec.F64x4 = vec.with_f64x4_3(fmn, 0.0)
             let fmx_z: rec.F64x4 = vec.with_f64x4_3(fmx, 0.0)
-            let fpos: f64 = (fca - c2min) * inv_ext
+            let fpos: f64 = bucket(fca, c2min, c2ext)
             let fp0_c: f64 = if fpos >= 0.0 { fpos } else { 0.0 }
             let bid64: i64 = (if fp0_c <= 11.0 { fp0_c } else { 11.0 }) as i32 as u32 as i64
             let smn_p: usize = bk_min + bid64 as usize * 32
@@ -1071,7 +1081,7 @@ fn bvh_top_split_ser(bprims: usize, start: i32, end: i32, bmin_in: rec.F64x4, bm
             let rcost: f64 = rcnt_n as f64 * rsa
             let lc: f64 = mem.load_f64(costs + ri as usize * 8)
             let tot_lr: f64 = lc + rcost
-            let better: bool = tot_lr < best_lr
+            let better: bool = tot_lr <= best_lr
             let best_lr_n: f64 = if better { tot_lr } else { best_lr }
             best_s_loop = if better { ri as i32 } else { best_split }
             let ri1: i64 = ri - 1
@@ -1085,8 +1095,8 @@ fn bvh_top_split_ser(bprims: usize, start: i32, end: i32, bmin_in: rec.F64x4, bm
             best_lr = best_lr_n
             best_split = best_s_loop
         }
-        let st_off: f64 = ((if sa_total > 0.0 { best_s_loop } else { 10 }) + 1) as f64 * (c2ext / 12.0)
-        let mid: i32 = hoare_partition_bprims_bounds(bprims, start, end, dim, c2min + st_off, out_lbmn, out_lbmx, out_lc2mn, out_lc2mx, out_rbmn, out_rbmx, out_rc2mn, out_rc2mx)
+        let best_s_n: i32 = if sa_total > 0.0 { best_s_loop } else { 10 }
+        let mid: i32 = hoare_partition_bprims_bounds(bprims, start, end, dim, c2min, c2ext, (best_s_n + 1) as f64, out_lbmn, out_lbmx, out_lc2mn, out_lc2mx, out_rbmn, out_rbmx, out_rc2mn, out_rc2mx)
         let bad_l: bool = mid == start
         if !(bad_l || (mid == end)) {
             mem.store_i32(out_dim, dim)
@@ -1182,7 +1192,6 @@ fn bvh_top_split_par(bprims: usize, start: i32, end: i32, bmin_in: rec.F64x4, bm
     if !(c2ext > 0.0) {
         return 0
     } else {
-        let inv_ext: f64 = 12.0 / c2ext
         let nsl_raw: i32 = n_prims >> 14
         let nsl_a: i32 = if nsl_raw < 16 { 16 } else { nsl_raw }
         let nsl: i32 = if nsl_a > 64 { 64 } else { nsl_a }
@@ -1193,7 +1202,7 @@ fn bvh_top_split_par(bprims: usize, start: i32, end: i32, bmin_in: rec.F64x4, bm
         mem.store_i32(k_ctx + layout.TOP_BUCKET_CTX_N_SLICES, nsl)
         mem.store_i32(k_ctx + layout.TOP_BUCKET_CTX_DIMENSION, dim)
         mem.store_f64(k_ctx + layout.TOP_BUCKET_CTX_CENTROID_MIN, c2min)
-        mem.store_f64(k_ctx + layout.TOP_BUCKET_CTX_INVERSE_EXTENT, inv_ext)
+        mem.store_f64(k_ctx + layout.TOP_BUCKET_CTX_INVERSE_EXTENT, c2ext)
         mem.store_usize(k_ctx + layout.TOP_BUCKET_CTX_OUTPUTS, k_outs)
         ffi.lml_parallel_for(0, nsl64, 1, mem.function(top_bucket_worker), k_ctx)
         var rbk: i64 = 0
@@ -1289,7 +1298,7 @@ fn bvh_top_split_par(bprims: usize, start: i32, end: i32, bmin_in: rec.F64x4, bm
             let rcost: f64 = rcnt_n as f64 * rsa
             let lc: f64 = mem.load_f64(costs + ri as usize * 8)
             let tot_lr: f64 = lc + rcost
-            let better: bool = tot_lr < best_lr
+            let better: bool = tot_lr <= best_lr
             let best_lr_n: f64 = if better { tot_lr } else { best_lr }
             best_s_loop = if better { ri as i32 } else { best_split }
             let ri1: i64 = ri - 1
@@ -1303,8 +1312,8 @@ fn bvh_top_split_par(bprims: usize, start: i32, end: i32, bmin_in: rec.F64x4, bm
             best_lr = best_lr_n
             best_split = best_s_loop
         }
-        let st_off: f64 = ((if sa_total > 0.0 { best_s_loop } else { 10 }) + 1) as f64 * (c2ext / 12.0)
-        let mid: i32 = hoare_partition_bprims_bounds(bprims, start, end, dim, c2min + st_off, out_lbmn, out_lbmx, out_lc2mn, out_lc2mx, out_rbmn, out_rbmx, out_rc2mn, out_rc2mx)
+        let best_s_n: i32 = if sa_total > 0.0 { best_s_loop } else { 10 }
+        let mid: i32 = hoare_partition_bprims_bounds(bprims, start, end, dim, c2min, c2ext, (best_s_n + 1) as f64, out_lbmn, out_lbmx, out_lc2mn, out_lc2mx, out_rbmn, out_rbmx, out_rc2mn, out_rc2mx)
         let bad_l: bool = mid == start
         if !(bad_l || (mid == end)) {
             mem.store_i32(out_dim, dim)
@@ -1332,7 +1341,7 @@ fn bvh_build_task_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
     let task_top_ids: usize = mem.load_usize(ctx + layout.BVH_BUILD_TASK_CTX_TASK_TOP_IDS)
     let task_src: usize = mem.load_usize(ctx + layout.BVH_BUILD_TASK_CTX_TASK_SRC)
     let task_cnt: usize = mem.load_usize(ctx + layout.BVH_BUILD_TASK_CTX_TASK_CNT)
-    let leaf_stop: i32 = mem.load_i32(ctx + layout.BVH_BUILD_TASK_CTX_LEAF_STOP)
+    let policy: i32 = mem.load_i32(ctx + layout.BVH_BUILD_TASK_CTX_LEAF_STOP)
     let task_order: usize = mem.load_usize(ctx + layout.BVH_BUILD_TASK_CTX_TASK_ORDER)
     if lo >= hi {
         return
@@ -1353,7 +1362,7 @@ fn bvh_build_task_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
         let base_node: i32 = 512 + (s << 1)
         mem.store_i32(local_nc, base_node)
         mem.store_i32(local_oc, s)
-        bvh_build_rec(bprims, s, e, d, leaf_stop, bmn, bmx, cmn, cmx, tmp_nodes, local_nc, ordered, local_oc)
+        bvh_build_rec(bprims, s, e, d, policy, bmn, bmx, cmn, cmx, tmp_nodes, local_nc, ordered, local_oc)
         let end_node: i32 = mem.load_i32(local_nc)
         let cnt_k: i32 = end_node - base_node
         mem.store_i32(task_src + k as usize * 4, base_node)
@@ -1442,6 +1451,12 @@ pub fn bvh_build_all(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, 
 }
 
 pub fn bvh_build_ex(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n_shapes: i32, curves_2: usize, n_curves: i32, instances: usize, n_instances: i32, textures: usize) -> i32 {
+    return bvh_build_config(bvh, meshes, n_meshes, shapes_2, n_shapes, curves_2, n_curves, instances, n_instances, textures, 4)
+}
+
+// Positive values set the SAH primitive limit. -1 selects equal counts
+// and -2 selects midpoint splitting, both with a single-primitive stop.
+pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n_shapes: i32, curves_2: usize, n_curves: i32, instances: usize, n_instances: i32, textures: usize, policy: i32) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let raw_bprims: usize = mem.stack(8, 8)
     let node_cnt: usize = mem.stack(4, 4)
@@ -1621,7 +1636,7 @@ pub fn bvh_build_ex(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n
                     var visit_run_ser: bool = false
                     var nodes_fin: usize = 0
                     var nc: i32 = 0
-                    if pii >= 32768 && has_mt {
+                    if pii >= 32768 && has_mt && policy > 0 {
                         let nsl_r_raw: i32 = pii >> 14
                         let nsl_r_a: i32 = if nsl_r_raw < 16 { 16 } else { nsl_r_raw }
                         let nsl_r: i32 = if nsl_r_a > 64 { 64 } else { nsl_r_a }
@@ -1924,7 +1939,7 @@ pub fn bvh_build_ex(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n
                             mem.store_usize(task_ctx + layout.BVH_BUILD_TASK_CTX_TASK_TOP_IDS, task_top_ids)
                             mem.store_usize(task_ctx + layout.BVH_BUILD_TASK_CTX_TASK_SRC, task_src)
                             mem.store_usize(task_ctx + layout.BVH_BUILD_TASK_CTX_TASK_CNT, task_cnt)
-                            mem.store_i32(task_ctx + layout.BVH_BUILD_TASK_CTX_LEAF_STOP, 1)
+                            mem.store_i32(task_ctx + layout.BVH_BUILD_TASK_CTX_LEAF_STOP, policy)
                             mem.store_usize(task_ctx + layout.BVH_BUILD_TASK_CTX_TASK_ORDER, task_order)
                             let ntsk64: i64 = ntsk as i64
                             ffi.lml_parallel_for(0, ntsk64, 1, mem.function(bvh_build_task_worker), task_ctx)
@@ -1993,7 +2008,7 @@ pub fn bvh_build_ex(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n
                         let r_cmx_s: rec.F64x4 = codec.read_f64x4(root_c2mx_a)
                         mem.store_i32(node_cnt, 0)
                         mem.store_i32(ord_cnt, 0)
-                        bvh_build_rec(bprims, 0, pii, 0, 1, r_bmn_s, r_bmx_s, r_cmn_s, r_cmx_s, nodes, node_cnt, ordered, ord_cnt)
+                        bvh_build_rec(bprims, 0, pii, 0, policy, r_bmn_s, r_bmx_s, r_cmn_s, r_cmx_s, nodes, node_cnt, ordered, ord_cnt)
                         let raw_bp_s: usize = mem.load_usize(raw_bprims)
                         ffi.lml_free(raw_bp_s)
                         let nc_ser: i32 = mem.load_i32(node_cnt)

@@ -5,6 +5,8 @@ use abi.records as rec
 use numeric.lanes as vec
 use numeric.linalg_shims
 use render.curves
+use render.intersection
+use render.order
 use render.shapes
 use std.native as mem
 
@@ -515,175 +517,162 @@ fn kd_push_indices(kd: usize, ids: usize, count: i32) -> i32 {
     return cnt
 }
 
-fn kd_build_rec(kd: usize, nbnd: rec.Bounds3f, pbounds: usize, pids: usize, n: i32, depth: i32) -> i32 {
-    let nidx: i32 = kd_alloc_node(kd)
-    if nidx < 0 {
-        return -1
+type KdSettings {
+    maximum: i32,
+    intersect_cost: f64,
+    traversal_cost: f64,
+    bonus: f64,
+}
+
+type KdCut {
+    offset: i32,
+    cost: f64,
+}
+
+fn kd_with_axis(v: rec.Vec3f, axis: i32, value: f64) -> rec.Vec3f {
+    if axis == 0 { return linalg_shims.vec3_make(value, v.y, v.z) }
+    if axis == 1 { return vec.with_vec3f_1(v, value) }
+    return vec.with_vec3f_2(v, value)
+}
+
+// Sort both events of each primitive. Start precedes end at an equal
+// coordinate. Edges at the split itself do not enter either child's list.
+fn kd_cut(box: rec.Bounds3f, axis: i32, bounds: usize, ids: usize, n: i32, edges: usize, options: KdSettings) -> KdCut {
+    var i: i32 = 0
+    while i < n {
+        let id: i32 = mem.load_i32(ids + i as usize * 4)
+        let b: rec.Bounds3f = codec.read_bounds3f(bounds + id as usize * layout.BOUNDS3F_SIZE)
+        let at: usize = edges + 2 * i as usize * order.EDGE_SIZE
+        mem.store_f64(at, v3_ax(b.lo, axis))
+        mem.store_i32(at + order.EDGE_TAG, id << 1)
+        mem.store_f64(at + order.EDGE_SIZE, v3_ax(b.hi, axis))
+        mem.store_i32(at + order.EDGE_SIZE + order.EDGE_TAG, (id << 1) | 1)
+        i = i + 1
     }
-    let is_leaf0: bool = n <= 4
-    if !(is_leaf0 || (depth <= 0)) {
-        let bmin: rec.Vec3f = nbnd.lo
-        let bmax: rec.Vec3f = nbnd.hi
-        let ax: i32 = linalg_shims.bounds3_longest_axis(nbnd)
-        let lo_a: f64 = v3_ax(bmin, ax)
-        let hi_a: f64 = v3_ax(bmax, ax)
-        let span: f64 = hi_a - lo_a
-        if span > 1e-06 {
-            let sa_tot: f64 = linalg_shims.bounds3_surface_area(nbnd)
-            if sa_tot > 0.0 {
-                let inv_sa: f64 = 1.0 / sa_tot
-                let leaf_cost: f64 = 80.0 * n as f64
-                let o1: i32 = (ax + 1) % 3
-                let o2: i32 = (ax + 2) % 3
-                let d1_hi: f64 = v3_ax(bmax, o1)
-                let d1_lo: f64 = v3_ax(bmin, o1)
-                let d2_hi: f64 = v3_ax(bmax, o2)
-                let d2_lo: f64 = v3_ax(bmin, o2)
-                let d1: f64 = d1_hi - d1_lo
-                let d2: f64 = d2_hi - d2_lo
-                let d1d2: f64 = d1 * d2
-                let d1p2: f64 = d1 + d2
-                var ci: i32 = 1
-                var best_c: f64 = leaf_cost
-                var best_t: f64 = 0.0
-                var best_ok: i32 = 0
-                while !(ci >= 8) {
-                    let t_sp: f64 = lo_a + ((ci as f64 * 0.125) * span)
-                    var pi: i32 = 0
-                    var nl: i32 = 0
-                    var nr: i32 = 0
-                    var nl1: i32 = 0
-                    var nr1: i32 = 0
-                    loop {
-                        let pid: i32 = mem.load_i32(pids + pi as i64 as usize * 4)
-                        let pb: rec.Bounds3f = codec.read_bounds3f(pbounds + pid as i64 as usize * layout.BOUNDS3F_SIZE)
-                        let plo: f64 = v3_ax(pb.lo, ax)
-                        let phi_v: f64 = v3_ax(pb.hi, ax)
-                        let in_l: bool = plo <= t_sp
-                        let in_r: bool = phi_v >= t_sp
-                        nl1 = nl + in_l as i32
-                        nr1 = nr + in_r as i32
-                        let pi1: i32 = pi + 1
-                        if !(pi1 < n) {
-                            break
-                        }
-                        pi = pi1
-                        nl = nl1
-                        nr = nr1
-                    }
-                    let dl: f64 = t_sp - lo_a
-                    let dr: f64 = hi_a - t_sp
-                    let sl: f64 = 2.0 * (d1d2 + (dl * d1p2))
-                    let sr: f64 = 2.0 * (d1d2 + (dr * d1p2))
-                    let pl: f64 = sl * inv_sa
-                    let pr: f64 = sr * inv_sa
-                    let cl: f64 = pl * nl1 as f64
-                    let csum: f64 = cl + (pr * nr1 as f64)
-                    let ez0: bool = nl1 == 0
-                    let ebon: f64 = if ez0 || (nr1 == 0) { 0.5 } else { 1.0 }
-                    let cost: f64 = 15.0 + (ebon * (80.0 * csum))
-                    let red_l: bool = nl1 < n
-                    let reduces: bool = red_l || (nr1 < n)
-                    let better: bool = (cost < best_c) && reduces
-                    let best_c1: f64 = if better { cost } else { best_c }
-                    let best_t1: f64 = if better { t_sp } else { best_t }
-                    let best_ok1: i32 = if better { 1 } else { best_ok }
-                    let ci1: i32 = ci + 1
-                    ci = ci1
-                    best_c = best_c1
-                    best_t = best_t1
-                    best_ok = best_ok1
-                }
-                if best_ok != 0 {
-                    let sbytes: i64 = n as i64 << 2
-                    let l_ids: usize = ffi.lml_alloc_zero_with_hugepage_hint(sbytes)
-                    let r_ids: usize = ffi.lml_alloc_zero_with_hugepage_hint(sbytes)
-                    let ln: bool = l_ids == 0
-                    if ln || (r_ids == 0) {
-                        ffi.lml_free(l_ids)
-                        ffi.lml_free(r_ids)
-                        return -1
-                    }
-                    var qi: i32 = 0
-                    var ql: i32 = 0
-                    var qr: i32 = 0
-                    var ql1: i32 = 0
-                    var qr1: i32 = 0
-                    loop {
-                        let qpid: i32 = mem.load_i32(pids + qi as i64 as usize * 4)
-                        let qpb: rec.Bounds3f = codec.read_bounds3f(pbounds + qpid as i64 as usize * layout.BOUNDS3F_SIZE)
-                        let qlo: f64 = v3_ax(qpb.lo, ax)
-                        let qhi: f64 = v3_ax(qpb.hi, ax)
-                        if qlo <= best_t {
-                            mem.store_i32(l_ids + ql as i64 as usize * 4, qpid)
-                            let ql_a: i32 = ql + 1
-                            ql1 = ql_a
-                        } else {
-                            ql1 = ql
-                        }
-                        if qhi >= best_t {
-                            mem.store_i32(r_ids + qr as i64 as usize * 4, qpid)
-                            let qr_a: i32 = qr + 1
-                            qr1 = qr_a
-                        } else {
-                            qr1 = qr
-                        }
-                        let qi1: i32 = qi + 1
-                        if !(qi1 < n) {
-                            break
-                        }
-                        qi = qi1
-                        ql = ql1
-                        qr = qr1
-                    }
-                    let is_ax0: bool = ax == 0
-                    let is_ax1: bool = ax == 1
-                    let lmx: f64 = if is_ax0 { best_t } else { bmax.x }
-                    let lmy: f64 = if is_ax1 { best_t } else { bmax.y }
-                    let is_ax2: bool = ax == 2
-                    let lmax: rec.Vec3f = linalg_shims.vec3_make(lmx, lmy, if is_ax2 { best_t } else { bmax.z })
-                    let lb0: rec.Bounds3f = rec.Bounds3f { lo: bmin, hi: rec.zero_vec3f() }
-                    let lbnd: rec.Bounds3f = vec.with_bounds3f_1(lb0, lmax)
-                    let rmx: f64 = if is_ax0 { best_t } else { bmin.x }
-                    let rmy: f64 = if is_ax1 { best_t } else { bmin.y }
-                    let rmin: rec.Vec3f = linalg_shims.vec3_make(rmx, rmy, if is_ax2 { best_t } else { bmin.z })
-                    let rb0: rec.Bounds3f = rec.Bounds3f { lo: rmin, hi: rec.zero_vec3f() }
-                    let rbnd: rec.Bounds3f = vec.with_bounds3f_1(rb0, bmax)
-                    let d1_rec: i32 = depth - 1
-                    let lchild: i32 = kd_build_rec(kd, lbnd, pbounds, l_ids, ql1, d1_rec)
-                    ffi.lml_free(l_ids)
-                    if lchild < 0 {
-                        ffi.lml_free(r_ids)
-                        return -1
-                    }
-                    let rchild: i32 = kd_build_rec(kd, rbnd, pbounds, r_ids, qr1, d1_rec)
-                    ffi.lml_free(r_ids)
-                    if rchild < 0 {
-                        return -1
-                    }
-                    let nodes2: usize = mem.load_usize(kd + layout.KD_TREE_NODES)
-                    let nd2: usize = nodes2 + nidx as i64 as usize * layout.KD_NODE_SIZE
-                    let fl_i: i32 = (rchild << 2) | ax
-                    mem.store_i32(nd2 + layout.KD_NODE_FLAGS, fl_i)
-                    mem.store_f64(nd2 + layout.KD_NODE_SPLIT, best_t)
-                    return nidx
-                }
+    order.sort_edges(edges, 2 * n)
+    let d: rec.Vec3f = linalg_shims.vec3_sub(box.hi, box.lo)
+    let a: f64 = v3_ax(d, (axis + 1) % 3)
+    let b: f64 = v3_ax(d, (axis + 2) % 3)
+    let lo: f64 = v3_ax(box.lo, axis)
+    let hi: f64 = v3_ax(box.hi, axis)
+    let one: f64 = 1.0
+    let two: f64 = 2.0
+    let area: f64 = two * (d.x * d.y + d.x * d.z + d.y * d.z)
+    let inv: f64 = one / area
+    var best: f64 = mem.f64_from_bits(0x7ff0000000000000)
+    var offset: i32 = -1
+    var below: i32 = 0
+    var above: i32 = n
+    i = 0
+    while i < 2 * n {
+        let e: usize = edges + i as usize * order.EDGE_SIZE
+        let point: f64 = mem.load_f64(e)
+        let ending: i32 = mem.load_i32(e + order.EDGE_TAG) & 1
+        above = above - ending
+        if point > lo && point < hi {
+            let left: f64 = two * (a * b + (point - lo) * (a + b)) * inv
+            let right: f64 = two * (a * b + (hi - point) * (a + b)) * inv
+            let empty: f64 = if below == 0 || above == 0 { options.bonus } else { 0.0 as f64 }
+            let cost: f64 = options.traversal_cost + options.intersect_cost * (one - empty) * (left * below as f64 + right * above as f64)
+            if cost < best {
+                best = cost
+                offset = i
             }
         }
+        below = below + 1 - ending
+        i = i + 1
     }
-    let first: i32 = kd_push_indices(kd, pids, n)
-    if first < 0 {
+    return KdCut { offset: offset, cost: best }
+}
+
+fn kd_leaf(kd: usize, index: i32, ids: usize, n: i32) -> i32 {
+    let first: i32 = if n > 0 { kd_push_indices(kd, ids, n) } else { 0 }
+    if first < 0 { return -1 }
+    let node: usize = mem.load_usize(kd + layout.KD_TREE_NODES) + index as usize * layout.KD_NODE_SIZE
+    mem.store_i32(node + layout.KD_NODE_FLAGS, (n << 2) | 3)
+    mem.store_f64(node + layout.KD_NODE_SPLIT, mem.f64_from_bits(first as u64))
+    return index
+}
+
+fn kd_build_rec(kd: usize, box: rec.Bounds3f, bounds: usize, ids: usize, n: i32, depth: i32, edges: usize, options: KdSettings, bad: i32) -> i32 {
+    let index: i32 = kd_alloc_node(kd)
+    if index < 0 { return -1 }
+    if n <= options.maximum || depth <= 0 { return kd_leaf(kd, index, ids, n) }
+    let d: rec.Vec3f = linalg_shims.vec3_sub(box.hi, box.lo)
+    var axis: i32 = if d.x > d.y && d.x > d.z { 0 } else { if d.y > d.z { 1 } else { 2 } }
+    var cut: KdCut = kd_cut(box, axis, bounds, ids, n, edges, options)
+    var retries: i32 = 0
+    while cut.offset < 0 && retries < 2 {
+        axis = (axis + 1) % 3
+        cut = kd_cut(box, axis, bounds, ids, n, edges, options)
+        retries = retries + 1
+    }
+    let leaf_cost: f64 = options.intersect_cost * n as f64
+    let bad_next: i32 = if cut.cost > leaf_cost { bad + 1 } else { bad }
+    if cut.offset < 0 || bad_next >= 3 || (n < 16 && cut.cost > 4.0 as f64 * leaf_cost) {
+        return kd_leaf(kd, index, ids, n)
+    }
+
+    // Once the events are built, the input ID array can hold the lower
+    // child. Keep only the upper child across the recursive call.
+    let right: usize = ffi.lml_alloc(n as i64 * 4)
+    if right == 0 { return -1 }
+    let value: f64 = mem.load_f64(edges + cut.offset as usize * order.EDGE_SIZE)
+    var below: i32 = 0
+    var above: i32 = 0
+    var i: i32 = 0
+    while i < 2 * n {
+        let tag: i32 = mem.load_i32(edges + i as usize * order.EDGE_SIZE + order.EDGE_TAG)
+        if i < cut.offset && (tag & 1) == 0 {
+            mem.store_i32(ids + below as usize * 4, tag >> 1)
+            below = below + 1
+        }
+        if i > cut.offset && (tag & 1) != 0 {
+            mem.store_i32(right + above as usize * 4, tag >> 1)
+            above = above + 1
+        }
+        i = i + 1
+    }
+    let lower: rec.Bounds3f = rec.Bounds3f { lo: box.lo, hi: kd_with_axis(box.hi, axis, value) }
+    let upper: rec.Bounds3f = rec.Bounds3f { lo: kd_with_axis(box.lo, axis, value), hi: box.hi }
+    let l: i32 = kd_build_rec(kd, lower, bounds, ids, below, depth - 1, edges, options, bad_next)
+    if l < 0 {
+        ffi.lml_free(right)
         return -1
     }
-    let nodes: usize = mem.load_usize(kd + layout.KD_TREE_NODES)
-    let nd: usize = nodes + nidx as i64 as usize * layout.KD_NODE_SIZE
-    let fl: i32 = (n << 2) | 3
-    mem.store_i32(nd + layout.KD_NODE_FLAGS, fl)
-    mem.store_f64(nd + layout.KD_NODE_SPLIT, mem.f64_from_bits(first as u32 as i64 as u64))
-    return nidx
+    let r: i32 = kd_build_rec(kd, upper, bounds, right, above, depth - 1, edges, options, bad_next)
+    ffi.lml_free(right)
+    if r < 0 { return -1 }
+    let node: usize = mem.load_usize(kd + layout.KD_TREE_NODES) + index as usize * layout.KD_NODE_SIZE
+    mem.store_i32(node + layout.KD_NODE_FLAGS, (r << 2) | axis)
+    mem.store_f64(node + layout.KD_NODE_SPLIT, value)
+    return index
+}
+
+// The iterative traversal stack holds 64 outstanding splits.
+fn kd_build_root(kd: usize, box: rec.Bounds3f, bounds: usize, ids: usize, n: i32, settings: usize) -> i32 {
+    var depth: i32 = -1
+    var opt: KdSettings = KdSettings { maximum: 1, intersect_cost: 5.0 as f64, traversal_cost: 1.0 as f64, bonus: 0.5 as f64 }
+    if settings != 0 {
+        let limit: i32 = mem.load_i32(settings)
+        depth = mem.load_i32(settings + 4)
+        opt = KdSettings { maximum: if limit > 0 { limit } else { 1 }, intersect_cost: mem.load_i32(settings + 8) as f64, traversal_cost: mem.load_i32(settings + 12) as f64, bonus: mem.load_f64(settings + 16) }
+    }
+    if depth <= 0 { depth = 8 + (13 * order.floor_log2(n) + 5) / 10 }
+    if depth > 64 { depth = 64 }
+    if n <= opt.maximum { return kd_build_rec(kd, box, bounds, ids, n, depth, 0, opt, 0) }
+    let edges: usize = ffi.lml_alloc(n as i64 * 2 * order.EDGE_SIZE as i64)
+    if edges == 0 { return -1 }
+    let root: i32 = kd_build_rec(kd, box, bounds, ids, n, depth, edges, opt, 0)
+    ffi.lml_free(edges)
+    return root
 }
 
 pub fn kdtree_build(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n_shapes: i32, curves_2: usize, n_curves: i32) {
+    kdtree_build_config(bvh, meshes, n_meshes, shapes_2, n_shapes, curves_2, n_curves, 0)
+}
+
+pub fn kdtree_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n_shapes: i32, curves_2: usize, n_curves: i32, settings: usize) {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let f6: usize = bvh + layout.PBRT_BVH_WORLD_BOUNDS
     let f11: usize = bvh + layout.PBRT_BVH_KDTREE
@@ -819,7 +808,7 @@ pub fn kdtree_build(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n
     mem.store_i32(kd + layout.KD_TREE_N_PRIMS, ntot)
     codec.write_bounds3f(kd + layout.KD_TREE_WORLD_BOUNDS, wb_c)
     codec.write_bounds3f(f6, wb_c)
-    let root: i32 = kd_build_rec(kd, wb_c, pbounds, init_ids, ntot, 24)
+    let root: i32 = kd_build_root(kd, wb_c, pbounds, init_ids, ntot, settings)
     ffi.lml_free(pbounds)
     ffi.lml_free(init_ids)
     if root < 0 {
@@ -844,107 +833,9 @@ pub fn kdtree_free(kd: usize) {
 
 // Ray-AABB slab test returning [t0, t1]; handles d == 0 grazing faces without 0*Inf NaN
 fn kd_ray_box(b: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, out_t0: usize, out_t1: usize) -> i32 {
-    let p0: rec.Vec3f = b.lo
-    let p1: rec.Vec3f = b.hi
-    let ox: f64 = ro.x
-    let oy: f64 = ro.y
-    let oz: f64 = ro.z
-    let dx: f64 = rd.x
-    let dy: f64 = rd.y
-    let dz: f64 = rd.z
-    let d2x: f64 = dx * dx
-    let d2y: f64 = dy * dy
-    let d2z: f64 = dz * dz
-    let zdir: bool = !(((d2x + d2y) + d2z) > 0.0)
-    let tm_bad: bool = !(tmax > 0.0)
-    let ro_nan: bool = ((ox + oy) + oz) != ((ox + oy) + oz) || 0.0 != 0.0
-    if (zdir || tm_bad) || ro_nan {
-        return 0
-    }
-    let bx0: f64 = p0.x
-    let by0: f64 = p0.y
-    let bz0: f64 = p0.z
-    let bx1: f64 = p1.x
-    let by1: f64 = p1.y
-    let bz1: f64 = p1.z
-    var txmin: f64 = 0.0
-    var txmax: f64 = 0.0
-    if dx == 0.0 {
-        let x_lt: bool = !(ox >= bx0)
-        if x_lt || !(ox <= bx1) {
-            return 0
-        }
-        txmin = mem.f64_from_bits(0xfff0000000000000)
-        txmax = mem.f64_from_bits(0x7ff0000000000000)
-    } else {
-        let ix: f64 = 1.0 / dx
-        let tx0a: f64 = bx0 - ox
-        let tx1a: f64 = bx1 - ox
-        let tx0b: f64 = tx0a * ix
-        let tx1b: f64 = tx1a * ix
-        let txmin_nz: f64 = ffi.minnum_f64(tx0b, tx1b)
-        let txmax_nz: f64 = ffi.maxnum_f64(tx0b, tx1b)
-        txmin = txmin_nz
-        txmax = txmax_nz
-    }
-    var tymin: f64 = 0.0
-    var tymax: f64 = 0.0
-    if dy == 0.0 {
-        let y_lt: bool = !(oy >= by0)
-        if y_lt || !(oy <= by1) {
-            return 0
-        }
-        tymin = mem.f64_from_bits(0xfff0000000000000)
-        tymax = mem.f64_from_bits(0x7ff0000000000000)
-    } else {
-        let iy: f64 = 1.0 / dy
-        let ty0a: f64 = by0 - oy
-        let ty1a: f64 = by1 - oy
-        let ty0b: f64 = ty0a * iy
-        let ty1b: f64 = ty1a * iy
-        let tymin_nz: f64 = ffi.minnum_f64(ty0b, ty1b)
-        let tymax_nz: f64 = ffi.maxnum_f64(ty0b, ty1b)
-        tymin = tymin_nz
-        tymax = tymax_nz
-    }
-    var tzmin: f64 = 0.0
-    var tzmax: f64 = 0.0
-    if dz == 0.0 {
-        let z_lt: bool = !(oz >= bz0)
-        if z_lt || !(oz <= bz1) {
-            return 0
-        }
-        tzmin = mem.f64_from_bits(0xfff0000000000000)
-        tzmax = mem.f64_from_bits(0x7ff0000000000000)
-    } else {
-        let iz: f64 = 1.0 / dz
-        let tz0a: f64 = bz0 - oz
-        let tz1a: f64 = bz1 - oz
-        let tz0b: f64 = tz0a * iz
-        let tz1b: f64 = tz1a * iz
-        let tzmin_nz: f64 = ffi.minnum_f64(tz0b, tz1b)
-        let tzmax_nz: f64 = ffi.maxnum_f64(tz0b, tz1b)
-        tzmin = tzmin_nz
-        tzmax = tzmax_nz
-    }
-    let un0: bool = txmin != txmin || txmax != txmax
-    let un1: bool = tymin != tymin || tymax != tymax
-    let un2: bool = tzmin != tzmin || tzmax != tzmax
-    if (un0 || un1) || un2 {
-        return 0
-    }
-    let t0a: f64 = ffi.maxnum_f64(0.0, txmin)
-    let t0b: f64 = ffi.maxnum_f64(t0a, tymin)
-    let t0: f64 = ffi.maxnum_f64(t0b, tzmin)
-    let t1a: f64 = ffi.minnum_f64(tmax, txmax)
-    let t1b: f64 = ffi.minnum_f64(t1a, tymax)
-    let t1: f64 = ffi.minnum_f64(t1b, tzmax)
-    if !(t0 <= t1) {
-        return 0
-    }
-    mem.store_f64(out_t0, t0)
-    mem.store_f64(out_t1, t1)
-    return 1
+    let zero: f64 = 0.0
+    if rd.x == zero && rd.y == zero && rd.z == zero { return 0 }
+    return intersection.ray_box(b, ro, rd, tmax, true, out_t0, out_t1) as i32
 }
 
 pub fn kdtree_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, out_si: usize) -> i32 {
@@ -998,7 +889,10 @@ pub fn kdtree_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, 
             let o_ax: f64 = v3_ax(ro, ax)
             let d_ax: f64 = v3_ax(rd, ax)
             let id_ax: f64 = v3_ax(inv_d, ax)
-            let tplane: f64 = (sp_f - o_ax) * id_ax
+            let parallel: bool = d_ax == 0.0 as f64
+            let offset: f64 = sp_f - o_ax
+            let on_split: bool = parallel && offset == 0.0 as f64
+            let tplane: f64 = if parallel { 0.0 as f64 } else { if ffi.fabs_f64(id_ax) < mem.f64_from_bits(0x7ff0000000000000) { offset * id_ax } else { offset / d_ax } }
             let o_lt: bool = o_ax < sp_f
             let o_eq: bool = o_ax == sp_f
             let bfirst: bool = o_lt || (o_eq && (d_ax <= 0.0))
@@ -1009,13 +903,13 @@ pub fn kdtree_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, 
             var next_tmin: f64 = 0.0
             var next_tmax: f64 = 0.0
             var sp_desc: i32 = 0
-            if tp_gt || !(tplane > 0.0) {
+            if !on_split && (tp_gt || !(tplane > 0.0 as f64)) {
                 next_n = c_first
                 next_tmin = tmin
                 next_tmax = tmax
                 sp_desc = sp
             } else {
-                if tplane < tmin {
+                if !on_split && tplane < tmin {
                     next_n = c_second
                     next_tmin = tmin
                     next_tmax = tmax
@@ -1024,17 +918,17 @@ pub fn kdtree_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, 
                     if sp < 64 {
                         let td_p: usize = todo + sp as i64 as usize * layout.KD_TODO_SIZE
                         mem.store_i32(td_p + layout.KD_TODO_NODE, c_second)
-                        mem.store_f64(td_p + layout.KD_TODO_T_MIN, tplane)
+                        mem.store_f64(td_p + layout.KD_TODO_T_MIN, if on_split { tmin } else { tplane })
                         mem.store_f64(td_p + layout.KD_TODO_T_MAX, tmax)
                         let sp1: i32 = sp + 1
                         next_n = c_first
                         next_tmin = tmin
-                        next_tmax = tplane
+                        next_tmax = if on_split { tmax } else { tplane }
                         sp_desc = sp1
                     } else {
                         next_n = c_first
                         next_tmin = tmin
-                        next_tmax = tplane
+                        next_tmax = if on_split { tmax } else { tplane }
                         sp_desc = sp
                     }
                 }
@@ -1153,7 +1047,10 @@ pub fn kdtree_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64
             let o_ax: f64 = v3_ax(ro, ax)
             let d_ax: f64 = v3_ax(rd, ax)
             let id_ax: f64 = v3_ax(inv_d, ax)
-            let tplane: f64 = (sp_f - o_ax) * id_ax
+            let parallel: bool = d_ax == 0.0 as f64
+            let offset: f64 = sp_f - o_ax
+            let on_split: bool = parallel && offset == 0.0 as f64
+            let tplane: f64 = if parallel { 0.0 as f64 } else { if ffi.fabs_f64(id_ax) < mem.f64_from_bits(0x7ff0000000000000) { offset * id_ax } else { offset / d_ax } }
             let o_lt: bool = o_ax < sp_f
             let o_eq: bool = o_ax == sp_f
             let bfirst: bool = o_lt || (o_eq && (d_ax <= 0.0))
@@ -1164,13 +1061,13 @@ pub fn kdtree_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64
             var next_tmin: f64 = 0.0
             var next_tmax: f64 = 0.0
             var sp_desc: i32 = 0
-            if tp_gt || !(tplane > 0.0) {
+            if !on_split && (tp_gt || !(tplane > 0.0 as f64)) {
                 next_n = c_first
                 next_tmin = tmin
                 next_tmax = tmax
                 sp_desc = sp
             } else {
-                if tplane < tmin {
+                if !on_split && tplane < tmin {
                     next_n = c_second
                     next_tmin = tmin
                     next_tmax = tmax
@@ -1179,17 +1076,17 @@ pub fn kdtree_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64
                     if sp < 64 {
                         let td_p: usize = todo + sp as i64 as usize * layout.KD_TODO_SIZE
                         mem.store_i32(td_p + layout.KD_TODO_NODE, c_second)
-                        mem.store_f64(td_p + layout.KD_TODO_T_MIN, tplane)
+                        mem.store_f64(td_p + layout.KD_TODO_T_MIN, if on_split { tmin } else { tplane })
                         mem.store_f64(td_p + layout.KD_TODO_T_MAX, tmax)
                         let sp1: i32 = sp + 1
                         next_n = c_first
                         next_tmin = tmin
-                        next_tmax = tplane
+                        next_tmax = if on_split { tmax } else { tplane }
                         sp_desc = sp1
                     } else {
                         next_n = c_first
                         next_tmin = tmin
-                        next_tmax = tplane
+                        next_tmax = if on_split { tmax } else { tplane }
                         sp_desc = sp
                     }
                 }

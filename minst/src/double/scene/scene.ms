@@ -428,12 +428,27 @@ fn ensure_scene_aux(sc: usize) -> usize {
     if cur != 0 {
         return cur
     }
-    let aux: usize = ffi.lml_alloc_zero_with_hugepage_hint(layout.PBRT_SCENE_AUX_SIZE as i64)
+    let aux: usize = ffi.lml_alloc_zero_with_hugepage_hint(layout.PBRT_SCENE_AUX_SIZE as i64 + 24)
     if aux == 0 {
         return 0
     }
     mem.store_usize(ap, aux)
     return aux
+}
+
+// The private tail of the scene-owned allocation stores the accelerator
+// settings independently of the parser's temporary parameter arena.
+pub fn set_accelerator(sc: usize, kind: i32, limit: i32, depth: i32, isect: i32, traversal: i32, bonus: f64) -> bool {
+    let aux: usize = ensure_scene_aux(sc)
+    if aux == 0 { return false }
+    mem.store_i32(sc + layout.PBRT_SCENE_ACCEL_KIND, kind)
+    let settings: usize = aux + layout.PBRT_SCENE_AUX_SIZE
+    mem.store_i32(settings, limit)
+    mem.store_i32(settings + 4, depth)
+    mem.store_i32(settings + 8, isect)
+    mem.store_i32(settings + 12, traversal)
+    mem.store_f64(settings + 16, bonus)
+    return true
 }
 
 pub fn scene_blackbody(sc: usize, temperature: f64) -> usize {
@@ -943,14 +958,15 @@ pub fn scene_finalize(sc: usize) -> i32 {
     let shapes: usize = mem.load_usize(sc + layout.PBRT_SCENE_SHAPES)
     let n_shapes: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_SHAPES)
     let ak: i32 = mem.load_i32(sc + layout.PBRT_SCENE_ACCEL_KIND)
+    let aux_b: usize = mem.load_usize(sc + layout.PBRT_SCENE_ACCEL_AUX)
+    let settings: usize = if aux_b == 0 { 0 } else { aux_b + layout.PBRT_SCENE_AUX_SIZE }
     if ak == 1 {
-        accel_extra.kdtree_build(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves)
+        accel_extra.kdtree_build_config(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, settings)
     } else {
         if ak == 2 {
             accel_extra.hlbvh_build(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves)
         } else {
             let tex_bvh: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-            let aux_b: usize = mem.load_usize(sc + layout.PBRT_SCENE_ACCEL_AUX)
             var insts: usize = 0
             var n_insts: i32 = 0
             if aux_b != 0 {
@@ -1020,7 +1036,10 @@ pub fn scene_finalize(sc: usize) -> i32 {
                 insts = 0
                 n_insts = 0
             }
-            let ok_b: i32 = bvh.bvh_build_ex(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, insts, n_insts, tex_bvh)
+            let limit: i32 = if settings == 0 { 4 } else { mem.load_i32(settings) }
+            let max_prims: i32 = if limit <= 0 { 4 } else { if limit > 255 { 255 } else { limit } }
+            let policy: i32 = if ak == 3 { -1 } else { if ak == 4 { -2 } else { max_prims } }
+            let ok_b: i32 = bvh.bvh_build_config(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, insts, n_insts, tex_bvh, policy)
             if ok_b == 0 {
                 return 0
             }

@@ -401,8 +401,106 @@ query:
   ret i32 %result
 }
 
+%struct.SquareMatrix4 = type { [4 x <4 x float>] }
+%struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
+%struct.PbrtCamera = type {
+  { i32, i32, ptr }, %struct.Transform, float, float,
+  float, float, float, float,
+  float, float, float, float,
+  i32, i32, i32, %struct.Vec3f
+}
+%struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
+%struct.PbrtFilm = type {
+  i32, i32, i32, i32, i32, i32,
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
+}
+%struct.PowerAlias = type { ptr, ptr, ptr, double }
+%struct.PbrtLightSampler = type {
+  i32, i32, ptr, %struct.PowerAlias,
+  ptr, i32, ptr, i32, ptr, ptr, ptr
+}
+%struct.PbrtScene = type {
+  %struct.PbrtCamera, %struct.PbrtFilm,
+  i32, i32, i32, i32, i32, ptr, ptr,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  %struct.PbrtBVH, %struct.PbrtLightSampler,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  i32, i32, i32, float,
+  ptr, i32, i32,
+  ptr, i32, i32, ptr,
+  i32, float,
+  i32, i32, i32, i32, i32
+}
+
+declare i32 @test_write_scene(ptr, ptr)
+declare void @pbrt_colorspace_init_builtins()
+declare void @pbrt_scene_init(ptr)
+declare void @pbrt_scene_free(ptr)
+declare i32 @pbrt_parse_scene_file(ptr, ptr)
+declare i32 @pbrt_scene_finalize(ptr)
+
+; The first two triangles share the diagonal hit by the primary ray.
+; Off-axis faces force a median selection or a sort of 18 kd events.
+; Finalize both scene paths without starting either integrator.
+@edge_path = private unnamed_addr constant [26 x i8] c"build/test_edge_ties.pbrt\00"
+@edge_equal_name = private unnamed_addr constant [24 x i8] c"intersection/edge_equal\00"
+@edge_equal_src = private unnamed_addr constant [305 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22equal\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11]\0A\00"
+@edge_middle_name = private unnamed_addr constant [25 x i8] c"intersection/edge_middle\00"
+@edge_middle_src = private unnamed_addr constant [306 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22middle\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11]\0A\00"
+@edge_kd_name = private unnamed_addr constant [21 x i8] c"intersection/edge_kd\00"
+@edge_kd_src = private unnamed_addr constant [423 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22 \22integer maxprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26]\0A\00"
+@edge_kd_leaf_name = private unnamed_addr constant [26 x i8] c"intersection/edge_kd_leaf\00"
+@edge_kd_leaf_src = private unnamed_addr constant [423 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22 \22integer maxprims\22 9\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26]\0A\00"
+
+define internal i32 @edge_scene(ptr %source, i32 %face) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @pbrt_scene_init(ptr %sc)
+  %w = call i32 @test_write_scene(ptr @edge_path, ptr %source)
+  %written = icmp ne i32 %w, 0
+  br i1 %written, label %parse, label %done
+parse:
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @edge_path, ptr %sc)
+  %good = icmp ne i32 %parsed, 0
+  %tree = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %wave_slot = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  br i1 %good, label %build, label %done
+build:
+  %wave = phi i32 [ 0, %parse ], [ 1, %query ]
+  store i32 %wave, ptr %wave_slot, align 4
+  %built = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %built, 0
+  br i1 %ready, label %query, label %done
+query:
+  %hit = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 %face)
+  %cpu = icmp eq i32 %wave, 0
+  %again = and i1 %hit, %cpu
+  br i1 %again, label %build, label %done
+done:
+  %ok = phi i1 [ false, %entry ], [ false, %parse ], [ false, %build ], [ %hit, %query ]
+  call void @pbrt_scene_free(ptr %sc)
+  %result = zext i1 %ok to i32
+  ret i32 %result
+}
+
 define void @test_intersection() nounwind {
 entry:
+  call void @pbrt_colorspace_init_builtins()
+  %equal = call i32 @edge_scene(ptr @edge_equal_src, i32 0)
+  call void @lml_test_record(ptr @edge_equal_name, i32 %equal)
+  %middle = call i32 @edge_scene(ptr @edge_middle_src, i32 1)
+  call void @lml_test_record(ptr @edge_middle_name, i32 %middle)
+  %kd = call i32 @edge_scene(ptr @edge_kd_src, i32 0)
+  call void @lml_test_record(ptr @edge_kd_name, i32 %kd)
+  %kd_leaf = call i32 @edge_scene(ptr @edge_kd_leaf_src, i32 1)
+  call void @lml_test_record(ptr @edge_kd_leaf_name, i32 %kd_leaf)
   %tiny = call i32 @tiny_direction()
   call void @lml_test_record(ptr @tiny_direction_name, i32 %tiny)
   %serial = call i32 @partition(i32 1)

@@ -91,6 +91,10 @@
 ; Keep the full layout in parser.ll, volpath.ll and wavefront.ll, including the hash table.
 %struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 
+; The private allocation appends accelerator settings to the public prefix.
+%struct.AccelSettings = type { i32, i32, i32, i32, float }
+%struct.SceneOwnedAux = type { %struct.PbrtSceneAux, %struct.AccelSettings }
+
 ; PbrtScene layout:
 ; 0:camera, 1:film, 2:sampler_kind, 3:spp, 4:integrator_kind, 5:max_depth,
 ; 6:light_sampler_kind, 7:out_filename, 8:base_dir,
@@ -156,7 +160,8 @@ declare void @pbrt_warn(ptr)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
 declare void @pbrt_hlbvh_build(ptr, ptr, i32, ptr, i32, ptr, i32)
-declare void @pbrt_kdtree_build(ptr, ptr, i32, ptr, i32, ptr, i32)
+declare void @pbrt_kdtree_build_config(ptr, ptr, i32, ptr, i32, ptr, i32, ptr)
+declare i32 @pbrt_bvh_build_config(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr, i32)
 declare void @pbrt_bvh_free(ptr)
 declare void @pbrt_medium_bake(ptr)
 declare void @pbrt_medium_free(ptr)
@@ -718,7 +723,7 @@ entry:
 ret_cur:
   ret ptr %cur
 alloc:
-  %szp = getelementptr %struct.PbrtSceneAux, ptr null, i64 1
+  %szp = getelementptr %struct.SceneOwnedAux, ptr null, i64 1
   %sz = ptrtoint ptr %szp to i64
   %aux = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %sz)
   %oom = icmp eq ptr %aux, null
@@ -728,6 +733,26 @@ ok:
   ret ptr %aux
 ret_null:
   ret ptr null
+}
+
+define dso_local i1 @pbrt_scene_set_accelerator(ptr %sc, i32 %kind, i32 %limit, i32 %depth, i32 %isect, i32 %traversal, float %bonus) nounwind {
+entry:
+  %aux = call ptr @ensure_scene_aux(ptr %sc)
+  %valid = icmp ne ptr %aux, null
+  br i1 %valid, label %set, label %done
+set:
+  %kindp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 41
+  store i32 %kind, ptr %kindp, align 4
+  %settings = getelementptr %struct.SceneOwnedAux, ptr %aux, i64 0, i32 1
+  %c0 = insertvalue %struct.AccelSettings poison, i32 %limit, 0
+  %c1 = insertvalue %struct.AccelSettings %c0, i32 %depth, 1
+  %c2 = insertvalue %struct.AccelSettings %c1, i32 %isect, 2
+  %c3 = insertvalue %struct.AccelSettings %c2, i32 %traversal, 3
+  %c4 = insertvalue %struct.AccelSettings %c3, float %bonus, 4
+  store %struct.AccelSettings %c4, ptr %settings, align 8
+  br label %done
+done:
+  ret i1 %valid
 }
 
 ; Function options are scene-owned. The parse arena resets after each
@@ -1458,10 +1483,15 @@ build_accel:
   %n_shapes = load i32, ptr %nshp, align 4
   %ak_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 41
   %ak = load i32, ptr %ak_p, align 4
+  %opt_aux_ptr = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 42
+  %opt_aux = load ptr, ptr %opt_aux_ptr, align 8
+  %opt_addr = getelementptr %struct.SceneOwnedAux, ptr %opt_aux, i64 0, i32 1
+  %have_opts = icmp ne ptr %opt_aux, null
+  %opts = select i1 %have_opts, ptr %opt_addr, ptr null
   %is_kd = icmp eq i32 %ak, 1
   br i1 %is_kd, label %build_kd, label %chk_hlbvh
 build_kd:
-  call void @pbrt_kdtree_build(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves)
+  call void @pbrt_kdtree_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %opts)
   br label %after_accel
 chk_hlbvh:
   %is_hl = icmp eq i32 %ak, 2
@@ -1542,11 +1572,21 @@ ld_inst:
   %ninst_p = getelementptr %struct.PbrtSceneAux, ptr %aux_b, i64 0, i32 1
   %inst_l = load ptr, ptr %inst_pp, align 8
   %ninst_l = load i32, ptr %ninst_p, align 4
+  %raw_limit = load i32, ptr %opt_addr, align 4
+  %positive = icmp sgt i32 %raw_limit, 0
+  %opt_limit = select i1 %positive, i32 %raw_limit, i32 4
   br label %call_bvh_ex
 call_bvh_ex:
   %insts = phi ptr [ null, %build_sah ], [ %inst_l, %ld_inst ]
   %n_insts = phi i32 [ 0, %build_sah ], [ %ninst_l, %ld_inst ]
-  %ok_b = call i32 @pbrt_bvh_build_ex(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %insts, i32 %n_insts, ptr %tex_bvh)
+  %limit = phi i32 [ 4, %build_sah ], [ %opt_limit, %ld_inst ]
+  %large = icmp sgt i32 %limit, 255
+  %max_prims = select i1 %large, i32 255, i32 %limit
+  %middle = icmp eq i32 %ak, 4
+  %equal = icmp eq i32 %ak, 3
+  %mode = select i1 %middle, i32 -2, i32 %max_prims
+  %policy = select i1 %equal, i32 -1, i32 %mode
+  %ok_b = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %insts, i32 %n_insts, ptr %tex_bvh, i32 %policy)
   %ok_bb = icmp ne i32 %ok_b, 0
   br i1 %ok_bb, label %after_accel, label %ret_fail
 

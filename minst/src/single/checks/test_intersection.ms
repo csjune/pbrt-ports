@@ -2,7 +2,11 @@ use abi.calls as ffi
 use abi.layout
 use abi.records as rec
 use numeric.linalg_shims as vec
+use checks.scene_files
 use render.bvh
+use scene.parser
+use scene.scene
+use tables.rgb2spec_init
 use render.shapes
 use std.native as mem
 
@@ -222,7 +226,37 @@ fn partition(workers: i32) -> bool {
     return passed
 }
 
+// The first two triangles share the diagonal hit by the primary ray.
+// Off-axis faces force a median partition or an 18-event edge sort.
+// Finalize both scene paths without starting either integrator.
+fn edge_scene(source: usize, face: i32) -> bool {
+    let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    let path: usize = mem.literal("build/test_edge_ties.pbrt")
+    if scene_files.write_text(path, source) == 0 { return false }
+    scene.scene_init(sc)
+    var good: bool = parser.parse_scene_file(path, sc) != 0
+    var wave: i32 = 0
+    while good && wave < 2 {
+        mem.store_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT, wave)
+        let z: f32 = 0.0
+        let ray: rec.Vec3f = vec.vec3_make(z, z, 1.0 as f32)
+        good = scene.scene_finalize(sc) != 0 && check_ray(sc + layout.PBRT_SCENE_BVH, rec.zero_vec3f(), ray, 4.0 as f32, face)
+        wave = wave + 1
+    }
+    scene.scene_free(sc)
+    return good
+}
+
 pub fn test_intersection() {
+    rgb2spec_init.colorspace_init_builtins()
+    let equal_scene: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"equal\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8 9 10 11]\n")
+    ffi.lml_test_record(mem.literal("intersection/edge_equal"), edge_scene(equal_scene, 0) as i32)
+    let middle_scene: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"middle\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8 9 10 11]\n")
+    ffi.lml_test_record(mem.literal("intersection/edge_middle"), edge_scene(middle_scene, 1) as i32)
+    let kd_scene: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"kdtree\" \"integer maxprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26]\n")
+    ffi.lml_test_record(mem.literal("intersection/edge_kd"), edge_scene(kd_scene, 0) as i32)
+    let kd_leaf_scene: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"kdtree\" \"integer maxprims\" 9\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26]\n")
+    ffi.lml_test_record(mem.literal("intersection/edge_kd_leaf"), edge_scene(kd_leaf_scene, 1) as i32)
     ffi.lml_test_record(mem.literal("intersection/tiny_direction"), tiny_direction() as i32)
     ffi.lml_test_record(mem.literal("intersection/partition_serial"), partition(1) as i32)
     ffi.lml_test_record(mem.literal("intersection/partition_parallel"), partition(4) as i32)

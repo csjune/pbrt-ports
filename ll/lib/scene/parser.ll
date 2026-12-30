@@ -623,6 +623,15 @@ done:
 @k_power = private unnamed_addr constant [6 x i8] c"power\00", align 1
 @k_bvh = private unnamed_addr constant [4 x i8] c"bvh\00", align 1
 @k_kdtree = private unnamed_addr constant [7 x i8] c"kdtree\00", align 1
+@k_sah = private unnamed_addr constant [4 x i8] c"sah\00", align 1
+@k_middle = private unnamed_addr constant [7 x i8] c"middle\00", align 1
+@k_equal = private unnamed_addr constant [6 x i8] c"equal\00", align 1
+@k_splitmethod = private unnamed_addr constant [12 x i8] c"splitmethod\00", align 1
+@k_maxprims = private unnamed_addr constant [9 x i8] c"maxprims\00", align 1
+@k_maxnodeprims = private unnamed_addr constant [13 x i8] c"maxnodeprims\00", align 1
+@k_intersectcost = private unnamed_addr constant [14 x i8] c"intersectcost\00", align 1
+@k_traversalcost = private unnamed_addr constant [14 x i8] c"traversalcost\00", align 1
+@k_emptybonus = private unnamed_addr constant [11 x i8] c"emptybonus\00", align 1
 @k_hlbvh = private unnamed_addr constant [6 x i8] c"hlbvh\00", align 1
 
 @k_filename = private unnamed_addr constant [9 x i8] c"filename\00", align 1
@@ -8717,6 +8726,7 @@ declare void @lml_fmt_i64(ptr, i64)
 @err_int_sobol = private unnamed_addr constant [86 x i8] c"\22sobol\22 sampler should be replaced with \22paddedsobol\22 for the \22function\22 integrator.\0A\00"
 @function_names = private constant [6 x ptr] [ ptr @k_step, ptr @k_diagonal, ptr @k_disk, ptr @k_checkerboard, ptr @k_rotatedcheckerboard, ptr @k_gaussian ]
 
+declare i1 @pbrt_scene_set_accelerator(ptr, i32, i32, i32, i32, i32, float)
 declare ptr @pbrt_scene_function_strings(ptr)
 
 ; Replacing a directive must release its previous parameters. Missing optional
@@ -10121,15 +10131,30 @@ do_pf:
 do_acc:
   %ac_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  %method = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_splitmethod, ptr @k_sah)
   %ak_k = call i32 @lml_str_eq(ptr %ac_s, ptr @k_kdtree)
   %ak_h = call i32 @lml_str_eq(ptr %ac_s, ptr @k_hlbvh)
+  %ak_h2 = call i32 @lml_str_eq(ptr %method, ptr @k_hlbvh)
+  %ak_e = call i32 @lml_str_eq(ptr %method, ptr @k_equal)
+  %ak_m = call i32 @lml_str_eq(ptr %method, ptr @k_middle)
   %bak = icmp ne i32 %ak_k, 0
-  %bah = icmp ne i32 %ak_h, 0
-  %ak0 = select i1 %bak, i32 1, i32 0
-  %ak = select i1 %bah, i32 2, i32 %ak0
-  %sc_ak = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 41
-  store i32 %ak, ptr %sc_ak, align 4
-  br label %reset_arena
+  %ak_hh = or i32 %ak_h, %ak_h2
+  %bah = icmp ne i32 %ak_hh, 0
+  %bae = icmp ne i32 %ak_e, 0
+  %bam = icmp ne i32 %ak_m, 0
+  %ak0 = select i1 %bam, i32 4, i32 0
+  %ak1 = select i1 %bae, i32 3, i32 %ak0
+  %ak2 = select i1 %bah, i32 2, i32 %ak1
+  %ak = select i1 %bak, i32 1, i32 %ak2
+  %max_key = select i1 %bak, ptr @k_maxprims, ptr @k_maxnodeprims
+  %max_default = select i1 %bak, i32 1, i32 4
+  %ac_limit = call i32 @pbrt_pl_get_int(ptr %pl, ptr %max_key, i32 %max_default)
+  %ac_depth = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_maxdepth, i32 -1)
+  %ac_isect = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_intersectcost, i32 5)
+  %ac_trav = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_traversalcost, i32 1)
+  %ac_bonus = call float @pbrt_pl_get_float(ptr %pl, ptr @k_emptybonus, float 0.5)
+  %ac_ok = call i1 @pbrt_scene_set_accelerator(ptr %sc, i32 %ak, i32 %ac_limit, i32 %ac_depth, i32 %ac_isect, i32 %ac_trav, float %ac_bonus)
+  br i1 %ac_ok, label %reset_arena, label %cleanup_fail
 
 ; --- ColorSpace ---
 do_cs:

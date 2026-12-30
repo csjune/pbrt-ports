@@ -1001,6 +1001,12 @@ fn test_p7_masked() {
     film_camera.camera_init(cam, id + 3, xf, 45.0, 80, 40, 0.0, 2.0, 0.125, 0.625, 7, 0, -1.0, 1.0, -1.0, 1.0)
     let p = rec.Vec2f { x: 53.0, y: 13.0 }
     let u = rec.Vec2f { x: 0.52, y: 0.68 }
+    // v4 retains .001f for the film diagonal and the paraxial ray height.
+    let off_axis = rec.Vec2f { x: 0.5625, y: 0.625 }
+    let probe = film_camera.camera_generate_ray_pdf(cam, p, off_axis, 0.75, weight, cached)
+    p7_chk(probe.direction.x == mem.f64_from_bits(0x3fb8b719ecfd1a87))
+    p7_chk(mem.load_f64(weight) == mem.f64_from_bits(0x3fc62fcb724e26ee))
+    p7_chk(mem.load_f64(cached) == mem.f64_from_bits(0x402750a6de1d3cdb))
     let ray = film_camera.camera_generate_ray_pdf(cam, p, u, 0.75, weight, cached)
     p7_chk(mem.load_f64(weight) > 0.0 && mem.load_f64(cached) > 0.0)
     let we = bdpt.bdpt_camera_we(cam, film, ray.time, ray.origin, ray.direction, raster)

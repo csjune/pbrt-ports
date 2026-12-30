@@ -1697,6 +1697,13 @@ def patch_test_phase7_ll(text: str) -> str:
                      "test_phase7.ll alpha sphere distance")
     s = must_replace(s, "double f0x400F4F6200000000)", "double f0x400F4F626F85D819)",
                      "test_phase7.ll alpha cylinder distance")
+    # CPU v4 masked lens direction, throughput and pre-transform density.
+    for before, after in (
+        ("%probe_x, f0x3FB8B70E40000000", "%probe_x, f0x3FB8B719ECFD1A87"),
+        ("%probe_w, f0x3FC62FB780000000", "%probe_w, f0x3FC62FCB724E26EE"),
+        ("%probe_pdf, f0x402750BBE0000000", "%probe_pdf, f0x402750A6DE1D3CDB"),
+    ):
+        s = must_replace(s, before, after, "masked lens " + before)
     # Tiny and large emitter edges use powers of two in the native precision.
     for before, after in (
         ("9.09494701772928238e-13", "5.14755758946802892e-85"),
@@ -5220,12 +5227,17 @@ def patch_realistic_cam_ll(text: str) -> str:
         ("f0xBFA99999A0000000", "f0xBFA999999999999A"),  # -0.05
         ("f0x3F8EB851E0000000", "f0x3F8EB851EB851EB8"),  # 0.015
         ("f0x3F747AE140000000", "f0x3F747AE147AE147B"),  # 0.005
-        ("f0x3F50624DE0000000", "f0x3F50624DD2F1A9FC"),  # 0.001
         ("f0x3F40624DE0000000", "f0x3F40624DD2F1A9FC"),  # 0.0005
         ("f0x3FA1EB8520000000", "f0x3FA1EB851EB851EC"),  # 0.035
         ("f0x3D71979980000000", "f0x3D719799812DEA11"),  # 1e-12
     ):
         out = out.replace(f32_hex, f64_hex)
+    # FilmBase::diagonal and the paraxial ray height multiply by .001f.
+    # Keep that binary32 value after promotion in both calculations.
+    for diagonal in ("%diagonal", "%diag_mm", "%film_diag"):
+        out = must_replace(out, f"fmul double {diagonal}, f0x3F50624DD2F1A9FC",
+                           f"fmul double {diagonal}, f0x3F50624DE0000000",
+                           "realistic camera millimeter scale " + diagonal)
     return out
 
 

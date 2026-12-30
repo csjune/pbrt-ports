@@ -5306,6 +5306,13 @@ test "Realistic curved lens matches front cap area, cached density and square st
     const s = CameraSample{ .p_film = Vec2.init(53, 13), .p_lens = Vec2.init(0.52, 0.68), .time = 0.75 };
     var rd: RayDiff = .{};
     var cached: Float = 0;
+    // v4 retains .001f for the film diagonal and the paraxial ray height.
+    var probe = s;
+    probe.p_lens = Vec2.init(0.5625, 0.625);
+    const wt = cam.generateRayDifferentialPdf(probe, null, &rd, &cached);
+    try t.expectEqual(if (types.float_as_double) 0x1.8b719ecfd1a87p-4 else 0x1.8b70e4p-4, rd.ray.d.x);
+    try t.expectEqual(if (types.float_as_double) 0x1.62fcb724e26eep-3 else 0x1.62fb78p-3, wt);
+    try t.expectEqual(if (types.float_as_double) 0x1.750a6de1d3cdbp+3 else 0x1.750bbep+3, cached);
     const weight = cam.generateRayDifferentialPdf(s, null, &rd, &cached);
     try t.expect(weight > 0 and cached > 0);
     var raster: Vec2 = .{};

@@ -1919,6 +1919,17 @@ init:
   call void @pbrt_xform_identity(ptr %xf)
   %kind = add i32 %id, 3
   call void @pbrt_camera_init(ptr %cam, i32 %kind, ptr %xf, float 45.0, i32 80, i32 40, float 0.0, float 2.0, float 0.125, float 0.625, i32 7, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  ; v4 retains .001f for the film diagonal and the paraxial ray height.
+  %probe = call %struct.Ray @pbrt_camera_generate_ray_pdf(ptr %cam, %struct.Vec2f { float 53.0, float 13.0 }, %struct.Vec2f { float 0.5625, float 0.625 }, float 0.75, ptr %weight, ptr %cached)
+  %probe_x = extractvalue %struct.Ray %probe, 1, 0
+  %probe_w = load float, ptr %weight, align 4
+  %probe_pdf = load float, ptr %cached, align 4
+  %exact_x = fcmp oeq float %probe_x, f0x3DC5B872
+  %exact_w = fcmp oeq float %probe_w, f0x3E317DBC
+  %exact_pdf = fcmp oeq float %probe_pdf, f0x413A85DF
+  call void @p7_chk(i1 %exact_x)
+  call void @p7_chk(i1 %exact_w)
+  call void @p7_chk(i1 %exact_pdf)
   %ray = call %struct.Ray @pbrt_camera_generate_ray_pdf(ptr %cam, %struct.Vec2f { float 53.0, float 13.0 }, %struct.Vec2f { float f0x3F051EB8, float f0x3F2E147B }, float 0.75, ptr %weight, ptr %cached)
   %wt = load float, ptr %weight, align 4
   %pd = load float, ptr %cached, align 4

@@ -1756,6 +1756,13 @@ static void test_reverse_masked_lens(void) {
         PbrtCameraSample s = { vec2(53, 13), vec2(.52f, .68f), .75f, 1 };
         RayDiff rd;
         Float cached;
+        // v4 retains .001f for the film diagonal and the paraxial ray height.
+        PbrtCameraSample probe = s;
+        probe.p_lens = vec2(0.5625, 0.625);
+        Float wt = pbrt_camera_generate_ray_diff_pdf(&cam, probe, &w, &rd, &cached);
+        EXPECT_TRUE(rd.ray.d.x == (sizeof(Float) == 4 ? 0x1.8b70e4p-4f : 0x1.8b719ecfd1a87p-4));
+        EXPECT_TRUE(wt == (sizeof(Float) == 4 ? 0x1.62fb78p-3f : 0x1.62fcb724e26eep-3));
+        EXPECT_TRUE(cached == (sizeof(Float) == 4 ? 0x1.750bbep+3f : 0x1.750a6de1d3cdbp+3));
         Float weight = pbrt_camera_generate_ray_diff_pdf(&cam, s, &w, &rd, &cached);
         EXPECT_TRUE(weight > 0 && cached > 0);
         Vec2f raster;

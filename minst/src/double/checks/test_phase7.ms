@@ -1083,6 +1083,32 @@ fn test_p7_reverse() {
     p7_end()
 }
 
+fn test_p7_wavefront() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+    p7_begin(mem.literal("phase7/wavefront_path_weights"))
+    mem.store_usize(sc + layout.PBRT_SCENE_MATERIALS, mats)
+    mem.store_i32(sc + layout.PBRT_SCENE_N_MATERIALS, 1)
+    mem.store_i32(mats + layout.PBRT_MATERIAL_KIND, 1)
+    p7_chk(wavefront.dimensions_per_bounce(sc) == 7)
+    mem.store_i32(mats + layout.PBRT_MATERIAL_KIND, 10)
+    p7_chk(wavefront.dimensions_per_bounce(sc) == 10)
+
+    // Division and multiplication by the reciprocal differ by one ULP.
+    let one = rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    let num = rec.F64x4 { x: 7.0, y: 7.0, z: 7.0, w: 7.0 }
+    let quarter = rec.F64x4 { x: 0.25, y: 0.25, z: 0.25, w: 0.25 }
+    let vacuum = wavefront.shadow_weight(num, one, 3.0, true)
+    let tracked = wavefront.shadow_weight(num, one, 3.0, false)
+    p7_chk(vacuum.x == num.x / 3.0)
+    p7_chk(tracked.x == num.x * (one.x / 3.0))
+    p7_chk(vacuum.x != tracked.x)
+    p7_chk(wavefront.survive_roulette(quarter, one, 1.0, false, 0.5).x == 0.25)
+    p7_chk(wavefront.survive_roulette(quarter, one, 1.0, true, 0.5).x == 0.0)
+    p7_chk(wavefront.survive_roulette(quarter, one, 1.0, true, 0.75).x == 1.0)
+    p7_end()
+}
+
 fn test_p7_camera_bounds() {
     let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
     let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
@@ -1910,6 +1936,7 @@ pub fn test_phase7_all() {
     test_p7_strategies()
     test_p7_masked()
     test_p7_reverse()
+    test_p7_wavefront()
     test_p7_camera_bounds()
     test_p7_mlt_streams()
     test_p7_ao()

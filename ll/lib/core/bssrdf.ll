@@ -158,6 +158,7 @@ declare %struct.Ray @pbrt_spawn_ray_to_point(ptr, %struct.Vec3f)
 declare float @pbrt_sampler_get_1d(ptr)
 declare void @lml_rng_set_sequence(ptr, i64, i64)
 declare float @lml_rng_uniform_f32(ptr)
+declare i64 @lml_murmur_hash64a(ptr captures(none), i64, i64) nounwind memory(read)
 declare i64 @lml_mix_bits(i64)
 
 ; ============================================================================
@@ -2484,11 +2485,17 @@ eval:
 ; to a Float-weighted reservoir, including a random draw for the first.
 define dso_local float @pbrt_bssrdf_intersect_one(ptr captures(none) %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, float %u, ptr noalias captures(none) %selected) nounwind {
 entry:
-  %hit = alloca %struct.SurfaceInteraction, align 16
-  %rng = alloca %struct.PbrtRNG, align 8
   %bits = bitcast float %u to i32
   %wide = zext i32 %bits to i64
   %seed = call i64 @lml_mix_bits(i64 %wide)
+  %prob = call float @bss_intersect_seeded(ptr %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, i64 %seed, ptr %selected)
+  ret float %prob
+}
+
+define internal float @bss_intersect_seeded(ptr captures(none) %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, i64 %seed, ptr noalias captures(none) %selected) nounwind {
+entry:
+  %hit = alloca %struct.SurfaceInteraction, align 16
+  %rng = alloca %struct.PbrtRNG, align 8
   %offset = call i64 @lml_mix_bits(i64 %seed)
   call void @lml_rng_set_sequence(ptr %rng, i64 %seed, i64 %offset)
   %end = getelementptr %struct.SurfaceInteraction, ptr null, i64 1
@@ -2545,6 +2552,22 @@ done:
 ; Returns 1 on valid exit point (*out_pi, *out_weight = Sp * nFound / pdf[0], *out_ru_scale = pdf / pdf[0]), 0 on failure.
 define dso_local i32 @pbrt_bssrdf_probe_sample(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale) nounwind {
 entry:
+  %one = call <4 x float> @splat4_b(float 1.0)
+  %ok = call i32 @bss_probe_sample(ptr %bvh, ptr %mat, i32 %mat_id, ptr %textures, ptr %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr %sampler, <4 x float> %one, <4 x float> %one, ptr %out_pi, ptr %out_weight, ptr %out_ru_scale)
+  ret i32 %ok
+}
+
+; Wavefront hashes the segment to seed reservoir selection. Preserve the
+; order of the path weight and PDF updates across the subsurface event.
+define dso_local i32 @pbrt_bssrdf_probe_wavefront(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, <4 x float> %lams, float %u1, %struct.Vec2f %u2, <4 x float> %path_beta, <4 x float> %path_ru, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale) nounwind {
+entry:
+  %ok = call i32 @bss_probe_sample(ptr %bvh, ptr %mat, i32 %mat_id, ptr %textures, ptr %entry_si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr null, <4 x float> %path_beta, <4 x float> %path_ru, ptr %out_pi, ptr %out_weight, ptr %out_ru_scale)
+  ret i32 %ok
+}
+
+define internal i32 @bss_probe_sample(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, <4 x float> %path_beta, <4 x float> %path_ru, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale) nounwind {
+entry:
+  %endpoints = alloca [2 x %struct.Vec3f], align 8
   %st_a = alloca <4 x float>, align 16
   %rho_a = alloca <4 x float>, align 16
   %chosen_si = alloca %struct.SurfaceInteraction, align 16
@@ -2632,9 +2655,25 @@ pick_axis:
   %p_start = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %mid_p, %struct.Vec3f %dz_half)
   %p_target = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p_start, %struct.Vec3f %dz)
 
+  %is_wave = icmp eq ptr %sampler, null
+  br i1 %is_wave, label %probe_wave, label %probe_cpu
+
+probe_wave:
+  %second = getelementptr %struct.Vec3f, ptr %endpoints, i64 1
+  store %struct.Vec3f %p_start, ptr %endpoints, align 4
+  store %struct.Vec3f %p_target, ptr %second, align 4
+  %segment_seed = call i64 @lml_murmur_hash64a(ptr %endpoints, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 2) to i64), i64 0)
+  %prob_w = call float @bss_intersect_seeded(ptr %bvh, i32 %mat_id, %struct.Vec3f %p_start, %struct.Vec3f %p_target, i64 %segment_seed, ptr %chosen_si)
+  br label %probe_join
+
+probe_cpu:
   ; The reservoir dimension follows a successful SampleSp.
   %u_res = call float @pbrt_sampler_get_1d(ptr %sampler)
-  %prob = call float @pbrt_bssrdf_intersect_one(ptr %bvh, i32 %mat_id, %struct.Vec3f %p_start, %struct.Vec3f %p_target, float %u_res, ptr %chosen_si)
+  %prob_c = call float @pbrt_bssrdf_intersect_one(ptr %bvh, i32 %mat_id, %struct.Vec3f %p_start, %struct.Vec3f %p_target, float %u_res, ptr %chosen_si)
+  br label %probe_join
+
+probe_join:
+  %prob = phi float [ %prob_w, %probe_wave ], [ %prob_c, %probe_cpu ]
   %si_szp = getelementptr %struct.SurfaceInteraction, ptr null, i64 1
   %si_sz = ptrtoint ptr %si_szp to i64
   %any_found = fcmp ogt float %prob, 0.0
@@ -2773,15 +2812,18 @@ sp_check:
 sp_commit:
   %path_pdf = fmul float %prob, %pdf0
   %denom = call <4 x float> @splat4_b(float %path_pdf)
-  %wt = fdiv <4 x float> %sp_acc_n, %denom
+  %weighted = fmul <4 x float> %path_beta, %sp_acc_n
+  %wt = fdiv <4 x float> %weighted, %denom
   %w_blk = call i32 @pbrt_spec_is_black(<4 x float> %wt)
   %is_wblk = icmp ne i32 %w_blk, 0
   br i1 %is_wblk, label %ret0, label %emit_res
 
 emit_res:
   %vpdf0 = call <4 x float> @splat4_b(float %pdf0)
-  %ru_sc0 = fdiv <4 x float> %pdf_acc_n, %vpdf0
-  %ru_sc = insertelement <4 x float> %ru_sc0, float 1.0, i32 0
+  %density = fmul <4 x float> %path_ru, %pdf_acc_n
+  %ru_sc0 = fdiv <4 x float> %density, %vpdf0
+  %ru_hero = insertelement <4 x float> %ru_sc0, float 1.0, i32 0
+  %ru_sc = select i1 %is_wave, <4 x float> %ru_sc0, <4 x float> %ru_hero
   ; Match pbrt-v4: pi.wo = pi.ns
   store %struct.Vec3f %ns_i, ptr %cwo_p, align 4
   call void @llvm.memcpy.p0.p0.i64(ptr align 16 %out_pi, ptr align 16 %chosen_si, i64 %si_sz, i1 false)

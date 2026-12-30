@@ -72,6 +72,16 @@ pub fn dimensions_per_bounce(sc: usize) -> i32 {
     return 7
 }
 
+// A vacuum without null interfaces uses direct division on the CPU.
+// Tracked paths normalize transmittance before applying the light term.
+pub fn shadow_weight(numerator: rec.F64x4, transmission: rec.F64x4, denominator: f64, opaque_vacuum: bool) -> rec.F64x4 {
+    let density = wf_splat4(denominator)
+    if opaque_vacuum {
+        return vec.fdiv_f64x4(numerator, density)
+    }
+    return vec.fmul_f64x4(numerator, vec.fdiv_f64x4(transmission, density))
+}
+
 fn enqueue_shadow(queue: usize, count: usize, pid: i32, depth: i32, o: rec.Vec3f, d: rec.Vec3f, t_max: f64, medium: i32, numerator: rec.F64x4, ru: rec.F64x4, light_pdf: f64, scattering_pdf: f64, delta: i32) {
     let index = mem.load_i32(count)
     mem.store_i32(count, index + 1)
@@ -89,7 +99,7 @@ fn enqueue_shadow(queue: usize, count: usize, pid: i32, depth: i32, o: rec.Vec3f
     mem.store_i32(item + layout.WF_SHADOW_ITEM_IS_DELTA, delta)
 }
 
-fn survive_roulette(beta: rec.F64x4, ru: rec.F64x4, eta_scale: f64, enabled: bool, u: f64) -> rec.F64x4 {
+pub fn survive_roulette(beta: rec.F64x4, ru: rec.F64x4, eta_scale: f64, enabled: bool, u: f64) -> rec.F64x4 {
     if !enabled {
         return beta
     }
@@ -1114,7 +1124,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                                     let fb: rec.F64x4 = bxdf.bsdf_f_and_pdf_diff_reg(mats, mat_id, textures, si_p, si_tri, si_ns, si_dpdu, si_uv, uv_diffs, si_wo, ls_wi, lams, 0, do_reg, spdf_a)
                                     let cosb: f64 = linalg_shims.abs_dot_normal(ls_wi, si_ns)
                                     let vcb: rec.F64x4 = wf_splat4(cosb)
-                                    let fhat: rec.F64x4 = vec.fmul_f64x4(fb, vcb)
+                                    let fhat: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(beta, fb), vcb)
                                     let fhb: i32 = spectrum.spec_is_black(fhat)
                                     if fhb == 0 {
                                         var spdf: f64 = 0.0
@@ -1132,7 +1142,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                                         // Finite area lights carry an error interval at both ends.
                                         let sray = ray_interaction.spawn_ray_to_interaction(si, ls_pl, codec.read_vec3f(light_error), codec.read_vec3f(light_normal), stmax_a)
                                         let stm: f64 = mem.load_f64(stmax_a)
-                                        let num: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(beta, fhat), ls_L)
+                                        let num: rec.F64x4 = vec.fmul_f64x4(fhat, ls_L)
                                         let pl_tot: f64 = p_l * ls_pdf
                                         enqueue_shadow(sh_q, n_sh_p, pid, depth, sray.origin, sray.direction, stm, sray.medium, num, ru, pl_tot, spdf, ls_dl)
                                     }
@@ -1525,8 +1535,7 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
             let mvec: rec.F64x4 = if is_dl { rl_f } else { vec.fadd_f64x4(rl_f, ru_f) }
             let den: f64 = spectrum.spec_avg(mvec)
             if den > 0.0 {
-                let vden: rec.F64x4 = wf_splat4(den)
-                let ld_c: rec.F64x4 = vec.fmul_f64x4(Ld_num, vec.fdiv_f64x4(T_fin, vden))
+                let ld_c = shadow_weight(Ld_num, T_fin, den, !has_media && no_iface)
                 let L_old: rec.F64x4 = codec.read_f64x4(L_p)
                 codec.write_f64x4(L_p, vec.fadd_f64x4(L_old, ld_c))
             }

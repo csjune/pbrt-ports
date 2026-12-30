@@ -125,6 +125,9 @@ declare void @lml_img_free(ptr)
 
 ; Reference PathIntegrator + Phase 7 Integrators
 declare float @pbrt_render_path_film(ptr)
+declare i32 @pbrt_wavefront_dimensions_per_bounce(ptr)
+declare <4 x float> @pbrt_wavefront_survive_roulette(<4 x float>, <4 x float>, float, i1, float)
+declare <4 x float> @pbrt_wavefront_shadow_weight(<4 x float>, <4 x float>, float, i1)
 declare void @pbrt_render_wavefront_film(ptr)
 declare float @pbrt_render_ao_film(ptr)
 declare float @pbrt_render_simplepath_film(ptr)
@@ -180,6 +183,7 @@ declare float @pbrt_mlt_sampler_get_1d(ptr)
 @n_p7_9 = private unnamed_addr constant [29 x i8] c"phase7/proj_gonio_portal_dof\00", align 1
 @n_p7_10 = private unnamed_addr constant [32 x i8] c"phase7/reg_path_wf_iface_shadow\00", align 1
 @n_p7_11 = private unnamed_addr constant [34 x i8] c"phase7/reg_simplepath_iface_nodbl\00", align 1
+@n_p7_wavefront = private unnamed_addr constant [30 x i8] c"phase7/wavefront_path_weights\00", align 1
 @n_p7_masked = private unnamed_addr constant [34 x i8] c"phase7/realistic_masked_transport\00", align 1
 @p7_lens_path = private unnamed_addr constant [20 x i8] c"build/p7_masked.dat\00", align 1
 @p7_lens_text = private unnamed_addr constant [34 x i8] c"50 5 1.5 20\0A-50 2 1 20\0A0 45 0 16\0A\00", align 1
@@ -2198,6 +2202,60 @@ entry:
   ret void
 }
 
+define internal void @test_p7_wavefront() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %mats = alloca [2 x %struct.PbrtMaterial], align 32
+  call void @p7_begin(ptr @n_p7_wavefront)
+  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %second = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1
+  store ptr %mats, ptr %mats_p, align 8
+  store i32 2, ptr %count_p, align 4
+  store i32 0, ptr %mats, align 4
+  store i32 1, ptr %second, align 4
+  %base = call i32 @pbrt_wavefront_dimensions_per_bounce(ptr %sc)
+  %base_ok = icmp eq i32 %base, 7
+  call void @p7_chk(i1 %base_ok)
+  store i32 10, ptr %second, align 4
+  %sss = call i32 @pbrt_wavefront_dimensions_per_bounce(ptr %sc)
+  %sss_ok = icmp eq i32 %sss, 10
+  call void @p7_chk(i1 %sss_ok)
+
+  ; Dividing 7 by 3 and multiplying by its rounded reciprocal differ by
+  ; one ULP in both precisions. The opaque and tracked paths use each.
+  %one = shufflevector <4 x float> <float 1.0, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
+  %num = shufflevector <4 x float> <float 7.0, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
+  %quarter = shufflevector <4 x float> <float 0.25, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
+  %vac = call <4 x float> @pbrt_wavefront_shadow_weight(<4 x float> %num, <4 x float> %one, float 3.0, i1 true)
+  %trk = call <4 x float> @pbrt_wavefront_shadow_weight(<4 x float> %num, <4 x float> %one, float 3.0, i1 false)
+  %vac0 = extractelement <4 x float> %vac, i32 0
+  %trk0 = extractelement <4 x float> %trk, i32 0
+  %div = fdiv float 7.0, 3.0
+  %rcp = fdiv float 1.0, 3.0
+  %mul = fmul float 7.0, %rcp
+  %vac_ok = fcmp oeq float %vac0, %div
+  %trk_ok = fcmp oeq float %trk0, %mul
+  %diff = fcmp one float %vac0, %trk0
+  call void @p7_chk(i1 %vac_ok)
+  call void @p7_chk(i1 %trk_ok)
+  call void @p7_chk(i1 %diff)
+  %keep = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 false, float 0.5)
+  %keep0 = extractelement <4 x float> %keep, i32 0
+  %keep_ok = fcmp oeq float %keep0, 0.25
+  call void @p7_chk(i1 %keep_ok)
+  %kill = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 true, float 0.5)
+  %kill0 = extractelement <4 x float> %kill, i32 0
+  %kill_ok = fcmp oeq float %kill0, 0.0
+  call void @p7_chk(i1 %kill_ok)
+  %live = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 true, float 0.75)
+  %live0 = extractelement <4 x float> %live, i32 0
+  %live_ok = fcmp oeq float %live0, 1.0
+  call void @p7_chk(i1 %live_ok)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_camera_bounds() nounwind {
 entry:
   %xf = alloca %struct.Transform, align 16
@@ -3435,6 +3493,7 @@ entry:
   call void @test_p7_strategies()
   call void @test_p7_masked()
   call void @test_p7_reverse()
+  call void @test_p7_wavefront()
   call void @test_p7_camera_bounds()
   call void @test_p7_mlt_streams()
   call void @test_p7_ao()

@@ -205,6 +205,11 @@ declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 declare i32 @pbrt_scene_has_interface(ptr)
 declare i32 @pbrt_shadow_occluded_ex(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
+declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
+declare i32 @pbrt_bssrdf_probe_wavefront(ptr, ptr, i32, ptr, ptr, <4 x float>, float, %struct.Vec2f, <4 x float>, <4 x float>, ptr, ptr, ptr)
+declare %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float)
+declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f, float, ptr)
+declare %struct.LightLiSample @pbrt_volpath_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr captures(none), ptr captures(none))
 declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
 
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
@@ -305,6 +310,92 @@ declare void @pbrt_mat4_apply_ray_tmax(ptr noalias readonly captures(none), %str
 
 ; Even the identity camera motion advances a lens ray by its error bound.
 ; The medium RNG hashes this adjusted origin.
+; RaySamples assigns dimensions by actual bounce, unaffected by null
+; boundaries. Reserve three further slots if any material is subsurface.
+define dso_local i32 @pbrt_wavefront_dimensions_per_bounce(ptr %sc) nounwind memory(read) {
+entry:
+  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %n_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %mats = load ptr, ptr %mats_p, align 8
+  %n = load i32, ptr %n_p, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %check ]
+  %more = icmp slt i32 %i, %n
+  br i1 %more, label %check, label %normal
+check:
+  %mp = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %i
+  %kind = load i32, ptr %mp, align 4
+  %sss = icmp eq i32 %kind, 10
+  %next = add i32 %i, 1
+  br i1 %sss, label %subsurface, label %loop
+subsurface:
+  ret i32 10
+normal:
+  ret i32 7
+}
+
+define internal void @wf_start_bounce(ptr %st, i32 %index, i32 %stride, i32 %depth) nounwind alwaysinline {
+entry:
+  %xp = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 0
+  %yp = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 1
+  %samp = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 15
+  %x = load i32, ptr %xp, align 4
+  %y = load i32, ptr %yp, align 4
+  %prior = mul i32 %stride, %depth
+  %dim = add i32 %prior, 6
+  call void @pbrt_sampler_start_pixel(ptr %samp, i32 %x, i32 %y, i32 %index, i32 %dim)
+  ret void
+}
+
+; Keep camera/surface and medium continuations on the same roulette rule.
+define dso_local <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %beta, <4 x float> %ru, float %eta, i1 %enabled, float %u) nounwind memory(none) {
+entry:
+  br i1 %enabled, label %check_ru, label %keep
+check_ru:
+  %avg = call float @pbrt_spec_avg(<4 x float> %ru)
+  %positive = fcmp ogt float %avg, 0.0
+  br i1 %positive, label %check_rr, label %kill
+check_rr:
+  %ves = call <4 x float> @wf_splat4(float %eta)
+  %vavg = call <4 x float> @wf_splat4(float %avg)
+  %weighted = fmul <4 x float> %beta, %ves
+  %scaled = fdiv <4 x float> %weighted, %vavg
+  %peak = call float @wf_spec4_max(<4 x float> %scaled)
+  %full = fcmp oge float %peak, 1.0
+  br i1 %full, label %keep, label %sample
+sample:
+  %q = fsub float 1.0, %peak
+  %valid = fcmp olt float %q, 1.0
+  %survives = fcmp oge float %u, %q
+  %ok = and i1 %valid, %survives
+  br i1 %ok, label %scale, label %kill
+scale:
+  %prob = fsub float 1.0, %q
+  %vp = call <4 x float> @wf_splat4(float %prob)
+  %survived = fdiv <4 x float> %beta, %vp
+  ret <4 x float> %survived
+keep:
+  ret <4 x float> %beta
+kill:
+  ret <4 x float> zeroinitializer
+}
+
+; CPU tiled vacuum shadows divide radiance directly. Tracking paths
+; normalize transmittance first, then multiply it by the direct term.
+define dso_local <4 x float> @pbrt_wavefront_shadow_weight(<4 x float> %num, <4 x float> %tr, float %den, i1 %opaque_vacuum) nounwind memory(none) {
+entry:
+  %vd = call <4 x float> @wf_splat4(float %den)
+  br i1 %opaque_vacuum, label %simple, label %tracked
+simple:
+  %direct = fdiv <4 x float> %num, %vd
+  ret <4 x float> %direct
+tracked:
+  %normalized = fdiv <4 x float> %tr, %vd
+  %weighted = fmul <4 x float> %num, %normalized
+  ret <4 x float> %weighted
+}
+
 define dso_local %struct.Ray @pbrt_wavefront_transform_camera_ray(ptr %motion, %struct.Ray %camera) nounwind {
 entry:
   %o = alloca %struct.Vec3f, align 16
@@ -560,7 +651,7 @@ ret:
 ; Stage 3: SampleMedium (Delta/Null Tracking over MediumSampleQueue)
 ; ============================================================================
 
-define internal void @wf_stage_sample_medium(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %states, ptr noalias readonly captures(none) %med_q, i32 %n_med, i32 %sample_idx, i32 %seed, ptr noalias writeonly captures(none) %miss_q, ptr noalias captures(none) %n_miss_p, ptr noalias writeonly captures(none) %hit_q, ptr noalias captures(none) %n_hit_p, ptr noalias writeonly captures(none) %sh_q, ptr noalias captures(none) %n_sh_p, ptr noalias writeonly captures(none) %next_q, ptr noalias captures(none) %n_next_p, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med) nounwind {
+define internal void @wf_stage_sample_medium(ptr noalias readonly captures(none) %sc, i32 %stride, ptr noalias captures(none) %states, ptr noalias readonly captures(none) %med_q, i32 %n_med, i32 %sample_idx, i32 %seed, ptr noalias writeonly captures(none) %miss_q, ptr noalias captures(none) %n_miss_p, ptr noalias writeonly captures(none) %hit_q, ptr noalias captures(none) %n_hit_p, ptr noalias writeonly captures(none) %sh_q, ptr noalias captures(none) %n_sh_p, ptr noalias writeonly captures(none) %next_q, ptr noalias captures(none) %n_next_p, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med) nounwind {
 entry:
   %iter = alloca %struct.MajorantIter, align 16
   %mcache = alloca %struct.MedRayCache, align 16
@@ -870,14 +961,15 @@ sca_nee:
   %mpt = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %mdp_s)
   ; SampleT_maj normalizes a copy for distance, but its callback sees -ray.d.
   %wo_m = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
+  call void @wf_start_bounce(ptr %st, i32 %sample_idx, i32 %stride, i32 %depth)
+  %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %has_l0 = icmp sgt i32 %n_lights, 0
   %has_l1 = icmp ne ptr %lights, null
   %has_l = and i1 %has_l0, %has_l1
   br i1 %has_l, label %med_nee_q, label %med_phase
 
 med_nee_q:
-  %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
-  %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %pick_lid = call { i32, float } @pbrt_light_sampler_sample_remapped(ptr %lsamp, %struct.Vec3f %mpt, %struct.Vec3f zeroinitializer, float %u_ls, ptr %p_l_a)
   %lid = extractvalue { i32, float } %pick_lid, 0
   %p_l = load float, ptr %p_l_a, align 4
@@ -916,39 +1008,14 @@ med_nee_emit:
   %num = fmul <4 x float> %num0, %ls_L
   %pl_tot = fmul float %p_l, %ls_pdf
   %srd = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %ls_pl, %struct.Vec3f %mpt)
-  %nsh = load i32, ptr %n_sh_p, align 4
-  %nsh1 = add nuw nsw i32 %nsh, 1
-  store i32 %nsh1, ptr %n_sh_p, align 4
-  %nsh64 = sext i32 %nsh to i64
-  %sh = getelementptr inbounds %struct.WfShadowItem, ptr %sh_q, i64 %nsh64
-  %f0 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 0
-  %f1 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 1
-  %f2 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 2
-  %f3 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 3
-  %f4 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 4
-  %f5 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 5
-  %f6 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 6
-  %f7 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 7
-  %f8 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 8
-  %f9 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 9
-  %f10 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 10
-  store i32 %pid, ptr %f0, align 4
-  store %struct.Vec3f %mpt, ptr %f1, align 4
-  store %struct.Vec3f %srd, ptr %f2, align 4
-  store float f0x3F7FF972, ptr %f3, align 4
-  store i32 %med_id, ptr %f4, align 4
-  store %struct.Vec3f %ls_pl, ptr %f5, align 4
-  store <4 x float> %num, ptr %f6, align 16
-  store <4 x float> %ru_sc_f, ptr %f7, align 16
-  store float %pl_tot, ptr %f8, align 4
-  store float %phv, ptr %f9, align 4
-  store i32 %ls_dl, ptr %f10, align 4
-  %f11 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 11
-  store i32 %depth, ptr %f11, align 4
+  call void @wf_enqueue_shadow(ptr %sh_q, ptr %n_sh_p, i32 %pid, i32 %depth, %struct.Vec3f %mpt, %struct.Vec3f %srd, float f0x3F7FF972, i32 %med_id, <4 x float> %num, <4 x float> %ru_sc_f, float %pl_tot, float %phv, i32 %ls_dl)
   br label %med_phase
 
 med_phase:
+  ; HG ignores indirect.uc, but the dimension is reserved.
+  %uc_ph = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_ph = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  %u_rr = call float @pbrt_sampler_get_1d(ptr %samp)
   %pdf_ph = call float @pbrt_hg_sample(%struct.Vec3f %wo_m, float %gm_sca, %struct.Vec2f %u_ph, ptr %wi_ph_a)
   %ok_ph = fcmp ogt float %pdf_ph, 0.0
   br i1 %ok_ph, label %med_push_next, label %item_next
@@ -957,7 +1024,17 @@ med_push_next:
   %wi_sc = load %struct.Vec3f, ptr %wi_ph_a, align 4
   %vph = call <4 x float> @wf_splat4(float %pdf_ph)
   %rl_sc = fdiv <4 x float> %ru_sc_f, %vph
-  store <4 x float> %b_sc_f, ptr %b_p, align 16
+  %phase_product = fmul <4 x float> %b_sc_f, %vph
+  %phase_beta = fdiv <4 x float> %phase_product, %vph
+  %eta_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 8
+  %eta = load float, ptr %eta_p, align 4
+  %roulette = icmp sge i32 %depth, 1
+  %survivor = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %phase_beta, <4 x float> %ru_sc_f, float %eta, i1 %roulette, float %u_rr)
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %survivor)
+  %continue = icmp eq i32 %black, 0
+  br i1 %continue, label %med_enqueue, label %item_next
+med_enqueue:
+  store <4 x float> %survivor, ptr %b_p, align 16
   store <4 x float> %ru_sc_f, ptr %ru_p, align 16
   store <4 x float> %rl_sc, ptr %rl_p, align 16
   store i32 2, ptr %sp_p, align 4 ; spec_b=0, any_non_spec=1 (bit 1)
@@ -1193,9 +1270,232 @@ ret:
 ; Stage 5: EvaluateMaterials (Area Lights, Interface, NEE -> ShadowQueue, BSDF -> NextRayQueue)
 ; ============================================================================
 
-define internal void @wf_stage_eval_materials(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %states, ptr noalias captures(none) %hit_q, i32 %n_hit, ptr noalias writeonly captures(none) %sh_q, ptr noalias captures(none) %n_sh_p, ptr noalias writeonly captures(none) %next_q, ptr noalias captures(none) %n_next_p, float %diff_scale, ptr readonly captures(none) %cam_md) nounwind {
+define internal void @wf_enqueue_shadow(ptr %sh_q, ptr %n_sh_p, i32 %pid, i32 %depth, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stm, i32 %smed, <4 x float> %num, <4 x float> %ru, float %pl_tot, float %spdf, i32 %ls_dl) nounwind {
+entry:
+  %nsh = load i32, ptr %n_sh_p, align 4
+  %nsh1 = add i32 %nsh, 1
+  store i32 %nsh1, ptr %n_sh_p, align 4
+  %nsh64 = sext i32 %nsh to i64
+  %sh = getelementptr %struct.WfShadowItem, ptr %sh_q, i64 %nsh64
+  %sf0 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 0
+  %sf1 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 1
+  %sf2 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 2
+  %sf3 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 3
+  %sf4 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 4
+  %sf6 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 6
+  %sf7 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 7
+  %sf8 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 8
+  %sf9 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 9
+  %sf10 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 10
+  store i32 %pid, ptr %sf0, align 4
+  store %struct.Vec3f %sro, ptr %sf1, align 4
+  store %struct.Vec3f %srd, ptr %sf2, align 4
+  store float %stm, ptr %sf3, align 4
+  store i32 %smed, ptr %sf4, align 4
+  store <4 x float> %num, ptr %sf6, align 16
+  store <4 x float> %ru, ptr %sf7, align 16
+  store float %pl_tot, ptr %sf8, align 4
+  store float %spdf, ptr %sf9, align 4
+  store i32 %ls_dl, ptr %sf10, align 4
+  %sf11 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 11
+  store i32 %depth, ptr %sf11, align 4
+  ret void
+}
+
+define internal void @wf_enqueue_surface(ptr %st, i32 %pid, i32 %depth, ptr %si, %struct.Vec3f %ls_n, %struct.Vec3f %bs_wi, <4 x float> %beta_fin, <4 x float> %ru, <4 x float> %rl_new, float %es_new, i32 %sp_new, ptr %next_q, ptr %n_next_p) nounwind {
+entry:
+  %b_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 5
+  %ru_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 6
+  %rl_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 7
+  %es_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 8
+  %sp_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 9
+  %dp_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 10
+  %nc_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 11
+  %pp_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 12
+  %pn_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 13
+  %depth1 = add i32 %depth, 1
+  %si_p = load %struct.Vec3f, ptr %si, align 4
+  %ns_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %si_ns = load %struct.Vec3f, ptr %ns_p, align 4
+  store <4 x float> %ru, ptr %ru_p, align 16
+  store <4 x float> %beta_fin, ptr %b_p, align 16
+  store <4 x float> %rl_new, ptr %rl_p, align 16
+  store float %es_new, ptr %es_p, align 4
+  store i32 %sp_new, ptr %sp_p, align 4
+  store i32 %depth1, ptr %dp_p, align 4
+  store i32 0, ptr %nc_p, align 4
+  store %struct.Vec3f %si_p, ptr %pp_p, align 4
+  %pns_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 17
+  store %struct.Vec3f %si_ns, ptr %pns_p, align 4
+  store %struct.Vec3f %ls_n, ptr %pn_p, align 4
+
+  %nray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %bs_wi)
+  %nro = extractvalue %struct.Ray %nray, 0
+  %nrd = extractvalue %struct.Ray %nray, 1
+  %nmed = extractvalue %struct.Ray %nray, 3
+
+  %nn = load i32, ptr %n_next_p, align 4
+  %nn1 = add i32 %nn, 1
+  store i32 %nn1, ptr %n_next_p, align 4
+  %nn64 = sext i32 %nn to i64
+  %nq = getelementptr %struct.WfRayItem, ptr %next_q, i64 %nn64
+  %nq0 = getelementptr %struct.WfRayItem, ptr %nq, i64 0, i32 0
+  %nq1 = getelementptr %struct.WfRayItem, ptr %nq, i64 0, i32 1
+  %nq2 = getelementptr %struct.WfRayItem, ptr %nq, i64 0, i32 2
+  %nq3 = getelementptr %struct.WfRayItem, ptr %nq, i64 0, i32 3
+  store i32 %pid, ptr %nq0, align 4
+  store %struct.Vec3f %nro, ptr %nq1, align 4
+  store %struct.Vec3f %nrd, ptr %nq2, align 4
+  store i32 %nmed, ptr %nq3, align 4
+  ret void
+}
+
+; A subsurface transmission reuses this bounce's direct, indirect and
+; roulette samples. Three new dimensions choose the probe segment.
+define internal void @wf_scatter_subsurface(ptr %sc, ptr %st, i32 %pid, i32 %depth, ptr %si, ptr %mp, i32 %mat_id, <4 x float> %lams, <4 x float> %beta_fin, <4 x float> %ru, float %es_new, float %u_ls, %struct.Vec2f %u_l2, %struct.Vec2f %u_bs, float %u_rr, ptr %sh_q, ptr %n_sh_p, ptr %next_q, ptr %n_next_p) nounwind {
+entry:
+  %exit = alloca %struct.SurfaceInteraction, align 32
+  %out_beta = alloca <4 x float>, align 32
+  %out_ru = alloca <4 x float>, align 32
+  %pmf_a = alloca float, align 8
+  %pdf_a = alloca float, align 8
+  %tm_a = alloca float, align 8
+  %normal = alloca %struct.Vec3f, align 8
+  %error = alloca %struct.Vec3f, align 8
+  %sampler = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 15
+  %uc = call float @pbrt_sampler_get_1d(ptr %sampler)
+  %u = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %sampler)
+  %texs = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %textures = load ptr, ptr %texs, align 8
+  %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %found = call i32 @pbrt_bssrdf_probe_wavefront(ptr %bvh, ptr %mp, i32 %mat_id, ptr %textures, ptr %si, <4 x float> %lams, float %uc, %struct.Vec2f %u, <4 x float> %beta_fin, <4 x float> %ru, ptr %exit, ptr %out_beta, ptr %out_ru)
+  %valid = icmp ne i32 %found, 0
+  br i1 %valid, label %scatter, label %done
+
+scatter:
+  ; Preserve the medium interface through the probe.
+  %in0 = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 13
+  %out0 = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 14
+  %in1 = getelementptr %struct.SurfaceInteraction, ptr %exit, i64 0, i32 13
+  %out1 = getelementptr %struct.SurfaceInteraction, ptr %exit, i64 0, i32 14
+  %inside = load i32, ptr %in0, align 4
+  %outside = load i32, ptr %out0, align 4
+  store i32 %inside, ptr %in1, align 4
+  store i32 %outside, ptr %out1, align 4
+  %weight = load <4 x float>, ptr %out_beta, align 32
+  %r_u = load <4 x float>, ptr %out_ru, align 32
+  %p = load %struct.Vec3f, ptr %exit, align 4
+  %np = getelementptr %struct.SurfaceInteraction, ptr %exit, i64 0, i32 3
+  %nsp = getelementptr %struct.SurfaceInteraction, ptr %exit, i64 0, i32 4
+  %dup = getelementptr %struct.SurfaceInteraction, ptr %exit, i64 0, i32 17
+  %etap = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 9
+  %n = load %struct.Vec3f, ptr %np, align 4
+  %ns = load %struct.Vec3f, ptr %nsp, align 4
+  %dpdu = load %struct.Vec3f, ptr %dup, align 4
+  %eta = load float, ptr %etap, align 4
+  %selector = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 22
+  %ls_n = call %struct.Vec3f @pbrt_light_context_normal(ptr %selector, %struct.Vec3f %n, %struct.Vec3f %ns)
+  %bs = call %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %u_bs, float %eta)
+  %bs_wi = extractvalue %struct.BSDFSample %bs, 1
+  %bs_pdf = extractvalue %struct.BSDFSample %bs, 2
+  %flags = extractvalue %struct.BSDFSample %bs, 3
+  %pdf_ok = fcmp ogt float %bs_pdf, 0.0
+  %flags_ok = icmp ne i32 %flags, 0
+  %bounce = and i1 %pdf_ok, %flags_ok
+  br i1 %bounce, label %indirect, label %direct
+
+indirect:
+  %f = extractvalue %struct.BSDFSample %bs, 0
+  %cos = call float @pbrt_abs_dot_normal(%struct.Vec3f %bs_wi, %struct.Vec3f %ns)
+  %vc = call <4 x float> @wf_splat4(float %cos)
+  %vp = call <4 x float> @wf_splat4(float %bs_pdf)
+  %product = fmul <4 x float> %weight, %f
+  %projected = fmul <4 x float> %product, %vc
+  %exit_beta = fdiv <4 x float> %projected, %vp
+  %roulette = icmp sgt i32 %depth, 1
+  %next_beta = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %exit_beta, <4 x float> %r_u, float %es_new, i1 %roulette, float %u_rr)
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %next_beta)
+  %survive = icmp eq i32 %black, 0
+  br i1 %survive, label %queue, label %direct
+
+queue:
+  %r_l = fdiv <4 x float> %r_u, %vp
+  call void @wf_enqueue_surface(ptr %st, i32 %pid, i32 %depth, ptr %exit, %struct.Vec3f %ls_n, %struct.Vec3f %bs_wi, <4 x float> %next_beta, <4 x float> %r_u, <4 x float> %r_l, float %es_new, i32 2, ptr %next_q, ptr %n_next_p)
+  br label %direct
+
+direct:
+  %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %lights = load ptr, ptr %lights_p, align 8
+  %count = load i32, ptr %count_p, align 4
+  %nonnull = icmp ne ptr %lights, null
+  %positive = icmp sgt i32 %count, 0
+  %any = and i1 %nonnull, %positive
+  br i1 %any, label %pick, label %done
+
+pick:
+  %light = call { i32, float } @pbrt_light_sampler_sample_remapped(ptr %selector, %struct.Vec3f %p, %struct.Vec3f %ls_n, float %u_ls, ptr %pmf_a)
+  %id = extractvalue { i32, float } %light, 0
+  %remap = extractvalue { i32, float } %light, 1
+  %pmf = load float, ptr %pmf_a, align 8
+  %in_range = icmp ult i32 %id, %count
+  %pmf_ok = fcmp ogt float %pmf, 0.0
+  %picked = and i1 %in_range, %pmf_ok
+  br i1 %picked, label %sample, label %done
+
+sample:
+  %id64 = zext i32 %id to i64
+  %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %id64
+  %meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %meshes = load ptr, ptr %meshes_p, align 8
+  %ls = call %struct.LightLiSample @pbrt_volpath_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %u_l2, float %remap, <4 x float> %lams, ptr %normal, ptr %error)
+  %radiance = extractvalue %struct.LightLiSample %ls, 0
+  %wi = extractvalue %struct.LightLiSample %ls, 1
+  %ls_pdf = extractvalue %struct.LightLiSample %ls, 2
+  %point = extractvalue %struct.LightLiSample %ls, 3
+  %ls_dl = extractvalue %struct.LightLiSample %ls, 4
+  %status = extractvalue %struct.LightLiSample %ls, 5
+  %is_valid = icmp ne i32 %status, 0
+  %ok_pdf = fcmp ogt float %ls_pdf, 0.0
+  %enabled = and i1 %is_valid, %ok_pdf
+  %dark = call i32 @pbrt_spec_is_black(<4 x float> %radiance)
+  %lit = icmp eq i32 %dark, 0
+  %good = and i1 %enabled, %lit
+  br i1 %good, label %evaluate, label %done
+
+evaluate:
+  %direct_f = call <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f %ns, %struct.Vec3f %wi, float %eta, ptr %pdf_a)
+  %zero = call i32 @pbrt_spec_is_black(<4 x float> %direct_f)
+  %nonzero = icmp eq i32 %zero, 0
+  br i1 %nonzero, label %shadow, label %done
+
+shadow:
+  %cosine = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %ns)
+  %cos4 = call <4 x float> @wf_splat4(float %cosine)
+  %product_d = fmul <4 x float> %weight, %direct_f
+  %projected_d = fmul <4 x float> %product_d, %cos4
+  %num = fmul <4 x float> %projected_d, %radiance
+  %pl_tot = fmul float %ls_pdf, %pmf
+  %spdf = load float, ptr %pdf_a, align 8
+  %err = load %struct.Vec3f, ptr %error, align 4
+  %nl = load %struct.Vec3f, ptr %normal, align 4
+  %ray = call %struct.Ray @pbrt_spawn_ray_to_interaction(ptr %exit, %struct.Vec3f %point, %struct.Vec3f %err, %struct.Vec3f %nl, ptr %tm_a)
+  %sro = extractvalue %struct.Ray %ray, 0
+  %srd = extractvalue %struct.Ray %ray, 1
+  %smed = extractvalue %struct.Ray %ray, 3
+  %stm = load float, ptr %tm_a, align 8
+  call void @wf_enqueue_shadow(ptr %sh_q, ptr %n_sh_p, i32 %pid, i32 %depth, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stm, i32 %smed, <4 x float> %num, <4 x float> %r_u, float %pl_tot, float %spdf, i32 %ls_dl)
+  br label %done
+
+done:
+  ret void
+}
+
+define internal void @wf_stage_eval_materials(ptr noalias readonly captures(none) %sc, i32 %sample_idx, i32 %stride, ptr noalias captures(none) %states, ptr noalias captures(none) %hit_q, i32 %n_hit, ptr noalias writeonly captures(none) %sh_q, ptr noalias captures(none) %n_sh_p, ptr noalias writeonly captures(none) %next_q, ptr noalias captures(none) %n_next_p, float %diff_scale, ptr readonly captures(none) %cam_md) nounwind {
 entry:
   %p_l_a = alloca float, align 4
+  %light_n = alloca %struct.Vec3f, align 8
+  %light_err = alloca %struct.Vec3f, align 8
   %stmax_a = alloca float, align 4
   %spdf_a = alloca float, align 4
   %b_counts = alloca [12 x i32], align 16
@@ -1565,6 +1865,9 @@ record_visible:
   call void @pbrt_visible_capture(ptr %vis, ptr %film_g, ptr %cam_wf, ptr %si, ptr %vis_origins, i1 true, ptr %mats, i32 %mat_id, ptr %textures, %struct.TextureDiffs %uv_diffs, <4 x float> %lams, float %diff_time)
   br label %shade_surface
 shade_surface:
+  call void @wf_start_bounce(ptr %st, i32 %sample_idx, i32 %stride, i32 %depth)
+  %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %depth1 = add nsw i32 %depth, 1
   %hl0 = icmp sgt i32 %n_lights, 0
   %hl1 = icmp ne ptr %lights, null
@@ -1589,8 +1892,6 @@ nee_do_prep:
 nee_ctx:
   %prep_arg = phi ptr [ null, %nee_sample ], [ %prep_ptr_d, %nee_do_prep ]
   %ctx_p = call %struct.Vec3f @pbrt_direct_light_origin(ptr %si, ptr %prep_arg, i32 %mk)
-  %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
-  %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %pick_lid = call { i32, float } @pbrt_light_sampler_sample_remapped(ptr %lsamp, %struct.Vec3f %ctx_p, %struct.Vec3f %ls_n, float %u_ls, ptr %p_l_a)
   %lid = extractvalue { i32, float } %pick_lid, 0
   %p_l = load float, ptr %p_l_a, align 4
@@ -1604,7 +1905,7 @@ nee_li:
   %lid64 = sext i32 %lid to i64
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %lid64
   %u_lt = extractvalue { i32, float } %pick_lid, 1
-  %ls = call %struct.LightLiSample @pbrt_path_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %ctx_p, %struct.Vec3f %si_ns, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams)
+  %ls = call %struct.LightLiSample @pbrt_volpath_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %ctx_p, %struct.Vec3f %si_ns, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams, ptr %light_n, ptr %light_err)
   %ls_L = extractvalue %struct.LightLiSample %ls, 0
   %ls_wi = extractvalue %struct.LightLiSample %ls, 1
   %ls_pdf = extractvalue %struct.LightLiSample %ls, 2
@@ -1622,7 +1923,8 @@ nee_eval:
   %fb = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %si_wo, %struct.Vec3f %ls_wi, <4 x float> %lams, i32 0, i32 %do_reg, ptr %spdf_a)
   %cosb = call float @pbrt_abs_dot_normal(%struct.Vec3f %ls_wi, %struct.Vec3f %si_ns)
   %vcb = call <4 x float> @wf_splat4(float %cosb)
-  %fhat = fmul <4 x float> %fb, %vcb
+  %beta_f = fmul <4 x float> %beta, %fb
+  %fhat = fmul <4 x float> %beta_f, %vcb
   %fhb = call i32 @pbrt_spec_is_black(<4 x float> %fhat)
   %fhok = icmp eq i32 %fhb, 0
   br i1 %fhok, label %nee_pdf_chk, label %do_bsdf
@@ -1638,44 +1940,17 @@ nee_pdf_fb:
   br label %nee_push
 nee_push:
   %spdf = phi float [ 0.0, %nee_pdf_chk ], [ %spdf0, %nee_pdf_load ], [ %spdf1, %nee_pdf_fb ]
-  %sray = call %struct.Ray @pbrt_spawn_ray_to(ptr %si, %struct.Vec3f %ls_pl, ptr %stmax_a)
+  %ls_err = load %struct.Vec3f, ptr %light_err, align 4
+  %ls_normal = load %struct.Vec3f, ptr %light_n, align 4
+  %sray = call %struct.Ray @pbrt_spawn_ray_to_interaction(ptr %si, %struct.Vec3f %ls_pl, %struct.Vec3f %ls_err, %struct.Vec3f %ls_normal, ptr %stmax_a)
   %sro = extractvalue %struct.Ray %sray, 0
   %srd = extractvalue %struct.Ray %sray, 1
   %smed = extractvalue %struct.Ray %sray, 3
   %stm = load float, ptr %stmax_a, align 4
-  %num0 = fmul <4 x float> %beta, %fhat
-  %num = fmul <4 x float> %num0, %ls_L
+  %num = fmul <4 x float> %fhat, %ls_L
   %pl_tot = fmul float %p_l, %ls_pdf
 
-  %nsh = load i32, ptr %n_sh_p, align 4
-  %nsh1 = add i32 %nsh, 1
-  store i32 %nsh1, ptr %n_sh_p, align 4
-  %nsh64 = sext i32 %nsh to i64
-  %sh = getelementptr %struct.WfShadowItem, ptr %sh_q, i64 %nsh64
-  %sf0 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 0
-  %sf1 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 1
-  %sf2 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 2
-  %sf3 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 3
-  %sf4 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 4
-  %sf5 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 5
-  %sf6 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 6
-  %sf7 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 7
-  %sf8 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 8
-  %sf9 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 9
-  %sf10 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 10
-  store i32 %pid, ptr %sf0, align 4
-  store %struct.Vec3f %sro, ptr %sf1, align 4
-  store %struct.Vec3f %srd, ptr %sf2, align 4
-  store float %stm, ptr %sf3, align 4
-  store i32 %smed, ptr %sf4, align 4
-  store %struct.Vec3f %ls_pl, ptr %sf5, align 4
-  store <4 x float> %num, ptr %sf6, align 16
-  store <4 x float> %ru, ptr %sf7, align 16
-  store float %pl_tot, ptr %sf8, align 4
-  store float %spdf, ptr %sf9, align 4
-  store i32 %ls_dl, ptr %sf10, align 4
-  %sf11 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 11
-  store i32 %depth, ptr %sf11, align 4
+  call void @wf_enqueue_shadow(ptr %sh_q, ptr %n_sh_p, i32 %pid, i32 %depth, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stm, i32 %smed, <4 x float> %num, <4 x float> %ru, float %pl_tot, float %spdf, i32 %ls_dl)
   br label %do_bsdf
 
 do_bsdf:
@@ -1698,10 +1973,11 @@ do_bsdf:
 
 upd_b:
   %cosw = call float @pbrt_abs_dot_normal(%struct.Vec3f %bs_wi, %struct.Vec3f %si_ns)
-  %fac = fdiv float %cosw, %bs_pdf
-  %vfac = call <4 x float> @wf_splat4(float %fac)
+  %vcosw = call <4 x float> @wf_splat4(float %cosw)
+  %vpdf = call <4 x float> @wf_splat4(float %bs_pdf)
   %bu0 = fmul <4 x float> %beta, %bs_f
-  %beta_up = fmul <4 x float> %bu0, %vfac
+  %bu1 = fmul <4 x float> %bu0, %vcosw
+  %beta_up = fdiv <4 x float> %bu1, %vpdf
 
   %spbit = and i32 %bs_fl, 4
   %issp = icmp ne i32 %spbit, 0
@@ -1736,68 +2012,23 @@ aft_rl:
 
   ; Russian Roulette (keep u_rr sampler draw unconditional for stream parity)
   %u_rr = call float @pbrt_sampler_get_1d(ptr %samp)
-  %gtd1 = icmp sgt i32 %depth1, 1
-  br i1 %gtd1, label %rr_chk_ru, label %push_surf
-rr_chk_ru:
-  %ru_avg = call float @pbrt_spec_avg(<4 x float> %ru)
-  %rupos = fcmp ogt float %ru_avg, 0.0
-  br i1 %rupos, label %chk_rr, label %push_surf
-chk_rr:
-  %rrsc = fdiv float %es_new, %ru_avg
-  %vrrsc = call <4 x float> @wf_splat4(float %rrsc)
-  %rrb = fmul <4 x float> %beta_up, %vrrsc
-  %rrmax = call float @wf_spec4_max(<4 x float> %rrb)
-  %dorr = fcmp olt float %rrmax, 1.0
-  br i1 %dorr, label %run_rr, label %push_surf
-run_rr:
-  %q0 = fsub float 1.0, %rrmax
-  %q_ge0 = fcmp oge float %q0, 0.0
-  %q1 = select i1 %q_ge0, float %q0, float 0.0
-  %q_le1 = fcmp ole float %q1, 1.0
-  %q = select i1 %q_le1, float %q1, float 1.0
-  %kill = fcmp ult float %u_rr, %q
-  br i1 %kill, label %next, label %surv_rr
-surv_rr:
-  %omq = fsub float 1.0, %q
-  %omq_bad = fcmp ule float %omq, 0.0
-  br i1 %omq_bad, label %next, label %surv_rr_ok
-surv_rr_ok:
-  %iomq = fdiv float 1.0, %omq
-  %vomq = call <4 x float> @wf_splat4(float %iomq)
-  %beta_rr = fmul <4 x float> %beta_up, %vomq
-  br label %push_surf
+  %roulette = icmp sge i32 %depth, 1
+  %beta_fin = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %beta_up, <4 x float> %ru, float %es_new, i1 %roulette, float %u_rr)
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %beta_fin)
+  %continue = icmp eq i32 %black, 0
+  br i1 %continue, label %select_route, label %next
+
+select_route:
+  %is_sss = icmp eq i32 %mk, 10
+  %probe = and i1 %is_sss, %istr
+  br i1 %probe, label %sss_route, label %push_surf
+
+sss_route:
+  call void @wf_scatter_subsurface(ptr %sc, ptr %st, i32 %pid, i32 %depth, ptr %si, ptr %mp, i32 %mat_id, <4 x float> %lams, <4 x float> %beta_fin, <4 x float> %ru, float %es_new, float %u_ls, %struct.Vec2f %u_l2, %struct.Vec2f %u_bs, float %u_rr, ptr %sh_q, ptr %n_sh_p, ptr %next_q, ptr %n_next_p)
+  br label %next
 
 push_surf:
-  %beta_fin = phi <4 x float> [ %beta_up, %aft_rl ], [ %beta_up, %rr_chk_ru ], [ %beta_up, %chk_rr ], [ %beta_rr, %surv_rr_ok ]
-  store <4 x float> %beta_fin, ptr %b_p, align 16
-  store <4 x float> %rl_new, ptr %rl_p, align 16
-  store float %es_new, ptr %es_p, align 4
-  store i32 %sp_new, ptr %sp_p, align 4
-  store i32 %depth1, ptr %dp_p, align 4
-  store i32 0, ptr %nc_p, align 4
-  store %struct.Vec3f %si_p, ptr %pp_p, align 4
-  %pns_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 17
-  store %struct.Vec3f %si_ns, ptr %pns_p, align 4
-  store %struct.Vec3f %ls_n, ptr %pn_p, align 4
-
-  %nray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %bs_wi)
-  %nro = extractvalue %struct.Ray %nray, 0
-  %nrd = extractvalue %struct.Ray %nray, 1
-  %nmed = extractvalue %struct.Ray %nray, 3
-
-  %nn = load i32, ptr %n_next_p, align 4
-  %nn1 = add i32 %nn, 1
-  store i32 %nn1, ptr %n_next_p, align 4
-  %nn64 = sext i32 %nn to i64
-  %nq = getelementptr %struct.WfRayItem, ptr %next_q, i64 %nn64
-  %nq0 = getelementptr %struct.WfRayItem, ptr %nq, i64 0, i32 0
-  %nq1 = getelementptr %struct.WfRayItem, ptr %nq, i64 0, i32 1
-  %nq2 = getelementptr %struct.WfRayItem, ptr %nq, i64 0, i32 2
-  %nq3 = getelementptr %struct.WfRayItem, ptr %nq, i64 0, i32 3
-  store i32 %pid, ptr %nq0, align 4
-  store %struct.Vec3f %nro, ptr %nq1, align 4
-  store %struct.Vec3f %nrd, ptr %nq2, align 4
-  store i32 %nmed, ptr %nq3, align 4
+  call void @wf_enqueue_surface(ptr %st, i32 %pid, i32 %depth, ptr %si, %struct.Vec3f %ls_n, %struct.Vec3f %bs_wi, <4 x float> %beta_fin, <4 x float> %ru, <4 x float> %rl_new, float %es_new, i32 %sp_new, ptr %next_q, ptr %n_next_p)
   br label %next
 
 next:
@@ -1852,7 +2083,6 @@ step:
   %f2 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 2
   %f3 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 3
   %f4 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 4
-  %f5 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 5
   %f6 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 6
   %f7 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 7
   %f8 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 8
@@ -2159,9 +2389,9 @@ tr_done:
   br i1 %dok_f, label %acc_ld, label %next
 
 acc_ld:
-  %vden = call <4 x float> @wf_splat4(float %den)
-  %tr_weight = fdiv <4 x float> %T_fin, %vden
-  %ld_c = fmul <4 x float> %Ld_num, %tr_weight
+  %vacuum = xor i1 %has_media, true
+  %opaque_vacuum = and i1 %no_iface, %vacuum
+  %ld_c = call <4 x float> @pbrt_wavefront_shadow_weight(<4 x float> %Ld_num, <4 x float> %T_fin, float %den, i1 %opaque_vacuum)
   %L_old = load <4 x float>, ptr %L_p, align 16
   %L_new = fadd <4 x float> %L_old, %ld_c
   store <4 x float> %L_new, ptr %L_p, align 16
@@ -2398,6 +2628,8 @@ entry:
   %cam_md = getelementptr %struct.WfPoolCtx, ptr %vctx, i64 0, i32 11
   %diff_scale = load float, ptr %ds_pp, align 4
 
+  %stride = call i32 @pbrt_wavefront_dimensions_per_bounce(ptr %sc)
+
   ; Skip slab allocation if all tiles were already claimed
   %peek = load atomic i32, ptr %next_tile_p monotonic, align 4
   %already_done = icmp sge i32 %peek, %total_tiles
@@ -2410,7 +2642,12 @@ alloc_slab:
   %raw_rq = mul i64 %cap64, ptrtoint (ptr getelementptr (%struct.WfRayItem, ptr null, i64 1) to i64)
   %raw_hq = mul i64 %cap64, ptrtoint (ptr getelementptr (%struct.WfHitItem, ptr null, i64 1) to i64)
   %raw_mq = mul i64 %cap64, 4
-  %raw_sq = mul i64 %cap64, ptrtoint (ptr getelementptr (%struct.WfShadowItem, ptr null, i64 1) to i64)
+  ; A transmitted subsurface path may sample direct light twice, at entry
+  ; and at the probe exit. Both shadow rays are traced in the same stage.
+  %has_sss = icmp eq i32 %stride, 10
+  %shadow_mult = select i1 %has_sss, i64 2, i64 1
+  %shadow_cap = mul i64 %cap64, %shadow_mult
+  %raw_sq = mul i64 %shadow_cap, ptrtoint (ptr getelementptr (%struct.WfShadowItem, ptr null, i64 1) to i64)
 
   %sz_st = call i64 @wf_align64(i64 %raw_st)
   %sz_rq = call i64 @wf_align64(i64 %raw_rq)
@@ -2517,7 +2754,7 @@ wf_step:
   %do_med = icmp sgt i32 %n_med, 0
   br i1 %do_med, label %run_med, label %aft_med
 run_med:
-  call void @wf_stage_sample_medium(ptr %sc, ptr %states, ptr %med_q, i32 %n_med, i32 %s_idx, i32 %seed, ptr %miss_q, ptr %n_miss_a, ptr %hit_q, ptr %n_hit_a, ptr %sh_q, ptr %n_sh_a, ptr %nxt_q, ptr %n_next_a, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
+  call void @wf_stage_sample_medium(ptr %sc, i32 %stride, ptr %states, ptr %med_q, i32 %n_med, i32 %s_idx, i32 %seed, ptr %miss_q, ptr %n_miss_a, ptr %hit_q, ptr %n_hit_a, ptr %sh_q, ptr %n_sh_a, ptr %nxt_q, ptr %n_next_a, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
   br label %aft_med
 
 aft_med:
@@ -2533,7 +2770,7 @@ aft_miss:
   %do_hit = icmp sgt i32 %n_hit, 0
   br i1 %do_hit, label %run_hit, label %aft_hit
 run_hit:
-  call void @wf_stage_eval_materials(ptr %sc, ptr %states, ptr %hit_q, i32 %n_hit, ptr %sh_q, ptr %n_sh_a, ptr %nxt_q, ptr %n_next_a, float %diff_scale, ptr %cam_md)
+  call void @wf_stage_eval_materials(ptr %sc, i32 %s_idx, i32 %stride, ptr %states, ptr %hit_q, i32 %n_hit, ptr %sh_q, ptr %n_sh_a, ptr %nxt_q, ptr %n_next_a, float %diff_scale, ptr %cam_md)
   br label %aft_hit
 
 aft_hit:

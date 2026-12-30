@@ -1239,6 +1239,19 @@ entry:
 }
 
 ; Conductor f(wo, wi) in local shading space
+; Match v4's spectral products before the cosine division, including in
+; the combined f/PDF path used by layered materials.
+define internal <4 x float> @conductor_brdf(float %d, <4 x float> %F, float %g, float %den) nounwind memory(none) alwaysinline {
+entry:
+  %vd = call <4 x float> @spec_splat(float %d)
+  %vg = call <4 x float> @spec_splat(float %g)
+  %divisor = call <4 x float> @spec_splat(float %den)
+  %df = fmul <4 x float> %vd, %F
+  %dfg = fmul <4 x float> %df, %vg
+  %result = fdiv <4 x float> %dfg, %divisor
+  ret <4 x float> %result
+}
+
 define internal <4 x float> @conductor_f(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr, <4 x float> %eta, <4 x float> %k) nounwind memory(none) {
 entry:
   %woz = extractvalue %struct.Vec3f %wo, 2
@@ -1273,10 +1286,7 @@ eval_ok:
   %wo_wm = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %awo_wm = call float @llvm.fabs.f32(float %wo_wm)
   %F = call <4 x float> @fresnel_complex_spec4(float %awo_wm, <4 x float> %eta, <4 x float> %k)
-  %dg = fmul float %d, %g
-  %sc = fdiv float %dg, %den
-  %vsc = call <4 x float> @spec_splat(float %sc)
-  %res = fmul <4 x float> %F, %vsc
+  %res = call <4 x float> @conductor_brdf(float %d, <4 x float> %F, float %g, float %den)
   ret <4 x float> %res
 }
 
@@ -1363,10 +1373,8 @@ eval_ok:
   %wo_wm = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %awo_wm = call float @llvm.fabs.f32(float %wo_wm)
   %F = call <4 x float> @fresnel_complex_spec4(float %awo_wm, <4 x float> %eta, <4 x float> %k)
-  %gden = fmul float %loli1, %den
-  %sc = fdiv float %d, %gden
-  %vsc = call <4 x float> @spec_splat(float %sc)
-  %res = fmul <4 x float> %F, %vsc
+  %g = fdiv float 1.0, %loli1
+  %res = call <4 x float> @conductor_brdf(float %d, <4 x float> %F, float %g, float %den)
   ; pdf = ((1 / (1 + lambda(wo))) / |wo.z| * D(wm) * |wo.wm|) / (4 * |wo.wm|)
   %pden_ok = fcmp ogt float %awo_wm, 0.0
   %g1 = fdiv float 1.0, %lo1
@@ -1397,9 +1405,8 @@ do_spec_ok:
   %nwy = fneg float %woy
   %wi_s = call %struct.Vec3f @pbrt_vec3_make(float %nwx, float %nwy, float %woz)
   %Fs = call <4 x float> @fresnel_complex_spec4(float %ac, <4 x float> %eta, <4 x float> %k)
-  %inv_c = fdiv float 1.0, %ac
-  %vic = call <4 x float> @spec_splat(float %inv_c)
-  %fs = fmul <4 x float> %Fs, %vic
+  %vc = call <4 x float> @spec_splat(float %ac)
+  %fs = fdiv <4 x float> %Fs, %vc
   %s0 = insertvalue %struct.BSDFSample undef, <4 x float> %fs, 0
   %s1 = insertvalue %struct.BSDFSample %s0, %struct.Vec3f %wi_s, 1
   %s2 = insertvalue %struct.BSDFSample %s1, float 1.0, 2
@@ -1433,10 +1440,8 @@ ok_r_eval:
   %lo1 = fadd float 1.0, %lo
   %loli1 = fadd float %lo1, %li
   %F = call <4 x float> @fresnel_complex_spec4(float %awo_wm, <4 x float> %eta, <4 x float> %k)
-  %gden = fmul float %loli1, %den
-  %sc = fdiv float %d, %gden
-  %vsc = call <4 x float> @spec_splat(float %sc)
-  %f = fmul <4 x float> %F, %vsc
+  %g = fdiv float 1.0, %loli1
+  %f = call <4 x float> @conductor_brdf(float %d, <4 x float> %F, float %g, float %den)
   %g1 = fdiv float 1.0, %lo1
   %g1c = fdiv float %g1, %cos_o
   %g1cd = fmul float %g1c, %d
@@ -2581,8 +2586,8 @@ med_evt:
 
 med_scat_next:
   %vpsp = call <4 x float> @spec_splat(float %ps_pdf)
-  %fm0 = fmul <4 x float> %f_cur, %albedo
-  %f_ms = fmul <4 x float> %fm0, %vpsp
+  %fm0 = fmul <4 x float> %albedo, %vpsp
+  %f_ms = fmul <4 x float> %f_cur, %fm0
   %pdf_ms = fmul float %pdf_m0, %ps_pdf
   br label %loop
 

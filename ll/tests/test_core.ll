@@ -2194,7 +2194,7 @@ entry:
   %spec = call <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x float> zeroinitializer, i32 0, ptr %pdf)
   %f = extractelement <4 x float> %spec, i32 0
   %p = load float, ptr %pdf, align 4
-  %f_ok = call i1 @c_ex_close(float %f, float f0x3DBA06BB)
+  %f_ok = call i1 @c_ex_close(float %f, float f0x3DBA0961)
   %p_ok = call i1 @c_ex_close(float %p, float f0x3EF55705)
   call void @c_check(i1 %f_ok)
   call void @c_check(i1 %p_ok)
@@ -2510,13 +2510,57 @@ done:
   ret void
 }
 
+declare ptr @pbrt_colorspace_for_image(i32)
+declare ptr @pbrt_spectrum_cie_xyz_lut()
+declare %struct.Vec3f @pbrt_swl_to_lut4(ptr, <4 x float>, %struct.SampledWavelengths)
+declare <4 x float> @pbrt_densely_sampled_eval4(ptr, <4 x float>)
+declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
+
+define internal void @check_illuminant(i32 %id, float %r, float %g, float %b) nounwind {
+entry:
+  %cs = call ptr @pbrt_colorspace_for_image(i32 %id)
+  %mat = getelementptr float, ptr %cs, i64 17
+  %ip = getelementptr float, ptr %cs, i64 26
+  %light = load ptr, ptr %ip, align 8
+  %lut = call ptr @pbrt_spectrum_cie_xyz_lut()
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.15625)
+  %lambda = extractvalue %struct.SampledWavelengths %swl, 0
+  %illum = call <4 x float> @pbrt_densely_sampled_eval4(ptr %light, <4 x float> %lambda)
+  %xyz = call %struct.Vec3f @pbrt_swl_to_lut4(ptr %lut, <4 x float> %illum, %struct.SampledWavelengths %swl)
+  %rgb = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %mat, %struct.Vec3f %xyz)
+  %red = extractvalue %struct.Vec3f %rgb, 0
+  %green = extractvalue %struct.Vec3f %rgb, 1
+  %blue = extractvalue %struct.Vec3f %rgb, 2
+  %cr = fcmp oeq float %red, %r
+  %cg = fcmp oeq float %green, %g
+  %cb = fcmp oeq float %blue, %b
+  %both = and i1 %cr, %cg
+  %ok = and i1 %both, %cb
+  call void @c_check(i1 %ok)
+  ret void
+}
+
+@n_illuminant = private unnamed_addr constant [27 x i8] c"core/illuminant_conversion\00"
+
+; Exact v4 white-light samples for sRGB, DCI-P3, Rec.2020 and ACES2065-1.
+define internal void @test_illuminant_conversion() nounwind {
+entry:
+  call void @c_begin(ptr @n_illuminant)
+  call void @check_illuminant(i32 1, float f0x42C4A9B3, float f0x42C9813E, float f0x4342C421)
+  call void @check_illuminant(i32 2, float f0x42C585BC, float f0x42C95813, float f0x433A4F7C)
+  call void @check_illuminant(i32 3, float f0x42CE9BB2, float f0x42CB4E5D, float f0x4338E8A7)
+  call void @check_illuminant(i32 4, float f0x42E6E7AE, float f0x42DC3393, float f0x4336542D)
+  call void @c_end()
+  ret void
+}
+
 @n_conductor_walk = private unnamed_addr constant [27 x i8] c"core/coated_conductor_walk\00"
 
 define internal void @test_conductor_walk() nounwind {
 entry:
   call void @c_begin(ptr @n_conductor_walk)
-  call void @check_conductor_walk(i32 1, float f0x3D8F4BF7)
-  call void @check_conductor_walk(i32 10, float f0x3DA45528)
+  call void @check_conductor_walk(i32 1, float f0x3D8F4E57)
+  call void @check_conductor_walk(i32 10, float f0x3DA4574B)
   call void @c_end()
   ret void
 }
@@ -5763,6 +5807,7 @@ entry:
   call void @test_light_tree_probes()
   call void @test_spectral_light_bounds()
   call void @test_exhaustive_lights()
+  call void @test_illuminant_conversion()
   call void @test_conductor_walk()
   call void @test_layered_streams()
   call void @test_coated_conductor_roughness()

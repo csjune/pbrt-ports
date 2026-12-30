@@ -147,7 +147,6 @@ LML_MAP: dict[str, str] = {
     "lml_get_pmj02bn_sample": "lml_get_pmj02bn_sample_f64",
     "lml_bluenoise_unorm_f32": "lml_bluenoise_unorm_f64",
     # color & imgproc & nanovdb
-    "lml_color_matrices": "lml_color_matrices_f64",
     "lml_img_bilerp_channel_f32": "lml_img_bilerp_channel_f64",
     "lml_img_bilerp_rgb_f32": "lml_img_bilerp_rgb_f64",
     "lml_mipmap_lookup_rgb_f32": "lml_mipmap_lookup_rgb_f64",
@@ -880,6 +879,19 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # The four built-in color spaces have their own double-precision primaries.
+    s = must_replace(s, "call void @check_illuminant(i32 1, double f0x4058953660000000, double f0x40593027C0000000, double f0x4068588420000000)",
+                     "call void @check_illuminant(i32 1, double f0x405895384DBE1531, double f0x40593025A4F0AE01, double f0x406858836BB2DF2A)",
+                     "test_core.ll illuminant 1")
+    s = must_replace(s, "call void @check_illuminant(i32 2, double f0x4058B0B780000000, double f0x40592B0260000000, double f0x406749EF80000000)",
+                     "call void @check_illuminant(i32 2, double f0x4058B0B89F629C89, double f0x40592B00E18BB812, double f0x406749EE9D4CB86F)",
+                     "test_core.ll illuminant 2")
+    s = must_replace(s, "call void @check_illuminant(i32 3, double f0x4059D37640000000, double f0x405969CBA0000000, double f0x40671D14E0000000)",
+                     "call void @check_illuminant(i32 3, double f0x4059D3765B8BC35C, double f0x405969CA4BA9B36B, double f0x40671D1409D4D3A5)",
+                     "test_core.ll illuminant 3")
+    s = must_replace(s, "call void @check_illuminant(i32 4, double f0x405CDCF5C0000000, double f0x405B867260000000, double f0x4066CA85A0000000)",
+                     "call void @check_illuminant(i32 4, double f0x405CDCF4DA898667, double f0x405B86726F8BB278, double f0x4066CA862BD1C597)",
+                     "test_core.ll illuminant 4")
     # Sample uses Float for the knot difference; Evaluate and Invert use float.
     s = must_replace(s, "double 0.0625, i1 true, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB0000100000000",
                      "double 0.0625, i1 true, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB00000E0000000",
@@ -1129,10 +1141,10 @@ entry_unused:""",
     # layered_reference_streams: 28B Hash(seed, wo_f64) + 64-bit RNG::Uniform<double>()
     s = must_replace(
         s,
-        """  %f_ok = call i1 @c_ex_close(double %f, double f0x3FB740D760000000)
+        """  %f_ok = call i1 @c_ex_close(double %f, double f0x3FB7412C20000000)
   %p_ok = call i1 @c_ex_close(double %p, double f0x3FDEAAE0A0000000)""",
-        """  %f_ok = call i1 @__c_near(double %f, double 0.106296231197, double 1.0e-5)
-  %p_ok = call i1 @__c_near(double %p, double 0.465291980411, double 1.0e-5)""",
+        """  %f_ok = call i1 @__c_near(double %f, double 0.1063010303512248, double 1.0e-12)
+  %p_ok = call i1 @__c_near(double %p, double 0.4652919804111014, double 1.0e-12)""",
         "test_core.ll layered_reference_streams fp",
     )
     s = must_replace(
@@ -1154,21 +1166,37 @@ entry_unused:""",
   %z_err = call double @llvm.fabs.f64(double %z_diff)
   %z_ok = fcmp olt double %z_err, f0x3EF4F8B580000000
   call void @c_check(i1 %z_ok)""",
-        """  %valid = fcmp oge double %density, 0.0
-  call void @c_check(i1 %valid)""",
+        """  %x = extractvalue %struct.BSDFSample %bs, 1, 0
+  %y = extractvalue %struct.BSDFSample %bs, 1, 1
+  %z = extractvalue %struct.BSDFSample %bs, 1, 2
+  %fs = extractvalue %struct.BSDFSample %bs, 0
+  %energy = extractelement <4 x double> %fs, i32 0
+  %x_ok = call i1 @__c_near(double %x, double 0.2165393747473888, double 1.0e-12)
+  %y_ok = call i1 @__c_near(double %y, double -0.2556232069698061, double 1.0e-12)
+  %z_ok = call i1 @__c_near(double %z, double 0.9422141344951694, double 1.0e-12)
+  %f_match = call i1 @__c_near(double %energy, double 3.1913305871463833, double 1.0e-12)
+  %pdf_match = call i1 @__c_near(double %density, double 4.3985378290547459, double 1.0e-12)
+  call void @c_check(i1 %x_ok)
+  call void @c_check(i1 %y_ok)
+  call void @c_check(i1 %z_ok)
+  call void @c_check(i1 %f_match)
+  call void @c_check(i1 %pdf_match)""",
         "test_core.ll layered_reference_streams sample",
     )
+    s = must_replace(s, "  %f_ok = call i1 @c_ex_close(double %f, double %expected)",
+                     "  %f_ok = call i1 @__c_near(double %f, double %expected, double 1.0e-12)",
+                     "test_core.ll coated conductor f")
     # coated_conductor_walk: 28B Hash(seed, wo_f64) + 64-bit RNG::Uniform<double>()
     s = must_replace(
         s,
-        "  call void @check_conductor_walk(i32 1, double f0x3FB1E97EE0000000)\n  call void @check_conductor_walk(i32 10, double f0x3FB48AA500000000)",
-        "  call void @check_conductor_walk(i32 1, double 0.060910644724)\n  call void @check_conductor_walk(i32 10, double 0.099081004012)",
+        "  call void @check_conductor_walk(i32 1, double f0x3FB1E9CAE0000000)\n  call void @check_conductor_walk(i32 10, double f0x3FB48AE960000000)",
+        "  call void @check_conductor_walk(i32 1, double 0.060914288216540879)\n  call void @check_conductor_walk(i32 10, double 0.099087368051768529)",
         "test_core.ll coated_conductor_walk calls",
     )
     s = must_replace(
         s,
         "  %p_ok = call i1 @c_ex_close(double %p, double f0x3FD41C97E0000000)",
-        "  %p_ok = call i1 @__c_near(double %p, double 0.345821363118, double 1.0e-5)",
+        "  %p_ok = call i1 @__c_near(double %p, double 0.34582136311818573, double 1.0e-12)",
         "test_core.ll coated_conductor_walk p",
     )
     s = must_replace(
@@ -1200,9 +1228,9 @@ entry_unused:""",
   %wlen2_ = fadd double %xy_, %zz_
   %w_unit_ = call i1 @__c_near(double %wlen2_, double 1.0, double 1.0e-6)
   call void @c_check(i1 %w_unit_)
-  %energy_ok = call i1 @__c_near(double %energy, double 0.499696749169, double 1.0e-5)
+  %energy_ok = call i1 @__c_near(double %energy, double 0.4996967491685121, double 1.0e-12)
   call void @c_check(i1 %energy_ok)
-  %density_ok = call i1 @__c_near(double %density, double 0.528753155100, double 1.0e-5)
+  %density_ok = call i1 @__c_near(double %density, double 0.5287531550996432, double 1.0e-12)
   call void @c_check(i1 %density_ok)""",
         "test_core.ll coated_conductor_walk accept",
     )
@@ -2924,7 +2952,7 @@ def patch_spectrum_ll(text: str) -> str:
   %p3_g = insertvalue %struct.Vec2f { double f0x3FD0F5C280000000, double undef }, double f0x3FE6147AE0000000, 1
   call void @pbrt_colorspace_init(ptr @g_cs_dcip3, %struct.Vec2f %p3_r, %struct.Vec2f %p3_g, %struct.Vec2f %sr_b, ptr @s_d65, ptr %dcip3_bin)
   ; Rec2020: r=(0.708,0.292), g=(0.170,0.797), b=(0.131,0.046), D65
-  %r2_r = insertvalue %struct.Vec2f { double f0x3FE6A7EF80000000, double undef }, double f0x3FD2B020C0000000, 1
+  %r2_r = insertvalue %struct.Vec2f { double f0x3FE6A7EFA0000000, double undef }, double f0x3FD2B020C0000000, 1
   %r2_g = insertvalue %struct.Vec2f { double f0x3FC5C28F60000000, double undef }, double f0x3FE9810620000000, 1
   %r2_b = insertvalue %struct.Vec2f { double f0x3FC0C49BA0000000, double undef }, double f0x3FA78D4FE0000000, 1
   call void @pbrt_colorspace_init(ptr @g_cs_rec2020, %struct.Vec2f %r2_r, %struct.Vec2f %r2_g, %struct.Vec2f %r2_b, ptr @s_d65, ptr %rec2020_bin)
@@ -3477,6 +3505,10 @@ def patch_shapes_ext_ll(text: str) -> str:
 
 def patch_bxdf_ll(text: str) -> str:
     s = generic_transform(text)
+    # LayeredBxDF::PDF uses the binary32 literal 0.9f in both precisions.
+    for line in ("%omt = fsub double 1.0, ", "%weighted = fmul double "):
+        s = must_replace(s, line + "f0x3FECCCCCCCCCCCCD", line + "f0x3FECCCCCC0000000",
+                         "bxdf.ll layered PDF interpolation weight")
     # In @layer_rng, %v = getelementptr i32, ptr %k1, i64 1 is at byte offset +4 inside packed <{ i32, %struct.Vec3f }>.
     # Keep align 4 on that packed store to avoid misaligned-store UB.
     s = must_replace(

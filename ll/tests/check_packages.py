@@ -58,6 +58,7 @@ REQUIRED = {
 def required_sites(fp64):
     sites = REQUIRED.copy()
     sites['spectrum.ll'] = {
+        'invert_color_matrix': {'det'},
         'pbrt_rgb_poly4_eval': {'t0', 'x'}, 'pbrt_rgb_sigmoid_poly_sample4': {'t0', 'x'},
     }
     if fp64:

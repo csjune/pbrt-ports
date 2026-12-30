@@ -24,8 +24,6 @@ declare float @pbrt_clampf(float, float, float) memory(none)
 declare float @pbrt_lerp(float, float, float) memory(none)
 declare i32 @pbrt_find_interval_f32(ptr readonly captures(none), i32, float) memory(read)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
-declare i32 @pbrt_mat3_invert(ptr readonly captures(none), ptr captures(none))
-declare void @pbrt_mat3_mul(ptr readonly captures(none), ptr readonly captures(none), ptr captures(none))
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr readonly captures(none), %struct.Vec3f) memory(read)
 declare ptr @pbrt_find_named_spectrum(ptr readonly captures(none), ptr captures(none), ptr captures(none))
 declare ptr @lml_alloc_zero(i64)
@@ -784,6 +782,13 @@ eval:
 ; Evaluate interleaved (lambda, value) pairs with linear interpolation matching pbrt-v4
 define dso_local float @pbrt_piecewise_linear_eval(ptr readonly captures(none) %pairs, i32 %nfloats, float %lambda) nounwind memory(read) {
 entry:
+  %result = call float @scaled_piecewise_eval(ptr %pairs, i32 %nfloats, float %lambda, float 1.0)
+  ret float %result
+}
+
+; PiecewiseLinearSpectrum::Scale rounds each knot before interpolation.
+define internal float @scaled_piecewise_eval(ptr captures(none) %pairs, i32 %nfloats, float %lambda, float %scale) nounwind memory(read) {
+entry:
   %bad_p = icmp eq ptr %pairs, null
   %bad_n = icmp slt i32 %nfloats, 2
   %bad_l = fcmp uno float %lambda, %lambda
@@ -810,7 +815,8 @@ chk_single:
 ret_single:
   %vp1 = getelementptr float, ptr %pairs, i64 1
   %v_only = load float, ptr %vp1, align 4
-  ret float %v_only
+  %single = fmul float %v_only, %scale
+  ret float %single
 bsearch:
   br label %bs_loop
 bs_loop:
@@ -849,9 +855,11 @@ interp:
   %i3_64 = add i64 %i0_64, 3
   %p_v1 = getelementptr float, ptr %pairs, i64 %i3_64
   %lam0 = load float, ptr %p_l0, align 4
-  %val0 = load float, ptr %p_v0, align 4
+  %knot0 = load float, ptr %p_v0, align 4
+  %val0 = fmul float %knot0, %scale
   %lam1 = load float, ptr %p_l1, align 4
-  %val1 = load float, ptr %p_v1, align 4
+  %knot1 = load float, ptr %p_v1, align 4
+  %val1 = fmul float %knot1, %scale
   %num = fsub float %lambda, %lam0
   %den = fsub float %lam1, %lam0
   %den_z = fcmp ueq float %den, 0.0
@@ -1486,14 +1494,101 @@ ret_z:
   ret %struct.Vec3f %rz
 ok:
   %X = fdiv float %x, %y
-  %s = fadd float %x, %y
-  %z0 = fsub float 1.0, %s
+  %s = fsub float 1.0, %x
+  %z0 = fsub float %s, %y
   %Z = fdiv float %z0, %y
   %r = call %struct.Vec3f @pbrt_vec3_make(float %X, float 1.0, float %Z)
   ret %struct.Vec3f %r
 }
 
-declare i32 @lml_color_matrices(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
+declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
+declare float @pbrt_diff_of_products(float, float, float, float) memory(none)
+declare float @llvm.fma.f32(float, float, float)
+
+define internal void @store_columns(ptr %m, %struct.Vec3f %u, %struct.Vec3f %v, %struct.Vec3f %w) nounwind {
+entry:
+  %u0 = extractvalue %struct.Vec3f %u, 0
+  %v0 = extractvalue %struct.Vec3f %v, 0
+  %w0 = extractvalue %struct.Vec3f %w, 0
+  %r0 = call %struct.Vec3f @pbrt_vec3_make(float %u0, float %v0, float %w0)
+  %p0 = getelementptr %struct.Vec3f, ptr %m, i64 0
+  store %struct.Vec3f %r0, ptr %p0, align 4
+  %u1 = extractvalue %struct.Vec3f %u, 1
+  %v1 = extractvalue %struct.Vec3f %v, 1
+  %w1 = extractvalue %struct.Vec3f %w, 1
+  %r1 = call %struct.Vec3f @pbrt_vec3_make(float %u1, float %v1, float %w1)
+  %p1 = getelementptr %struct.Vec3f, ptr %m, i64 1
+  store %struct.Vec3f %r1, ptr %p1, align 4
+  %u2 = extractvalue %struct.Vec3f %u, 2
+  %v2 = extractvalue %struct.Vec3f %v, 2
+  %w2 = extractvalue %struct.Vec3f %w, 2
+  %r2 = call %struct.Vec3f @pbrt_vec3_make(float %u2, float %v2, float %w2)
+  %p2 = getelementptr %struct.Vec3f, ptr %m, i64 2
+  store %struct.Vec3f %r2, ptr %p2, align 4
+  ret void
+}
+
+; The built-in primaries are well scaled. Keep v4's determinant and
+; cofactor order, including the signs of the compensated products.
+define internal i32 @invert_color_matrix(ptr %m, ptr %out) nounwind {
+entry:
+  %p1 = getelementptr %struct.Vec3f, ptr %m, i64 1
+  %p2 = getelementptr %struct.Vec3f, ptr %m, i64 2
+  %a = load %struct.Vec3f, ptr %m, align 4
+  %b = load %struct.Vec3f, ptr %p1, align 4
+  %c = load %struct.Vec3f, ptr %p2, align 4
+  %u = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %b, %struct.Vec3f %c)
+  %v = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %c, %struct.Vec3f %a)
+  %w = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %a, %struct.Vec3f %b)
+  %ax = extractvalue %struct.Vec3f %a, 0
+  %ay = extractvalue %struct.Vec3f %a, 1
+  %az = extractvalue %struct.Vec3f %a, 2
+  %bx = extractvalue %struct.Vec3f %b, 0
+  %bz = extractvalue %struct.Vec3f %b, 2
+  %cx = extractvalue %struct.Vec3f %c, 0
+  %cz = extractvalue %struct.Vec3f %c, 2
+  %minor0 = extractvalue %struct.Vec3f %u, 0
+  %minor1 = call float @pbrt_diff_of_products(float %bx, float %cz, float %bz, float %cx)
+  %minor2 = extractvalue %struct.Vec3f %u, 2
+  %part = call float @pbrt_diff_of_products(float %ax, float %minor0, float %ay, float %minor1)
+  %det = call float @llvm.fma.f32(float %az, float %minor2, float %part)
+  %ok = fcmp one float %det, 0.0
+  br i1 %ok, label %invert, label %singular
+invert:
+  %scale = fdiv float 1.0, %det
+  %x = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %u, float %scale)
+  %y = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v, float %scale)
+  %z = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %w, float %scale)
+  call void @store_columns(ptr %out, %struct.Vec3f %x, %struct.Vec3f %y, %struct.Vec3f %z)
+  ret i32 1
+singular:
+  ret i32 0
+}
+
+; Scale each primary by the white point in the primary basis.
+define internal i32 @primary_matrices(%struct.Vec3f %r, %struct.Vec3f %g, %struct.Vec3f %b, %struct.Vec3f %white, ptr %to_xyz, ptr %to_rgb) nounwind {
+entry:
+  %raw = alloca %struct.SquareMatrix3, align 8
+  %inv = alloca %struct.SquareMatrix3, align 8
+  call void @store_columns(ptr %raw, %struct.Vec3f %r, %struct.Vec3f %g, %struct.Vec3f %b)
+  %result = call i32 @invert_color_matrix(ptr %raw, ptr %inv)
+  %ok = icmp ne i32 %result, 0
+  br i1 %ok, label %solve, label %singular
+solve:
+  %c = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %inv, %struct.Vec3f %white)
+  %x = extractvalue %struct.Vec3f %c, 0
+  %y = extractvalue %struct.Vec3f %c, 1
+  %z = extractvalue %struct.Vec3f %c, 2
+  %u = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %r, float %x)
+  %v = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %g, float %y)
+  %w = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %b, float %z)
+  call void @store_columns(ptr %to_xyz, %struct.Vec3f %u, %struct.Vec3f %v, %struct.Vec3f %w)
+  %out = call i32 @invert_color_matrix(ptr %to_xyz, ptr %to_rgb)
+  ret i32 %out
+singular:
+  ret i32 0
+}
 
 define dso_local void @pbrt_colorspace_init(ptr %cs, %struct.Vec2f %r_xy, %struct.Vec2f %g_xy, %struct.Vec2f %b_xy, ptr %illum_name, ptr %rgb2spec_bin) nounwind {
 entry:
@@ -1527,8 +1622,6 @@ y_loop:
   %lam_f = sitofp i32 %lam_i to float
   %val = call float @pbrt_piecewise_linear_eval(ptr %pairs, i32 %nfloats, float %lam_f)
   %yi64 = sext i32 %yi to i64
-  %ip = getelementptr float, ptr %illum471, i64 %yi64
-  store float %val, ptr %ip, align 4
   %cyp = getelementptr [471 x float], ptr @g_spec_CIE_Y, i64 0, i64 %yi64
   %cy = load float, ptr %cyp, align 4
   %ysum1_product = fmul float %val, %cy
@@ -1550,8 +1643,9 @@ xyz_loop:
   %wz = phi float [ 0.0, %scale_illum ], [ %wz1, %xyz_loop ]
   %xi64 = sext i32 %xi to i64
   %ip2 = getelementptr float, ptr %illum471, i64 %xi64
-  %v0 = load float, ptr %ip2, align 4
-  %v = fmul float %v0, %sc
+  %nm = add i32 %xi, 360
+  %lambda = sitofp i32 %nm to float
+  %v = call float @scaled_piecewise_eval(ptr %pairs, i32 %nfloats, float %lambda, float %sc)
   store float %v, ptr %ip2, align 4
   %cxp = getelementptr [471 x float], ptr @g_spec_CIE_X, i64 0, i64 %xi64
   %cyp2 = getelementptr [471 x float], ptr @g_spec_CIE_Y, i64 0, i64 %xi64
@@ -1585,7 +1679,7 @@ compute_mats:
   %R = call %struct.Vec3f @xyz_from_xy(%struct.Vec2f %r_xy)
   %G = call %struct.Vec3f @xyz_from_xy(%struct.Vec2f %g_xy)
   %B = call %struct.Vec3f @xyz_from_xy(%struct.Vec2f %b_xy)
-  %solved = call i32 @lml_color_matrices(%struct.Vec3f %R, %struct.Vec3f %G, %struct.Vec3f %B, %struct.Vec3f %W, ptr %xyz_from_rgb, ptr %rgb_from_xyz)
+  %solved = call i32 @primary_matrices(%struct.Vec3f %R, %struct.Vec3f %G, %struct.Vec3f %B, %struct.Vec3f %W, ptr %xyz_from_rgb, ptr %rgb_from_xyz)
   %ok = icmp ne i32 %solved, 0
   br i1 %ok, label %commit_cs, label %fail_free
 commit_cs:
@@ -1629,7 +1723,7 @@ entry:
   %p3_g = insertvalue %struct.Vec2f { float f0x3E87AE14, float undef }, float f0x3F30A3D7, 1
   call void @pbrt_colorspace_init(ptr @g_cs_dcip3, %struct.Vec2f %p3_r, %struct.Vec2f %p3_g, %struct.Vec2f %sr_b, ptr @s_d65, ptr %dcip3_bin)
   ; Rec2020: r=(0.708,0.292), g=(0.170,0.797), b=(0.131,0.046), D65
-  %r2_r = insertvalue %struct.Vec2f { float f0x3F353F7C, float undef }, float f0x3E958106, 1
+  %r2_r = insertvalue %struct.Vec2f { float f0x3F353F7D, float undef }, float f0x3E958106, 1
   %r2_g = insertvalue %struct.Vec2f { float f0x3E2E147B, float undef }, float f0x3F4C0831, 1
   %r2_b = insertvalue %struct.Vec2f { float f0x3E0624DD, float undef }, float f0x3D3C6A7F, 1
   call void @pbrt_colorspace_init(ptr @g_cs_rec2020, %struct.Vec2f %r2_r, %struct.Vec2f %r2_g, %struct.Vec2f %r2_b, ptr @s_d65, ptr %rec2020_bin)

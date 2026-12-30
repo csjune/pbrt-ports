@@ -258,6 +258,41 @@ static void test_ply_extreme_edges(void) {
     sys_unlink(mesh_path);
 }
 
+static void test_prototype_bvh_order(void) {
+    // These three overlapping triangles fit one SAH leaf in the world
+    // accelerator. Instance and animated-shape BVHs split them along x.
+    const char *prefix[] = {
+        "",
+        "ObjectBegin \"item\"\n",
+        "ActiveTransform EndTime Translate 1 0 0 ActiveTransform All\n",
+    };
+    for (int i = 0; i < 3; ++i) {
+        char src[768];
+        c_snprintf(src, sizeof(src),
+            "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+            "Accelerator \"bvh\" \"string splitmethod\" \"sah\" \"integer maxnodeprims\" 255\n"
+            "WorldBegin\n%sShape \"trianglemesh\" "
+            "\"point3 P\" [-4.25 -4 4 3.75 -4 4 -0.25 4 4 "
+            "-4 -4 4 4 -4 4 0 4 4 -3.75 -4 4 4.25 -4 4 0.25 4 4] "
+            "\"integer indices\" [0 1 2 3 4 5 6 7 8] "
+            "\"integer faceIndices\" [31 41 51]\n%s",
+            prefix[i], i == 1 ? "ObjectEnd\nObjectInstance \"item\"\n" : "");
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        PbrtParseError err = {};
+        bool built = pbrt_scene_build_string(src, strlen(src), "prototype.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(built);
+        if (!built) continue;
+        SurfaceInteraction si = {};
+        Float t = 0;
+        Ray ray = ray_make(vec3(0, 0, 0), vec3(0, 0, 1), 0, -1);
+        EXPECT_TRUE(pbrt_scene_intersect(&scene, ray, 4, 0, &si, &t));
+        EXPECT_EQ_I64(si.face_index, i == 0 ? 51 : 31);
+        EXPECT_TRUE(t == 4);
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 static void test_hlbvh_morton_order(void) {
     // The far triangle puts both visible centroids in the same Morton cell.
     // SAH sorts them by x, whereas HLBVH must preserve their input order.
@@ -1698,6 +1733,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(concat_transform_rounding);
         TEST_RUN(compact_triangle_positions);
         TEST_RUN(ply_extreme_edges);
+        TEST_RUN(prototype_bvh_order);
         TEST_RUN(hlbvh_morton_order);
         TEST_RUN(accelerator_choice);
         TEST_RUN(inline_normal_weights);

@@ -4519,6 +4519,14 @@ static i64 add_instances(const SceneBuilder *b, PbrtBVHBuilder *builder,
     return valid_instances;
 }
 
+// Object definitions and animated shapes use the BVHAggregate constructor
+// defaults. Accelerator parameters only control the top-level hierarchy.
+// Keeping binary leaves separate determines which coincident hit survives.
+static void init_prototype_builder(PbrtBVHBuilder *builder) {
+    pbrt_bvh_builder_init(builder);
+    builder->options.max_node_prims = 1;
+}
+
 static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
     MeshStoreVec ms = {};
     LightVec     lv = {};
@@ -4583,7 +4591,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
 
             if (is_giant) {
                 PbrtBVHBuilder gb;
-                pbrt_bvh_builder_init(&gb);
+                init_prototype_builder(&gb);
                 for (i32 k = 0; k < pr->n_shapes; ++k)
                     materialize_shape(b, s, &pr->shapes[k], &gb, &ms, nullptr, true);
                 add_instances(b, &gb, pr->children, pr->n_children);
@@ -4609,7 +4617,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
             } else {
                 BlasBuildJob *j = &small_jobs[n_small_jobs++];
                 j->proto_idx = p;
-                pbrt_bvh_builder_init(&j->builder);
+                init_prototype_builder(&j->builder);
                 for (i32 k = 0; k < pr->n_shapes; ++k)
                     materialize_shape(b, s, &pr->shapes[k], &j->builder, &ms, nullptr, true);
                 add_instances(b, &j->builder, pr->children, pr->n_children);

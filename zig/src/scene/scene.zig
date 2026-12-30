@@ -5507,6 +5507,10 @@ fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
     const use_kdtree = std.mem.eql(u8, eff_accel, "kdtree");
     const bvh_opts = if (!use_kdtree) parseBvhBuildOptions(&b.accel_params) else bvh.BuildOptions{};
 
+    // BVHAggregate uses singleton binary leaves for prototypes and animated
+    // shapes. World accelerator parameters would change coincident hit order.
+    const prototype_opts = bvh.BuildOptions{ .max_prims_in_node = 1 };
+
     // 1. Prototype BLAS builds (giant serially with full inner parallelism; small in parallel)
     var blas_bvh_sec: f64 = 0.0;
     // Object definitions with animated shapes depend on the leaf BLASes.
@@ -5577,7 +5581,7 @@ fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
                     const tg0 = thread.monotonicSeconds();
                     const blas = try alloc.create(bvh.BVH);
                     errdefer alloc.destroy(blas);
-                    blas.* = try gb.buildConsumeWithOptions(alloc, bvh_opts);
+                    blas.* = try gb.buildConsumeWithOptions(alloc, prototype_opts);
                     blas_bvh_sec += thread.monotonicSeconds() - tg0;
                     if (!blas.isEmpty()) {
                         if (b.opts.compact_meshes) releasePackedPositions(alloc, blas);
@@ -5607,7 +5611,7 @@ fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
                 jobs: []BlasBuildJob,
                 opts: bvh.BuildOptions,
             };
-            const pctx = BlasParCtx{ .alloc = alloc, .jobs = small_jobs.items, .opts = bvh_opts };
+            const pctx = BlasParCtx{ .alloc = alloc, .jobs = small_jobs.items, .opts = prototype_opts };
             thread.parallelFor(small_jobs.items.len, 1, pctx, struct {
                 fn work(c: BlasParCtx, start: usize, end: usize) void {
                     for (start..end) |idx| {
@@ -6716,6 +6720,39 @@ test "integrator budgets are checked at their source location before overrides" 
         try t.expectEqual(2, perr.line);
         try t.expectEqual(3, perr.column);
         try t.expect(std.mem.indexOf(u8, perr.message(), c[1]) != null);
+    }
+}
+
+test "prototype BVH hit order uses SAH singleton leaves regardless of world options" {
+    const t = std.testing;
+    const mesh =
+        \\Shape "trianglemesh"
+        \\    "point3 P" [-4.25 -4 4 3.75 -4 4 -0.25 4 4
+        \\                -4 -4 4 4 -4 4 0 4 4 -3.75 -4 4 4.25 -4 4 0.25 4 4]
+        \\    "integer indices" [0 1 2 3 4 5 6 7 8]
+        \\    "integer faceIndices" [31 41 51]
+    ;
+    // The world BVH keeps these coplanar triangles in one leaf. Prototypes
+    // split them along x and visit the leftmost triangle first.
+    for ([_][]const u8{
+        mesh,
+        "ObjectBegin \"item\"\n" ++ mesh ++ "\nObjectEnd\nObjectInstance \"item\"",
+        "ActiveTransform EndTime Translate 1 0 0 ActiveTransform All\n" ++ mesh,
+    }, 0..) |body, i| {
+        var buf: [768]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+            \\Accelerator "bvh" "string splitmethod" "sah" "integer maxnodeprims" 255
+            \\WorldBegin
+            \\{s}
+        , .{body});
+        var perr: ParseError = .{};
+        var scene = try loadSceneString(t.allocator, src, "prototype.pbrt", .{ .quiet = true }, &perr);
+        defer scene.deinit();
+        const ray = Ray.init(Vec3.init(0, 0, 0), Vec3.init(0, 0, 1), 0, -1);
+        const hit = scene.intersect(ray, 4) orelse return error.ExpectedHit;
+        try t.expectEqual(@as(i32, if (i == 0) 51 else 31), hit.si.face_index);
+        try t.expectEqual(@as(Float, 4), hit.t_hit);
     }
 }
 

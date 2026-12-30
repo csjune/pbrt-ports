@@ -160,7 +160,6 @@ declare void @pbrt_mat3_mul(ptr, ptr, ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare void @pbrt_warn(ptr)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
-declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
 declare i32 @pbrt_bvh_build_config(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
 declare void @pbrt_bvh_free(ptr)
 declare void @pbrt_medium_bake(ptr)
@@ -1222,7 +1221,9 @@ go:
   %count_p = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 14
   %children = load ptr, ptr %children_p, align 8
   %count = load i32, ptr %count_p, align 4
-  %ok = call i32 @pbrt_bvh_build_ex(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %children, i32 %count, ptr %textures)
+  ; BVHAggregate defaults to one primitive per SAH leaf inside prototypes.
+  ; The world accelerator's separate leaf limit would change tie ordering.
+  %ok = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %children, i32 %count, ptr %textures, i32 1, ptr null)
   %is_ok = icmp ne i32 %ok, 0
   br i1 %is_ok, label %mark_ok, label %ret_fail
 mark_ok:

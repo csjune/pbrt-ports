@@ -766,7 +766,9 @@ pub fn proto_finalize(proto: usize, textures: usize) -> i32 {
     let n_curves: i32 = mem.load_i32(proto + layout.PBRT_PROTO_N_CURVES)
     let children = mem.load_usize(proto + layout.PBRT_PROTO_CHILDREN)
     let count = mem.load_i32(proto + layout.PBRT_PROTO_N_CHILDREN)
-    let ok_value: i32 = bvh.bvh_build_ex(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, children, count, textures)
+    // BVHAggregate defaults to one primitive per SAH leaf inside prototypes.
+    // The world accelerator's separate leaf limit would change tie ordering.
+    let ok_value: i32 = bvh.bvh_build_config(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, children, count, textures, 1, 0)
     if ok_value == 0 {
         mem.store_i32(ibp, 0)
         return 0

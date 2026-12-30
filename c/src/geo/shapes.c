@@ -1870,7 +1870,9 @@ PbrtShapeSample pbrt_sphere_sample(const PbrtSphere *s, Vec2f u) {
     Float dtheta = s->theta_z_max - s->theta_z_min;
     Vec2f uv = vec2(phi / s->phi_max, dtheta != PBRT_F(0.0) ? ((theta - s->theta_z_min) / dtheta) : PBRT_F(0.0));
 
+    pbrt_round_hit_bounds(&p_obj, &p_obj_err);
     ss.p = xf_point_err(&s->render_from_obj, p_obj, p_obj_err, &ss.p_err);
+    pbrt_round_hit_bounds(&ss.p, &ss.p_err);
     ss.n = n;
     ss.uv = uv;
     ss.pdf = PBRT_F(1.0) / area;
@@ -1926,7 +1928,7 @@ PbrtShapeSample pbrt_sphere_sample_from_ctx(const PbrtSphere *s,
     Vec3f p = v3_add(p_center, v3_scale(n, s->radius));
     if (s->reverse_orientation) n = v3_neg(n);
 
-    Vec3f p_obj = xf_inv_point(&s->render_from_obj, p);
+    Vec3f p_obj = mat4_apply_point(&s->render_from_obj.m_inv, p);
     Float theta = cf_safe_acos(cf_clamp(p_obj.z / s->radius, -PBRT_F(1.0), PBRT_F(1.0)));
     Float sphere_phi = cf_atan2(p_obj.y, p_obj.x);
     if (sphere_phi < PBRT_F(0.0)) sphere_phi += PBRT_F(2.0) * PBRT_PI;
@@ -1935,6 +1937,7 @@ PbrtShapeSample pbrt_sphere_sample_from_ctx(const PbrtSphere *s,
     PbrtShapeSample ss = {0};
     ss.p = p;
     ss.p_err = v3_scale(v3_abs(p), pbrt_gamma(5));
+    pbrt_round_hit_bounds(&ss.p, &ss.p_err);
     ss.n = n;
     ss.uv = vec2(sphere_phi / s->phi_max,
                  dtheta != PBRT_F(0.0) ? ((theta - s->theta_z_min) / dtheta) : PBRT_F(0.0));
@@ -2127,12 +2130,14 @@ PbrtShapeSample pbrt_cylinder_sample(const PbrtCylinder *cyl, Vec2f u) {
         p_obj.y *= cyl->radius / hit_rad;
     }
     Vec3f p_obj_err = v3_scale(vec3(cf_fabs(p_obj.x), cf_fabs(p_obj.y), PBRT_F(0.0)), pbrt_gamma(3));
-    ss.p = xf_point_err(&cyl->render_from_obj, p_obj, p_obj_err, &ss.p_err);
     Vec3f n = v3_norm(xf_normal(&cyl->render_from_obj, vec3(p_obj.x, p_obj.y, PBRT_F(0.0))));
     if (cyl->reverse_orientation) n = v3_neg(n);
     ss.n = n;
     Float dz = cyl->z_max - cyl->z_min;
     ss.uv = vec2(phi / cyl->phi_max, dz != PBRT_F(0.0) ? ((p_obj.z - cyl->z_min) / dz) : PBRT_F(0.0));
+    pbrt_round_hit_bounds(&p_obj, &p_obj_err);
+    ss.p = xf_point_err(&cyl->render_from_obj, p_obj, p_obj_err, &ss.p_err);
+    pbrt_round_hit_bounds(&ss.p, &ss.p_err);
     ss.pdf = PBRT_F(1.0) / area;
     ss.valid = true;
     return ss;

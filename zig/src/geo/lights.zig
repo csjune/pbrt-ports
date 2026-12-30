@@ -587,6 +587,10 @@ pub const LightShapeSample = struct {
     uv: Vec2 = .{},
     pdf: Float = 0.0,
     valid: bool = false,
+
+    fn fromShape(s: shapes.ShapeSample) LightShapeSample {
+        return .{ .p = s.p, .p_err = s.p_err, .n = s.n, .uv = s.uv, .pdf = s.pdf, .valid = s.valid };
+    }
 };
 
 const LightShapeHit = struct {
@@ -1157,6 +1161,20 @@ pub const LightShape = struct {
         return out;
     }
 
+    fn sphereShape(self: *const LightShape, s: *const LightShapeSphere) shapes.Sphere {
+        return .{
+            .render_from_obj = s.render_from_obj,
+            .radius = s.radius,
+            .inv_radius = if (s.radius != 0.0) (1.0 / s.radius) else 0.0,
+            .z_min = s.zmin,
+            .z_max = s.zmax,
+            .theta_z_min = s.theta_zmin,
+            .theta_z_max = s.theta_zmax,
+            .phi_max = s.phimax,
+            .reverse_orientation = self.reverse_orientation,
+        };
+    }
+
     fn diskShape(self: *const LightShape, d: *const LightShapeDisk) shapes.Disk {
         return .{
             .render_from_obj = d.render_from_obj,
@@ -1317,64 +1335,23 @@ pub const LightShape = struct {
             .sphere => |*s| {
                 // Use Shape::Sample, including v4's full-surface mapping on cuts.
                 // The clipping parameters still enter the UVs and shape area.
-                const sph = shapes.Sphere{
-                    .render_from_obj = s.render_from_obj,
-                    .radius = s.radius,
-                    .inv_radius = if (s.radius != 0.0) (1.0 / s.radius) else 0.0,
-                    .z_min = s.zmin,
-                    .z_max = s.zmax,
-                    .theta_z_min = s.theta_zmin,
-                    .theta_z_max = s.theta_zmax,
-                    .phi_max = s.phimax,
-                    .reverse_orientation = self.reverse_orientation,
-                };
-                const shs = sph.sample(u);
-                return .{
-                    .p = shs.p,
-                    .p_err = shs.p_err,
-                    .n = shs.n,
-                    .uv = shs.uv,
-                    .pdf = shs.pdf,
-                    .valid = shs.valid,
-                };
+                const sph = self.sphereShape(s);
+                return LightShapeSample.fromShape(sph.sample(u));
             },
             .disk => |*d| {
                 const dsk = self.diskShape(d);
-                const shs = dsk.sample(u);
-                return .{
-                    .p = shs.p,
-                    .p_err = shs.p_err,
-                    .n = shs.n,
-                    .uv = shs.uv,
-                    .pdf = shs.pdf,
-                    .valid = shs.valid,
-                };
+                return LightShapeSample.fromShape(dsk.sample(u));
             },
             .cylinder => |*c| {
-                const z = types.flerp(u.x, c.zmin, c.zmax);
-                const phi = u.y * c.phimax;
-                const sc = m.cfSincos(phi);
-                var p_obj = Vec3.init(c.radius * sc.c, c.radius * sc.s, z);
-                const hr = m.cfSqrt(p_obj.x * p_obj.x + p_obj.y * p_obj.y);
-                if (hr > 0.0) {
-                    p_obj.x *= c.radius / hr;
-                    p_obj.y *= c.radius / hr;
-                }
-                const p_err_obj = Vec3.init(m.cfFabs(p_obj.x), m.cfFabs(p_obj.y), 0.0).scale(vm.gamma(3));
-                const pe = c.render_from_obj.applyPointErr(p_obj, p_err_obj);
-                var n = c.render_from_obj.applyNormal(Vec3.init(p_obj.x, p_obj.y, 0.0)).norm();
-                if (self.reverse_orientation) n = n.neg();
-                const z_span = c.zmax - c.zmin;
-                ss.p = pe.p;
-                ss.p_err = pe.err;
-                ss.n = n;
-                ss.uv = Vec2.init(
-                    if (c.phimax > 0.0) (phi / c.phimax) else 0.0,
-                    if (z_span > 0.0) ((p_obj.z - c.zmin) / z_span) else 0.0,
-                );
-                ss.pdf = 1.0 / self.area;
-                ss.valid = true;
-                return ss;
+                const cyl = shapes.Cylinder{
+                    .render_from_obj = c.render_from_obj,
+                    .radius = c.radius,
+                    .z_min = c.zmin,
+                    .z_max = c.zmax,
+                    .phi_max = c.phimax,
+                    .reverse_orientation = self.reverse_orientation,
+                };
+                return LightShapeSample.fromShape(cyl.sample(u));
             },
             .none => return ss,
         }
@@ -1531,57 +1508,15 @@ pub const LightShape = struct {
                 return ss;
             },
             .sphere => |*s| {
-                const r = s.radius;
-                const pc = s.render_from_obj.applyPoint(Vec3.zero());
-                const p_org = if (ctx.n.lenSq() > 0.0)
-                    vm.offsetRayOrigin(ctx.p, ctx.p_err, ctx.n, pc.sub(ctx.p))
-                else
-                    ctx.p;
-                if (Vec3.distSq(p_org, pc) <= r * r) {
-                    return self.sampleAreaToSolidAngle(ctx, u_in);
-                }
-
-                const dist = Vec3.dist(ctx.p, pc);
-                const sin_theta_max = r / dist;
-                const sin2_theta_max = sin_theta_max * sin_theta_max;
-                const cos_theta_max = m.cfSafeSqrt(1.0 - sin2_theta_max);
-                var one_minus_cos = 1.0 - cos_theta_max;
-
-                var cos_theta = (cos_theta_max - 1.0) * u_in.x + 1.0;
-                var sin2_theta = 1.0 - cos_theta * cos_theta;
-                if (sin2_theta_max < 0.00068523) {
-                    sin2_theta = sin2_theta_max * u_in.x;
-                    cos_theta = m.cfSafeSqrt(1.0 - sin2_theta);
-                    one_minus_cos = sin2_theta_max * 0.5;
-                }
-                if (!(one_minus_cos > 0.0)) return ss;
-
-                const cos_alpha = sin2_theta / sin_theta_max +
-                    cos_theta * m.cfSafeSqrt(1.0 - sin2_theta / sin2_theta_max);
-                const sin_alpha = m.cfSafeSqrt(1.0 - cos_alpha * cos_alpha);
-                const phi = u_in.y * 2.0 * types.pi;
-                const w = vm.sphericalDirection(sin_alpha, cos_alpha, phi);
-                const sframe = Frame.fromZ(pc.sub(ctx.p).norm());
-                var n = sframe.fromLocal(w.neg());
-                const p = pc.add(n.scale(r));
-                if (self.reverse_orientation) n = n.neg();
-
-                const p_obj = s.render_from_obj.applyInvPoint(p);
-                const theta = m.cfSafeAcos(p_obj.z / r);
-                var sphi = m.cfAtan2(p_obj.y, p_obj.x);
-                if (sphi < 0.0) sphi += 2.0 * types.pi;
-                const v_span = s.theta_zmax - s.theta_zmin;
-
-                ss.p = p;
-                ss.p_err = p.abs().scale(vm.gamma(5));
-                ss.n = n;
-                ss.uv = Vec2.init(
-                    if (s.phimax > 0.0) (sphi / s.phimax) else 0.0,
-                    if (v_span != 0.0) ((theta - s.theta_zmin) / v_span) else 0.0,
-                );
-                ss.pdf = 1.0 / (2.0 * types.pi * one_minus_cos);
-                ss.valid = true;
-                return ss;
+                const sph = self.sphereShape(s);
+                const sc = shapes.ShapeSampleContext{
+                    .p = ctx.p,
+                    .p_err = ctx.p_err,
+                    .n = ctx.n,
+                    .ns = ctx.ns,
+                    .time = ctx.time,
+                };
+                return LightShapeSample.fromShape(sph.sampleFromCtx(&sc, u_in));
             },
             .disk, .cylinder => return self.sampleAreaToSolidAngle(ctx, u_in),
             .none => return ss,
@@ -1706,6 +1641,12 @@ pub const LightSampleContext = struct {
     n: Vec3 = .{},
     ns: Vec3 = .{},
     time: Float = 0.0,
+
+    // OffsetRayOrigin returns a point, not the original surface interval.
+    pub inline fn offset(self: *LightSampleContext, w: Vec3) void {
+        self.p = vm.offsetRayOrigin(self.p, self.p_err, self.n, w);
+        self.p_err = Vec3.zero();
+    }
 
     pub inline fn fromSi(si: *const SurfaceInteraction) LightSampleContext {
         return .{ .p = si.p, .p_err = si.p_err, .n = si.n, .ns = si.shading.n, .time = si.time };
@@ -4636,6 +4577,38 @@ test "OctahedralVector, SmoothStep, SummedAreaTable & WindowedPC2D" {
     }
     try t.expectEqual(@as(Float, 0.0), wpc.pdf(Vec2.init(0.05, 0.05), win));
     try t.expect(wpc.windowDensity(Vec2.init(0.05, 0.05), win) > 0.0);
+}
+
+test "curved area light rounding before and after a transform" {
+    // v4 SampleLe and SampleLi on a rotated, translated emitter.
+    const t = Transform.translate(Vec3.init(0.375, 1.4, -3.25)).compose(Transform.rotateY(23));
+    const u = Vec2.init(39.5 / 64.0, 6.5 / 64.0);
+    const emitters = [_]LightShape{
+        LightShape.sphere(t, 0.7, -0.7, 0.7, 360, false),
+        LightShape.cylinder(t, 0.7, -2, 2, 300, false),
+    };
+    const unit: Float = if (Float == f64) 0x1p-50 else 0x1p-21;
+    const v: Float = if (Float == f64) 0x1.5269312fca13cp-1 else 0x1.52692ap-1;
+    for (emitters, 0..) |shape, i| {
+        const s = shape.sampleArea(u);
+        try std.testing.expect(s.valid);
+        try std.testing.expectEqual(unit, s.p_err.x);
+        try std.testing.expectEqual(if (i == 0) 1.25 * unit else unit, s.p_err.y);
+        try std.testing.expectEqual(2 * unit, s.p_err.z);
+    }
+    const li = emitters[0].sampleFromCtx(LightSampleContext.point(Vec3.init(0.25, 0.5, 0.75), 0), u);
+    try std.testing.expect(li.valid);
+    try std.testing.expectEqual(v, li.uv.y);
+    try std.testing.expectEqual(unit / 32, li.p_err.x);
+    try std.testing.expectEqual(1.25 * unit, li.p_err.y);
+    try std.testing.expectEqual(2 * unit, li.p_err.z);
+
+    // The sphere side test must not apply the old interval a second time.
+    const n = Vec3.init(0, 0, 1);
+    var ctx = LightSampleContext.surface(n, Vec3.init(unit, unit, unit), n, n, 0);
+    ctx.offset(n);
+    try std.testing.expect(ctx.p.z > 1 and ctx.p_err.lenSq() == 0);
+    try std.testing.expect(ctx.n.z == 1 and ctx.ns.z == 1);
 }
 
 test "patch light rounding for rectangular and warped emitters" {

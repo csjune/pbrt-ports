@@ -1915,6 +1915,47 @@ static void test_triangle_medium_vertex(void) {
 
 // v4 SampleLi/PDF_Li. The rectangle samples solid angle directly, while the
 // warped patch normal and endpoint error come through an area interaction.
+static void test_curved_area_light_rounding(void) {
+    // v4 SampleLe and SampleLi on a rotated, translated emitter.
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.29));
+    Transform t = xf_compose(xf_translate(vec3(0.375, PBRT_F(1.4), -3.25)), xf_rotate_y(23));
+    Vec2f u = vec2(39.5 / 64, 6.5 / 64);
+    PbrtLightShape shapes[] = {
+        pbrt_lshape_sphere(t, PBRT_F(0.7), -PBRT_F(0.7), PBRT_F(0.7), 360, false),
+        pbrt_lshape_cylinder(t, PBRT_F(0.7), -2, 2, 300, false),
+    };
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float unit = 0x1p-50, v = 0x1.5269312fca13cp-1;
+#else
+    const Float unit = 0x1p-21f, v = 0x1.52692ap-1f;
+#endif
+    for (i32 i = 0; i < 2; ++i) {
+        PbrtLight l;
+        pbrt_light_init_diffuse_area(&l, t, shapes[i], pbrt_spec_param_const(1),
+                                     nullptr, false, nullptr, 1, true, -1, false, -1);
+        PbrtLightLeSample le = pbrt_light_sample_le(&l, u, vec2(0.25, 0.5), &swl, 0, nullptr, nullptr);
+        EXPECT_TRUE(le.valid);
+        EXPECT_TRUE(le.p_light_err.x == unit && le.p_light_err.z == 2 * unit);
+        EXPECT_TRUE(le.p_light_err.y == (i ? unit : 1.25 * unit));
+        if (i == 0) {
+            PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0.25, 0.5, 0.75), 0);
+            PbrtLightLiSample li = pbrt_light_sample_li(&l, ctx, u, &swl, false, nullptr, nullptr);
+            EXPECT_TRUE(li.valid && li.uv_light.y == v);
+            EXPECT_TRUE(li.p_light_err.x == unit / 32 && li.p_light_err.y == 1.25 * unit);
+            EXPECT_TRUE(li.p_light_err.z == 2 * unit);
+        }
+        pbrt_light_destroy(&l);
+    }
+
+    // An offset context must not reapply the old interval when testing
+    // which side of a curved light the surface point is on.
+    Vec3f n = vec3(0, 0, 1);
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_surface(n, vec3(unit, unit, unit), n, n, 0);
+    pbrt_light_ctx_offset(&ctx, n);
+    EXPECT_TRUE(ctx.p.z > 1 && v3_len_sq(ctx.p_err) == 0);
+    EXPECT_TRUE(ctx.n.z == 1 && ctx.ns.z == 1);
+}
+
 static void test_patch_light_rounding(void) {
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.29));
 #ifdef PBRT_FLOAT_AS_DOUBLE
@@ -3222,6 +3263,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(portal_window_precision);
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(triangle_medium_vertex);
+    TEST_RUN(curved_area_light_rounding);
     TEST_RUN(patch_light_rounding);
     TEST_RUN(diffuse_area_lights);
     TEST_RUN(light_tree_directional_pdf);

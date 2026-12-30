@@ -1150,9 +1150,9 @@ fn connectBdpt(
                         if (pt.kind == .surface) {
                             const flags = pt.bsdf.flags();
                             if (flags.isReflective() and !flags.isTransmissive()) {
-                                lctx.p = vm.offsetRayOrigin(pt.p, pt.p_err, pt.ng, pt.wo);
+                                lctx.offset(pt.wo);
                             } else if (flags.isTransmissive() and !flags.isReflective()) {
-                                lctx.p = vm.offsetRayOrigin(pt.p, pt.p_err, pt.ng, pt.wo.neg());
+                                lctx.offset(pt.wo.neg());
                             }
                         }
                     } else {

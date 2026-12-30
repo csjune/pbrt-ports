@@ -1418,9 +1418,9 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
 
             PbrtLightSampleCtx lctx = pbrt_light_ctx_from_si(si);
             if (bxdf_is_reflective(bsdf_flags) && !bxdf_is_transmissive(bsdf_flags))
-                lctx.p = pbrt_offset_ray_origin(si->p, si->p_err, si->n, wo);
+                pbrt_light_ctx_offset(&lctx, wo);
             else if (bxdf_is_transmissive(bsdf_flags) && !bxdf_is_reflective(bsdf_flags))
-                lctx.p = pbrt_offset_ray_origin(si->p, si->p_err, si->n, v3_neg(wo));
+                pbrt_light_ctx_offset(&lctx, v3_neg(wo));
 
             i32 lid = -1;
             Float light_pmf = PBRT_F(0.0);

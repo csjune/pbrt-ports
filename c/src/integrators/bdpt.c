@@ -954,9 +954,9 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                     if (pt->kind == BDPT_VERTEX_SURFACE) {
                         u32 flags = pbrt_bsdf_flags(&pt->bsdf);
                         if (bxdf_is_reflective(flags) && !bxdf_is_transmissive(flags))
-                            ctx.p = pbrt_offset_ray_origin(pt->p, pt->p_err, pt->ng, pt->wo);
+                            pbrt_light_ctx_offset(&ctx, pt->wo);
                         else if (bxdf_is_transmissive(flags) && !bxdf_is_reflective(flags))
-                            ctx.p = pbrt_offset_ray_origin(pt->p, pt->p_err, pt->ng, v3_neg(pt->wo));
+                            pbrt_light_ctx_offset(&ctx, v3_neg(pt->wo));
                     }
                 } else {
                     ctx = pbrt_light_ctx_point(pt->p, pt->time);

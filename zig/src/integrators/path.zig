@@ -581,9 +581,9 @@ fn volpathSampleLd(
         ctx = LightSampleContext.fromSi(si);
         const flags = bsdf.flags();
         if (flags.isReflective() and !flags.isTransmissive()) {
-            ctx.p = vm.offsetRayOrigin(si.p, si.p_err, si.n, si.wo);
+            ctx.offset(si.wo);
         } else if (flags.isTransmissive() and !flags.isReflective()) {
-            ctx.p = vm.offsetRayOrigin(si.p, si.p_err, si.n, si.wo.neg());
+            ctx.offset(si.wo.neg());
         }
     } else {
         ctx = LightSampleContext.point(med_p, med_time);
@@ -1394,9 +1394,9 @@ fn pathSampleLd(
     var ctx = LightSampleContext.fromSi(si);
     const flags = bsdf.flags();
     if (flags.isReflective() and !flags.isTransmissive()) {
-        ctx.p = vm.offsetRayOrigin(si.p, si.p_err, si.n, si.wo);
+        ctx.offset(si.wo);
     } else if (flags.isTransmissive() and !flags.isReflective()) {
-        ctx.p = vm.offsetRayOrigin(si.p, si.p_err, si.n, si.wo.neg());
+        ctx.offset(si.wo.neg());
     }
 
     const u_sel = sampler.get1D();

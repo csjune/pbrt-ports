@@ -376,11 +376,9 @@ fn sppmSampleLd(
 
     var lctx = lights.LightSampleContext.fromSi(si);
     if (flags.isReflective() and !flags.isTransmissive()) {
-        lctx.p = vm.offsetRayOrigin(si.p, si.p_err, si.n, si.wo);
-        lctx.p_err = Vec3.zero();
+        lctx.offset(si.wo);
     } else if (flags.isTransmissive() and !flags.isReflective()) {
-        lctx.p = vm.offsetRayOrigin(si.p, si.p_err, si.n, si.wo.neg());
-        lctx.p_err = Vec3.zero();
+        lctx.offset(si.wo.neg());
     }
 
     const sl = light_sampler.sample(lctx, u_ls) orelse return spec.specZero();

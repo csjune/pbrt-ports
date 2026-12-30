@@ -206,6 +206,12 @@ typedef struct PbrtLightSampleCtx {
     Float   time;
 } PbrtLightSampleCtx;
 
+/* OffsetRayOrigin returns a point, not the original surface interval. */
+PBRT_INLINE void pbrt_light_ctx_offset(PbrtLightSampleCtx *ctx, Vec3f w) {
+    ctx->p = pbrt_offset_ray_origin(ctx->p, ctx->p_err, ctx->n, w);
+    ctx->p_err = vec3(0, 0, 0);
+}
+
 PBRT_INLINE PbrtLightSampleCtx pbrt_light_ctx_from_si(const SurfaceInteraction *si) {
     return (PbrtLightSampleCtx){ si->p, si->p_err, si->n, si->shading.n, si->time };
 }

@@ -950,6 +950,17 @@ static LShapeHit lshape_intersect_sphere(const PbrtLightShape *sh, Ray ray) {
     return out;
 }
 
+static PbrtSphere lshape_sphere(const PbrtLightShape *sh) {
+    return (PbrtSphere){
+        .render_from_obj = sh->sphere.render_from_obj,
+        .radius = sh->sphere.radius,
+        .z_min = sh->sphere.zmin, .z_max = sh->sphere.zmax,
+        .theta_z_min = sh->sphere.theta_zmin, .theta_z_max = sh->sphere.theta_zmax,
+        .phi_max = sh->sphere.phimax,
+        .reverse_orientation = sh->reverse_orientation,
+    };
+}
+
 static PbrtDisk lshape_disk(const PbrtLightShape *sh) {
     return (PbrtDisk){
         .render_from_obj = sh->disk.render_from_obj,
@@ -1098,14 +1109,7 @@ static LShapeSample lshape_sample_area(const PbrtLightShape *sh, Vec2f u) {
     case PBRT_LSHAPE_SPHERE: {
         /* Use Shape::Sample, including v4's full-surface mapping on cuts.
            The clipping parameters still enter the UVs and shape area. */
-        PbrtSphere sphere = {
-            .render_from_obj = sh->sphere.render_from_obj,
-            .radius = sh->sphere.radius,
-            .z_min = sh->sphere.zmin, .z_max = sh->sphere.zmax,
-            .theta_z_min = sh->sphere.theta_zmin, .theta_z_max = sh->sphere.theta_zmax,
-            .phi_max = sh->sphere.phimax,
-            .reverse_orientation = sh->reverse_orientation,
-        };
+        PbrtSphere sphere = lshape_sphere(sh);
         PbrtShapeSample s = pbrt_sphere_sample(&sphere, u);
         return (LShapeSample){s.p, s.p_err, s.n, s.uv, s.pdf, s.valid};
     }
@@ -1117,27 +1121,15 @@ static LShapeSample lshape_sample_area(const PbrtLightShape *sh, Vec2f u) {
     }
 
     case PBRT_LSHAPE_CYLINDER: {
-        Float z = cf_lerp(u.x, sh->cylinder.zmin, sh->cylinder.zmax);
-        Float phi = u.y * sh->cylinder.phimax;
-        Float s, c;
-        cf_sincos(phi, &s, &c);
-        Vec3f p_obj = vec3(sh->cylinder.radius * c, sh->cylinder.radius * s, z);
-        Float hr = cf_sqrt(p_obj.x * p_obj.x + p_obj.y * p_obj.y);
-        if (hr > PBRT_F(0.0)) {
-            p_obj.x *= sh->cylinder.radius / hr;
-            p_obj.y *= sh->cylinder.radius / hr;
-        }
-        Vec3f p_err_obj = v3_scale(vec3(cf_fabs(p_obj.x), cf_fabs(p_obj.y), PBRT_F(0.0)), pbrt_gamma(3));
-        ss.p = xf_point_err(&sh->cylinder.render_from_obj, p_obj, p_err_obj, &ss.p_err);
-        Vec3f n = v3_norm(xf_normal(&sh->cylinder.render_from_obj, vec3(p_obj.x, p_obj.y, PBRT_F(0.0))));
-        if (sh->reverse_orientation) n = v3_neg(n);
-        Float z_span = sh->cylinder.zmax - sh->cylinder.zmin;
-        ss.n = n;
-        ss.uv = vec2(sh->cylinder.phimax > PBRT_F(0.0) ? (phi / sh->cylinder.phimax) : PBRT_F(0.0),
-                     z_span > PBRT_F(0.0) ? ((p_obj.z - sh->cylinder.zmin) / z_span) : PBRT_F(0.0));
-        ss.pdf = PBRT_F(1.0) / sh->area;
-        ss.valid = true;
-        return ss;
+        PbrtCylinder cyl = {
+            .render_from_obj = sh->cylinder.render_from_obj,
+            .radius = sh->cylinder.radius,
+            .z_min = sh->cylinder.zmin, .z_max = sh->cylinder.zmax,
+            .phi_max = sh->cylinder.phimax,
+            .reverse_orientation = sh->reverse_orientation,
+        };
+        PbrtShapeSample s = pbrt_cylinder_sample(&cyl, u);
+        return (LShapeSample){s.p, s.p_err, s.n, s.uv, s.pdf, s.valid};
     }
 
     case PBRT_LSHAPE_NONE:
@@ -1282,53 +1274,10 @@ static LShapeSample lshape_sample_from_ctx(const PbrtLightShape *sh,
     }
 
     case PBRT_LSHAPE_SPHERE: {
-        Float r = sh->sphere.radius;
-        Vec3f pc = xf_point(&sh->sphere.render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));
-        Vec3f p_org = (v3_len_sq(ctx.n) > PBRT_F(0.0))
-                          ? pbrt_offset_ray_origin(ctx.p, ctx.p_err, ctx.n, v3_sub(pc, ctx.p))
-                          : ctx.p;
-        if (v3_dist_sq(p_org, pc) <= r * r)
-            return lshape_sample_area_to_solid_angle(sh, ctx, u);
-
-        Float dist = v3_dist(ctx.p, pc);
-        Float sin_theta_max = r / dist;
-        Float sin2_theta_max = sin_theta_max * sin_theta_max;
-        Float cos_theta_max = cf_safe_sqrt(PBRT_F(1.0) - sin2_theta_max);
-        Float one_minus_cos = PBRT_F(1.0) - cos_theta_max;
-
-        Float cos_theta = (cos_theta_max - PBRT_F(1.0)) * u.x + PBRT_F(1.0);
-        Float sin2_theta = PBRT_F(1.0) - cos_theta * cos_theta;
-        if (sin2_theta_max < PBRT_F(0.00068523)) {
-            sin2_theta = sin2_theta_max * u.x;
-            cos_theta = cf_safe_sqrt(PBRT_F(1.0) - sin2_theta);
-            one_minus_cos = sin2_theta_max * PBRT_F(0.5);
-        }
-        if (!(one_minus_cos > PBRT_F(0.0))) return ss;
-
-        Float cos_alpha = sin2_theta / sin_theta_max +
-                        cos_theta * cf_safe_sqrt(PBRT_F(1.0) - sin2_theta / sin2_theta_max);
-        Float sin_alpha = cf_safe_sqrt(PBRT_F(1.0) - cos_alpha * cos_alpha);
-        Float phi = u.y * PBRT_F(2.0) * PBRT_PI;
-        Vec3f w = pbrt_spherical_direction(sin_alpha, cos_alpha, phi);
-        Frame sframe = frame_from_z(v3_norm(v3_sub(pc, ctx.p)));
-        Vec3f n = frame_from_local(sframe, v3_neg(w));
-        Vec3f p = v3_add(pc, v3_scale(n, r));
-        if (sh->reverse_orientation) n = v3_neg(n);
-
-        Vec3f p_obj = xf_inv_point(&sh->sphere.render_from_obj, p);
-        Float theta = cf_safe_acos(p_obj.z / r);
-        Float sphi = cf_atan2(p_obj.y, p_obj.x);
-        if (sphi < PBRT_F(0.0)) sphi += PBRT_F(2.0) * PBRT_PI;
-        Float v_span = sh->sphere.theta_zmax - sh->sphere.theta_zmin;
-
-        ss.p = p;
-        ss.p_err = v3_scale(v3_abs(p), pbrt_gamma(5));
-        ss.n = n;
-        ss.uv = vec2(sh->sphere.phimax > PBRT_F(0.0) ? (sphi / sh->sphere.phimax) : PBRT_F(0.0),
-                     v_span != PBRT_F(0.0) ? ((theta - sh->sphere.theta_zmin) / v_span) : PBRT_F(0.0));
-        ss.pdf = PBRT_F(1.0) / (PBRT_F(2.0) * PBRT_PI * one_minus_cos);
-        ss.valid = true;
-        return ss;
+        PbrtSphere sphere = lshape_sphere(sh);
+        PbrtShapeSampleContext sc = {ctx.p, ctx.p_err, ctx.n, ctx.ns, ctx.time};
+        PbrtShapeSample s = pbrt_sphere_sample_from_ctx(&sphere, &sc, u);
+        return (LShapeSample){s.p, s.p_err, s.n, s.uv, s.pdf, s.valid};
     }
 
     case PBRT_LSHAPE_DISK:

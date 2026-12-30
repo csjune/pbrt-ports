@@ -649,9 +649,9 @@ static SampledSpectrum volpath_sample_ld(const PbrtScene *scene,
         ctx = pbrt_light_ctx_from_si(si);
         u32 flags = pbrt_bsdf_flags(bsdf);
         if (bxdf_is_reflective(flags) && !bxdf_is_transmissive(flags))
-            ctx.p = pbrt_offset_ray_origin(si->p, si->p_err, si->n, si->wo);
+            pbrt_light_ctx_offset(&ctx, si->wo);
         else if (bxdf_is_transmissive(flags) && !bxdf_is_reflective(flags))
-            ctx.p = pbrt_offset_ray_origin(si->p, si->p_err, si->n, v3_neg(si->wo));
+            pbrt_light_ctx_offset(&ctx, v3_neg(si->wo));
     } else {
         ctx = pbrt_light_ctx_point(med_p, med_time);
     }
@@ -1315,9 +1315,9 @@ static SampledSpectrum path_sample_ld(const PbrtScene *scene,
     PbrtLightSampleCtx ctx = pbrt_light_ctx_from_si(si);
     u32 flags = pbrt_bsdf_flags(bsdf);
     if (bxdf_is_reflective(flags) && !bxdf_is_transmissive(flags))
-        ctx.p = pbrt_offset_ray_origin(si->p, si->p_err, si->n, si->wo);
+        pbrt_light_ctx_offset(&ctx, si->wo);
     else if (bxdf_is_transmissive(flags) && !bxdf_is_reflective(flags))
-        ctx.p = pbrt_offset_ray_origin(si->p, si->p_err, si->n, v3_neg(si->wo));
+        pbrt_light_ctx_offset(&ctx, v3_neg(si->wo));
 
     Float u_sel = pbrt_sampler_get_1d(sampler);
     i32 light_idx = -1;

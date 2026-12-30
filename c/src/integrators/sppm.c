@@ -265,11 +265,9 @@ static SampledSpectrum sppm_sample_ld(const SPPMCtx *ctx, const SurfaceInteracti
 
     PbrtLightSampleCtx lctx = pbrt_light_ctx_from_si(si);
     if (bxdf_is_reflective(flags) && !bxdf_is_transmissive(flags)) {
-        lctx.p = pbrt_offset_ray_origin(si->p, si->p_err, si->n, si->wo);
-        lctx.p_err = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
+        pbrt_light_ctx_offset(&lctx, si->wo);
     } else if (bxdf_is_transmissive(flags) && !bxdf_is_reflective(flags)) {
-        lctx.p = pbrt_offset_ray_origin(si->p, si->p_err, si->n, v3_neg(si->wo));
-        lctx.p_err = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
+        pbrt_light_ctx_offset(&lctx, v3_neg(si->wo));
     }
 
     i32 light_idx = -1;

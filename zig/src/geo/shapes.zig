@@ -2671,7 +2671,7 @@ pub const Sphere = struct {
         var p_obj = samp.sampleUniformSphere(u).scale(self.radius);
         const d = p_obj.len();
         if (d > 0.0) p_obj = p_obj.scale(self.radius / d);
-        const p_obj_err = p_obj.abs().scale(vm.gamma(5));
+        var p_obj_err = p_obj.abs().scale(vm.gamma(5));
 
         var n = self.render_from_obj.applyNormal(p_obj).norm();
         if (self.reverse_orientation) n = n.neg();
@@ -2682,9 +2682,11 @@ pub const Sphere = struct {
         const dtheta = self.theta_z_max - self.theta_z_min;
         const uv = Vec2.init(phi / self.phi_max, if (dtheta != 0.0) ((theta - self.theta_z_min) / dtheta) else 0.0);
 
+        roundHitBounds(&p_obj, &p_obj_err);
         const pe = self.render_from_obj.applyPointErr(p_obj, p_obj_err);
         ss.p = pe.p;
         ss.p_err = pe.err;
+        roundHitBounds(&ss.p, &ss.p_err);
         ss.n = n;
         ss.uv = uv;
         ss.pdf = 1.0 / a;
@@ -2739,13 +2741,13 @@ pub const Sphere = struct {
         const p = p_center.add(n.scale(self.radius));
         if (self.reverse_orientation) n = n.neg();
 
-        const p_obj = self.render_from_obj.applyInvPoint(p);
+        const p_obj = Transform.matApplyPoint(&self.render_from_obj.m_inv, p);
         const theta = m.cfSafeAcos(types.fclamp(p_obj.z / self.radius, -1.0, 1.0));
         var sphere_phi = m.cfAtan2(p_obj.y, p_obj.x);
         if (sphere_phi < 0.0) sphere_phi += 2.0 * types.pi;
         const dtheta = self.theta_z_max - self.theta_z_min;
 
-        return .{
+        var ss = ShapeSample{
             .p = p,
             .p_err = p.abs().scale(vm.gamma(5)),
             .n = n,
@@ -2754,6 +2756,8 @@ pub const Sphere = struct {
             .pdf = 1.0 / (2.0 * types.pi * one_minus_cos_max),
             .valid = true,
         };
+        roundHitBounds(&ss.p, &ss.p_err);
+        return ss;
     }
 
     pub fn pdfFromCtx(self: *const Sphere, ctx: *const ShapeSampleContext, wi: Vec3) Float {
@@ -2938,15 +2942,17 @@ pub const Cylinder = struct {
             p_obj.x *= self.radius / hit_rad;
             p_obj.y *= self.radius / hit_rad;
         }
-        const p_obj_err = Vec3.init(m.cfFabs(p_obj.x), m.cfFabs(p_obj.y), 0.0).scale(vm.gamma(3));
-        const pe = self.render_from_obj.applyPointErr(p_obj, p_obj_err);
+        var p_obj_err = Vec3.init(m.cfFabs(p_obj.x), m.cfFabs(p_obj.y), 0.0).scale(vm.gamma(3));
         var n = self.render_from_obj.applyNormal(Vec3.init(p_obj.x, p_obj.y, 0.0)).norm();
         if (self.reverse_orientation) n = n.neg();
         const dz = self.z_max - self.z_min;
-        ss.p = pe.p;
-        ss.p_err = pe.err;
         ss.n = n;
         ss.uv = Vec2.init(phi / self.phi_max, if (dz != 0.0) ((p_obj.z - self.z_min) / dz) else 0.0);
+        roundHitBounds(&p_obj, &p_obj_err);
+        const pe = self.render_from_obj.applyPointErr(p_obj, p_obj_err);
+        ss.p = pe.p;
+        ss.p_err = pe.err;
+        roundHitBounds(&ss.p, &ss.p_err);
         ss.pdf = 1.0 / a;
         ss.valid = true;
         return ss;

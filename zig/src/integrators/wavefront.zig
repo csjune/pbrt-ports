@@ -1959,9 +1959,9 @@ fn evalMaterialBucket(
 
             var lctx = LightSampleContext.fromSi(si);
             if (bsdf_flags.isReflective() and !bsdf_flags.isTransmissive()) {
-                lctx.p = vm.offsetRayOrigin(si.p, si.p_err, si.n, wo);
+                lctx.offset(wo);
             } else if (bsdf_flags.isTransmissive() and !bsdf_flags.isReflective()) {
-                lctx.p = vm.offsetRayOrigin(si.p, si.p_err, si.n, wo.neg());
+                lctx.offset(wo.neg());
             }
 
             const sl = lsampler.sample(lctx, direct_uc) orelse continue;

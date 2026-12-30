@@ -196,7 +196,6 @@ jobs:
           make BUILD_NATIVE=0
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/unprofiled/pbrt
           python3 ../tools/check_mesh_cli.py build/pbrt
-          python3 ../tools/check_film_cli.py build/pbrt --check-camera-errors
           python3 ../tools/check_portal_bdpt.py build/pbrt
           python3 ../tools/check_sppm.py build/pbrt
           python3 ../tools/check_function.py build/pbrt
@@ -214,7 +213,6 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
           python3 tests/check_measured.py build-double/project
           python3 ../tools/check_mesh_cli.py build-double/pbrt
-          python3 ../tools/check_film_cli.py build-double/pbrt --check-camera-errors
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt
           python3 ../tools/check_function.py --double build-double/pbrt
@@ -234,6 +232,14 @@ jobs:
           (cd apps/imgtool && lml test --cpu x86-64-v3)
           python3 apps/plytool/test_displace.py
           python3 ../tools/check_companion_cli.py apps
+
+      - name: Check FP32 and FP64 film metadata with imgtool
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          # Both renderers store EXR camera matrices as m44f.
+          python3 ../tools/check_film_cli.py build/pbrt build-double/pbrt \
+            --imgtool apps/imgtool/build/imgtool --check-camera-errors
 
       - name: Verify Zero-CRT across all 8 binaries
         working-directory: ll

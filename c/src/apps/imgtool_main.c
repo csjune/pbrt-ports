@@ -8,6 +8,7 @@
 #include "core/spectrum.h"
 #include "core/vecmath.h"
 #include "data/tables.h"
+#include "float_text.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
 #include "sys/mem.h"
@@ -598,10 +599,7 @@ typedef struct {
     i32            spp;
     bool           has_mse;
     f32            mse;
-    bool           has_cam_from_world;
-    f32            cam_from_world[16];
-    bool           has_ndc_from_world;
-    f32            ndc_from_world[16];
+    CImgCameraMetadata camera;
     char           ch_names[IMG_MAX_CH][64];
     i32            n_ch_names;
     ImgStrKV       strings[IMG_MAX_STRS];
@@ -758,12 +756,6 @@ static void img_peek_exr_meta(const u8 *data, usize sz, i32 img_nc, ImgMeta *m) 
         } else if (c_streq(aname, "MSE") && asz == 4) {
             m->has_mse = true;
             m->mse = img_rd_f32(aval);
-        } else if (c_streq(aname, "worldToCamera") && asz == 64) {
-            m->has_cam_from_world = true;
-            for (i32 k = 0; k < 16; ++k) m->cam_from_world[k] = img_rd_f32(aval + (usize)k * 4);
-        } else if (c_streq(aname, "worldToNDC") && asz == 64) {
-            m->has_ndc_from_world = true;
-            for (i32 k = 0; k < 16; ++k) m->ndc_from_world[k] = img_rd_f32(aval + (usize)k * 4);
         } else if (c_streq(atype, "string") && m->n_strings < IMG_MAX_STRS) {
             // Skip standard OpenEXR internal strings if any, capture user metadata strings
             if (!c_streq(aname, "name") && !c_streq(aname, "type")) {
@@ -837,6 +829,7 @@ static bool imgdoc_read(const char *path, ImgDoc *doc) {
     if (!c_image_read(path, CIMG_ENC_AUTO, 1.0f, &doc->img))
         return false;
 
+    doc->meta.camera = doc->img.camera_metadata;
     imgmeta_set_default_channels(&doc->meta, doc->img.n_channels);
 
     usize sz = 0;
@@ -1019,10 +1012,10 @@ static bool img_exr_write_full(const char *path, const CImage *img, const ImgMet
         ib_exr_attr(&ob, "samplesPerPixel", "int", &meta->spp, 4);
     if (meta && meta->has_mse)
         ib_exr_attr(&ob, "MSE", "float", &meta->mse, 4);
-    if (meta && meta->has_cam_from_world)
-        ib_exr_attr(&ob, "worldToCamera", "m44f", meta->cam_from_world, 64);
-    if (meta && meta->has_ndc_from_world)
-        ib_exr_attr(&ob, "worldToNDC", "m44f", meta->ndc_from_world, 64);
+    if (meta && meta->camera.has_view)
+        ib_exr_attr(&ob, "worldToCamera", "m44f", meta->camera.world_to_camera, 64);
+    if (meta && meta->camera.has_projection)
+        ib_exr_attr(&ob, "worldToNDC", "m44f", meta->camera.world_to_ndc, 64);
     if (meta) {
         for (i32 i = 0; i < meta->n_strings; ++i) {
             const ImgStrKV *kv = &meta->strings[i];
@@ -1234,10 +1227,11 @@ static bool imgdoc_write(const char *path, const ImgDoc *doc, bool force_half) {
         bool need_full = (doc->img.n_channels > 4) ||
                          !imgmeta_has_std_names(&doc->meta, doc->img.n_channels) ||
                          (doc->meta.has_colorspace && (doc->meta.custom_colorspace || doc->meta.cs_id == CIMG_CS_SRGB)) ||
-                         doc->meta.has_mse || doc->meta.has_cam_from_world || doc->meta.has_ndc_from_world ||
+                         doc->meta.has_mse ||
                          doc->meta.n_strings > 0 || doc->meta.n_strvecs > 0;
         if (!need_full) {
             CImage tmp = doc->img;
+            tmp.camera_metadata = doc->meta.camera;
             if (doc->meta.has_colorspace) tmp.colorspace = doc->meta.cs_id;
             if (doc->meta.has_pixel_bounds) {
                 tmp.data_x0 = doc->meta.pb_x0; tmp.data_y0 = doc->meta.pb_y0;
@@ -8236,6 +8230,15 @@ static const char *fmt_to_str(CImgPixelFmt fmt) {
     return "Float";
 }
 
+static void print_transform(const char *label, const f32 m[16]) {
+    c_printf("\t%s: [ ", label);
+    for (i32 r = 0; r < 4; ++r) {
+        char a[32], b[32], c[32], d[32];
+        c_printf("[ %s, %s, %s, %s ]%s", compact_f32(a, m[4 * r]), compact_f32(b, m[4 * r + 1]),
+                 compact_f32(c, m[4 * r + 2]), compact_f32(d, m[4 * r + 3]), r < 3 ? ", " : " ]\n");
+    }
+}
+
 static void print_image_stats(const char *name, const ImgDoc *doc) {
     const CImage *img = &doc->img;
     const ImgMeta *m = &doc->meta;
@@ -8273,18 +8276,10 @@ static void print_image_stats(const char *name, const ImgDoc *doc) {
             c_printf("\trender time: %.02fs\n", (f64)s);
         }
     }
-    if (m->has_cam_from_world) {
-        c_printf("\tcamera from world: [ ");
-        for (i32 r = 0; r < 4; ++r)
-            c_printf("[ %g, %g, %g, %g ]%s", (f64)m->cam_from_world[r * 4 + 0], (f64)m->cam_from_world[r * 4 + 1],
-                     (f64)m->cam_from_world[r * 4 + 2], (f64)m->cam_from_world[r * 4 + 3], r < 3 ? " " : " ]\n");
-    }
-    if (m->has_ndc_from_world) {
-        c_printf("\tNDC from world: [ ");
-        for (i32 r = 0; r < 4; ++r)
-            c_printf("[ %g, %g, %g, %g ]%s", (f64)m->ndc_from_world[r * 4 + 0], (f64)m->ndc_from_world[r * 4 + 1],
-                     (f64)m->ndc_from_world[r * 4 + 2], (f64)m->ndc_from_world[r * 4 + 3], r < 3 ? " " : " ]\n");
-    }
+    if (m->camera.has_view)
+        print_transform("camera from world", m->camera.world_to_camera);
+    if (m->camera.has_projection)
+        print_transform("NDC from world", m->camera.world_to_ndc);
     if (m->has_spp)
         c_printf("\tsamples per pixel: %d\n", m->spp);
     if (m->has_mse)
@@ -10371,6 +10366,8 @@ static int cmd_makeequiarea(i32 argc, char **argv) {
         return 1;
     }
     eq.meta = latlong.meta;
+    // Spherical reprojection preserves the view but has no linear NDC map.
+    eq.meta.camera.has_projection = false;
     eq.meta.has_pixel_bounds = false;
     eq.meta.has_full_res = false;
 

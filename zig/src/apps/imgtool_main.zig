@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const pbrt = @import("pbrt");
+const float_text = @import("float_text.zig");
 const hosek_data = @import("imgtool_hosek_data.zig");
 
 const types = pbrt.types;
@@ -977,10 +978,7 @@ const ImgMeta = struct {
     spp: i32 = 0,
     has_mse: bool = false,
     mse: f32 = 0.0,
-    has_cam_from_world: bool = false,
-    cam_from_world: [16]f32 = @splat(0),
-    has_ndc_from_world: bool = false,
-    ndc_from_world: [16]f32 = @splat(0),
+    camera: codec.types.CameraMetadata = .{},
     ch_names: [IMG_MAX_CH]FixedStr64 = @splat(.{}),
     n_ch_names: usize = 0,
     strings: [IMG_MAX_STRS]ImgStrKV = @splat(.{}),
@@ -1157,12 +1155,6 @@ fn imgPeekExrMeta(data: []const u8, img_nc: i32, m: *ImgMeta) void {
         } else if (std.mem.eql(u8, aname, "MSE") and asz == 4) {
             m.has_mse = true;
             m.mse = rdF32(aval[0..4]);
-        } else if (std.mem.eql(u8, aname, "worldToCamera") and asz == 64) {
-            m.has_cam_from_world = true;
-            for (0..16) |k| m.cam_from_world[k] = rdF32(aval[k * 4 ..]);
-        } else if (std.mem.eql(u8, aname, "worldToNDC") and asz == 64) {
-            m.has_ndc_from_world = true;
-            for (0..16) |k| m.ndc_from_world[k] = rdF32(aval[k * 4 ..]);
         } else if (std.mem.eql(u8, atype, "string") and m.n_strings < IMG_MAX_STRS) {
             if (!std.mem.eql(u8, aname, "name") and !std.mem.eql(u8, aname, "type")) {
                 var kv = &m.strings[m.n_strings];
@@ -1243,6 +1235,7 @@ fn imgPeekExrMeta(data: []const u8, img_nc: i32, m: *ImgMeta) void {
 fn imgdocRead(allocator: std.mem.Allocator, path: []const u8, doc: *ImgDoc) bool {
     doc.* = .{};
     doc.img = codec.readImage(allocator, path, .auto, 1.0) catch return false;
+    doc.meta.camera = doc.img.camera_metadata;
     doc.meta.setDefaultChannels(doc.img.n_channels);
 
     if (fs.MappedFile.open(allocator, path)) |mf_val| {
@@ -1441,16 +1434,7 @@ fn imgExrWriteFull(allocator: std.mem.Allocator, path: []const u8, img: *const I
             std.mem.writeInt(u32, &f4, @bitCast(m.mse), .little);
             ebPushAttr(&ob, allocator, "MSE", "float", &f4) catch return false;
         }
-        if (m.has_cam_from_world) {
-            var mb: [64]u8 = undefined;
-            for (0..16) |k| std.mem.writeInt(u32, mb[k * 4 ..][0..4], @bitCast(m.cam_from_world[k]), .little);
-            ebPushAttr(&ob, allocator, "worldToCamera", "m44f", &mb) catch return false;
-        }
-        if (m.has_ndc_from_world) {
-            var mb: [64]u8 = undefined;
-            for (0..16) |k| std.mem.writeInt(u32, mb[k * 4 ..][0..4], @bitCast(m.ndc_from_world[k]), .little);
-            ebPushAttr(&ob, allocator, "worldToNDC", "m44f", &mb) catch return false;
-        }
+        codec.img_exr.appendCameraMetadata(&ob, allocator, &m.camera) catch return false;
         for (0..m.n_strings) |idx| {
             const kv = &m.strings[idx];
             ebPushAttr(&ob, allocator, kv.key.slice(), "string", kv.val.slice()) catch return false;
@@ -1632,10 +1616,10 @@ fn imgdocWrite(allocator: std.mem.Allocator, path: []const u8, doc: *const ImgDo
         const need_full = (doc.img.n_channels > 4) or
             !doc.meta.hasStdNames(doc.img.n_channels) or
             (doc.meta.has_colorspace and (doc.meta.custom_colorspace or doc.meta.cs_id == .srgb)) or
-            doc.meta.has_mse or doc.meta.has_cam_from_world or doc.meta.has_ndc_from_world or
-            doc.meta.n_strings > 0 or doc.meta.n_strvecs > 0;
+            doc.meta.has_mse or doc.meta.n_strings > 0 or doc.meta.n_strvecs > 0;
         if (!need_full) {
             var tmp = doc.img;
+            tmp.camera_metadata = doc.meta.camera;
             if (doc.meta.has_colorspace) tmp.colorspace = doc.meta.cs_id;
             if (doc.meta.has_pixel_bounds) {
                 tmp.data_x0 = doc.meta.pb_x0;
@@ -2970,6 +2954,19 @@ fn fmtToStr(fmt: PixelFmt) []const u8 {
     };
 }
 
+fn printTransform(out: *StdoutBuf, label: []const u8, matrix: *const [16]f32) void {
+    out.print("\t{s}: [ ", .{label});
+    for (0..4) |r| {
+        out.writeBytes("[ ");
+        for (0..4) |c| {
+            if (c > 0) out.writeBytes(", ");
+            var buf: [32]u8 = undefined;
+            out.writeBytes(float_text.compact(&buf, matrix[4 * r + c]));
+        }
+        out.writeBytes(if (r < 3) " ], " else " ] ]\n");
+    }
+}
+
 fn printImageStats(out: *StdoutBuf, name: []const u8, doc: *const ImgDoc) void {
     const img = &doc.img;
     const m = &doc.meta;
@@ -3019,26 +3016,10 @@ fn printImageStats(out: *StdoutBuf, name: []const u8, doc: *const ImgDoc) void {
             out.print("\trender time: {s}s\n", .{s1});
         }
     }
-    if (m.has_cam_from_world) {
-        out.writeBytes("\tcamera from world: [ ");
-        for (0..4) |r| {
-            const m0 = fmtFloatBuf(&fb0, @floatCast(m.cam_from_world[r * 4 + 0]), 'g', 0, 6);
-            const m1 = fmtFloatBuf(&fb1, @floatCast(m.cam_from_world[r * 4 + 1]), 'g', 0, 6);
-            const m2 = fmtFloatBuf(&fb2, @floatCast(m.cam_from_world[r * 4 + 2]), 'g', 0, 6);
-            const m3 = fmtFloatBuf(&fb3, @floatCast(m.cam_from_world[r * 4 + 3]), 'g', 0, 6);
-            out.print("[ {s}, {s}, {s}, {s} ]{s}", .{ m0, m1, m2, m3, if (r < 3) " " else " ]\n" });
-        }
-    }
-    if (m.has_ndc_from_world) {
-        out.writeBytes("\tNDC from world: [ ");
-        for (0..4) |r| {
-            const m0 = fmtFloatBuf(&fb0, @floatCast(m.ndc_from_world[r * 4 + 0]), 'g', 0, 6);
-            const m1 = fmtFloatBuf(&fb1, @floatCast(m.ndc_from_world[r * 4 + 1]), 'g', 0, 6);
-            const m2 = fmtFloatBuf(&fb2, @floatCast(m.ndc_from_world[r * 4 + 2]), 'g', 0, 6);
-            const m3 = fmtFloatBuf(&fb3, @floatCast(m.ndc_from_world[r * 4 + 3]), 'g', 0, 6);
-            out.print("[ {s}, {s}, {s}, {s} ]{s}", .{ m0, m1, m2, m3, if (r < 3) " " else " ]\n" });
-        }
-    }
+    if (m.camera.world_to_camera) |*view|
+        printTransform(out, "camera from world", view);
+    if (m.camera.world_to_ndc) |*projection|
+        printTransform(out, "NDC from world", projection);
     if (m.has_spp) {
         out.print("\tsamples per pixel: {d}\n", .{m.spp});
     }
@@ -5480,6 +5461,8 @@ fn cmdMakeequiarea(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
     if (!imgAllocF32(allocator, &eq.img, resolution, resolution, latlong.img.n_channels, latlong.img.fmt)) return 1;
     defer eq.deinit(allocator);
     eq.meta = latlong.meta;
+    // Spherical reprojection preserves the view but has no linear NDC map.
+    eq.meta.camera.world_to_ndc = null;
     eq.meta.has_pixel_bounds = false;
     eq.meta.has_full_res = false;
 

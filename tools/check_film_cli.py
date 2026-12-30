@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Film EXR metadata and SPPM output checks shared across ports."""
 
-from pathlib import Path
+import argparse
 import math
+from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
 
 
@@ -30,13 +30,59 @@ def attributes(image):
         end = data.index(0, offset)
         name = data[offset:end]
         size_at = data.index(0, end + 1) + 1
+        if name in (b'worldToCamera', b'worldToNDC'):
+            assert data[end + 1:size_at - 1] == b'm44f', name
+            assert name not in attrs, name
         size, = struct.unpack_from('<I', data, size_at)
         offset = size_at + 4 + size
         attrs[name] = data[size_at+4:offset]
     return attrs
 
 
-def check(renderer, tmp):
+def check_camera_tools(imgtool, root, source, attrs):
+    names = {b'worldToCamera': 'camera from world', b'worldToNDC': 'NDC from world'}
+
+    def transforms(header):
+        return {name: header[name] for name in names if name in header}
+
+    expected = transforms(attrs)
+    info = subprocess.check_output([imgtool, 'info', source], cwd=root, timeout=60, text=True)
+    for name, label in names.items():
+        rows = [line.split(': ', 1)[1] for line in info.splitlines()
+                if line.strip().startswith(label + ': ')]
+        assert len(rows) == int(name in expected), (label, rows)
+        if rows:
+            values = [float(v) for v in rows[0].replace('[', '').replace(']', '').split(',')]
+            assert struct.pack('<16f', *values) == expected[name], (label, values)
+
+    def write(command, *flags):
+        out = root / (command + '.exr')
+        out.unlink(missing_ok=True)
+        subprocess.run([imgtool, command, *flags, '--outfile', out, source],
+                       cwd=root, capture_output=True, timeout=60, check=True)
+        return transforms(attributes(out))
+
+    assert write('convert') == expected
+    # Changing the projection invalidates NDC but retains the camera frame.
+    expected.pop(b'worldToNDC', None)
+    assert write('makeequiarea', '--resolution', '4') == expected
+
+
+def check_crop_camera(attrs):
+    # The crop is in full-film coordinates. It cannot move the camera or
+    # rescale the projection derived from the 38-degree field of view.
+    view = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1)
+    assert struct.unpack('<16f', attrs[b'worldToCamera']) == view
+    xy = .5 / math.tan(math.radians(19))
+    depth = 1000 / (1000 - .01)
+    z = (1 + depth) * .5
+    ndc = (xy, 0, .5, 2, 0, xy, .5, 2, 0, 0, z, 4 * z - .005 * depth, 0, 0, 1, 4)
+    projection = struct.unpack('<16f', attrs[b'worldToNDC'])
+    assert all(math.isclose(a, b, rel_tol=2e-6, abs_tol=2e-6)
+               for a, b in zip(projection, ndc)), projection
+
+
+def check(renderer, tmp, imgtool=None):
     scene = tmp / 'in.pbrt'
     expected = b''.join(c + b'\0' + struct.pack('<i4xii', 2, 1, 1)
                         for c in (b'B', b'G', b'R')) + b'\0'
@@ -68,12 +114,17 @@ def check(renderer, tmp):
     seconds, = struct.unpack('<f', attrs[b'renderTimeSeconds'])
     assert math.isfinite(seconds) and seconds >= 0
     assert struct.unpack('<i', attrs[b'samplesPerPixel']) == (2,)
+    check_crop_camera(attrs)
+    if imgtool:
+        check_camera_tools(imgtool, tmp, out, attrs)
 
 
 if __name__ == '__main__':
-    if not sys.argv[1:]:
-        sys.exit('usage: check_film_cli.py RENDERER [...]')
-    for exe in sys.argv[1:]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('renderers', type=Path, nargs='+')
+    parser.add_argument('--imgtool', type=Path, help='Check EXR transforms through info and conversions')
+    args = parser.parse_args()
+    for exe in args.renderers:
         with tempfile.TemporaryDirectory() as root:
-            check(Path(exe).resolve(), Path(root))
+            check(exe.resolve(), Path(root), args.imgtool.resolve() if args.imgtool else None)
         print('PASS: SPPM output and RGB EXR metadata:', exe)

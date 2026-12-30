@@ -124,15 +124,11 @@ def main():
         check_force_diffuse(renderer, Path(temp))
     run_cli_checks(renderer, 'minst', fp64=args.fp64)
     check_motion(renderer, binary('imgtool'))
-    for name in ('mesh_cli', 'film_cli', 'sppm', 'portal_bdpt', 'transport_cli',
+    for name in ('mesh_cli', 'film_cli', 'sppm', 'function', 'portal_bdpt', 'transport_cli',
                  'surface_cli', 'parity_cli'):
         flags = ['--fp64'] if args.fp64 and name in ('portal_bdpt', 'transport_cli', 'surface_cli') else []
-        if name == 'sppm':
-            flags = ['--legacy-grid']
-        elif name == 'portal_bdpt':
-            flags.append('--legacy-mlt')
-        elif name == 'transport_cli':
-            flags.append('--legacy-math')
+        if name == 'function' and args.fp64:
+            flags = ['--double']
         subprocess.run([sys.executable, TOOLS / f'check_{name}.py', *flags, renderer], check=True)
     subprocess.run([sys.executable, TOOLS.parent / 'll/tests/check_film.py', renderer], check=True)
     print(f'All Minst CLI checks passed for {args.build}')

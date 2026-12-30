@@ -280,7 +280,7 @@ Shape "disk" "float height" 4 "float radius" 6
         assert abs(total / clear - math.exp(-1)) < .04, (total, clear)
 
 
-def check_shadow_medium(run, root, *, bidirectional=False):
+def check_shadow_medium(run, root):
     """Reusing a geometry-only stream gives exactly zero or one transmission."""
     src = root / 'shadow.pbrt'
     dst = root / 'shadow.pfm'
@@ -337,8 +337,7 @@ WorldBegin
 LightSource "point" "point3 from" [3 0 0] "rgb I" [75 75 75]
 '''
     assert brightness(empty, True) > 0, 'no single scattering without geometry'
-    if bidirectional:
-        check_bidirectional_medium(brightness, point, empty)
+    check_bidirectional_medium(brightness, point, empty)
 
 
 def check_bidirectional_medium(brightness, point, empty):
@@ -430,7 +429,7 @@ def run_cli_checks(exe, port, *, fp64=False):
             return subprocess.run(command(exe) + args, capture_output=True, text=True, timeout=30, check=check)
 
         check_camera_medium(run, root)
-        check_shadow_medium(run, root, bidirectional=port in ('v4o', 'cpp', 'cs'))
+        check_shadow_medium(run, root)
         if port in ('cpp', 'cs', 'c', 'zig', 'll', 'minst') and sys.platform in ('linux', 'darwin'):
             check_include_links(exe, root)
 
@@ -524,17 +523,10 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         assert 'error' not in result, f'tev server error: {result.get("error")}'
         check_tev_packets(result.get('packets', []), 16, 12)
 
-        if port in ('minst', 'v4o', 'cpp', 'cs'):
-            check_render_coord_sys(run, root, fp64)
+        check_render_coord_sys(run, root, fp64)
         check_numeric_crops(run, root, fp64)
 
         if port in ('c', 'zig'):
-            # --render-coord-sys valid and invalid
-            for rcs in ('camera', 'cameraworld', 'world'):
-                run(['--quiet', '--render-coord-sys', rcs, '--outfile', str(out), str(small)])
-            p_bad_rcs = run(['--quiet', '--render-coord-sys', 'bogus', '--outfile', str(out), str(small)], check=False)
-            assert p_bad_rcs.returncode != 0, f'invalid --render-coord-sys rc={p_bad_rcs.returncode}'
-
             # Unsupported compatibility flags emit explicit stderr warnings (0 silent no-ops)
             for args in (
                 ['--log-level', 'verbose'],

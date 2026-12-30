@@ -61,9 +61,8 @@ before narrowing wavelengths to integer indices.
 
 The FP32 3D checkerboard test places a wall on a cell boundary. The last
 bit of a camera ray can select a different cell. The transport check uses
-the shared CPU result by default. For c, ll, zig and minst, pass
-`--legacy-math` to `tools/check_transport_cli.py`. Both modes check the
-same inside-cell colors and require exact camera translation invariance.
+the shared CPU reference for every port. It checks inside-cell colors and
+requires exact camera translation invariance.
 
 For a cross-runtime comparison on Linux, run the **same** executable through
 each runtime's loader with a matching library path. Use the resulting wrapper
@@ -115,14 +114,17 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,687 cases, 2,182 seed comparisons and 433 four-thread replays
+The suite contains 1,695 cases, 2,194 seed comparisons and 445 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
 `integrator/*` group adds random walks, light tracing, photon mapping, ambient
 occlusion, simple path tracing with independent light and BSDF sampling switches,
-and simple volume paths through scattering and emitting media. These 35 inputs
-must produce positive radiance and change when the seed changes.
+and simple volume paths through scattering and emitting media. All 43 inputs
+must produce positive radiance. Multi-seed cases must respond to a seed change.
+The AO controls check that forcing diffuse materials preserves the hemisphere
+sample on ordinary surfaces. ACES cases also exercise D60 normalization
+and the conversion of float RGB pixels to sRGB for PFM output.
 
 The two `nanovdb/*` cases read a one-leaf density ramp in volume path tracing
 and CPU wavefront mode. A scene translation cancels the file's grid offset,
@@ -176,10 +178,10 @@ still count toward the filter weight. A point light and diffuse receiver
 exercise the two strategies at depth one. Their weighted images must sum
 to the main image with the same crop, reconstruction filter and RGB space.
 
-C# uses the same default portal, MLT and reverse-camera checks as the pinned fork.
-For ports still using the previous MLT normalization, `--legacy-mlt` selects
-the old fixed values in [the portal check](../tools/check_portal_bdpt.py).
-Direct comparisons with the v4 fork continue to report any RGB differences.
+The [portal check](../tools/check_portal_bdpt.py) uses the same MLT
+normalization for all ports. The [transport check](../tools/check_transport_cli.py)
+also tests an interface between the receiver and the camera. LightPath
+connections must be blocked. BDPT and MLT must transmit light through it.
 
 All 15 `integrator/sppm/*` inputs compare each renderer at one and four threads.
 Twelve fix the camera sampler seed while varying the photon seed. They cover
@@ -208,9 +210,8 @@ The [SPPM check](../tools/check_sppm.py) requires a scene diagnostic and no
 output image for zero, negative zero and negative radii. It compares a pixel
 in the full image with a one-pixel crop at the same explicit photon budget.
 Hash collisions must leave its RGB unchanged. A second scene uses two mirrors to check that
-two separate bounces of one photon both contribute. Run the default check
-on v4, v4o, cpp and C#. The `--legacy-grid` option preserves the previous single-port
-regression values for C, LLVM IR, Minst and Zig during [their migration](https://github.com/csjune/pbrt-ports/issues/217).
+two separate bounces of one photon both contribute. All CPU ports use
+the same grid regression values.
 Direct comparisons against the pinned v4 still report the resulting SPPM
 differences, including in the optional six-port workflow.
 

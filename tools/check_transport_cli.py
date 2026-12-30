@@ -172,6 +172,38 @@ Material {material}
         assert first > 0 and deep == first, ('empty interfaces', kind, first, deep)
 
 
+def check_interface_connections(exe, root):
+    # A null surface on the connection to the lens blocks LightPath's
+    # visibility query. BDPT and MLT evaluate transmittance across it.
+    scene = '''LookAt 0 0 3 0 0 0 0 1 0
+Camera "perspective" "float fov" 45
+Sampler "independent" "integer pixelsamples" 64
+Integrator "{name}" "integer maxdepth" 4 {options}
+Film "rgb" "bool savefp16" false "integer xresolution" 8 "integer yresolution" 8
+WorldBegin
+LightSource "point" "point3 from" [0 0 1.8] "rgb I" [6 6 6]
+{boundary}
+Material "diffuse" "rgb reflectance" [0.8 0.8 0.8]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
+    "point3 P" [-4 -4 -0.5 4 -4 -0.5 4 4 -0.5 -4 4 -0.5]
+'''
+    interface = '''AttributeBegin
+Material "interface"
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
+    "point3 P" [-3 -3 0.8 3 -3 0.8 3 3 0.8 -3 3 0.8]
+AttributeEnd'''
+    for name in ('lightpath', 'bdpt', 'mlt'):
+        options = ('"integer bootstrapsamples" 1024 "integer chains" 16 '
+                   '"integer mutationsperpixel" 64') if name == 'mlt' else ''
+        for boundary in ('', interface):
+            src = scene.format(name=name, options=options, boundary=boundary)
+            (root / 'scene.pbrt').write_text(src, encoding='ascii')
+            blocked = name == 'lightpath' and bool(boundary)
+            pixels = render(exe, root, 1, 8, 8, allow_black=blocked)
+            if blocked:
+                assert not any(struct.unpack('<192f', pixels)), 'LightPath skipped an interface'
+
+
 def check_subpath_filtering(exe, root):
     # At this UV scale the entire visible surface selects the 1x1 mip.
     # Point/bilinear samples from level zero can have the right mean but
@@ -268,6 +300,7 @@ def check(exe, root, fp64=False, legacy_math=False):
     check_blackbody_lights(exe, root)
     check_camera_dimensions(exe, root)
     check_subpath_filtering(exe, root)
+    check_interface_connections(exe, root)
     check_texture_coordinates(exe, root, fp64=fp64, legacy_math=legacy_math)
     check_medium_space(exe, root)
     check_deep_paths(exe, root, fp64=fp64)

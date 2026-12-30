@@ -192,9 +192,10 @@ jobs:
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/unprofiled/pbrt
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
-          python3 ../tools/check_sppm.py --legacy-grid build/pbrt
-          python3 ../tools/check_transport_cli.py --legacy-math build/pbrt
+          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_function.py build/pbrt
+          python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port ll build/pbrt
           python3 ../tools/check_parity_cli.py build/pbrt
@@ -209,11 +210,12 @@ jobs:
           python3 tests/check_measured.py build-double/project
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
-          python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
-          python3 ../tools/check_transport_cli.py --legacy-math --fp64 build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
+          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_function.py --double build-double/pbrt
+          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
-          python3 ../tools/check_cli_flags.py --port ll build-double/pbrt
+          python3 ../tools/check_cli_flags.py --port ll --fp64 build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
           python3 tests/check_film.py build-double/pbrt
 
@@ -342,9 +344,10 @@ jobs:
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
-          python3 ../tools/check_sppm.py --legacy-grid build/pbrt
-          python3 ../tools/check_transport_cli.py --legacy-math build/pbrt
+          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_function.py build/pbrt
+          python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port c build/pbrt
           python3 ../tools/check_parity_cli.py build/pbrt
@@ -356,11 +359,12 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 -j apps test check-zero-crt
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
-          python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
-          python3 ../tools/check_transport_cli.py --legacy-math --fp64 build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
+          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_function.py --double build-double/pbrt
+          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
-          python3 ../tools/check_cli_flags.py --port c build-double/pbrt
+          python3 ../tools/check_cli_flags.py --port c --fp64 build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
 
       - name: Upload c rgb2spec_opt artifact
@@ -786,9 +790,10 @@ jobs:
           git diff --exit-code -- src/data/primes_data.zig src/data/spectrum_data.zig
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
-          python3 ../tools/check_sppm.py --legacy-grid build/pbrt
-          python3 ../tools/check_transport_cli.py --legacy-math build/pbrt
+          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_function.py build/pbrt
+          python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port zig build/pbrt
           python3 ../tools/check_parity_cli.py build/pbrt
@@ -808,11 +813,12 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
-          python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
-          python3 ../tools/check_transport_cli.py --legacy-math --fp64 build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
+          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_function.py --double build-double/pbrt
+          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
-          python3 ../tools/check_cli_flags.py --port zig build-double/pbrt
+          python3 ../tools/check_cli_flags.py --port zig --fp64 build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
 
   cross-platform-cs:

@@ -164,12 +164,12 @@ python3 tools/check_parity_cli.py "$PORT" --reference "$REF" --strict -v
 python3 tools/check_path_parity.py "$PORT" "$REF"
 python3 tools/check_film_cli.py c/build/pbrt ll/build/pbrt
 python3 ll/tests/check_film.py ll/build/pbrt
-python3 tools/check_portal_bdpt.py --legacy-mlt c/build/pbrt ll/build/pbrt
+python3 tools/check_portal_bdpt.py c/build/pbrt ll/build/pbrt
 python3 tools/check_sppm.py "$REF"
 python3 tools/check_sppm.py v4o/build/pbrt
-# Use only for ports that still count duplicate grid entries.
-python3 tools/check_sppm.py --legacy-grid c/build/pbrt
-python3 tools/check_transport_cli.py "$PORT"  # add --legacy-math for c, ll, zig and minst
+python3 tools/check_sppm.py "$PORT"
+python3 tools/check_transport_cli.py "$PORT"
+python3 tools/check_function.py "$PORT"  # add --double for an FP64 renderer
 python3 tools/check_surface_cli.py "$PORT"
 python3 tools/check_mesh_cli.py "$PORT"
 python3 tools/check_rgb_tables.py "$REF_TABLE_CPP" "$PORT_TABLE_CPP_OR_BIN"

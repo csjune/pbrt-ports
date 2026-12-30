@@ -1143,7 +1143,18 @@ fn readMemImpl(
 
     // v4 starts texture filtering from a Half image for 16-bit PNGs.
     // General image reads keep the full decoded values.
+    var source_nonopaque_alpha = false;
     if (keep_u8 and bit_depth == 16) {
+        if (has_alpha) {
+            const nc: usize = @intCast(out_ch);
+            var i = nc - 1;
+            while (i < pixels_f32.?.len) : (i += nc) {
+                if (pixels_f32.?[i] != 1) {
+                    source_nonopaque_alpha = true;
+                    break;
+                }
+            }
+        }
         for (pixels_f32.?) |*v| v.* = sys_types.halfToF32(sys_types.f32ToHalf(v.*));
     }
 
@@ -1154,6 +1165,7 @@ fn readMemImpl(
         .fmt = if (bit_depth == 16) .half else .u8,
         .colorspace = .srgb,
         .has_alpha = has_alpha,
+        .source_nonopaque_alpha = source_nonopaque_alpha,
         .alpha_linear = has_alpha,
         .u8_encoding = if (enc == .auto) .srgb else enc,
         .u8_gamma = gamma,
@@ -1425,4 +1437,17 @@ test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     defer texture.deinit(alloc);
     try std.testing.expect(texture.fmt == .half);
     try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25, 1.0 }, texture.pixels_f32.?);
+
+    // Source alpha 65534 rounds to one as a Half. The channel remains active.
+    const ya = try deflate.zlibCompress(alloc, &.{ 0, 0x19, 0x19, 0xff, 0xfe }, 6);
+    defer alloc.free(ya);
+    png_buf.shrinkRetainingCapacity(8);
+    var ya_hdr = hdr16;
+    ya_hdr[9] = 4;
+    try png_buf.appendSlice(alloc, tmp[0..appendChunk(&tmp, "IHDR", &ya_hdr)]);
+    try png_buf.appendSlice(alloc, tmp[0..appendChunk(&tmp, "IDAT", ya)]);
+    try png_buf.appendSlice(alloc, tmp[0..appendChunk(&tmp, "IEND", &.{})]);
+    var near = try readMemU8(alloc, png_buf.items, .linear, 1.0);
+    defer near.deinit(alloc);
+    try std.testing.expect(near.source_nonopaque_alpha and near.pixels_f32.?[1] == 1);
 }

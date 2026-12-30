@@ -30,6 +30,7 @@ pub const Image = struct {
     fmt: PixelFmt = .float,
     colorspace: ImgColorSpace = .srgb,
     has_alpha: bool = false,
+    source_nonopaque_alpha: bool = false, // retained before PNG16 half rounding
     alpha_linear: bool = false, // true: channel 3 is linear (e.g. PNG RGBA alpha, matches v4)
     u8_encoding: ImgEncoding = .auto, // encoding of pixels_u8 color channels when pixels_f32 is null
     u8_gamma: f32 = 1.0,

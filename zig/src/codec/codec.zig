@@ -38,7 +38,7 @@ fn readImageImpl(
     path: []const u8,
     enc: types.ImgEncoding,
     gamma: f32,
-    compact: bool,
+    comptime compact: bool,
 ) !types.Image {
     var mapped = try fs.MappedFile.open(allocator, path);
     defer mapped.close();
@@ -57,7 +57,7 @@ fn readImageImpl(
     } else if (data.len >= 4 and data[0] == 0x76 and data[1] == 0x2F and data[2] == 0x31 and data[3] == 0x01) {
         return img_exr.readMem(allocator, data);
     } else if (data.len >= 4 and std.mem.eql(u8, data[0..4], "qoif")) {
-        return img_pfm.readQoiMemGamma(allocator, data, enc, gamma);
+        return img_pfm.readQoiMemImpl(allocator, data, enc, gamma, compact);
     } else if (data.len >= 3 and data[0] == 'P' and (data[1] == 'F' or data[1] == 'f') and isWs(data[2])) {
         return img_pfm.readPfmMem(allocator, data);
     } else if ((data.len >= 10 and std.mem.eql(u8, data[0..10], "#?RADIANCE")) or
@@ -65,7 +65,7 @@ fn readImageImpl(
     {
         return img_pfm.readHdrMem(allocator, data);
     } else if (fs.endsWithIgnoreCase(path, ".tga")) {
-        return img_pfm.readTgaMemGamma(allocator, data, enc, gamma);
+        return img_pfm.readTgaMemImpl(allocator, data, enc, gamma, compact);
     } else if (fs.endsWithIgnoreCase(path, ".png")) {
         return if (compact)
             img_png.readMemU8(allocator, data, enc, gamma)
@@ -76,12 +76,12 @@ fn readImageImpl(
     } else if (fs.endsWithIgnoreCase(path, ".pfm")) {
         return img_pfm.readPfmMem(allocator, data);
     } else if (fs.endsWithIgnoreCase(path, ".qoi")) {
-        return img_pfm.readQoiMemGamma(allocator, data, enc, gamma);
+        return img_pfm.readQoiMemImpl(allocator, data, enc, gamma, compact);
     } else if (fs.endsWithIgnoreCase(path, ".hdr") or fs.endsWithIgnoreCase(path, ".pic")) {
         return img_pfm.readHdrMem(allocator, data);
     } else {
         // Last resort: try TGA
-        return img_pfm.readTgaMemGamma(allocator, data, enc, gamma);
+        return img_pfm.readTgaMemImpl(allocator, data, enc, gamma, compact);
     }
 }
 

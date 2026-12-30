@@ -232,6 +232,33 @@ pub fn readQoiMem(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.Im
 }
 
 pub fn readQoiMemGamma(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.ImgEncoding, gamma: f32) !ctypes.Image {
+    return readQoiMemImpl(allocator, data, enc, gamma, false);
+}
+
+fn makeByteLut(enc: ctypes.ImgEncoding, gamma: f32) [256]f32 {
+    if (enc != .linear and enc != .gamma) return srgb_lut;
+    const g: f32 = if (gamma > 0) gamma else 2.2;
+    var lut: [256]f32 = undefined;
+    for (&lut, 0..) |*v, i| {
+        const u = @as(f32, @floatFromInt(i)) / 255;
+        v.* = if (enc == .linear) u else math.powf(u, g);
+    }
+    return lut;
+}
+
+// Compact texture reads preserve the original bytes until filtering.
+inline fn storeBytePixel(dst: anytype, nc: usize, lut: *const [256]f32, rgba: [4]u8) void {
+    const ncolor: usize = if (nc <= 2) 1 else 3;
+    if (@TypeOf(dst[0]) == u8) {
+        @memcpy(dst[0..ncolor], rgba[0..ncolor]);
+        if (nc > ncolor) dst[ncolor] = rgba[3];
+    } else {
+        for (0..ncolor) |k| dst[k] = lut[rgba[k]];
+        if (nc > ncolor) dst[ncolor] = @as(f32, @floatFromInt(rgba[3])) / 255;
+    }
+}
+
+pub fn readQoiMemImpl(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.ImgEncoding, gamma: f32, comptime compact: bool) !ctypes.Image {
     if (data.len < 22) return error.InvalidQoi;
     if (!std.mem.eql(u8, data[0..4], "qoif")) return error.InvalidQoi;
 
@@ -246,21 +273,10 @@ pub fn readQoiMemGamma(allocator: std.mem.Allocator, data: []const u8, enc: ctyp
     const nfloats: u64 = npix * @as(u64, ch);
     if (nfloats > (@as(u64, 1) << 30)) return error.ImageTooLarge;
 
-    const pixels = try allocator.alloc(f32, @intCast(nfloats));
+    const pixels = try allocator.alloc(if (compact) u8 else f32, @intCast(nfloats));
     errdefer allocator.free(pixels);
-
-    const use_linear = (enc == .linear) or (enc == .auto and cs == 1);
-    var lut: [256]f32 = undefined;
-    if (use_linear) {
-        for (0..256) |idx| lut[idx] = @as(f32, @floatFromInt(idx)) * (1.0 / 255.0);
-    } else if (enc == .gamma) {
-        const gval: f32 = if (gamma > 0.0) gamma else 2.2;
-        lut[0] = 0.0;
-        for (1..255) |idx| lut[idx] = math.powf(@as(f32, @floatFromInt(idx)) * (1.0 / 255.0), gval);
-        lut[255] = 1.0;
-    } else {
-        lut = srgb_lut;
-    }
+    const encoding: ctypes.ImgEncoding = if (compact or enc == .auto) (if (cs == 1) .linear else .srgb) else enc;
+    const lut: [256]f32 = if (compact) undefined else makeByteLut(encoding, gamma);
 
     var index: [64][4]u8 = @splat(.{ 0, 0, 0, 0 });
     var r: u8 = 0;
@@ -270,7 +286,6 @@ pub fn readQoiMemGamma(allocator: std.mem.Allocator, data: []const u8, enc: ctyp
     var run: u32 = 0;
     var pos: usize = 14;
     const chunks_end = data.len - 8;
-    const inv255: f32 = 1.0 / 255.0;
     const ch_u: usize = ch;
     const npix_u: usize = @intCast(npix);
 
@@ -325,11 +340,7 @@ pub fn readQoiMemGamma(allocator: std.mem.Allocator, data: []const u8, enc: ctyp
             return error.InvalidQoi;
         }
 
-        const dp = pixels[px * ch_u ..];
-        dp[0] = lut[r];
-        dp[1] = lut[g];
-        dp[2] = lut[b];
-        if (ch == 4) dp[3] = @as(f32, @floatFromInt(a)) * inv255;
+        storeBytePixel(pixels[px * ch_u ..], ch_u, &lut, .{ r, g, b, a });
     }
 
     return .{
@@ -340,7 +351,10 @@ pub fn readQoiMemGamma(allocator: std.mem.Allocator, data: []const u8, enc: ctyp
         .colorspace = .srgb,
         .has_alpha = (ch == 4),
         .alpha_linear = (ch == 4),
-        .pixels_f32 = pixels,
+        .u8_encoding = encoding,
+        .u8_gamma = gamma,
+        .pixels_f32 = if (compact) null else pixels,
+        .pixels_u8 = if (compact) pixels else null,
         .data_x0 = 0,
         .data_y0 = 0,
         .data_x1 = @intCast(w),
@@ -558,7 +572,7 @@ fn tgaUnpackPixel(
 }
 
 inline fn tgaStorePixel(
-    pixels: []f32,
+    pixels: anytype,
     idx: usize,
     w: usize,
     h: usize,
@@ -568,30 +582,11 @@ inline fn tgaStorePixel(
     lut: *const [256]f32,
     rgba: [4]u8,
 ) void {
-    const inv255: f32 = 1.0 / 255.0;
     const sx = idx % w;
     const sy = idx / w;
     const dx = if (right_to_left) (w - 1 - sx) else sx;
     const dy = if (top_down) sy else (h - 1 - sy);
-    const dp = pixels[(dy * w + dx) * out_ch ..];
-    switch (out_ch) {
-        1 => dp[0] = lut[rgba[0]],
-        2 => {
-            dp[0] = lut[rgba[0]];
-            dp[1] = @as(f32, @floatFromInt(rgba[3])) * inv255;
-        },
-        3 => {
-            dp[0] = lut[rgba[0]];
-            dp[1] = lut[rgba[1]];
-            dp[2] = lut[rgba[2]];
-        },
-        else => {
-            dp[0] = lut[rgba[0]];
-            dp[1] = lut[rgba[1]];
-            dp[2] = lut[rgba[2]];
-            dp[3] = @as(f32, @floatFromInt(rgba[3])) * inv255;
-        },
-    }
+    storeBytePixel(pixels[(dy * w + dx) * out_ch ..], out_ch, lut, rgba);
 }
 
 pub fn readTgaMem(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.ImgEncoding) !ctypes.Image {
@@ -599,6 +594,10 @@ pub fn readTgaMem(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.Im
 }
 
 pub fn readTgaMemGamma(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.ImgEncoding, gamma: f32) !ctypes.Image {
+    return readTgaMemImpl(allocator, data, enc, gamma, false);
+}
+
+pub fn readTgaMemImpl(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.ImgEncoding, gamma: f32, comptime compact: bool) !ctypes.Image {
     if (data.len < 18) return error.InvalidTga;
 
     const id_len = data[0];
@@ -653,20 +652,10 @@ pub fn readTgaMemGamma(allocator: std.mem.Allocator, data: []const u8, enc: ctyp
     const h_u: usize = h;
     const out_ch_u: usize = @intCast(out_ch);
     const npix: usize = w_u * h_u;
-    const pixels = try allocator.alloc(f32, npix * out_ch_u);
+    const pixels = try allocator.alloc(if (compact) u8 else f32, npix * out_ch_u);
     errdefer allocator.free(pixels);
-
-    var lut: [256]f32 = undefined;
-    if (enc == .linear) {
-        for (0..256) |idx| lut[idx] = @as(f32, @floatFromInt(idx)) * (1.0 / 255.0);
-    } else if (enc == .gamma) {
-        const gval: f32 = if (gamma > 0.0) gamma else 2.2;
-        lut[0] = 0.0;
-        for (1..255) |idx| lut[idx] = math.powf(@as(f32, @floatFromInt(idx)) * (1.0 / 255.0), gval);
-        lut[255] = 1.0;
-    } else {
-        lut = srgb_lut;
-    }
+    const encoding: ctypes.ImgEncoding = if (compact or enc == .auto) .srgb else enc;
+    const lut: [256]f32 = if (compact) undefined else makeByteLut(encoding, gamma);
 
     const top_down = (desc & 0x20) != 0;
     const right_to_left = (desc & 0x10) != 0;
@@ -713,7 +702,10 @@ pub fn readTgaMemGamma(allocator: std.mem.Allocator, data: []const u8, enc: ctyp
         .colorspace = .srgb,
         .has_alpha = has_alpha,
         .alpha_linear = has_alpha,
-        .pixels_f32 = pixels,
+        .u8_encoding = encoding,
+        .u8_gamma = gamma,
+        .pixels_f32 = if (compact) null else pixels,
+        .pixels_u8 = if (compact) pixels else null,
         .data_x0 = 0,
         .data_y0 = 0,
         .data_x1 = w,
@@ -988,6 +980,9 @@ test "qoi in-memory round-trip RGBA" {
     const encoded = try encodeQoiMem(alloc, &src);
     defer alloc.free(encoded);
 
+    var compact = try readQoiMemImpl(alloc, encoded, .auto, 1, true);
+    defer compact.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, pix, compact.pixels_u8.?);
     var dec = try readQoiMem(alloc, encoded, .srgb);
     defer dec.deinit(alloc);
     try std.testing.expectEqual(@as(i32, @intCast(w)), dec.width);
@@ -1055,6 +1050,9 @@ test "tga and hdr in-memory decode" {
         24, 0x20, // 24bpp, top-down
         0x81, 255, 0, 0, // RLE count=2, BGR=(255,0,0) -> B=1
     };
+    var compact = try readTgaMemImpl(alloc, &tga_rle_bytes, .auto, 1, true);
+    defer compact.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 0, 0, 255 }, compact.pixels_u8.?);
     var tga_rle = try readTgaMem(alloc, &tga_rle_bytes, .linear);
     defer tga_rle.deinit(alloc);
     try std.testing.expectEqual(@as(f32, 0.0), tga_rle.pixels_f32.?[0]);

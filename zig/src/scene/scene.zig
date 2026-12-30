@@ -838,7 +838,8 @@ fn parseEncodingStr(s: []const u8) EncodingSpec {
     if (fs.asciiEqlIgnoreCase(s, "linear")) return .{ .enc = .linear, .gamma = 1.0 };
     if (s.len > 6 and fs.asciiEqlIgnoreCase(s[0..6], "gamma ")) {
         const g_str = std.mem.trim(u8, s[6..], " \t");
-        if (lexer.parseFloat(g_str)) |g| {
+        if (@import("number.zig").parse(f64, g_str, true)) |value| {
+            const g: Float = @floatCast(value);
             if (m.cfIsfinite(g) and g > 0.0) {
                 return .{ .enc = .gamma, .gamma = g };
             }
@@ -1526,9 +1527,9 @@ const SceneBuilder = struct {
         const resolved = try resolveAssetPath(self.allocator, self.root_dir, loc, raw_path);
         errdefer self.allocator.free(resolved);
 
-        const g_milli: i32 = if (enc == .gamma) @intFromFloat(m.cfRint(gamma * 1000.0)) else 0;
+        const gamma_bits = if (enc == .gamma) types.floatToBits(gamma) else 0;
         var key_buf: [4352]u8 = undefined;
-        const key = std.fmt.bufPrint(&key_buf, "{s}|{d}|{d}", .{ resolved, @backingInt(enc), g_milli }) catch
+        const key = std.fmt.bufPrint(&key_buf, "{s}|{d}|{d}", .{ resolved, @backingInt(enc), gamma_bits }) catch
             return error.OutOfMemory;
 
         if (self.raw_img_map.get(key)) |existing| {
@@ -1565,12 +1566,11 @@ const SceneBuilder = struct {
         if (raw_id < 0) return -1;
 
         var key_buf: [128]u8 = undefined;
-        const aniso_i: i32 = @intFromFloat(m.cfRint(max_aniso * 100.0));
         const key = std.fmt.bufPrint(&key_buf, "{d}|{d}|{d}|{d}|{d}", .{
             raw_id,
             @backingInt(filter),
             @backingInt(wrap),
-            aniso_i,
+            types.floatToBits(max_aniso),
             @intFromBool(normal_map),
         }) catch return error.OutOfMemory;
 
@@ -6344,6 +6344,20 @@ test "named mix hashes preserve pair boundaries, UTF-8 and declaration order" {
             try t.expectEqual(1, found);
         }
     }
+}
+
+test "MIPMap cache keys retain every gamma and anisotropy bit" {
+    const t = std.testing;
+    var b = try SceneBuilder.init(t.allocator, ".", .{});
+    defer b.deinit();
+    const a = try b.cacheRegMipmap("cache.png", .{}, .gamma, 2, .ewa, .repeat, 8, false);
+    const gamma = parseEncodingStr("gamma 2.0000001");
+    const next = try b.cacheRegMipmap("cache.png", .{}, gamma.enc, gamma.gamma, .ewa, .repeat, 8, false);
+    const different = try b.cacheRegMipmap("cache.png", .{}, .gamma, 2.0002, .ewa, .repeat, 8, false);
+    const shape = try b.cacheRegMipmap("cache.png", .{}, .gamma, 2, .ewa, .repeat, 8.001, false);
+    try t.expectEqual(Float == f32, a == next);
+    try t.expect(different != a and different != next and shape != a and shape != different);
+    try t.expectEqual(a, try b.cacheRegMipmap("cache.png", .{}, .gamma, 2, .ewa, .repeat, 8, false));
 }
 
 test "cropwindow rounds at film precision and rejects empty pixel bounds" {

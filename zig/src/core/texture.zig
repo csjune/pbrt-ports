@@ -818,36 +818,27 @@ pub const MIPLevel = struct {
 
 const mip_ewa_lut_size: usize = 128;
 
-// pbrt-v4 util/mipmap.cpp (Apache-2.0). Keep the rounded FP32 table,
-// rather than regenerating it with the platform exponential at startup.
-const ewa_lut = [mip_ewa_lut_size]Float{
-    0.864664733,  0.849040031,  0.83365953,   0.818519294,  0.80361563,   0.788944781,
-    0.774503231,  0.760287285,  0.746293485,  0.732518315,  0.718958378,  0.705610275,
-    0.692470789,  0.679536581,  0.666804492,  0.654271305,  0.641933978,  0.629789352,
-    0.617834508,  0.606066525,  0.594482362,  0.583079159,  0.571854174,  0.560804546,
-    0.549927592,  0.539220572,  0.528680861,  0.518305838,  0.50809288,   0.498039544,
-    0.488143265,  0.478401601,  0.468812168,  0.45937258,   0.450080454,  0.440933526,
-    0.431929469,  0.423066139,  0.414341331,  0.405752778,  0.397298455,  0.388976216,
-    0.380784035,  0.372719884,  0.364781618,  0.356967449,  0.34927541,   0.341703475,
-    0.334249914,  0.32691282,   0.319690347,  0.312580705,  0.305582166,  0.298692942,
-    0.291911423,  0.285235822,  0.278664529,  0.272195935,  0.265828371,  0.259560347,
-    0.253390193,  0.247316495,  0.241337672,  0.235452279,  0.229658857,  0.223955944,
-    0.21834214,   0.212816045,  0.207376286,  0.202021524,  0.196750447,  0.191561714,
-    0.186454013,  0.181426153,  0.176476851,  0.171604887,  0.166809067,  0.162088141,
-    0.157441005,  0.152866468,  0.148363426,  0.143930718,  0.139567271,  0.135272011,
-    0.131043866,  0.126881793,  0.122784719,  0.11875169,   0.114781633,  0.11087364,
-    0.107026696,  0.103239879,  0.0995122194, 0.0958427936, 0.0922307223, 0.0886750817,
-    0.0851749927, 0.0817295909, 0.0783380121, 0.0749994367, 0.0717130303, 0.0684779733,
-    0.0652934611, 0.0621587038, 0.0590728968, 0.0560353249, 0.0530452281, 0.0501018465,
-    0.0472044498, 0.0443523228, 0.0415447652, 0.0387810767, 0.0360605568, 0.0333825648,
-    0.0307464004, 0.0281514227, 0.0255970061, 0.0230824798, 0.0206072628, 0.0181707144,
-    0.0157722086, 0.013411209,  0.0110870898, 0.0087992847, 0.0065472275, 0.00433036685,
-    0.0021481365, 0.0,
-};
+// Tabulate once in the renderer precision, including the smallest EWA
+// weights. Promoting a binary32 table changes FP64 lookups.
+var ewa_lut: [mip_ewa_lut_size]Float = undefined;
+var ewa_lock: thread.SpinLock = .{};
+var ewa_ready: std.atomic.Value(bool) = .init(false);
 
-// Log2 in pbrt is log(x) * log2(e); the native build contracts the level offset.
+fn ensureEwaLut() void {
+    if (ewa_ready.load(.acquire)) return;
+    ewa_lock.lock();
+    defer ewa_lock.unlock();
+    if (ewa_ready.load(.monotonic)) return;
+    const edge = m.cfExp(-2);
+    for (&ewa_lut, 0..) |*v, i| {
+        const r2 = @as(Float, @floatFromInt(i)) / (mip_ewa_lut_size - 1);
+        v.* = m.cfExp(-2 * r2) - edge;
+    }
+    ewa_ready.store(true, .release);
+}
+
 inline fn mipLevel(n_levels: i32, width: Float) Float {
-    return m.cfFma(m.cfLog(width), 1.4426950408889634, @as(Float, @floatFromInt(n_levels - 1)));
+    return @as(Float, @floatFromInt(n_levels - 1)) + m.cfLog(width) * 1.4426950408889634;
 }
 
 fn sincFloat(x_in: Float) Float {
@@ -940,40 +931,14 @@ inline fn mipmapEncodeU8Linear(v: Float) u8 {
     return @intCast(std.math.clamp(q, 0, 255));
 }
 
-/// Exact 8-step bisection against 255 precomputed decode((q + 0.5)/255) thresholds.
-inline fn mipmapEncodeU8Thresh(v: Float, thresh: *const [256]Float) u8 {
-    if (!(v > 0.0)) return 0;
-    if (v >= 1.0) return 255;
-    var lo: usize = 0;
-    var hi: usize = 255;
-    inline for (0..8) |_| {
-        const mid = (lo + hi) >> 1;
-        if (v >= thresh[mid]) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return @intCast(lo);
-}
-
-// Only explicit gamma encodings use inverse thresholds. For sRGB these
-// disagree with v4's forward conversion at half-byte boundaries.
-const MipGammaTable = struct {
-    thresh: [256]Float,
-    hint: [1024]u8,
-};
+// GammaColorEncoding::FromLinear truncates the inverse table index.
+const MipGammaTable = [1024]u8;
 
 inline fn mipmapEncodeU8(v: Float, gamma: ?*const MipGammaTable) u8 {
     if (!(v > 0.0)) return 0;
     if (v >= 1.0) return 255;
     const table = gamma orelse return spec.linearToSrgb8(v);
-    const thresh = &table.thresh;
-    const idx: usize = @intFromFloat(m.cfSqrt(v) * 1023.0);
-    var q: usize = table.hint[idx];
-    while (q < 255 and v >= thresh[q]) q += 1;
-    while (q > 0 and v < thresh[q - 1]) q -= 1;
-    return @intCast(q);
+    return table[@intFromFloat(v * 1023.0)];
 }
 
 // Image::GeneratePyramid reduces float pixels, even in FP64 builds.
@@ -1006,7 +971,6 @@ fn mipResampleXRows(c: *const MipResampleXCtx, y0: usize, y1: usize) void {
     const sw_u: usize = @intCast(sw);
     const dw_u: usize = @intCast(dw);
     const simple_wrap = !(c.wrap_x == .octahedral and c.wrap_y == .octahedral);
-    const inv255: Float = 1.0 / 255.0;
 
     if (simple_wrap and c.src_u8 != null) {
         const src_u8 = c.src_u8.?;
@@ -1033,21 +997,13 @@ fn mipResampleXRows(c: *const MipResampleXCtx, y0: usize, y1: usize) void {
                         dst[0] = w0 * lut[s0[0]] + w1 * lut[s1[0]] + w2 * lut[s2[0]] + w3 * lut[s3[0]];
                         dst[1] = w0 * lut[s0[1]] + w1 * lut[s1[1]] + w2 * lut[s2[1]] + w3 * lut[s3[1]];
                         dst[2] = w0 * lut[s0[2]] + w1 * lut[s1[2]] + w2 * lut[s2[2]] + w3 * lut[s3[2]];
-                    } else if (dnc == 4 and ach == 3) {
-                        dst[0] = w0 * lut[s0[0]] + w1 * lut[s1[0]] + w2 * lut[s2[0]] + w3 * lut[s3[0]];
-                        dst[1] = w0 * lut[s0[1]] + w1 * lut[s1[1]] + w2 * lut[s2[1]] + w3 * lut[s3[1]];
-                        dst[2] = w0 * lut[s0[2]] + w1 * lut[s1[2]] + w2 * lut[s2[2]] + w3 * lut[s3[2]];
-                        dst[3] = (w0 * @as(Float, @floatFromInt(s0[3])) +
-                            w1 * @as(Float, @floatFromInt(s1[3])) +
-                            w2 * @as(Float, @floatFromInt(s2[3])) +
-                            w3 * @as(Float, @floatFromInt(s3[3]))) * inv255;
                     } else {
                         for (0..dnc) |k| {
                             const ki: i32 = @intCast(k);
-                            const v0 = if (ki == ach) (@as(Float, @floatFromInt(s0[k])) * inv255) else lut[s0[k]];
-                            const v1 = if (ki == ach) (@as(Float, @floatFromInt(s1[k])) * inv255) else lut[s1[k]];
-                            const v2 = if (ki == ach) (@as(Float, @floatFromInt(s2[k])) * inv255) else lut[s2[k]];
-                            const v3 = if (ki == ach) (@as(Float, @floatFromInt(s3[k])) * inv255) else lut[s3[k]];
+                            const v0 = if (ki == ach) (@as(Float, @floatFromInt(s0[k])) / 255.0) else lut[s0[k]];
+                            const v1 = if (ki == ach) (@as(Float, @floatFromInt(s1[k])) / 255.0) else lut[s1[k]];
+                            const v2 = if (ki == ach) (@as(Float, @floatFromInt(s2[k])) / 255.0) else lut[s2[k]];
+                            const v3 = if (ki == ach) (@as(Float, @floatFromInt(s3[k])) / 255.0) else lut[s3[k]];
                             dst[k] = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
                         }
                     }
@@ -1060,7 +1016,7 @@ fn mipResampleXRows(c: *const MipResampleXCtx, y0: usize, y1: usize) void {
                         const w = rw.weight[j];
                         for (0..dnc) |k| {
                             const ki: i32 = @intCast(k);
-                            dst[k] += w * (if (ki == ach) (@as(Float, @floatFromInt(sp[k])) * inv255) else lut[sp[k]]);
+                            dst[k] += w * (if (ki == ach) (@as(Float, @floatFromInt(sp[k])) / 255.0) else lut[sp[k]]);
                         }
                     }
                 }
@@ -1134,7 +1090,7 @@ fn mipResampleXRows(c: *const MipResampleXCtx, y0: usize, y1: usize) void {
                     const sp = src_u8[off..];
                     for (0..dnc) |k| {
                         const ki: i32 = @intCast(k);
-                        dst[k] += w * (if (ki == ach) (@as(Float, @floatFromInt(sp[k])) * inv255) else lut[sp[k]]);
+                        dst[k] += w * (if (ki == ach) (@as(Float, @floatFromInt(sp[k])) / 255.0) else lut[sp[k]]);
                     }
                 } else {
                     const sp = c.src.?[off..];
@@ -1359,10 +1315,6 @@ fn freeLevelData(allocator: std.mem.Allocator, data: MIPLevelData) void {
     }
 }
 
-inline fn bilerp4Fma(w00: Float, w10: Float, w01: Float, w11: Float, v0: Float, v1: Float, v2: Float, v3: Float) Float {
-    return m.cfFma(w11, v3, m.cfFma(w01, v2, m.cfFma(w00, v0, w10 * v1)));
-}
-
 inline fn bilerpReference(w00: Float, w10: Float, w01: Float, w11: Float, v0: Float, v1: Float, v2: Float, v3: Float) Float {
     // Match Image::BilerpChannel, including the rounding of displacement.
     return w00 * v0 + w10 * v1 + w01 * v2 + w11 * v3;
@@ -1385,12 +1337,31 @@ inline fn safeFloatToI32(x: Float) i32 {
 
 inline fn roundTexelIndex(x: Float) i32 {
     if (!m.cfIsfinite(x)) return 0;
-    const r = if (x >= 0.0) m.cfFloor(x + 0.5) else m.cfCeil(x - 0.5);
+    const r = @round(x);
     const max_bound: Float = if (types.float_as_double) 2147483647.0 else 2147483648.0;
     const min_bound: Float = -2147483648.0;
     if (r >= max_bound) return std.math.maxInt(i32);
     if (r <= min_bound) return std.math.minInt(i32);
     return @intFromFloat(r);
+}
+
+// Nonnegative channel indices request a stored component. For a scalar
+// texture the RGB mean follows bilerp but is computed per tap during EWA.
+const mip_rgba = -1;
+const mip_rgb_mean = -2;
+
+fn hasNonopaqueAlpha(img: *const codec.Image, total: usize) bool {
+    if (img.n_channels != 2 and img.n_channels != 4) return false;
+    if (img.source_nonopaque_alpha) return true;
+    const nc: usize = @intCast(img.n_channels);
+    var i = nc - 1;
+    if (img.pixels_u8) |bytes| {
+        while (i < total) : (i += nc) if (bytes[i] != 255) return true;
+    } else {
+        const pixels = img.pixels_f32.?;
+        while (i < total) : (i += nc) if (pixels[i] != 1) return true;
+    }
+    return false;
 }
 
 pub const MIPMap = struct {
@@ -1430,6 +1401,7 @@ pub const MIPMap = struct {
 
     /// Build a 1x1 constant-color MIPMap directly without intermediate Image setup.
     pub fn initConstant(allocator: std.mem.Allocator, rgba: [4]Float, n_channels_in: i32, opt: MIPMapOptions) !MIPMap {
+        ensureEwaLut();
         const nc = std.math.clamp(n_channels_in, 1, 4);
         const buf = try allocator.alloc(Float, @intCast(nc));
         errdefer allocator.free(buf);
@@ -1449,7 +1421,7 @@ pub const MIPMap = struct {
             .max_anisotropy = if (opt.max_anisotropy > 0.0) opt.max_anisotropy else 8.0,
             .scale = opt.scale,
             .invert = opt.invert,
-            .has_alpha = nc == 4 or nc == 2,
+            .has_alpha = (nc == 4 or nc == 2) and rgba[@intCast(nc - 1)] != 1,
             .alpha_linear = true,
             .alpha_ch = if (nc == 4 or nc == 2) @as(i8, @intCast(nc - 1)) else -1,
         };
@@ -1486,7 +1458,7 @@ pub const MIPMap = struct {
 
         const nc = std.math.clamp(img.n_channels, 1, 4);
         const nc_u: usize = @intCast(nc);
-        const cs_id: ColorSpaceId = @enumFromInt(@intFromEnum(img.colorspace));
+        const cs_id: ColorSpaceId = @fromBackingInt(@intCast(@backingInt(img.colorspace)));
 
         var storage: MipStorage = .f32;
         if (img.fmt == .u8 or img.pixels_f32 == null) {
@@ -1495,8 +1467,10 @@ pub const MIPMap = struct {
             storage = .f16;
         }
 
-        const use_linear = (opt.encoding == .linear);
-        const use_gamma = (opt.encoding == .gamma and opt.gamma > 0.0 and m.cfIsfinite(opt.gamma));
+        ensureEwaLut();
+        const encoding = if (img.u8_encoding == .auto) opt.encoding else img.u8_encoding;
+        const use_linear = encoding == .linear;
+        const use_gamma = encoding == .gamma and opt.gamma > 0.0 and m.cfIsfinite(opt.gamma);
         const alpha_ch: i8 = if (img.alpha_linear and (nc == 4 or nc == 2)) @intCast(nc - 1) else -1;
 
         var mm = MIPMap{
@@ -1511,7 +1485,7 @@ pub const MIPMap = struct {
             .max_anisotropy = if (opt.max_anisotropy > 0.0) opt.max_anisotropy else 8.0,
             .scale = opt.scale,
             .invert = opt.invert,
-            .has_alpha = img.has_alpha or (nc == 4) or (nc == 2),
+            .has_alpha = hasNonopaqueAlpha(img, total_src),
             .alpha_linear = img.alpha_linear,
             .alpha_ch = alpha_ch,
         };
@@ -1521,7 +1495,6 @@ pub const MIPMap = struct {
             if (!use_linear and !use_gamma) {
                 mm.u8_lut = spec_data.spec_SRGBToLinearLUT;
             } else {
-                const inv255: Float = 1.0 / 255.0;
                 for (0..256) |idx| {
                     const uv = @as(Float, @floatFromInt(idx)) / 255.0;
                     if (use_linear) {
@@ -1531,16 +1504,9 @@ pub const MIPMap = struct {
                     }
                 }
                 if (use_gamma) {
-                    for (0..255) |idx| {
-                        const uv = (@as(Float, @floatFromInt(idx)) + 0.5) * inv255;
-                        gamma_table.thresh[idx] = m.cfPow(uv, opt.gamma);
-                    }
-                    gamma_table.thresh[255] = 2.0;
-                    const inv_1023: Float = 1.0 / 1023.0;
-                    for (0..1024) |idx| {
-                        const t = @as(Float, @floatFromInt(idx)) * inv_1023;
-                        gamma_table.hint[idx] = mipmapEncodeU8Thresh(t * t, &gamma_table.thresh);
-                    }
+                    const inverse = 1.0 / opt.gamma;
+                    for (&gamma_table, 0..) |*v, i|
+                        v.* = mipmapEncodeU8Linear(m.cfPow(@as(Float, @floatFromInt(i)) / 1023.0, inverse));
                 }
             }
         }
@@ -1873,10 +1839,9 @@ pub const MIPMap = struct {
             .u8 => |data_u8| {
                 const src = data_u8[base..];
                 const ach: i32 = self.alpha_ch;
-                const inv255: Float = 1.0 / 255.0;
                 for (0..nc) |c| {
                     out[c] = if (@as(i32, @intCast(c)) == ach)
-                        @as(Float, @floatFromInt(src[c])) * inv255
+                        @as(Float, @floatFromInt(src[c])) / 255.0
                     else
                         self.u8_lut[src[c]];
                 }
@@ -1894,7 +1859,7 @@ pub const MIPMap = struct {
         return out;
     }
 
-    inline fn fetchOne(self: *const MIPMap, lv: *const MIPLevel, x_in: i32, y_in: i32, ch: usize, raw_alpha: bool) Float {
+    inline fn fetchOne(self: *const MIPMap, lv: *const MIPLevel, x_in: i32, y_in: i32, ch: usize) Float {
         var x = x_in;
         var y = y_in;
         if (lv.is_pow2 and self.wrap_x == .repeat and self.wrap_y == .repeat) {
@@ -1908,9 +1873,8 @@ pub const MIPMap = struct {
         return switch (lv.data) {
             .u8 => |data_u8| blk: {
                 const v = data_u8[idx];
-                if (raw_alpha) break :blk @floatFromInt(v);
                 break :blk if (@as(i32, @intCast(ch)) == self.alpha_ch)
-                    @as(Float, @floatFromInt(v)) * (1.0 / 255.0)
+                    @as(Float, @floatFromInt(v)) / 255.0
                 else
                     self.u8_lut[v];
             },
@@ -1921,12 +1885,20 @@ pub const MIPMap = struct {
 
     inline fn fetchFiltered(self: *const MIPMap, ch: i32, level: usize, x: i32, y: i32) [4]Float {
         if (ch >= 0) {
-            return .{ self.fetchOne(&self.levels[level], x, y, @intCast(ch), false), 0.0, 0.0, 1.0 };
+            return .{ self.fetchOne(&self.levels[level], x, y, @intCast(ch)), 0.0, 0.0, 1.0 };
         }
-        return self.fetchTexel(level, x, y);
+        var tex = self.fetchTexel(level, x, y);
+        if (ch == mip_rgb_mean) tex[0] = (tex[0] + tex[1] + tex[2]) / 3.0;
+        return tex;
     }
 
-    fn bilerpLevel(self: *const MIPMap, ch: i32, level: usize, st: Vec2, scalar_texture: bool) [4]Float {
+    fn bilerpLevel(self: *const MIPMap, ch: i32, level: usize, st: Vec2) [4]Float {
+        var tex = self.bilerpChannels(ch, level, st);
+        if (ch == mip_rgb_mean) tex[0] = (tex[0] + tex[1] + tex[2]) / 3.0;
+        return tex;
+    }
+
+    fn bilerpChannels(self: *const MIPMap, ch: i32, level: usize, st: Vec2) [4]Float {
         const lv = &self.levels[level];
         const s = st.x * @as(Float, @floatFromInt(lv.width)) - 0.5;
         const t = st.y * @as(Float, @floatFromInt(lv.height)) - 0.5;
@@ -1944,26 +1916,13 @@ pub const MIPMap = struct {
         const w01 = omx * dt;
         const w11 = ds * dt;
 
-        if (scalar_texture or ch >= 0) {
-            // Bilerp<Float> interpolates RGB before averaging and uses alpha for RGBA.
-            const first: usize = if (!scalar_texture) @intCast(ch) else if (self.n_channels == 4) 3 else 0;
-            const count: usize = if (scalar_texture and self.n_channels == 3) 3 else 1;
-            const raw_alpha = !scalar_texture and ch == 3 and self.alpha_ch == 3 and self.storage == .u8 and
-                lv.is_pow2 and self.wrap_x == .repeat and self.wrap_y == .repeat;
-            const reference_order = scalar_texture or (self.storage == .u8 and self.n_channels == 1);
-            var sum: Float = 0;
-            for (first..first + count) |i| {
-                const a = self.fetchOne(lv, is, it, i, raw_alpha);
-                const b = self.fetchOne(lv, is + 1, it, i, raw_alpha);
-                const c = self.fetchOne(lv, is, it + 1, i, raw_alpha);
-                const d = self.fetchOne(lv, is + 1, it + 1, i, raw_alpha);
-                sum += if (reference_order)
-                    bilerpReference(w00, w10, w01, w11, a, b, c, d)
-                else
-                    bilerp4Fma(w00, w10, w01, w11, a, b, c, d);
-            }
-            const v = if (count == 3) sum / 3.0 else sum;
-            return .{ if (raw_alpha) v * (1.0 / 255.0) else v, 0.0, 0.0, 1.0 };
+        if (ch >= 0) {
+            const i: usize = @intCast(ch);
+            const a = self.fetchOne(lv, is, it, i);
+            const b = self.fetchOne(lv, is + 1, it, i);
+            const c = self.fetchOne(lv, is, it + 1, i);
+            const d = self.fetchOne(lv, is + 1, it + 1, i);
+            return .{ bilerpReference(w00, w10, w01, w11, a, b, c, d), 0, 0, 1 };
         }
 
         if (lv.is_pow2 and self.wrap_x == .repeat and self.wrap_y == .repeat and self.storage == .u8) {
@@ -1975,37 +1934,31 @@ pub const MIPMap = struct {
             const w: usize = @intCast(lv.width);
             const lut = &self.u8_lut;
             const nc = self.n_channels;
-            if (nc == 3) {
-                const r0 = data_u8[y0 * w * 3 ..];
-                const r1 = data_u8[y1 * w * 3 ..];
-                const p00 = r0[x0 * 3 ..];
-                const p10 = r0[x1 * 3 ..];
-                const p01 = r1[x0 * 3 ..];
-                const p11 = r1[x1 * 3 ..];
-                return .{
-                    bilerp4Fma(w00, w10, w01, w11, lut[p00[0]], lut[p10[0]], lut[p01[0]], lut[p11[0]]),
-                    bilerp4Fma(w00, w10, w01, w11, lut[p00[1]], lut[p10[1]], lut[p01[1]], lut[p11[1]]),
-                    bilerp4Fma(w00, w10, w01, w11, lut[p00[2]], lut[p10[2]], lut[p01[2]], lut[p11[2]]),
-                    1.0,
-                };
-            }
-            if (nc == 4) {
-                const r0 = data_u8[y0 * w * 4 ..];
-                const r1 = data_u8[y1 * w * 4 ..];
-                const p00 = r0[x0 * 4 ..];
-                const p10 = r0[x1 * 4 ..];
-                const p01 = r1[x0 * 4 ..];
-                const p11 = r1[x1 * 4 ..];
-                const a_val = if (self.alpha_ch == 3)
-                    bilerp4Fma(w00, w10, w01, w11, @floatFromInt(p00[3]), @floatFromInt(p10[3]), @floatFromInt(p01[3]), @floatFromInt(p11[3])) * (1.0 / 255.0)
-                else
-                    bilerp4Fma(w00, w10, w01, w11, lut[p00[3]], lut[p10[3]], lut[p01[3]], lut[p11[3]]);
-                return .{
-                    bilerp4Fma(w00, w10, w01, w11, lut[p00[0]], lut[p10[0]], lut[p01[0]], lut[p11[0]]),
-                    bilerp4Fma(w00, w10, w01, w11, lut[p00[1]], lut[p10[1]], lut[p01[1]], lut[p11[1]]),
-                    bilerp4Fma(w00, w10, w01, w11, lut[p00[2]], lut[p10[2]], lut[p01[2]], lut[p11[2]]),
-                    a_val,
-                };
+            if (nc == 3 or nc == 4) {
+                const stride: usize = @intCast(nc);
+                const r0 = data_u8[y0 * w * stride ..];
+                const r1 = data_u8[y1 * w * stride ..];
+                const p00 = r0[x0 * stride ..];
+                const p10 = r0[x1 * stride ..];
+                const p01 = r1[x0 * stride ..];
+                const p11 = r1[x1 * stride ..];
+                var out: [4]Float = .{ 0, 0, 0, 1 };
+                for (0..stride) |k| {
+                    out[k] = if (k == 3 and self.alpha_ch == 3)
+                        bilerpReference(
+                            w00,
+                            w10,
+                            w01,
+                            w11,
+                            @as(Float, @floatFromInt(p00[k])) / 255,
+                            @as(Float, @floatFromInt(p10[k])) / 255,
+                            @as(Float, @floatFromInt(p01[k])) / 255,
+                            @as(Float, @floatFromInt(p11[k])) / 255,
+                        )
+                    else
+                        bilerpReference(w00, w10, w01, w11, lut[p00[k]], lut[p10[k]], lut[p01[k]], lut[p11[k]]);
+                }
+                return out;
             }
             if (nc == 1) {
                 const r0 = data_u8[y0 * w ..];
@@ -2020,10 +1973,7 @@ pub const MIPMap = struct {
         const t01 = self.fetchTexel(level, is, it + 1);
         const t11 = self.fetchTexel(level, is + 1, it + 1);
         var out: [4]Float = undefined;
-        for (0..4) |c| out[c] = if (self.storage == .u8 and self.n_channels == 1 and c != 3)
-            bilerpReference(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c])
-        else
-            bilerp4Fma(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c]);
+        for (0..4) |c| out[c] = bilerpReference(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c]);
         return out;
     }
 
@@ -2054,7 +2004,7 @@ pub const MIPMap = struct {
         var C = d0x * d0x + d1x * d1x + 1.0;
         const det = A * C - B * B * 0.25;
         if (det <= 0.0 or !m.cfIsfinite(det)) {
-            return self.bilerpLevel(ch, level, st, false);
+            return self.bilerpLevel(ch, level, st);
         }
         const inv_f = 1.0 / det;
         A *= inv_f;
@@ -2063,7 +2013,7 @@ pub const MIPMap = struct {
 
         const d = -B * B + 4.0 * A * C;
         if (!(d > 0.0) or !m.cfIsfinite(d)) {
-            return self.bilerpLevel(ch, level, st, false);
+            return self.bilerpLevel(ch, level, st);
         }
         const inv_d = 1.0 / d;
         const u_sqrt = 2.0 * inv_d * m.cfSafeSqrt(d * C);
@@ -2104,6 +2054,8 @@ pub const MIPMap = struct {
                         const p = row[col_idx * 3 ..];
                         if (ch >= 0) {
                             s0_c += wt * lut[p[@intCast(ch)]];
+                        } else if (ch == mip_rgb_mean) {
+                            s0_c += wt * ((lut[p[0]] + lut[p[1]] + lut[p[2]]) / 3.0);
                         } else {
                             s0_c += wt * lut[p[0]];
                             s1_c += wt * lut[p[1]];
@@ -2116,7 +2068,7 @@ pub const MIPMap = struct {
             if (sum_wts > 0.0) {
                 return .{ s0_c / sum_wts, s1_c / sum_wts, s2_c / sum_wts, 1.0 };
             }
-            return self.bilerpLevel(ch, level, st, false);
+            return self.bilerpLevel(ch, level, st);
         }
 
         var it = t0;
@@ -2129,12 +2081,9 @@ pub const MIPMap = struct {
                 if (r2 < 1.0) {
                     const idx_i = std.math.clamp(safeFloatToI32(r2 * lut_size_f), 0, @as(i32, @intCast(mip_ewa_lut_size - 1)));
                     const wt = ewa_lut[@intCast(idx_i)];
-                    if (ch >= 0) {
-                        sum[0] += wt * self.fetchOne(lv, is, it, @intCast(ch), false);
-                    } else {
-                        const tex = self.fetchTexel(level, is, it);
-                        for (0..4) |c| sum[c] += wt * tex[c];
-                    }
+                    const tex = self.fetchFiltered(ch, level, is, it);
+                    const count: usize = if (ch == mip_rgba) 4 else 1;
+                    for (0..count) |c| sum[c] += wt * tex[c];
                     sum_wts += wt;
                 }
             }
@@ -2142,10 +2091,10 @@ pub const MIPMap = struct {
         if (sum_wts > 0.0) {
             return .{ sum[0] / sum_wts, sum[1] / sum_wts, sum[2] / sum_wts, sum[3] / sum_wts };
         }
-        return self.bilerpLevel(ch, level, st, false);
+        return self.bilerpLevel(ch, level, st);
     }
 
-    fn lookupRaw(self: *const MIPMap, ch: i32, st: Vec2, dst0_in: Vec2, dst1_in: Vec2, scalar_texture: bool) [4]Float {
+    fn lookupRaw(self: *const MIPMap, ch: i32, st: Vec2, dst0_in: Vec2, dst1_in: Vec2) [4]Float {
         if (self.levels.len == 0) return .{ 0.0, 0.0, 0.0, 1.0 };
         const n_levels: i32 = @intCast(self.levels.len);
 
@@ -2162,14 +2111,14 @@ pub const MIPMap = struct {
             const i_level: usize = @intCast(@max(@as(i32, 0), safeFloatToI32(m.cfFloor(level))));
             switch (self.filter_mode) {
                 .point => return self.pointLevel(ch, i_level, st),
-                .bilinear => return self.bilerpLevel(ch, i_level, st, scalar_texture),
+                .bilinear => return self.bilerpLevel(ch, i_level, st),
                 .trilinear => {
-                    if (!(level > 0.0)) return self.bilerpLevel(ch, 0, st, scalar_texture);
+                    if (!(level > 0.0)) return self.bilerpLevel(ch, 0, st);
                     const delta = level - @as(Float, @floatFromInt(i_level));
-                    const a = self.bilerpLevel(ch, i_level, st, scalar_texture);
-                    const b = self.bilerpLevel(ch, i_level + 1, st, scalar_texture);
+                    const a = self.bilerpLevel(ch, i_level, st);
+                    const b = self.bilerpLevel(ch, i_level + 1, st);
                     var out: [4]Float = .{ 0.0, 0.0, 0.0, 1.0 };
-                    const cnt: usize = if (ch >= 0) 1 else 4;
+                    const cnt: usize = if (ch == mip_rgba) 4 else 1;
                     for (0..cnt) |c| out[c] = types.flerp(delta, a[c], b[c]);
                     return out;
                 },
@@ -2193,26 +2142,23 @@ pub const MIPMap = struct {
             minor_len *= sc;
         }
         if (minor_len == 0.0) {
-            return self.bilerpLevel(ch, 0, st, scalar_texture);
+            return self.bilerpLevel(ch, 0, st);
         }
         const lod = types.fmax(0.0, mipLevel(n_levels, minor_len));
         const i_lod_i = safeFloatToI32(m.cfFloor(lod));
-        if (i_lod_i >= n_levels) {
-            return self.fetchFiltered(ch, self.levels.len - 1, 0, 0);
-        }
         const i_lod: usize = @intCast(@max(@as(i32, 0), i_lod_i));
         const delta = lod - @as(Float, @floatFromInt(i_lod));
         const a = self.ewaLevel(ch, i_lod, st, dst0, dst1);
         const b = self.ewaLevel(ch, i_lod + 1, st, dst0, dst1);
         var out: [4]Float = .{ 0.0, 0.0, 0.0, 1.0 };
-        const cnt: usize = if (ch >= 0) 1 else 4;
+        const cnt: usize = if (ch == mip_rgba) 4 else 1;
         for (0..cnt) |c| out[c] = types.flerp(delta, a[c], b[c]);
         return out;
     }
 
     /// Raw multi-channel lookup (applies scale & invert to RGB/gray, preserves linear alpha in [3]).
     pub fn lookupRgba(self: *const MIPMap, st: Vec2, dst0: Vec2, dst1: Vec2) [4]Float {
-        var out = self.lookupRaw(-1, st, dst0, dst1, false);
+        var out = self.lookupRaw(mip_rgba, st, dst0, dst1);
         if (self.n_channels == 1) {
             const v = applyScaleInvert(out[0], self.scale, self.invert);
             return .{ v, v, v, 1.0 };
@@ -2233,34 +2179,27 @@ pub const MIPMap = struct {
     }
 
     pub fn lookupFloat(self: *const MIPMap, st: Vec2, dst0: Vec2, dst1: Vec2) Float {
-        if (self.n_channels != 3) {
-            return self.lookupChannel(st, dst0, dst1, .auto);
-        }
-        const rgba = self.lookupRgba(st, dst0, dst1);
-        return (rgba[0] + rgba[1] + rgba[2]) * (1.0 / 3.0);
+        return self.lookupChannel(st, dst0, dst1, .auto);
     }
 
     pub fn lookupChannel(self: *const MIPMap, st: Vec2, dst0: Vec2, dst1: Vec2, ch_enum: TexChannel) Float {
         const nc = self.n_channels;
-        if ((ch_enum == .auto and nc == 3) or (ch_enum == .y and nc >= 3)) {
-            const tex = self.lookupRaw(-1, st, dst0, dst1, false);
-            const v = if (ch_enum == .y)
-                0.212671 * tex[0] + 0.715160 * tex[1] + 0.072169 * tex[2]
-            else
-                (tex[0] + tex[1] + tex[2]) * (1.0 / 3.0);
+        if (ch_enum == .y and nc >= 3) {
+            const tex = self.lookupRaw(mip_rgba, st, dst0, dst1);
+            const v = 0.212671 * tex[0] + 0.715160 * tex[1] + 0.072169 * tex[2];
             return applyScaleInvert(v, self.scale, self.invert);
         }
         const alpha = (ch_enum == .a and nc > 1);
         if (alpha and nc == 3) return 1.0;
-        var ch: i32 = @intFromEnum(ch_enum);
+        var ch: i32 = @backingInt(ch_enum);
         if (alpha) {
             ch = nc - 1;
         } else if (ch_enum == .auto) {
-            ch = if (nc == 4) 3 else 0;
+            ch = if (self.has_alpha) nc - 1 else if (nc >= 3) mip_rgb_mean else 0;
         } else if (ch >= nc) {
             ch = 0;
         }
-        const tex = self.lookupRaw(ch, st, dst0, dst1, false);
+        const tex = self.lookupRaw(ch, st, dst0, dst1);
         return if (alpha) tex[0] else applyScaleInvert(tex[0], self.scale, self.invert);
     }
 
@@ -2268,10 +2207,8 @@ pub const MIPMap = struct {
     pub fn lookupAlpha(self: *const MIPMap, st: Vec2) Float {
         if (self.levels.len == 0) return 1.0;
         const nc = self.n_channels;
-        const raw = self.bilerpLevel(if (nc == 3) -1 else nc - 1, 0, st, false);
-        if (nc == 4 or nc == 2) return raw[0];
-        const v = if (nc == 1) raw[0] else (raw[0] + raw[1] + raw[2]) * (1.0 / 3.0);
-        return applyScaleInvert(v, self.scale, self.invert);
+        const raw = self.bilerpLevel(if (nc == 3) mip_rgb_mean else nc - 1, 0, st);
+        return if (nc == 4 or nc == 2) raw[0] else applyScaleInvert(raw[0], self.scale, self.invert);
     }
 
     /// CRITICAL parity fix: direct level-0 Bilerp lookup (NEVER MIP-blurred) for normal maps!
@@ -2877,15 +2814,10 @@ pub const TextureStore = struct {
             .imagemap => |im| {
                 const mm = self.getMipmap(im.mipmap_id) orelse return 0.0;
                 const c2 = im.map2d.eval(ctx);
-                // Flip V coordinate and negate V derivatives to match image-space top-left origin
+                // CPU image mapping flips the coordinate and preserves the
+                // original mapped differentials for the EWA ellipse.
                 const st = Vec2.init(c2.st.x, 1.0 - c2.st.y);
-                const dst0 = Vec2.init(c2.dstdx.x, -c2.dstdx.y);
-                const dst1 = Vec2.init(c2.dstdy.x, -c2.dstdy.y);
-                // v4 FloatImageTexture uses one filter for every material parameter.
-                const v = if (im.channel == .auto)
-                    applyScaleInvert(mm.lookupRaw(0, st, dst0, dst1, true)[0], mm.scale, mm.invert)
-                else
-                    mm.lookupChannel(st, dst0, dst1, im.channel);
+                const v = mm.lookupChannel(st, c2.dstdx, c2.dstdy, im.channel);
                 return applyScaleInvert(v, im.scale, im.invert);
             },
             .ptex => |px| {
@@ -2978,14 +2910,7 @@ pub const TextureStore = struct {
                 const mm = self.getMipmap(im.mipmap_id) orelse return spec.specZero();
                 const c2 = im.map2d.eval(ctx);
                 const st = Vec2.init(c2.st.x, 1.0 - c2.st.y);
-                const dst0 = Vec2.init(c2.dstdx.x, -c2.dstdx.y);
-                const dst1 = Vec2.init(c2.dstdy.x, -c2.dstdy.y);
-                if (mm.n_channels <= 2) {
-                    var v = mm.lookupFloat(st, dst0, dst1);
-                    v = applyScaleInvert(v, im.scale, im.invert);
-                    return spec.specSplat(v);
-                }
-                var rgb = mm.lookupRgb(st, dst0, dst1);
+                var rgb = mm.lookupRgb(st, c2.dstdx, c2.dstdy);
                 rgb.x = applyScaleInvert(rgb.x, im.scale, im.invert);
                 rgb.y = applyScaleInvert(rgb.y, im.scale, im.invert);
                 rgb.z = applyScaleInvert(rgb.z, im.scale, im.invert);
@@ -3660,6 +3585,86 @@ test "linear normal maps decode bytes in renderer precision" {
         try std.testing.expectEqual(expected, n.x);
         try std.testing.expectEqual(expected, n.y);
         try std.testing.expectEqual(expected, n.z);
+    }
+}
+
+test "MIPMap opaque and sparse alpha select one scalar channel for every level" {
+    const t = std.testing;
+    const zero = Vec2.init(0, 0);
+    const center = Vec2.init(0.25, 0.25);
+    for ([_]usize{ 2, 4 }) |nc| {
+        var pixels: [16]u8 = undefined;
+        for (0..4) |i| {
+            pixels[i * nc] = 26;
+            if (nc == 4) {
+                pixels[i * nc + 1] = 59;
+                pixels[i * nc + 2] = 170;
+            }
+            pixels[i * nc + nc - 1] = 255;
+        }
+        const img = codec.Image{
+            .width = 2,
+            .height = 2,
+            .n_channels = @intCast(nc),
+            .fmt = .u8,
+            .has_alpha = true,
+            .alpha_linear = true,
+            .pixels_u8 = &pixels,
+        };
+        for (0..3) |mode| {
+            pixels[4 * nc - 1] = if (mode == 0) 255 else 254;
+            var mm = try MIPMap.initFromImage(t.allocator, &img, .{ .encoding = .linear, .disable_image_textures = mode == 2 });
+            defer mm.deinit(t.allocator);
+            const y: Float = 26.0 / 255.0;
+            const gray: Float = if (nc == 2) y else (y + @as(Float, 59.0 / 255.0) + @as(Float, 170.0 / 255.0)) / 3.0;
+            for ([_]FilterMode{ .point, .bilinear, .trilinear, .ewa }) |filter| {
+                mm.filter_mode = filter;
+                try t.expectEqual(if (mode == 0) gray else 1, mm.lookupFloat(center, zero, zero));
+                try t.expectEqual(y, mm.lookupRgb(center, zero, zero).x);
+                try t.expectEqual(@as(Float, 1), mm.lookupChannel(center, zero, zero, .a));
+                if (mode == 1)
+                    try t.expectEqual(@as(Float, 254.0 / 255.0), mm.lookupFloat(Vec2.init(0.75, 0.75), zero, zero));
+            }
+        }
+    }
+}
+
+test "MIPMap gamma, oblique EWA taps and trilinear interpolation match CPU rounding" {
+    const alloc = std.testing.allocator;
+    var pixels: [8 * 8 * 3]u8 = undefined;
+    for (0..8) |y| {
+        for (0..8) |x| {
+            for (0..3) |c|
+                pixels[(8 * y + x) * 3 + c] = @intCast(10 + (13 + 53 * x + 87 * y + 43 * c + 19 * y * x + 17 * y * c + 29 * x * c) % 244);
+        }
+    }
+    const image = codec.Image{ .width = 8, .height = 8, .n_channels = 3, .fmt = .u8, .pixels_u8 = &pixels };
+    var store = TextureStore.init();
+    defer store.deinit(alloc);
+    var mm = try MIPMap.initFromImage(alloc, &image, .{ .encoding = .gamma, .gamma = 2.2 });
+    const id = store.addMipmap(alloc, mm) catch |err| {
+        mm.deinit(alloc);
+        return err;
+    };
+    const tex = try store.addFloatImageMap(alloc, TexMapping2D.uv(1, 1, 0, 0), id, .auto, 1, false);
+    const st = Vec2.init(0.37, 0.13);
+    const dx = Vec2.init(0.1, 0.4);
+    const dy = Vec2.init(0.1, 0.005);
+    const ctx = TexEvalContext{ .uv = Vec2.init(st.x, 1 - st.y), .dudx = dx.x, .dvdx = dx.y, .dudy = dy.x, .dvdy = dy.y };
+    const scalar: [4]types.FloatBits = if (Float == f64)
+        .{ 0x3fd2848c04d5fc89, 0x3fd3695ba9527b23, 0x3fd4834d674908d4, 0x3fd9018d55829516 }
+    else
+        .{ 0x3e942461, 0x3e9b4ade, 0x3ea41a6c, 0x3ec80c6c };
+    const green: [4]types.FloatBits = if (Float == f64)
+        .{ 0x3fcf9727f969f345, 0x3fd20a70cb896768, 0x3fd31d5fbb145ccc, 0x3fdf1c4553f99e38 }
+    else
+        .{ 0x3e7cb941, 0x3e905387, 0x3e98eafe, 0x3ef8e22a };
+    for ([_]FilterMode{ .point, .bilinear, .trilinear, .ewa }, 0..) |filter, i| {
+        const map = &store.mipmaps.items[@intCast(id)];
+        map.filter_mode = filter;
+        try std.testing.expectEqual(scalar[i], types.floatToBits(store.evalFloat(tex, &ctx)));
+        try std.testing.expectEqual(scalar[i], types.floatToBits(map.lookupFloat(st, dx, dy)));
+        try std.testing.expectEqual(green[i], types.floatToBits(map.lookupRgb(st, dx, dy).y));
     }
 }
 

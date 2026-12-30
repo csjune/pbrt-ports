@@ -11,12 +11,13 @@ Every executable starts from a custom x86-64 `_start` trampoline and talks direc
 - **Spectral Math, Optics, Textures & Cameras (`src/core/`)**: C23 `ext_vector_type(4)` SIMD `SampledSpectrum`, `#embed`-baked CIE 1931 / illuminant / metal / glass / 17 camera sensor / ColorChecker spectra and 4-gamut 64³ Jakob-Hanika `RGBToSpectrumTable` (sRGB, DCI-P3, Rec.2020, ACES2065-1), Halton/Sobol/ZSobol/PMJ02BN/Stratified/Independent samplers, GGX VNDF & Henyey-Greenstein scattering, all BxDFs (including stochastic `LayeredBxDF`, Marschner/Chiang `HairBxDF`, dispersive `DielectricBxDF`, RGL `MeasuredBxDF`), 100×64 `TabulatedBSSRDF` with 47 presets, `MIPMap` (EWA/Trilinear/Bilinear/Point + FP32 pyramid reductions before U8/Half storage), 13 float + 13 spectrum textures + Ptex, `RGB`/`GBuffer`/`Spectral` films, 5 pixel filters, and `Perspective`/`Orthographic`/`Spherical`/`Realistic` cameras.
 - **Shapes, Accelerators, Media & Lights (`src/geo/`)**: `TriangleMesh`, `BilinearPatch`, `Sphere`, `Cylinder`, `Disk`, `Curve` (Flat/Cylinder/Ribbon cubic Bézier + `HotCurve`), `LoopSubdiv`; 128B **CWBVH8** with AVX2 `Tri8` / `AlphaTri8` leaves, `HotCurve`, TLAS/BLAS instancing, and BSSRDF probe queries; `Homogeneous`, `UniformGrid`, `NanoVDB`, and `RGBGrid` participating media; all 9 light types (`Point`, `Spot`, `Distant`, `DiffuseArea`, `UniformInfinite`, `ImageInfinite`, `Projection`, `Goniometric`, `PortalImageInfinite`) + compact `LightBVH`.
 - **Scene Parser, Materials & Builder (`src/scene/`)**: Fast `.pbrt`/`.pbrt.gz` lexer & recursive parser (`--format`, `--upgrade`, `--toply`), all 13 PBRT-v4 materials (`Diffuse`, `DiffuseTransmission`, `Conductor`, `Dielectric`, `ThinDielectric`, `CoatedDiffuse`, `CoatedConductor`, `Hair`, `Subsurface`, `Measured`, `Mix`, `Interface`, bump/normal/displacement), 2-phase `CameraWorld` scene builder with parallel deduplicated asset loading and parallel BFS displacement.
-- **Integrators (`src/integrators/`)**: All 10 CPU integrators + L2-hot per-tile SoA Wavefront path tracer:
+- **Integrators (`src/integrators/`)** include ten rendering integrators, a sampler diagnostic and CPU wavefront rendering.
   - `path`, `volpath`, `simplepath`, `simplevolpath`
   - `ambientocclusion` (`ao`), `lightpath`, `randomwalk`
   - `bdpt` (Bidirectional Path Tracing with Veach MIS & film splatting)
   - `mlt` (Kelemen Primary Sample Space Metropolis Light Transport)
   - `sppm` (Stochastic Progressive Photon Mapping with lock-free spatial hash grid)
+  - `function` (mean squared error by sample count for six test functions)
   - `--wavefront` (single-slab 64B-aligned 8×8 tiled CPU Wavefront volumetric path tracer with material bucketing, participating media, and `SubsurfaceScatterQueue`)
 
 ## Zero-CRT Binaries (7 Executables)
@@ -47,7 +48,7 @@ cd c
 #    (`make -j gen-rgb2spec` remains optional for standalone Zero-CRT regeneration).
 python3 tools/gen_tables.py ../v4o/src/pbrt/util
 
-# 2. Build all 7 Zero-CRT CLIs, run all 15 unit test suites, and verify Zero-CRT
+# 2. Build all 7 Zero-CRT CLIs, run all 16 unit test suites, and verify Zero-CRT
 make -j apps test check-zero-crt
 # Or via the 5-target Python builder (auto-detects host; works on Windows/macOS/Linux):
 python3 tools/build.py --mode all --test --check-zero-crt
@@ -66,7 +67,15 @@ make FLOAT_AS_DOUBLE=1 -j apps test check-zero-crt
 
 ### FP64 Build (`FLOAT_AS_DOUBLE=1`)
 
-Passing `FLOAT_AS_DOUBLE=1` builds into `build-double/` with `-DPBRT_FLOAT_AS_DOUBLE` (`Float = double`, `Float4 = f64x4`, `Float8 = f64x8`, 32-byte allocator header for 32B-aligned `f64x4` slabs, unquantized FP64 `CWBVH8` node bounds, and `PGO=0` by default). Fixed-width `f32` codec/LUT/EXR/NanoVDB/PFM/PNG/RGL-tensor boundaries remain 32-bit. All 7 executables stay strictly Zero-CRT (`NeededLibraries: []`) with 0 warnings (native Full LTO `PGO=0`: `pbrt` 44,110,600 B, `imgtool` 768,000 B, `plytool` 230,752 B, `pspec` 4,546,456 B, `nanovdb2pbrt` 59,720 B, `rgb2spec_opt` 42,440 B, `cyhair2pbrt` 37,368 B), pass 15/15 unit test suites (including dedicated FP64 math, optics, high-offset, MIPMap, RGL, FLOAT multichannel EXR, realistic-camera and parse-error file-loc lifetime, Sobol wavefront parity, and parser-precision tests; 0 skipped with `PBRT_SCENES_DIR`), and pass `check_mesh_cli.py`, `check_film_cli.py`, `check_sppm.py`, `check_cli_flags.py --port c`, and `check_parity_cli.py` (104/104).
+Passing `FLOAT_AS_DOUBLE=1` builds into `build-double/` with `-DPBRT_FLOAT_AS_DOUBLE` (`Float = double`, `Float4 = f64x4`, `Float8 = f64x8`, 32-byte allocator header for 32B-aligned `f64x4` slabs, unquantized FP64 `CWBVH8` node bounds, and `PGO=0` by default). Fixed-width `f32` codec/LUT/EXR/NanoVDB/PFM/PNG/RGL-tensor boundaries remain 32-bit.
+
+The earlier native Full LTO build with `PGO=0` produced seven Zero-CRT programs
+(`NeededLibraries: []`) without warnings. That build measured 44,110,600 B for
+`pbrt`, 768,000 B for `imgtool`, 230,752 B for `plytool`, 4,546,456 B for
+`pspec`, 59,720 B for `nanovdb2pbrt`, 42,440 B for `rgb2spec_opt` and 37,368 B
+for `cyhair2pbrt`. See the [preflight results](../docs/CPU_PREFLIGHT.md#reference-unit-tests)
+for the 15 test suites available at the time. The current suite adds
+`test_function` for the sampler diagnostic.
 
 Only `pbrt` trains. Switching `PGO=0` ↔ `PGO=1` in one build directory selects the corresponding renderer; changing LTO mode rebuilds the C objects. For other flag or toolchain changes, use a separate build directory. See [manual profile builds](../tools/README.md#ir-instrumentation-c-and-ll) for custom training and separate BOLT inputs.
 
@@ -96,7 +105,8 @@ SPPM reconstructs its own FLOAT RGB image, not a set of film channels;
 
 ## Verification & Parity
 
-- **15 Zero-CRT test suites**: [211 FP32 and 214 FP64 tests](../docs/CPU_PREFLIGHT.md#reference-unit-tests) with real assets. Set `PBRT_SCENES_DIR` to the absolute path of the scene checkout and run `make PGO=0 test` and `make PGO=0 FLOAT_AS_DOUBLE=1 test`. Check the output for `[SKIP]` as well as failures: missing assets can otherwise be counted as passes.
+- **16 Zero-CRT test suites** cover the renderer and tools, including the sampler diagnostic. Set `PBRT_SCENES_DIR` to the absolute path of the [scene checkout](https://github.com/mmp/pbrt-v4-scenes) and run `make PGO=0 test` and `make PGO=0 FLOAT_AS_DOUBLE=1 test`. Check the output for `[SKIP]` to identify missing assets.
+- **Sampler error curves** can be checked from `c/` with `python3 ../tools/check_function.py build/pbrt` and `python3 ../tools/check_function.py --double build-double/pbrt`.
 - **CLI compatibility:** implements `--render-coord-sys`, `--disable-image-textures`, and Zero-CRT raw Linux TCP `tev` `--display-server`, and emits explicit stderr warnings for the 8 unsupported compatibility flags (`--log-level`, `--log-file`, `--mse-reference-image`, `--mse-reference-out`, `--debugstart`, `--pixelstats`, `--log-utilization`, `--write-partial-images`), verified by `python3 ../tools/check_cli_flags.py --port c build/pbrt`.
 - **Repeatability:** on `kroken` (1500×1500, 1 spp, seed 0), the decoded RGB values matched across independent runs with 1, 8 and 16 threads. See [mesh and BVH ordering](../docs/OPTIMIZATIONS.md#c-mesh-compaction).
 - **8/8 `--wavefront` parity**: `bmw-m6`, `bunny-cloud`, `explosion`, `sssdragon`, `sanmiguel`, `bistro`, `pavilion-day`, and `zero-day` all match `pbrt-v4` within **`±0.13%`** (`0 NaN`, `0 Inf`).

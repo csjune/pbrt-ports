@@ -14,12 +14,13 @@ See [CPU sample streams, camera and transport comparisons](../docs/PRECISION.md#
 - **Shapes & Accelerators (`lib/core/`)**: `TriangleMesh`, `Sphere`, `Disk`, `Cylinder`, `Curve` (Flat/Cylinder/Ribbon cubic Bézier with parse-time sub-segment blossoming & zero-sqrt narrow-axis rejection), `BilinearPatch`, `LoopSubdiv`; 8-wide AVX2 **MBVH8** (64B-aligned 256B nodes, `vdivps`, SSA `tmax`, branchless 64-bit register sorting networks, inline 384B SoA `Tri8Block` leaves, deferred `SurfaceInteraction`), HLBVH, and KdTree; plus Clinger fast ASCII float/int lexer and O(1) FNV-1a scene/mip/prototype tables.
 - **Materials & Textures (`lib/core/`)**: `Diffuse` (world-space fast path), `Conductor` (`<4 x float>` `FrComplex`), `Dielectric`, `ThinDielectric`, `DiffuseTransmission`, `CoatedDiffuse`, `CoatedConductor` (stochastic `LayeredBxDF`), `Hair` (`<4 x float>` 4-lobe SIMD Marschner/Chiang + unified single-pass eval/sample), `Mix`, `Subsurface` (outlined random-walk BSSRDF), `Measured` (Fourier/Merl) with pre-baked constant spectra/alphas and fused NEE `f_and_pdf`; `Constant`, `ImageMap`, `Bilerp`, `Checkerboard`, `Scale`, `Mix`, `Fbm`, `Wrinkled`, `Windy`, `Marble`, `Dots`, `DirectionMix`, and `Ptex` textures.
 - **Media, Lights, Cameras & Film (`lib/core/`)**: `Homogeneous`, `UniformGrid`, `RGBGrid` (with pre-baked per-voxel spectral poly4 grids and v4-style FP32 FastExp/Planck evaluation), `Cloud`, and `NanoVDB` media with 16³ grid and 64³ NanoVDB DDA majorants; `Point`, `Spot`, `Distant`, `DiffuseArea`, `UniformInfinite`, `ImageInfinite`, `Projection`, `Goniometric`, and `PortalImageInfinite` lights (analytic quadric and bilinear area emitters, FP32 environment RGB and PDFs, pre-baked constant spectra and compact `LightBVHNode`); `Perspective`, `Orthographic`, `Spherical` (`equalarea`/`equirectangular`), and `Realistic` (thick-lens raytracing + autofocus) cameras; `RGB`, `GBuffer`, and `Spectral` films with Box/Triangle/Gaussian/Mitchell/Lanczos filters + `tev` TCP DisplayServer & `--format`/`--toply`/`--upgrade`.
-- **Integrators (`lib/integrators/`)**: All 10 CPU integrators + zero-syscall L1D-tiled Wavefront path tracer:
+- **Integrators (`lib/integrators/`)** include ten rendering integrators, a sampler diagnostic and CPU wavefront rendering.
   - `path`, `volpath`, `simplepath`, `simplevolpath`
   - `ambientocclusion` (`ao`), `lightpath`, `randomwalk`
   - `bdpt` (Bidirectional Path Tracing with Veach MIS & film splatting)
   - `mlt` (Kelemen Primary Sample Space Metropolis Light Transport)
   - `sppm` (Stochastic Progressive Photon Mapping with lock-free spatial hash grid)
+  - `function` (mean squared error by sample count for six test functions)
   - `--wavefront` (persistent-worker 8×8 L1D-resident tiled CPU Wavefront volumetric path tracer)
 
 ## Shared packages and renderer policy
@@ -122,6 +123,9 @@ additions, but does not guarantee bitwise reproducibility on every scene.
 Run `python3 tests/check_film.py build/pbrt`,
 `python3 ../tools/check_film_cli.py build/pbrt`, and
 `python3 ../tools/check_cli_flags.py --port ll build/pbrt` from `ll/` to check film output and CLI flags (`--disable-pixel-jitter`, `--disable-wavelength-jitter`, `--disable-texture-filtering`, `--disable-image-textures`, `--force-diffuse`, `--quick`, `--displacement-edge-scale`, `--pixel x,y`, CSV `--pixelbounds`/`--cropwindow`, `--display-server`, and unknown-flag rejection).
+
+Check the six sampler error curves with `python3 ../tools/check_function.py build/pbrt`
+and `python3 ../tools/check_function.py --double build-double/pbrt` from `ll/`.
 
 ## Render-time mesh compaction
 

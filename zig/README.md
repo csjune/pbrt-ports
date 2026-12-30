@@ -10,9 +10,13 @@ Standalone pure-Zig (`0.17.1`) port of [pbrt-v4](https://github.com/mmp/pbrt-v4)
   - `macos-arm64`: Mach-O linking only `/usr/lib/libSystem.B.dylib`
 - **All 7 CLIs**: `pbrt`, `imgtool`, `plytool`, `pspec`, `nanovdb2pbrt`, `rgb2spec_opt`, `cyhair2pbrt`
 - **Dual precision**: default FP32 (`Float = f32`) and FP64 (`-Dfloat_as_double=true` / `FLOAT_AS_DOUBLE=1`, `Float = f64`)
-- **All 10 CPU integrators + CPU Tiled Wavefront**: `volpath` (default), `path`, `simplepath`, `simplevolpath`, `ao`, `randomwalk`, `bdpt`, `lightpath`, `mlt`, deterministic chunked `sppm`, and `--wavefront` (8×8 L2-cache-hot SoA queues)
+- **The ten rendering integrators** include `volpath` (default), `path`, `simplepath`, `simplevolpath`, `ao`, `randomwalk`, `bdpt`, `lightpath`, `mlt`, and deterministic chunked `sppm`. The `--wavefront` mode uses 8×8 tiles and structure-of-arrays queues.
 - **Full feature coverage**: all 13 materials, 13 float + 13 spectrum textures, U8/F16/F32 EWA `MIPMap`, Ptex, OpenEXR (NONE/RLE/ZIPS/ZIP/PIZ/PXR24/B44/DWAA/DWAB, scanline/tiled/multipart, 25-ch GBuffer & Spectral films), PNG/PFM/QOI/TGA/HDR, ASCII/binary/gzip PLY + parallel BFS displacement, NanoVDB + fused achromatic tracking, CWBVH8 + SIMD8 `Tri8`/`AlphaTri8` + `HotCurve` + `HotBLP` + 2-level TLAS/BLAS `HotInstance` + `KdTree` + Vertex Drop (`--compact-meshes`), 2-wide SIMD `LightBVH`, FP64 SAT Portal lights, `TabulatedBSSRDF`, `--format`/`--upgrade`/`--toply`, and `--display-server` (`tev`).
 - **Strict accuracy preservation**: Zig strict IEEE-754 float semantics (no implicit FMA contraction), explicit `@mulAdd`, unquantized FP64 CWBVH8 bounds in double mode, and bit-for-bit parity (`MAE = 0`) against `c/` across all 48 synthetic path-parity checks.
+
+The `function` integrator reports mean squared error by sample count for six
+test functions. Check the double-precision build with
+`python3 tools/check_function.py --double zig/build-double/pbrt` from the repository root.
 
 ## Build & Test
 

@@ -169,8 +169,11 @@ channels use the same sample time as the path. World-space G-buffer channels
 use the fixed render-to-world transform. EXR film output records
 `worldToCamera` at shutter open. Perspective and orthographic cameras also
 write `worldToNDC`. As in v4, both matrices use the EXR `m44f` type even
-when rendering in double precision. This motion support covers cameras
-only. Animated geometry and lights remain unsupported.
+when rendering in double precision.
+
+Ray time also controls moving shapes and nested instances.
+A shape can move independently of its enclosing instance. Animated light
+transforms remain unsupported.
 
 `imgtool info` prints each available matrix. `imgtool convert` keeps them
 when writing another EXR. Reprojecting with `imgtool makeequiarea` retains

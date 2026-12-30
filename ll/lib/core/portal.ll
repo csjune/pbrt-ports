@@ -8,11 +8,15 @@
 %struct.PortalSample = type { %struct.Vec3f, float, %struct.Vec3f }
 %struct.PortalMap = type { %struct.Vec2f, float }
 %struct.PortalDir = type { %struct.Vec3f, float }
+%struct.PortalDraw = type { %struct.Vec2f, %struct.PortalDir }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 
 declare ptr @lml_alloc_zero(i64)
 declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32) memory(read)
-declare float @pbrt_sum_of_products(float, float, float, float) memory(none)
+declare float @lml_next_float_down(float) nounwind memory(none)
+declare float @lml_next_float_up(float) nounwind memory(none)
+declare float @pbrt_gamma(i32) nounwind memory(none)
+declare float @llvm.fabs.f32(float)
 declare float @llvm.sqrt.f32(float)
 declare float @pbrt_cpu_tanf(float) memory(none)
 declare float @pbrt_cpu_atan2f(float, float) memory(none)
@@ -20,7 +24,6 @@ declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.ceil.f32(float)
 declare float @llvm.floor.f32(float)
-declare float @llvm.fabs.f32(float)
 declare i32 @llvm.smin.i32(i32, i32)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -37,14 +40,14 @@ entry:
   %x = extractvalue %struct.Vec3f %w, 0
   %y = extractvalue %struct.Vec3f %w, 1
   %z = extractvalue %struct.Vec3f %w, 2
-  %xx = fmul float %x, %x
-  %yy = fmul float %y, %y
-  %a = fsub float 1.0, %xx
-  %b = fsub float 1.0, %yy
+  ; For a unit vector (1-x*x)(1-y*y) = z*z + (x*y)^2.
+  ; Preserve the grazing term even when x or y rounds to one.
+  %xy = fmul float %x, %y
+  %xy2 = fmul float %xy, %xy
+  %offset = fdiv float %xy2, %z
+  %sum = fadd float %z, %offset
   %pi2 = fmul float f0x40490FDB, f0x40490FDB
-  %t = fmul float %a, %pi2
-  %s = fmul float %t, %b
-  %j = fdiv float %s, %z
+  %j = fmul float %pi2, %sum
   ret float %j
 }
 
@@ -54,7 +57,12 @@ entry:
   ; Layered reflection hashes the resulting direction, including low bits.
   %scaled = fmul float %u, f0x40490FDB
   %b = fsub float %scaled, f0x3FC90FDB
-  %t = call float @pbrt_cpu_tanf(float %b)
+  ; Rounded pi/2 can fall on the wrong side of the tangent pole.
+  %limit = call float @lml_next_float_down(float f0x3FC90FDB)
+  %negative = fneg float %limit
+  %low = call float @llvm.maxnum.f32(float %b, float %negative)
+  %open = call float @llvm.minnum.f32(float %low, float %limit)
+  %t = call float @pbrt_cpu_tanf(float %open)
   ret float %t
 }
 
@@ -66,21 +74,7 @@ entry:
   %yy = fmul float %y, %y
   %xy = fadd float %xx, %yy
   %sq = fadd float %xy, 1.0
-  %length = call float @llvm.sqrt.f32(float %sq)
-  ; If rounding loses the transverse terms, the Jacobian would vanish.
-  ; Keep the compensated sum for this grazing case.
-  %ax = call float @llvm.fabs.f32(float %x)
-  %ay = call float @llvm.fabs.f32(float %y)
-  %dominant = call float @llvm.maxnum.f32(float %ax, float %ay)
-  %grazing = fcmp ole float %length, %dominant
-  br i1 %grazing, label %compensate, label %normalize
-compensate:
-  %accurate = call float @pbrt_sum_of_products(float %x, float %x, float %yy, float 1.0)
-  %full = fadd float %accurate, 1.0
-  %refined = call float @llvm.sqrt.f32(float %full)
-  br label %normalize
-normalize:
-  %len = phi float [ %length, %entry ], [ %refined, %compensate ]
+  %len = call float @llvm.sqrt.f32(float %sq)
   %nx = fdiv float %x, %len
   %ny = fdiv float %y, %len
   %nz = fdiv float 1.0, %len
@@ -470,19 +464,21 @@ search:
   %hi = phi float [ %high, %entry ], [ %next_hi, %step ]
   %plo = phi float [ 0.0, %entry ], [ %next_plo, %step ]
   %phi = phi float [ 1.0, %entry ], [ %next_phi, %step ]
-  %i = phi i32 [ 0, %entry ], [ %next_i, %step ]
   %l = fmul float %nf, %lo
   %h = fmul float %nf, %hi
   %a = call float @llvm.floor.f32(float %l)
   %b = call float @llvm.ceil.f32(float %h)
   %cells = fsub float %b, %a
   %split = fcmp ogt float %cells, 1.0
-  %more = icmp ult i32 %i, 64
-  %again = and i1 %split, %more
-  br i1 %again, label %step, label %finish
-step:
   %sum = fadd float %lo, %hi
   %mid = fmul float 0.5, %sum
+  ; A final interval may straddle two texels with no float in between.
+  %gt = fcmp ogt float %mid, %lo
+  %lt = fcmp olt float %mid, %hi
+  %progress = and i1 %gt, %lt
+  %again = and i1 %split, %progress
+  br i1 %again, label %step, label %finish
+step:
   %region = insertelement <4 x float> %bounds, float %mid, i32 %end
   %integral = call float @mass(ptr %sat, i64 %n, <4 x float> %region)
   %pm = fdiv float %integral, %total
@@ -491,7 +487,6 @@ step:
   %next_hi = select i1 %left, float %mid, float %hi
   %next_plo = select i1 %left, float %plo, float %pm
   %next_phi = select i1 %left, float %pm, float %phi
-  %next_i = add i32 %i, 1
   br label %search
 finish:
   %den = fsub float %phi, %plo
@@ -504,7 +499,39 @@ finish:
   %p1 = fmul float %t, %hi
   %point = fadd float %p0, %p1
   %clo = call float @llvm.maxnum.f32(float %point, float %lo)
-  %value = call float @llvm.minnum.f32(float %clo, float %hi)
+  %point_in_range = call float @llvm.minnum.f32(float %clo, float %hi)
+  br label %upper
+upper:
+  ; Interpolation and the product p*n both round. Compare the selected
+  ; cell's ends to the original window in the same coordinate system.
+  %top = phi float [ %point_in_range, %finish ], [ %down, %previous ]
+  %above = fcmp ogt float %top, %low
+  %scaled_top = fmul float %top, %nf
+  %column = call float @llvm.floor.f32(float %scaled_top)
+  %start = fdiv float %column, %nf
+  %past = fcmp oge float %start, %high
+  ; The inclusive map endpoint belongs to the last texel.
+  %clipped = fcmp olt float %high, 1.0
+  %outside = and i1 %above, %past
+  %too_high = and i1 %clipped, %outside
+  br i1 %too_high, label %previous, label %lower
+previous:
+  %down = call float @lml_next_float_down(float %top)
+  br label %upper
+lower:
+  %value = phi float [ %top, %upper ], [ %up, %next ]
+  %below = fcmp olt float %value, %high
+  %scaled = fmul float %value, %nf
+  %index = call float @llvm.floor.f32(float %scaled)
+  %last = fadd float %index, 1.0
+  %stop = fdiv float %last, %nf
+  %before = fcmp ole float %stop, %low
+  %too_low = and i1 %below, %before
+  br i1 %too_low, label %next, label %done
+next:
+  %up = call float @lml_next_float_up(float %value)
+  br label %lower
+done:
   ret float %value
 }
 
@@ -521,23 +548,298 @@ clip:
   %pc = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %c, %struct.Vec3f %p)
   %wa = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pa)
   %wc = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pc)
-  %qa = call %struct.PortalMap @project(%struct.Frame %fr, %struct.Vec3f %wa)
-  %qc = call %struct.PortalMap @project(%struct.Frame %fr, %struct.Vec3f %wc)
-  %ja = extractvalue %struct.PortalMap %qa, 1
-  %jc = extractvalue %struct.PortalMap %qc, 1
-  %front0 = fcmp ogt float %ja, 0.0
-  %front1 = fcmp ogt float %jc, 0.0
+  ; ImageBounds only requires front-facing corners, even at grazing angles.
+  %la = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %wa)
+  %lc = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %wc)
+  %az = extractvalue %struct.Vec3f %la, 2
+  %cz = extractvalue %struct.Vec3f %lc, 2
+  %front0 = fcmp ogt float %az, 0.0
+  %front1 = fcmp ogt float %cz, 0.0
   %front = and i1 %front0, %front1
-  %x0 = extractvalue %struct.PortalMap %qa, 0, 0
-  %y0 = extractvalue %struct.PortalMap %qa, 0, 1
-  %x1 = extractvalue %struct.PortalMap %qc, 0, 0
-  %y1 = extractvalue %struct.PortalMap %qc, 0, 1
+  br i1 %front, label %bounds, label %back
+back:
+  ret <4 x float> zeroinitializer
+bounds:
+  %ax = extractvalue %struct.Vec3f %la, 0
+  %ay = extractvalue %struct.Vec3f %la, 1
+  %cx = extractvalue %struct.Vec3f %lc, 0
+  %cy = extractvalue %struct.Vec3f %lc, 1
+  %au = call float @axis(float %ax, float %az)
+  %av = call float @axis(float %ay, float %az)
+  %cu = call float @axis(float %cx, float %cz)
+  %cv = call float @axis(float %cy, float %cz)
+  %x0 = call float @llvm.minnum.f32(float %au, float %cu)
+  %y0 = call float @llvm.minnum.f32(float %av, float %cv)
+  %x1 = call float @llvm.maxnum.f32(float %au, float %cu)
+  %y1 = call float @llvm.maxnum.f32(float %av, float %cv)
   %b0 = insertelement <4 x float> poison, float %x0, i32 0
   %b1 = insertelement <4 x float> %b0, float %y0, i32 1
   %b2 = insertelement <4 x float> %b1, float %x1, i32 2
   %b3 = insertelement <4 x float> %b2, float %y1, i32 3
-  %out = select i1 %front, <4 x float> %b3, <4 x float> zeroinitializer
-  ret <4 x float> %out
+  ret <4 x float> %b3
+}
+
+; Test both sides of the window and both sides of the current texel.
+define internal i1 @near_edge(float %p, float %lo, float %hi, float %n, float %error) nounwind memory(none) {
+entry:
+  %t = fmul float %p, %n
+  %floor = call float @llvm.floor.f32(float %t)
+  %f = fsub float %t, %floor
+  %g = fsub float 1.0, %f
+  %left = fsub float %p, %lo
+  %right = fsub float %hi, %p
+  %window_gap = call float @llvm.minnum.f32(float %left, float %right)
+  %cell_gap = call float @llvm.minnum.f32(float %f, float %g)
+  %cell_error = fmul float %error, %n
+  %a = fcmp ole float %window_gap, %error
+  %b = fcmp ole float %cell_gap, %cell_error
+  %near = or i1 %a, %b
+  ret i1 %near
+}
+
+; A sample must project back into its original texel. PDF_Li uses the
+; direction as given, while Le and PDF_Le normalize the ray.
+define internal i32 @miss(float %p, float %a, float %b, float %lo, float %hi, float %n) nounwind memory(none) {
+entry:
+  %t = fmul float %p, %n
+  %floor = call float @llvm.floor.f32(float %t)
+  %last = fsub float %n, 1.0
+  %cell = call float @llvm.minnum.f32(float %floor, float %last)
+  %q = call float @llvm.minnum.f32(float %a, float %b)
+  %r = call float @llvm.maxnum.f32(float %a, float %b)
+  %qn = fmul float %q, %n
+  %rn = fmul float %r, %n
+  %next = fadd float %cell, 1.0
+  %low = fcmp olt float %q, %lo
+  %before = fcmp olt float %qn, %cell
+  %left = or i1 %low, %before
+  %high = fcmp ogt float %r, %hi
+  %more = fcmp olt float %cell, %last
+  %after = fcmp oge float %rn, %next
+  %past = and i1 %more, %after
+  %right = or i1 %high, %past
+  %r0 = zext i1 %right to i32
+  %side = select i1 %left, i32 -1, i32 %r0
+  ret i32 %side
+}
+
+define internal float @retry(float %p, float %a, float %b, float %lo, float %hi, float %n, i32 %side, float %pole, i32 %k) nounwind memory(none) {
+entry:
+  %t = fmul float %p, %n
+  %floor = call float @llvm.floor.f32(float %t)
+  %last = fsub float %n, 1.0
+  %cell = call float @llvm.minnum.f32(float %floor, float %last)
+  %next = fadd float %cell, 1.0
+  %l = fdiv float %cell, %n
+  %r = fdiv float %next, %n
+  %left = call float @llvm.maxnum.f32(float %lo, float %l)
+  %right = call float @llvm.minnum.f32(float %hi, float %r)
+  %sum = fadd float %left, %right
+  %start = fmul float %sum, 0.5
+  br label %upper
+upper:
+  ; The midpoint of a one-ULP overlap may round into another texel.
+  %mid = phi float [ %start, %entry ], [ %prev, %down ]
+  %above = fcmp ogt float %mid, %p
+  %mn = fmul float %mid, %n
+  %ix = call float @llvm.floor.f32(float %mn)
+  %past = fcmp ogt float %ix, %cell
+  %decrease = and i1 %above, %past
+  br i1 %decrease, label %down, label %lower
+down:
+  %prev = call float @lml_next_float_down(float %mid)
+  br label %upper
+lower:
+  %center = phi float [ %mid, %upper ], [ %succ, %up ]
+  %below = fcmp olt float %center, %p
+  %cn = fmul float %center, %n
+  %iy = call float @llvm.floor.f32(float %cn)
+  %before = fcmp olt float %iy, %cell
+  %increase = and i1 %below, %before
+  br i1 %increase, label %up, label %check
+up:
+  %succ = call float @lml_next_float_up(float %center)
+  br label %lower
+check:
+  ; At a pole the rounded dominant component can erase the other coordinate.
+  %low = fcmp olt float %p, %pole
+  %lt = fcmp olt float %p, %center
+  %adjust_low = and i1 %low, %lt
+  br i1 %adjust_low, label %low_pole, label %test_high
+low_pole:
+  %qa = call float @llvm.minnum.f32(float %center, float %pole)
+  ret float %qa
+test_high:
+  %end = fsub float 1.0, %pole
+  %high = fcmp ogt float %p, %end
+  %adjust_high = and i1 %high, %below
+  br i1 %adjust_high, label %high_pole, label %check_side
+high_pole:
+  %qb = call float @llvm.maxnum.f32(float %center, float %end)
+  ret float %qb
+check_side:
+  %ok = icmp eq i32 %side, 0
+  br i1 %ok, label %same, label %attempt
+same:
+  ret float %p
+attempt:
+  %at_center = icmp eq i32 %k, 6
+  br i1 %at_center, label %interior, label %check_edge
+interior:
+  %both = fadd float %lo, %hi
+  %v = fmul float %both, 0.5
+  %vn = fmul float %v, %n
+  %iv = call float @llvm.floor.f32(float %vn)
+  %within = fcmp oeq float %iv, %cell
+  %middle = select i1 %within, float %v, float %center
+  ret float %middle
+check_edge:
+  %at_edge = icmp sge i32 %k, 7
+  br i1 %at_edge, label %edge, label %residual
+edge:
+  %first = icmp eq i32 %k, 7
+  %neighbor = select i1 %first, float %lo, float %hi
+  %en = fmul float %neighbor, %n
+  %ie = call float @llvm.floor.f32(float %en)
+  %inside = fcmp oeq float %ie, %cell
+  br i1 %inside, label %use_edge, label %adjacent
+use_edge:
+  ret float %neighbor
+adjacent:
+  %minus = call float @lml_next_float_down(float %center)
+  %plus = call float @lml_next_float_up(float %center)
+  %near = select i1 %first, float %minus, float %plus
+  %nn = fmul float %near, %n
+  %in = call float @llvm.floor.f32(float %nn)
+  %in_cell = fcmp oeq float %in, %cell
+  %in_left = fcmp oge float %near, %lo
+  %in_right = fcmp ole float %near, %hi
+  %in_window = and i1 %in_left, %in_right
+  %valid = and i1 %in_window, %in_cell
+  %candidate = select i1 %valid, float %near, float %center
+  ret float %candidate
+residual:
+  %min = call float @llvm.minnum.f32(float %a, float %b)
+  %max = call float @llvm.maxnum.f32(float %a, float %b)
+  %negative = icmp slt i32 %side, 0
+  %q = select i1 %negative, float %min, float %max
+  %delta = fsub float %p, %q
+  %corrected = fadd float %p, %delta
+  br i1 %negative, label %raise, label %reduce
+raise:
+  %hi1 = call float @lml_next_float_up(float %corrected)
+  %clamp_hi = call float @llvm.minnum.f32(float %center, float %hi1)
+  ret float %clamp_hi
+reduce:
+  %lo1 = call float @lml_next_float_down(float %corrected)
+  %clamp_lo = call float @llvm.maxnum.f32(float %center, float %lo1)
+  ret float %clamp_lo
+}
+
+define internal %struct.PortalDraw @reproject(%struct.Frame %fr, <4 x float> %box, float %n, float %sx, float %sy, i1 %emitted) nounwind memory(none) {
+entry:
+  %start = call %struct.PortalDir @direction(%struct.Frame %fr, float %sx, float %sy)
+  %initial = extractvalue %struct.PortalDir %start, 0
+  %fx = extractvalue %struct.Frame %fr, 0
+  %fy = extractvalue %struct.Frame %fr, 1
+  %fz = extractvalue %struct.Frame %fr, 2
+  %dot = call float @pbrt_vec3_dot(%struct.Vec3f %fx, %struct.Vec3f %fy)
+  %skew = call float @llvm.fabs.f32(float %dot)
+  %gamma = call float @pbrt_gamma(i32 8)
+  %error = fadd float %gamma, %skew
+  %z = call float @pbrt_vec3_dot(%struct.Vec3f %fz, %struct.Vec3f %initial)
+  %x0 = extractelement <4 x float> %box, i32 0
+  %y0 = extractelement <4 x float> %box, i32 1
+  %x1 = extractelement <4 x float> %box, i32 2
+  %y1 = extractelement <4 x float> %box, i32 3
+  %front = fcmp ogt float %z, 0.0
+  br i1 %front, label %guard, label %begin
+guard:
+  %margin = fdiv float %error, %z
+  %gx = call i1 @near_edge(float %sx, float %x0, float %x1, float %n, float %margin)
+  %gy = call i1 @near_edge(float %sy, float %y0, float %y1, float %n, float %margin)
+  %edge = or i1 %gx, %gy
+  br i1 %edge, label %begin, label %done
+begin:
+  %pole = fmul float %error, %n
+  br label %loop
+loop:
+  %k = phi i32 [ 0, %begin ], [ %next, %advance ]
+  %x = phi float [ %sx, %begin ], [ %nx, %advance ]
+  %y = phi float [ %sy, %begin ], [ %ny, %advance ]
+  %d = phi %struct.PortalDir [ %start, %begin ], [ %new, %advance ]
+  %wi = extractvalue %struct.PortalDir %d, 0
+  %direct = call %struct.PortalMap @project(%struct.Frame %fr, %struct.Vec3f %wi)
+  %len = call float @pbrt_vec3_len(%struct.Vec3f %wi)
+  %unit = fcmp oeq float %len, 1.0
+  br i1 %unit, label %check, label %normalize
+normalize:
+  %normal = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wi)
+  %projected = call %struct.PortalMap @project(%struct.Frame %fr, %struct.Vec3f %normal)
+  br label %check
+check:
+  %ray = phi %struct.PortalMap [ %direct, %loop ], [ %projected, %normalize ]
+  %ja = extractvalue %struct.PortalMap %direct, 1
+  %jb = extractvalue %struct.PortalMap %ray, 1
+  %va = fcmp ogt float %ja, 0.0
+  %vb = fcmp ogt float %jb, 0.0
+  %valid = and i1 %va, %vb
+  %au = extractvalue %struct.PortalMap %direct, 0, 0
+  %av = extractvalue %struct.PortalMap %direct, 0, 1
+  %bu = extractvalue %struct.PortalMap %ray, 0, 0
+  %bv = extractvalue %struct.PortalMap %ray, 0, 1
+  %ax = select i1 %va, float %au, float %x
+  %ay = select i1 %va, float %av, float %y
+  %bx = select i1 %vb, float %bu, float %x
+  %by = select i1 %vb, float %bv, float %y
+  %mx = call i32 @miss(float %x, float %ax, float %bx, float %x0, float %x1, float %n)
+  %my = call i32 @miss(float %y, float %ay, float %by, float %y0, float %y1, float %n)
+  %vx = icmp eq i32 %mx, 0
+  %vy = icmp eq i32 %my, 0
+  %okx = and i1 %valid, %vx
+  %oky = and i1 %valid, %vy
+  %ok = and i1 %okx, %vy
+  br i1 %ok, label %accept, label %failed
+accept:
+  %unchanged = icmp eq i32 %k, 0
+  %original = extractvalue %struct.PortalDir %d, 1
+  %projected_jac = select i1 %emitted, float %jb, float %ja
+  %jac = select i1 %unchanged, float %original, float %projected_jac
+  %result = insertvalue %struct.PortalDir %d, float %jac, 1
+  br label %done
+failed:
+  %exhausted = icmp eq i32 %k, 9
+  br i1 %exhausted, label %fail, label %correct
+correct:
+  ; Try the projected residual first, then the center and both endpoints.
+  %px = select i1 %oky, float 0.0, float %pole
+  %py = select i1 %okx, float 0.0, float %pole
+  %nx = call float @retry(float %x, float %ax, float %bx, float %x0, float %x1, float %n, i32 %mx, float %px, i32 %k)
+  %ny = call float @retry(float %y, float %ay, float %by, float %y0, float %y1, float %n, i32 %my, float %py, i32 %k)
+  %eqx = fcmp oeq float %x, %nx
+  %eqy = fcmp oeq float %y, %ny
+  %same = and i1 %eqx, %eqy
+  br i1 %same, label %advance, label %move
+move:
+  %updated = call %struct.PortalDir @direction(%struct.Frame %fr, float %nx, float %ny)
+  br label %advance
+advance:
+  %new = phi %struct.PortalDir [ %d, %correct ], [ %updated, %move ]
+  %early = icmp slt i32 %k, 6
+  %skip = and i1 %same, %early
+  %step = add nuw nsw i32 %k, 1
+  %next = select i1 %skip, i32 6, i32 %step
+  br label %loop
+done:
+  %u = phi float [ %sx, %guard ], [ %x, %accept ]
+  %v = phi float [ %sy, %guard ], [ %y, %accept ]
+  %dir = phi %struct.PortalDir [ %start, %guard ], [ %result, %accept ]
+  %a = insertvalue %struct.PortalDraw poison, float %u, 0, 0
+  %b = insertvalue %struct.PortalDraw %a, float %v, 0, 1
+  %draw = insertvalue %struct.PortalDraw %b, %struct.PortalDir %dir, 1
+  ret %struct.PortalDraw %draw
+fail:
+  ret %struct.PortalDraw zeroinitializer
 }
 
 ; SampleLe, PDF_Le and BDPT emission use the full map.
@@ -567,7 +869,9 @@ draw:
   %scaled = fmul float %sx, %nf
   %down = call float @llvm.floor.f32(float %scaled)
   %up = call float @llvm.ceil.f32(float %scaled)
-  %lower = fdiv float %down, %nf
+  %last_column = fsub float %nf, 1.0
+  %first = call float @llvm.minnum.f32(float %down, float %last_column)
+  %lower = fdiv float %first, %nf
   %upper = fdiv float %up, %nf
   %edge = fcmp oeq float %lower, %upper
   br i1 %edge, label %boundary, label %column
@@ -591,7 +895,10 @@ column:
   br i1 %good, label %conditional, label %fail
 conditional:
   %sy = call float @invert(ptr %sat, i64 %n, <4 x float> %bc, float %cm, float %uy, i32 1)
-  %d = call %struct.PortalDir @direction(%struct.Frame %fr, float %sx, float %sy)
+  %s = call %struct.PortalDraw @reproject(%struct.Frame %fr, <4 x float> %box, float %nf, float %sx, float %sy, i1 %full)
+  %rx = extractvalue %struct.PortalDraw %s, 0, 0
+  %ry = extractvalue %struct.PortalDraw %s, 0, 1
+  %d = extractvalue %struct.PortalDraw %s, 1
   %wi = extractvalue %struct.PortalDir %d, 0
   %js = extractvalue %struct.PortalDir %d, 1
   br label %test
@@ -607,8 +914,8 @@ eval:
 test:
   %dir = phi %struct.Vec3f [ %wi, %conditional ], [ %w, %eval ]
   %j = phi float [ %js, %conditional ], [ %je, %eval ]
-  %x = phi float [ %sx, %conditional ], [ %ex, %eval ]
-  %y = phi float [ %sy, %conditional ], [ %ey, %eval ]
+  %x = phi float [ %rx, %conditional ], [ %ex, %eval ]
+  %y = phi float [ %ry, %conditional ], [ %ey, %eval ]
   %x0 = extractelement <4 x float> %box, i32 0
   %y0 = extractelement <4 x float> %box, i32 1
   %x1 = extractelement <4 x float> %box, i32 2

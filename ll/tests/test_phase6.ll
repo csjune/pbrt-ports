@@ -1888,6 +1888,7 @@ test_lights:
   call void @p6_check(i1 %kpt6)
 
   call void @check_grazing_portal()
+  call void @check_portal_edges()
   call void @check_dim_portal()
   call void @check_clipped_portal()
   call void @check_portal_emission()
@@ -4037,7 +4038,7 @@ entry:
   %eval = extractvalue %struct.PortalSample %q, 1
   %pi = fadd float f0x40490FDB, 0.0
   %pi2 = fmul float %pi, %pi
-  %jac = fdiv float %pi2, 0.9999997615814208984375
+  %jac = fmul float %pi2, 0.9999997615814208984375
   %expected = fdiv float 8.0, %jac
   %agree = fcmp oeq float %eval, %expected
   call void @p6_check(i1 %agree)
@@ -4344,6 +4345,206 @@ entry:
   ret void
 }
 
+declare float @pbrt_cpu_tanf(float) memory(none)
+
+; Include the extra normalization used by Le when checking the projection.
+define internal %struct.PortalSample @portal_round_trip(ptr %data, ptr %quad, %struct.Vec3f %p, %struct.Vec2f %u, i1 %emitted) nounwind {
+entry:
+  %s = call %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %quad, %struct.Vec3f %p, %struct.Vec2f %u, %struct.Vec3f zeroinitializer, i1 true, i1 %emitted)
+  %wi = extractvalue %struct.PortalSample %s, 0
+  %pdf = extractvalue %struct.PortalSample %s, 1
+  %red = extractvalue %struct.PortalSample %s, 2, 0
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %quad, %struct.Vec3f %p, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false, i1 %emitted)
+  %eval = extractvalue %struct.PortalSample %q, 1
+  %qr = extractvalue %struct.PortalSample %q, 2, 0
+  %sp = fcmp ogt float %pdf, 0.0
+  %qp = fcmp ogt float %eval, 0.0
+  %positive = and i1 %sp, %qp
+  %gamma = call float @pbrt_gamma(i32 16)
+  %eps = fmul float %gamma, %pdf
+  %agree = call i1 @p6_near(float %pdf, float %eval, float %eps)
+  %color = fcmp oeq float %red, %qr
+  call void @p6_check(i1 %positive)
+  call void @p6_check(i1 %agree)
+  call void @p6_check(i1 %color)
+  br i1 %emitted, label %done, label %radiance
+radiance:
+  %normal = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wi)
+  %le = call %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %quad, %struct.Vec3f %p, %struct.Vec2f zeroinitializer, %struct.Vec3f %normal, i1 false, i1 false)
+  %lr = extractvalue %struct.PortalSample %le, 2, 0
+  %match = fcmp oeq float %red, %lr
+  call void @p6_check(i1 %match)
+  br label %done
+done:
+  ret %struct.PortalSample %s
+}
+
+define internal void @check_portal_corner(%struct.Vec2f %u) nounwind {
+entry:
+  %s = call %struct.PortalSample @portal_round_trip(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f %u, i1 true)
+  %x = extractvalue %struct.PortalSample %s, 0, 0
+  %y = extractvalue %struct.PortalSample %s, 0, 1
+  %z = extractvalue %struct.PortalSample %s, 0, 2
+  %ux = extractvalue %struct.Vec2f %u, 0
+  %uy = extractvalue %struct.Vec2f %u, 1
+  %front = fcmp ogt float %z, 0.0
+  %left = fcmp oeq float %ux, 0.0
+  %neg = fcmp olt float %x, 0.0
+  %sign = icmp eq i1 %left, %neg
+  %valid = and i1 %sign, %front
+  call void @p6_check(i1 %valid)
+  %edge = fcmp oeq float %uy, 0.5
+  br i1 %edge, label %done, label %corner
+corner:
+  %bottom = fcmp oeq float %uy, 0.0
+  %down = fcmp olt float %y, 0.0
+  %same = icmp eq i1 %bottom, %down
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %diagonal = fcmp oeq float %ax, %ay
+  call void @p6_check(i1 %same)
+  call void @p6_check(i1 %diagonal)
+  br label %done
+done:
+  ret void
+}
+
+; Clip a quarter-texel sliver next to a dark column. In the unbounded
+; emission case use uniform weights and encode the column in red.
+define internal void @check_portal_columns(i32 %n, i32 %k, i1 %left, i1 %emitted) nounwind {
+entry:
+  %data = alloca %struct.Portal, align 8
+  %quad = alloca [4 x %struct.Vec3f], align 16
+  %texels = alloca [529 x <4 x float>], align 16
+  %sat = alloca [576 x double], align 8
+  %stride = add nuw nsw i32 %n, 1
+  %entries = mul nuw nsw i32 %stride, %stride
+  br label %fill
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %x = urem i32 %i, %stride
+  %y = udiv i32 %i, %stride
+  %before = icmp ult i32 %x, %k
+  %lower = select i1 %before, i32 %x, i32 %k
+  %upper = sub nuw nsw i32 %x, %lower
+  %num = select i1 %left, i32 %lower, i32 %upper
+  %count = select i1 %emitted, i32 %x, i32 %num
+  %sum = mul nuw nsw i32 %count, %y
+  %value = uitofp i32 %sum to double
+  %prefix = getelementptr double, ptr %sat, i32 %i
+  store double %value, ptr %prefix, align 8
+  %has_x = icmp ult i32 %x, %n
+  %has_y = icmp ult i32 %y, %n
+  %inside = and i1 %has_x, %has_y
+  br i1 %inside, label %texel, label %advance
+texel:
+  %row = mul nuw nsw i32 %y, %n
+  %offset = add nuw nsw i32 %row, %x
+  %dst = getelementptr <4 x float>, ptr %texels, i32 %offset
+  %lit = icmp eq i1 %before, %left
+  %bright = or i1 %emitted, %lit
+  %weight = uitofp i1 %bright to float
+  %one_based = add nuw nsw i32 %x, 1
+  %index = uitofp i32 %one_based to float
+  %red = fmul float %index, %weight
+  %v0 = insertelement <4 x float> zeroinitializer, float %red, i32 0
+  %v = insertelement <4 x float> %v0, float %weight, i32 3
+  store <4 x float> %v, ptr %dst, align 16
+  br label %advance
+advance:
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, %entries
+  br i1 %more, label %fill, label %draw
+draw:
+  %unit = load %struct.Portal, ptr @unit_portal, align 8
+  %p0 = insertvalue %struct.Portal %unit, i32 %n, 0
+  %p1 = insertvalue %struct.Portal %p0, ptr %texels, 2
+  %portal = insertvalue %struct.Portal %p1, ptr %sat, 3
+  store %struct.Portal %portal, ptr %data, align 8
+  %nf = uitofp i32 %n to float
+  %end = uitofp i32 %k to float
+  %l = fsub float %end, 0.25
+  %h = fadd float %end, 0.25
+  %lo = select i1 %left, float %l, float %end
+  %hi = select i1 %left, float %end, float %h
+  %lt = fdiv float %lo, %nf
+  %ht = fdiv float %hi, %nf
+  %pi = fadd float f0x40490FDB, 0.0
+  %half = fmul float %pi, 0.5
+  %la = fmul float %lt, %pi
+  %ha = fmul float %ht, %pi
+  %lx = fsub float %la, %half
+  %hx = fsub float %ha, %half
+  %a = call float @pbrt_cpu_tanf(float %lx)
+  %b = call float @pbrt_cpu_tanf(float %hx)
+  %c0 = insertvalue %struct.Vec3f { float 0.0, float -1.0, float 1.0 }, float %a, 0
+  %c1 = insertvalue %struct.Vec3f { float 0.0, float 1.0, float 1.0 }, float %a, 0
+  %c2 = insertvalue %struct.Vec3f { float 0.0, float 1.0, float 1.0 }, float %b, 0
+  %c3 = insertvalue %struct.Vec3f { float 0.0, float -1.0, float 1.0 }, float %b, 0
+  %q1 = getelementptr %struct.Vec3f, ptr %quad, i32 1
+  %q2 = getelementptr %struct.Vec3f, ptr %quad, i32 2
+  %q3 = getelementptr %struct.Vec3f, ptr %quad, i32 3
+  store %struct.Vec3f %c0, ptr %quad, align 4
+  store %struct.Vec3f %c1, ptr %q1, align 4
+  store %struct.Vec3f %c2, ptr %q2, align 4
+  store %struct.Vec3f %c3, ptr %q3, align 4
+  %one = call float @lml_next_float_down(float 1.0)
+  %edge = select i1 %left, float %one, float 0.0
+  %gridline = fdiv float %end, %nf
+  %ux = select i1 %emitted, float %gridline, float %edge
+  %uy = select i1 %emitted, float 0.0078125, float 0.5
+  %u0 = insertvalue %struct.Vec2f poison, float %ux, 0
+  %u = insertvalue %struct.Vec2f %u0, float %uy, 1
+  %s = call %struct.PortalSample @portal_round_trip(ptr %data, ptr %quad, %struct.Vec3f zeroinitializer, %struct.Vec2f %u, i1 %emitted)
+  %expected_right = fadd float %end, 1.0
+  %expected = select i1 %left, float %end, float %expected_right
+  %radiance = extractvalue %struct.PortalSample %s, 2, 0
+  %correct = fcmp oeq float %radiance, %expected
+  call void @p6_check(i1 %correct)
+  ret void
+}
+
+define internal void @check_portal_edges() nounwind {
+entry:
+  %s = call %struct.PortalSample @portal_round_trip(ptr @unit_portal, ptr @clipped_quad, %struct.Vec3f { float 0.0, float -1.0, float -0.5 }, %struct.Vec2f { float 0.0, float 0.3125 }, i1 false)
+  %red = extractvalue %struct.PortalSample %s, 2, 0
+  %lit = fcmp oeq float %red, 1.0
+  call void @p6_check(i1 %lit)
+  ; Unit x may round to one. Neither its density nor the window vanishes.
+  %grazing_z = fadd float 0.000030517578125, 0.0
+  %w = insertvalue %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float %grazing_z, 2
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %w, i1 false, i1 true)
+  %pdf = extractvalue %struct.PortalSample %q, 1
+  %pi = fadd float f0x40490FDB, 0.0
+  %pi2 = fmul float %pi, %pi
+  %scaled = fmul float %pdf, %pi2
+  %unit = fmul float %scaled, %grazing_z
+  %eps = call float @pbrt_gamma(i32 8)
+  %density = call i1 @p6_near(float %unit, float 1.0, float %eps)
+  call void @p6_check(i1 %density)
+  %near_z = fsub float 1.0, %grazing_z
+  %close = insertvalue %struct.Vec3f { float 0.0, float -1.0, float 0.0 }, float %near_z, 2
+  %r = call %struct.PortalSample @portal_round_trip(ptr @unit_portal, ptr @clipped_quad, %struct.Vec3f %close, %struct.Vec2f { float 0.5, float 0.5 }, i1 false)
+  %lr = extractvalue %struct.PortalSample %r, 2, 0
+  %visible = fcmp oeq float %lr, 1.0
+  call void @p6_check(i1 %visible)
+  %almost = call float @lml_next_float_down(float 1.0)
+  %upper = insertvalue %struct.Vec2f { float 0.0, float 0.5 }, float %almost, 0
+  call void @check_portal_corner(%struct.Vec2f zeroinitializer)
+  call void @check_portal_corner(%struct.Vec2f { float 0.0, float 1.0 })
+  call void @check_portal_corner(%struct.Vec2f { float 1.0, float 0.0 })
+  call void @check_portal_corner(%struct.Vec2f { float 0.0, float 0.5 })
+  call void @check_portal_corner(%struct.Vec2f %upper)
+  call void @check_portal_columns(i32 11, i32 5, i1 true, i1 false)
+  call void @check_portal_columns(i32 11, i32 9, i1 true, i1 false)
+  call void @check_portal_columns(i32 23, i32 15, i1 true, i1 false)
+  call void @check_portal_columns(i32 22, i32 13, i1 false, i1 false)
+  call void @check_portal_columns(i32 23, i32 13, i1 false, i1 false)
+  call void @check_portal_columns(i32 16, i32 1, i1 false, i1 true)
+  call void @check_portal_columns(i32 16, i32 11, i1 false, i1 true)
+  ret void
+}
+
 define internal void @check_grazing_portal() nounwind {
 entry:
   %s = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f {float f0x3F7FF980, float f0x3F31BD6E}, %struct.Vec3f zeroinitializer, i1 true, i1 true)
@@ -4352,8 +4553,9 @@ entry:
   %pdf = extractvalue %struct.PortalSample %s, 1
   %q = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %w, i1 false, i1 true)
   %eval = extractvalue %struct.PortalSample %q, 1
-  %dir_ok = fcmp oeq float %x, f0x3F7FFFFF
-  %ref_ok = call i1 @p6_near(float %pdf, float 264.81640625, float 0.001953125)
+  ; A component can round to one while the Jacobian is still positive.
+  %dir_ok = fcmp oeq float %x, 1.0
+  %ref_ok = fcmp oeq float %pdf, 218.3516845703125
   %consistent = fcmp oeq float %pdf, %eval
   call void @p6_check(i1 %dir_ok)
   call void @p6_check(i1 %ref_ok)

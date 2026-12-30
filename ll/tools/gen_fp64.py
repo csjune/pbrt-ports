@@ -1920,13 +1920,17 @@ def patch_test_phase6_ll(text: str) -> str:
     )
     s = must_replace(
         s,
-        """  %dir_ok = fcmp oeq double %x, f0x3FEFFFFFE0000000
-  %ref_ok = call i1 @p6_near(double %pdf, double 264.81640625, double 0.001953125)
-  %consistent = fcmp oeq double %pdf, %eval""",
-        """  %dir_ok = call i1 @p6_near(double %x, double 0.999999927702, double 1.0e-9)
-  %ref_ok = call i1 @p6_near(double %pdf, double 218.337409865245, double 1.0e-4)
-  %consistent = call i1 @p6_near(double %pdf, double %eval, double 1.0e-4)""",
+        """  %dir_ok = fcmp oeq double %x, 1.0
+  %ref_ok = fcmp oeq double %pdf, 218.3516845703125""",
+        """  %dir_ok = fcmp oeq double %x, f0x3FEFFFFFD92F754F
+  %ref_ok = fcmp oeq double %pdf, f0x406B4ACC0FC01206""",
         "test_phase6.ll check_grazing_portal",
+    )
+    s = must_replace(
+        s,
+        "  %grazing_z = fadd double 0.000030517578125, 0.0",
+        "  %grazing_z = fadd double 0.000000000931322574615478515625, 0.0",
+        "test_phase6.ll check_portal_edges",
     )
     return dedup_declares(s)
 
@@ -3943,6 +3947,18 @@ def patch_gbuffer_ll(text: str) -> str:
 
 def patch_portal_ll(text: str) -> str:
     s = bridge_lml_img_get_channel(generic_transform(text))
+    # The binary64 pi/2 rounds down and is already below the pole.
+    s = must_replace(
+        s,
+        """  ; Rounded pi/2 can fall on the wrong side of the tangent pole.
+  %limit = call double @lml_next_double_down(double f0x3FF921FB54442D18)
+  %negative = fneg double %limit
+  %low = call double @llvm.maxnum.f64(double %b, double %negative)
+  %open = call double @llvm.minnum.f64(double %low, double %limit)""",
+        """  %low = call double @llvm.maxnum.f64(double %b, double f0xBFF921FB54442D18)
+  %open = call double @llvm.minnum.f64(double %low, double f0x3FF921FB54442D18)""",
+        "portal.ll open angle bounds",
+    )
     # v4 uses (x + 0.5f) / width, then stores the resampled image in
     # binary32. Only geometric operations and CDF weights use Float.
     start = s.index("define internal <4 x double> @resample(")

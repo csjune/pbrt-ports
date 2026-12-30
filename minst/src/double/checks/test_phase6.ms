@@ -1402,6 +1402,7 @@ fn t_p6_cam_lights() {
     p6_check(kpt5)
     p6_check(kpt6)
     check_grazing_portal()
+    check_portal_edges()
     check_dim_portal()
     check_clipped_portal()
     check_portal_emission()
@@ -2357,7 +2358,7 @@ fn check_dim_portal() {
     let w = rec.Vec3f { x: 0.0, y: 0.0, z: 0.9999997615814208984375 }
     let q = portal.portal_query(data_value, quad, rec.zero_vec3f(), rec.zero_vec2f(), w, false, false)
     let pi: f64 = 3.141592653589793
-    let jac = (pi * pi) / w.z
+    let jac = (pi * pi) * w.z
     p6_check(q.pdf == 8.0 as f64 / jac)
 }
 
@@ -2552,14 +2553,113 @@ fn check_clipped_portal() {
     p6_check(agree)
 }
 
+// Check the pdf after projection, including the normalization used by Le.
+fn portal_round_trip(data_value: usize, quad: usize, p: rec.Vec3f, u: rec.Vec2f, emitted: bool) -> rec.PortalSample {
+    let s = portal.portal_query(data_value, quad, p, u, rec.zero_vec3f(), true, emitted)
+    let q = portal.portal_query(data_value, quad, p, rec.zero_vec2f(), s.direction, false, emitted)
+    p6_check(s.pdf > 0.0 && q.pdf > 0.0)
+    p6_check(p6_near(s.pdf, q.pdf, float_bits.gamma(16) * s.pdf))
+    p6_check(s.radiance.x == q.radiance.x)
+    if !emitted {
+        let wi = linalg_shims.vec3_normalize(s.direction)
+        let le = portal.portal_query(data_value, quad, p, rec.zero_vec2f(), wi, false, false)
+        p6_check(s.radiance.x == le.radiance.x)
+    }
+    return s
+}
+
+fn check_portal_corner(u: rec.Vec2f) {
+    let s = portal_round_trip(fixtures.unit_portal(), 0, rec.zero_vec3f(), u, true)
+    let w = s.direction
+    p6_check(w.z > 0.0 && (w.x < 0.0) == (u.x == 0.0))
+    if u.y != 0.5 {
+        p6_check((w.y < 0.0) == (u.y == 0.0))
+        p6_check(ffi.fabs_f64(w.x) == ffi.fabs_f64(w.y))
+    }
+}
+
+// Clip a quarter-texel sliver next to a dark column. In the unbounded
+// emission case use uniform weights and encode the column in red.
+fn check_portal_columns(n: i32, k: i32, left: bool, emitted: bool) {
+    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
+    let quad = mem.stack(96, 8)
+    let rgb = mem.stack(16928, 16)
+    let sat = mem.stack(4608, 8)
+    var y: i32 = 0
+    while y <= n {
+        var x: i32 = 0
+        while x <= n {
+            let before = if x < k { x } else { k }
+            let count = if emitted { x } else { if left { before } else { x - before } }
+            let prefix = (y * (n + 1) + x) as usize
+            mem.store_f64(sat + prefix * 8, (count * y) as f64)
+            if x < n && y < n {
+                let offset = (y * n + x) as usize
+                let weight = if emitted || ((x < k) == left) { 1.0 as f64 } else { 0.0 as f64 }
+                let red = (x + 1) as f64 * weight
+                codec.write_f64x4(rgb + offset * 32, rec.F64x4 { x: red, y: 0.0, z: 0.0, w: weight })
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let frame = codec.read_portal(fixtures.unit_portal()).frame
+    codec.write_portal(data_value, rec.Portal { resolution: n, frame, rgb, summed_area_table: sat })
+    let nf = n as f64
+    let end = k as f64
+    let lo = if left { end - 0.25 as f64 } else { end }
+    let hi = if left { end } else { end + 0.25 as f64 }
+    let pi: f64 = 3.14159265358979323846
+    let a = ffi.lml_tan((lo / nf) * pi - pi * 0.5 as f64)
+    let b = ffi.lml_tan((hi / nf) * pi - pi * 0.5 as f64)
+    codec.write_vec3f(quad, rec.Vec3f { x: a, y: -1.0, z: 1.0 })
+    codec.write_vec3f(quad + layout.VEC3F_SIZE, rec.Vec3f { x: a, y: 1.0, z: 1.0 })
+    codec.write_vec3f(quad + 2 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: b, y: 1.0, z: 1.0 })
+    codec.write_vec3f(quad + 3 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: b, y: -1.0, z: 1.0 })
+    let edge = if left { ffi.lml_next_double_down(1.0) } else { 0.0 as f64 }
+    let u = if emitted { rec.Vec2f { x: end / nf, y: 0.0078125 } } else { rec.Vec2f { x: edge, y: 0.5 } }
+    let s = portal_round_trip(data_value, quad, rec.zero_vec3f(), u, emitted)
+    let expected = if left { end } else { end + 1.0 as f64 }
+    p6_check(s.radiance.x == expected)
+}
+
+fn check_portal_edges() {
+    let unit = fixtures.unit_portal()
+    let quad = fixtures.clipped_quad()
+    let p = rec.Vec3f { x: 0.0, y: -1.0, z: -0.5 }
+    let s = portal_round_trip(unit, quad, p, rec.Vec2f { x: 0.0, y: 0.3125 }, false)
+    p6_check(s.radiance.x == 1.0)
+    // Unit x may round to one. Neither its density nor the window vanishes.
+    let delta = 0.000000000931322574615478515625 as f64
+    let w = rec.Vec3f { x: 1.0, y: 0.0, z: delta }
+    let q = portal.portal_query(unit, 0, rec.zero_vec3f(), rec.zero_vec2f(), w, false, true)
+    let pi: f64 = 3.14159265358979323846
+    p6_check(p6_near(q.pdf * (pi * pi) * delta, 1.0, float_bits.gamma(8)))
+    let close = rec.Vec3f { x: 0.0, y: -1.0, z: 1.0 as f64 - delta }
+    let r = portal_round_trip(unit, quad, close, rec.Vec2f { x: 0.5, y: 0.5 }, false)
+    p6_check(r.radiance.x == 1.0)
+    check_portal_corner(rec.zero_vec2f())
+    check_portal_corner(rec.Vec2f { x: 0.0, y: 1.0 })
+    check_portal_corner(rec.Vec2f { x: 1.0, y: 0.0 })
+    check_portal_corner(rec.Vec2f { x: 0.0, y: 0.5 })
+    check_portal_corner(rec.Vec2f { x: ffi.lml_next_double_down(1.0), y: 0.5 })
+    check_portal_columns(11, 5, true, false)
+    check_portal_columns(11, 9, true, false)
+    check_portal_columns(23, 15, true, false)
+    check_portal_columns(22, 13, false, false)
+    check_portal_columns(23, 13, false, false)
+    check_portal_columns(16, 1, false, true)
+    check_portal_columns(16, 11, false, true)
+}
+
 fn check_grazing_portal() {
     let s: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), 0, rec.zero_vec3f(), rec.Vec2f { x: 0.9999008178710938, y: 0.6942967176437378 }, rec.zero_vec3f(), true, true)
     let w: rec.Vec3f = s.direction
     let pdf: f64 = s.pdf
     let q: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), 0, rec.zero_vec3f(), rec.zero_vec2f(), w, false, true)
-    let dir_ok: bool = p6_near(w.x, 0.999999927702, 1e-9)
-    let ref_ok: bool = p6_near(pdf, 218.337409865245, 0.0001)
-    let consistent: bool = p6_near(pdf, q.pdf, 0.0001)
+    let dir_ok: bool = w.x == 0.9999999277021433
+    let ref_ok: bool = pdf == 218.33740985406638
+    let consistent: bool = pdf == q.pdf
     p6_check(dir_ok)
     p6_check(ref_ok)
     p6_check(consistent)

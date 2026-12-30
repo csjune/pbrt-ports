@@ -8,18 +8,21 @@ use numeric.linalg_shims
 use std.native as mem
 
 fn jacobian(w: rec.Vec3f) -> f64 {
-    let x: f64 = w.x
-    let y: f64 = w.y
-    let xx: f64 = x * x
-    let yy: f64 = y * y
-    let a: f64 = 1.0 - xx
-    let b: f64 = 1.0 - yy
-    return ((a * (3.141592653589793 * 3.141592653589793)) * b) / w.z
+    // (1-x*x)(1-y*y) = z*z + (x*y)^2 for unit directions. Keep the
+    // grazing term even when x or y rounds to one.
+    let pi: f64 = 3.14159265358979323846
+    let xy = w.x * w.y
+    return (pi * pi) * (w.z + (xy * xy) / w.z)
 }
 
 fn angle(u: f64) -> f64 {
-    let t: f64 = ffi.lml_tan((u * 3.141592653589793) - 1.5707963267948966)
-    return t
+    // Keep both edges on the correct side of the tangent poles.
+    let pi: f64 = 3.14159265358979323846
+    let half: f64 = 1.57079632679489661923
+    // Binary64 pi/2 is already below the pole.
+    let limit = half
+    let a = ffi.maxnum_f64(u * pi - half, -limit)
+    return ffi.lml_tan(ffi.minnum_f64(a, limit))
 }
 
 pub fn direction(fr: rec.Frame, u: f64, v: f64) -> rec.PortalDir {
@@ -28,20 +31,9 @@ pub fn direction(fr: rec.Frame, u: f64, v: f64) -> rec.PortalDir {
     let xx: f64 = x * x
     let yy: f64 = y * y
     let length: f64 = ffi.sqrt_f64((xx + yy) + 1.0)
-    let ax: f64 = ffi.fabs_f64(x)
-    let ay: f64 = ffi.fabs_f64(y)
-    let dominant: f64 = ffi.maxnum_f64(ax, ay)
-    var len_value: f64 = 0.0
-    if length <= dominant {
-        let accurate: f64 = float_bits.sum_of_products(x, x, yy, 1.0)
-        let refined: f64 = ffi.sqrt_f64(accurate + 1.0)
-        len_value = refined
-    } else {
-        len_value = length
-    }
-    let nx: f64 = x / len_value
-    let ny: f64 = y / len_value
-    let nz: f64 = 1.0 / len_value
+    let nx: f64 = x / length
+    let ny: f64 = y / length
+    let nz: f64 = 1.0 / length
     let a: rec.Vec3f = rec.Vec3f { x: nx, y: 0.0, z: 0.0 }
     let b: rec.Vec3f = vec.with_vec3f_1(a, ny)
     let w: rec.Vec3f = vec.with_vec3f_2(b, nz)
@@ -120,17 +112,17 @@ fn mass(sat: usize, n: i64, b: rec.F64x4) -> f64 {
 fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis_2: i32) -> f64 {
     let end: i32 = axis_2 + 2
     let nf: f64 = n as u64 as f64
-    var lo: f64 = vec.at_f64x4(bounds, axis_2)
-    var hi: f64 = vec.at_f64x4(bounds, end)
+    let low = vec.at_f64x4(bounds, axis_2)
+    let high = vec.at_f64x4(bounds, end)
+    var lo = low
+    var hi = high
     var plo: f64 = 0.0
     var phi: f64 = 1.0
-    var i: i32 = 0
     loop {
-        let cells: f64 = ffi.ceil_f64(nf * hi) - ffi.floor_f64(nf * lo)
-        if !(i < 64 && (cells > 1.0)) {
-            break
-        }
-        let mid: f64 = 0.5 * (lo + hi)
+        let cells = ffi.ceil_f64(nf * hi) - ffi.floor_f64(nf * lo)
+        if !(cells > 1.0) { break }
+        let mid = 0.5 as f64 * (lo + hi)
+        if !(mid > lo && mid < hi) { break }
         let region: rec.F64x4 = vec.replace_f64x4(bounds, mid, end)
         let pm: f64 = mass(sat, n, region) / total
         if pm > u {
@@ -140,12 +132,21 @@ fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis_2: i32
             lo = mid
             plo = pm
         }
-        i = i + 1
     }
     let den: f64 = phi - plo
     let t: f64 = if den > 0.0 { (u - plo) / den } else { 0.5 }
     let point: f64 = ((1.0 - t) * lo) + (t * hi)
-    return ffi.minnum_f64(ffi.maxnum_f64(point, lo), hi)
+    var value = ffi.minnum_f64(ffi.maxnum_f64(point, lo), hi)
+    // Interpolation and p*n both round. Test each selected cell's
+    // endpoints against the original window in matching units.
+    // The inclusive map endpoint belongs to the last texel.
+    while value > low && high < 1.0 && ffi.floor_f64(value * nf) / nf >= high {
+        value = ffi.lml_next_double_down(value)
+    }
+    while value < high && (ffi.floor_f64(value * nf) + 1.0 as f64) / nf <= low {
+        value = ffi.lml_next_double_up(value)
+    }
+    return value
 }
 
 fn window(fr: rec.Frame, points: usize, p: rec.Vec3f, full: bool) -> rec.F64x4 {
@@ -156,17 +157,123 @@ fn window(fr: rec.Frame, points: usize, p: rec.Vec3f, full: bool) -> rec.F64x4 {
     let c: rec.Vec3f = codec.read_vec3f(points + 2 as usize * layout.VEC3F_SIZE)
     let pa: rec.Vec3f = linalg_shims.vec3_sub(a, p)
     let pc: rec.Vec3f = linalg_shims.vec3_sub(c, p)
-    let qa: rec.PortalMap = project(fr, linalg_shims.vec3_normalize(pa))
-    let qc: rec.PortalMap = project(fr, linalg_shims.vec3_normalize(pc))
-    let front0: bool = qa.jacobian > 0.0
-    let front: bool = front0 && (qc.jacobian > 0.0)
-    let b0: rec.F64x4 = rec.F64x4 { x: qa.uv.x, y: 0.0, z: 0.0, w: 0.0 }
-    let b1: rec.F64x4 = vec.with_f64x4_1(b0, qa.uv.y)
-    let b2: rec.F64x4 = vec.with_f64x4_2(b1, qc.uv.x)
-    let b3: rec.F64x4 = vec.with_f64x4_3(b2, qc.uv.y)
-    let bd: rec.F64x4 = b3
-    let out: rec.F64x4 = if front { b3 } else { rec.zero_f64x4() }
-    return out
+    // A corner is visible if its local z is positive, regardless of the Jacobian.
+    let la = linalg_shims.frame_to_local(fr, linalg_shims.vec3_normalize(pa))
+    let lc = linalg_shims.frame_to_local(fr, linalg_shims.vec3_normalize(pc))
+    if !(la.z > 0.0 && lc.z > 0.0) { return rec.zero_f64x4() }
+    let au = axis(la.x, la.z)
+    let av = axis(la.y, la.z)
+    let cu = axis(lc.x, lc.z)
+    let cv = axis(lc.y, lc.z)
+    return rec.F64x4 {
+        x: ffi.minnum_f64(au, cu), y: ffi.minnum_f64(av, cv),
+        z: ffi.maxnum_f64(au, cu), w: ffi.maxnum_f64(av, cv)
+    }
+}
+
+// A sample must project back into both the clipped window and its original
+// texel. PDF_Li uses the direction as given, Le and PDF_Le normalize the ray.
+type PortalDraw {
+    uv: rec.Vec2f,
+    dir: rec.PortalDir,
+}
+
+fn near_edge(p: f64, lo: f64, hi: f64, n: f64, error: f64) -> bool {
+    let t = p * n
+    let f = t - ffi.floor_f64(t)
+    return ffi.minnum_f64(p - lo, hi - p) <= error || ffi.minnum_f64(f, 1.0 as f64 - f) <= error * n
+}
+
+fn miss(p: f64, a: f64, b: f64, lo: f64, hi: f64, n: f64) -> i32 {
+    let cell = ffi.minnum_f64(ffi.floor_f64(p * n), n - 1.0 as f64)
+    let q = ffi.minnum_f64(a, b)
+    let r = ffi.maxnum_f64(a, b)
+    if q < lo || q * n < cell { return -1 }
+    if r > hi || (cell < n - 1.0 as f64 && r * n >= cell + 1.0 as f64) { return 1 }
+    return 0
+}
+
+fn retry(p: f64, a: f64, b: f64, lo: f64, hi: f64, n: f64, side: i32, pole: f64, k: i32) -> f64 {
+    let cell = ffi.minnum_f64(ffi.floor_f64(p * n), n - 1.0 as f64)
+    let left = ffi.maxnum_f64(lo, cell / n)
+    let right = ffi.minnum_f64(hi, (cell + 1.0 as f64) / n)
+    var center = (left + right) * 0.5 as f64
+    // The midpoint of a one-ULP overlap may round into another texel.
+    while center > p && ffi.floor_f64(center * n) > cell {
+        center = ffi.lml_next_double_down(center)
+    }
+    while center < p && ffi.floor_f64(center * n) < cell {
+        center = ffi.lml_next_double_up(center)
+    }
+    // A rounded dominant component at a pole can erase the other coordinate.
+    if p < pole && p < center { return ffi.minnum_f64(center, pole) }
+    if p > 1.0 as f64 - pole && p > center { return ffi.maxnum_f64(center, 1.0 as f64 - pole) }
+    if side == 0 { return p }
+    if k == 6 {
+        let mid = (lo + hi) * 0.5 as f64
+        if ffi.floor_f64(mid * n) == cell { return mid }
+        return center
+    }
+    if k >= 7 {
+        var neighbor = if k == 7 { lo } else { hi }
+        if ffi.floor_f64(neighbor * n) != cell {
+            neighbor = if k == 7 { ffi.lml_next_double_down(center) } else { ffi.lml_next_double_up(center) }
+        }
+        if neighbor >= lo && neighbor <= hi && ffi.floor_f64(neighbor * n) == cell { return neighbor }
+        return center
+    }
+    let q = if side < 0 { ffi.minnum_f64(a, b) } else { ffi.maxnum_f64(a, b) }
+    let corrected = p + (p - q)
+    if side < 0 { return ffi.minnum_f64(center, ffi.lml_next_double_up(corrected)) }
+    return ffi.maxnum_f64(center, ffi.lml_next_double_down(corrected))
+}
+
+fn reproject(fr: rec.Frame, box: rec.F64x4, n: f64, sx: f64, sy: f64, emitted: bool) -> PortalDraw {
+    var uv = rec.Vec2f { x: sx, y: sy }
+    var d = direction(fr, sx, sy)
+    let error = float_bits.gamma(8) + ffi.fabs_f64(linalg_shims.vec3_dot(fr.x, fr.y))
+    let z = linalg_shims.vec3_dot(fr.z, d.wi)
+    if z > 0.0 && !near_edge(sx, box.x, box.z, n, error / z) && !near_edge(sy, box.y, box.w, n, error / z) {
+        return PortalDraw { uv: uv, dir: d }
+    }
+
+    // Correct the projected residual first. If rounding stalls, try the
+    // interior and the two ends of the overlap before giving up.
+    var k: i32 = 0
+    while k <= 9 {
+        let direct = project(fr, d.wi)
+        let length = linalg_shims.vec3_len(d.wi)
+        var ray = direct
+        if length != 1.0 {
+            let wi = rec.Vec3f { x: d.wi.x / length, y: d.wi.y / length, z: d.wi.z / length }
+            ray = project(fr, wi)
+        }
+        let valid = direct.jacobian > 0.0 && ray.jacobian > 0.0
+        let a = if direct.jacobian > 0.0 { direct.uv } else { uv }
+        let b = if ray.jacobian > 0.0 { ray.uv } else { uv }
+        let mx = miss(uv.x, a.x, b.x, box.x, box.z, n)
+        let my = miss(uv.y, a.y, b.y, box.y, box.w, n)
+        if valid && mx == 0 && my == 0 {
+            if k != 0 {
+                let jac = if emitted { ray.jacobian } else { direct.jacobian }
+                d = rec.PortalDir { wi: d.wi, jacobian: jac }
+            }
+            return PortalDraw { uv: uv, dir: d }
+        }
+        if k == 9 { break }
+        let px = if valid && my == 0 { 0.0 as f64 } else { error * n }
+        let py = if valid && mx == 0 { 0.0 as f64 } else { error * n }
+        let nx = retry(uv.x, a.x, b.x, box.x, box.z, n, mx, px, k)
+        let ny = retry(uv.y, a.y, b.y, box.y, box.w, n, my, py, k)
+        if nx == uv.x && ny == uv.y {
+            if k < 6 { k = 5 }
+        } else {
+            uv = rec.Vec2f { x: nx, y: ny }
+            d = direction(fr, nx, ny)
+        }
+        k = k + 1
+    }
+    return PortalDraw { uv: uv, dir: rec.zero_portal_dir() }
 }
 
 // SampleLe, PDF_Le and BDPT emission use the full map.
@@ -194,7 +301,7 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
     if sample {
         let sx: f64 = invert(sat, n, box, total, u.x, 0)
         let scaled: f64 = sx * nf
-        var lo: f64 = ffi.floor_f64(scaled) / nf
+        var lo: f64 = ffi.minnum_f64(ffi.floor_f64(scaled), nf - 1.0 as f64) / nf
         var hi: f64 = ffi.ceil_f64(scaled) / nf
         if lo == hi {
             let step: f64 = 1.0 / nf
@@ -211,11 +318,11 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
             return rec.zero_portal_sample()
         }
         let sy: f64 = invert(sat, n, bc, cm, u.y, 1)
-        let d: rec.PortalDir = direction(fr, sx, sy)
-        dir = d.wi
-        j = d.jacobian
-        x = sx
-        y = sy
+        let draw = reproject(fr, box, nf, sx, sy, full)
+        dir = draw.dir.wi
+        j = draw.dir.jacobian
+        x = draw.uv.x
+        y = draw.uv.y
     } else {
         // PDF_Li takes the supplied direction, while PDF_Le takes a ray.
         let wi: rec.Vec3f = if full { linalg_shims.vec3_normalize(w) } else { w }

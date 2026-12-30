@@ -223,6 +223,74 @@ TEST(NanoVDBMedium, TranslatedDensityAndTemperature) {
     }
 }
 
+TEST(NanoVDBMedium, MajorantIncludesRoundedCellBoundary) {
+    // The upper y face of cell 12 maps just above index 13 in both
+    // precisions. With one voxel of filter padding, v4 rounds up to 15.
+    // Missing that voxel would skip a distance draw, even in empty space.
+    constexpr double spacing = .31;
+    nanovdb::GridBuilder<float> builder(0.f);
+    builder.setGridClass(nanovdb::GridClass::FogVolume);
+    auto edit = builder.getAccessor();
+    edit.setValue(nanovdb::Coord(0, 0, 0), 1.f);
+    edit.setValue(nanovdb::Coord(32, 15, 32), 1.f);
+    edit.setValue(nanovdb::Coord(63, 63, 63), 1.f);
+    auto grid = builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+        spacing, nanovdb::Vec3d(0, 0, 0), "density");
+    ConstantSpectrum one(1);
+    NanoVDBMedium volume(Transform(), &one, &one, 1, 0, std::move(grid), {}, 0, 0, 1,
+                         Allocator());
+
+    // Stay inside cell (32, 12, 32) so adjacent majorants cannot mask a miss.
+    Point3f p(Float(32.5 * spacing), Float(12.5 * spacing), Float(32.5 * spacing));
+    Ray ray(p, Vector3f(1, 0, 0), 0, &volume);
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    EXPECT_EQ(volume.SamplePoint(p, lambda).sigma_a, SampledSpectrum(0.f));
+    auto iter = volume.SampleRay(ray, Float(spacing / 4), lambda);
+    auto seg = iter.Next();
+    ASSERT_TRUE(seg.has_value());
+    EXPECT_EQ(seg->sigma_maj, SampledSpectrum(2.f));
+    EXPECT_FALSE(iter.Next().has_value());
+}
+
+TEST(NanoVDBMedium, MajorantIncludesInactiveValuesAndMissingTiles) {
+    nanovdb::GridBuilder<float> builder(.125f);
+    builder.setGridClass(nanovdb::GridClass::FogVolume);
+    auto edit = builder.getAccessor();
+    edit.setValue(nanovdb::Coord(-4096, 0, 0), 1.f);
+    edit.setValue(nanovdb::Coord(-2048, 32, 32), 1.f);
+    edit.setValue(nanovdb::Coord(8191, 63, 63), 1.f);
+    auto handle = builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+        1, nanovdb::Vec3d(0, 0, 0), "density");
+
+    // The sampler reads stored values regardless of the active mask. This
+    // voxel is outside the leaf's active bounds but inside the grid bounds.
+    auto &tree = handle.grid<float>()->tree();
+    nanovdb::Coord ijk(-2044, 32, 32);
+    auto *leaves = tree.getFirstNode<0>();
+    for (uint32_t i = 0; i < tree.nodeCount(0); ++i)
+        if (leaves[i].origin() == nanovdb::Coord(-2048, 32, 32))
+            leaves[i].setValueOnly(ijk, 7.f);
+    ASSERT_EQ(tree.getValue(ijk), 7.f);
+    EXPECT_FALSE(tree.isActive(ijk));
+
+    ConstantSpectrum one(1);
+    NanoVDBMedium volume(Transform(), &one, &one, 1, 0, std::move(handle), {}, 0, 0, 1,
+                         Allocator());
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    auto check = [&](Float x, Float expected) {
+        Point3f p(x, 32, 32);
+        EXPECT_EQ(volume.SamplePoint(p, lambda).sigma_a, SampledSpectrum(expected));
+        Ray ray(p, Vector3f(1, 0, 0), 0, &volume);
+        auto iter = volume.SampleRay(ray, 1, lambda);
+        auto seg = iter.Next();
+        ASSERT_TRUE(seg.has_value());
+        EXPECT_EQ(seg->sigma_maj[0], 2 * expected);
+    };
+    check(-2044, 7);
+    check(-512, .125f);  // Constant tile within a stored root child.
+    check(1024, .125f);  // Missing root tile between the two stored tiles.
+}
+
 TEST(NanoVDBMedium, TrilinearPrecisionAtLeafBoundaries) {
     // Differences across adjacent z samples require promotion before
     // subtracting the two float voxels in a double-precision build.

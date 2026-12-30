@@ -22,10 +22,8 @@
 #include <nanovdb/util/IO.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <limits>
-#include <memory>
 
 namespace pbrt {
 
@@ -49,9 +47,25 @@ int SafeCeilToInt(double v) {
     return int(c);
 }
 
-void ComputeCellIndexBounds(const nanovdb::FloatGrid *grid, const Bounds3f &wb,
-                            const nanovdb::BBox<nanovdb::Coord> &bbox, int &nx0,
-                            int &nx1, int &ny0, int &ny1, int &nz0, int &nz1) {
+// A cell's inclusive voxel range, expressed relative to its containing node.
+// Clipping before subtracting keeps offsets in range even at the signed limits.
+struct VoxelRange {
+    nanovdb::Coord lo, hi;
+
+    bool ClipTo(const nanovdb::Coord &origin, int dim, VoxelRange *local) const {
+        for (int k = 0; k < 3; ++k) {
+            int first = std::max(lo[k], origin[k]);
+            int last = std::min(hi[k], origin[k] + (dim - 1));
+            if (first > last)
+                return false;
+            local->lo[k] = first - origin[k];
+            local->hi[k] = last - origin[k];
+        }
+        return true;
+    }
+};
+
+VoxelRange ComputeCellIndexBounds(const nanovdb::FloatGrid *grid, const Bounds3f &wb) {
     const double wx[2] = {double(wb.pMin.x), double(wb.pMax.x)};
     const double wy[2] = {double(wb.pMin.y), double(wb.pMax.y)};
     const double wz[2] = {double(wb.pMin.z), double(wb.pMax.z)};
@@ -70,12 +84,72 @@ void ComputeCellIndexBounds(const nanovdb::FloatGrid *grid, const Bounds3f &wb,
         }
     }
     constexpr double delta = 1.0;  // Filter slop
-    nx0 = std::max(SafeFloorToInt(iMin[0] - delta), bbox.min()[0]);
-    nx1 = std::min(SafeCeilToInt(iMax[0] + delta), bbox.max()[0]);
-    ny0 = std::max(SafeFloorToInt(iMin[1] - delta), bbox.min()[1]);
-    ny1 = std::min(SafeCeilToInt(iMax[1] + delta), bbox.max()[1]);
-    nz0 = std::max(SafeFloorToInt(iMin[2] - delta), bbox.min()[2]);
-    nz1 = std::min(SafeCeilToInt(iMax[2] + delta), bbox.max()[2]);
+    const auto &bbox = grid->indexBBox();
+    VoxelRange r;
+    for (int k = 0; k < 3; ++k) {
+        r.lo[k] = std::max(SafeFloorToInt(iMin[k] - delta), bbox.min()[k]);
+        r.hi[k] = std::min(SafeCeilToInt(iMax[k] + delta), bbox.max()[k]);
+    }
+    return r;
+}
+
+// Visit only the child slots intersecting the cell, using the same values as
+// tree.getValue(). Inactive voxels and constant tiles can have nonzero values.
+template <typename Node>
+float MaxDensityInNode(const Node &node, const VoxelRange &r) {
+    constexpr int stride = Node::DIM >> Node::LOG2DIM;
+    float result = 0;
+    for (int x = r.lo[0] / stride; x <= r.hi[0] / stride; ++x)
+        for (int y = r.lo[1] / stride; y <= r.hi[1] / stride; ++y) {
+            int row = ((x << Node::LOG2DIM) | y) << Node::LOG2DIM;
+            for (int z = r.lo[2] / stride; z <= r.hi[2] / stride; ++z) {
+                uint32_t i = row | z;
+                if constexpr (Node::LEVEL == 0)
+                    result = std::max(result, node.getValue(i));
+                else if (node.childMask().isOn(i)) {
+                    VoxelRange child;
+                    nanovdb::Coord origin(x * stride, y * stride, z * stride);
+                    if (r.ClipTo(origin, stride, &child))
+                        result = std::max(
+                            result, MaxDensityInNode(*node.data()->getChild(i), child));
+                } else
+                    result = std::max(result, node.data()->mTable[i].value);
+            }
+        }
+    return result;
+}
+
+float MaxDensityInCell(const nanovdb::FloatGrid *grid, const Bounds3f &wb) {
+    // Start with exactly the reference cell bounds. Projecting expanded leaves
+    // back to cells can round across a boundary and lose a filter neighbor.
+    VoxelRange r = ComputeCellIndexBounds(grid, wb);
+    using Root = nanovdb::FloatGrid::TreeType::RootType;
+    constexpr int dim = Root::ChildNodeType::DIM;
+    uint64_t remaining = 1;
+    for (int k = 0; k < 3; ++k) {
+        if (r.lo[k] > r.hi[k])
+            return 0;
+        int first = r.lo[k] & ~(dim - 1);
+        remaining *= (int64_t(r.hi[k]) - first) / dim + 1;
+    }
+
+    // Only stored root tiles need visiting. A missing tile contributes the
+    // background, which need not be zero or smaller than the stored values.
+    const auto &root = grid->tree().root();
+    float result = 0;
+    for (uint32_t i = 0; i < root.tileCount(); ++i) {
+        const auto *tile = root.data()->tile(i);
+        VoxelRange local;
+        if (!r.ClipTo(tile->origin(), dim, &local))
+            continue;
+        float value = tile->isChild()
+                          ? MaxDensityInNode(*root.data()->getChild(tile), local)
+                          : tile->value;
+        result = std::max(result, value);
+        if (--remaining == 0)
+            return result;
+    }
+    return std::max(result, root.background());
 }
 
 }  // namespace
@@ -618,201 +692,15 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
         }
     }
 
-    // Initialize majorantGrid
-#if 0
-    // For debugging: single, medium-wide majorant...
-    majorantGridRes = Point3i(1, 1, 1);
-    Float minDensity, maxDensity;
-    densityFloatGrid->tree().extrema(minDensity, maxDensity);
-    majorantGrid.Set(0, 0, 0, maxDensity);
-#else
     LOG_VERBOSE("Starting nanovdb grid GetMaxDensityGrid()");
-
-    const int gridSize = majorantGrid.res.x * majorantGrid.res.y * majorantGrid.res.z;
-    const auto &tree = densityFloatGrid->tree();
-    const bool hasConstantTiles =
-        (tree.activeTileCount(0) + tree.activeTileCount(1) + tree.activeTileCount(2)) > 0;
-    const float bgVal = std::max(0.f, tree.background());
-
-    if (densityFloatGrid->isSequential<0>() && !hasConstantTiles) {
-        using LeafT = nanovdb::FloatGrid::TreeType::LeafNodeType;
-        const uint32_t numLeaves = tree.nodeCount(0);
-        const LeafT *leaves = tree.getFirstNode<0>();
-        const bool hasMinMax = densityFloatGrid->hasMinMax();
-        const bool hasBBox = densityFloatGrid->hasBBox();
-        const auto gridBBox = densityFloatGrid->indexBBox();
-
-        std::unique_ptr<std::atomic<float>[]> atomicMaxGrid(
-            new std::atomic<float>[gridSize]);
-        for (int i = 0; i < gridSize; ++i)
-            atomicMaxGrid[i].store(bgVal, std::memory_order_relaxed);
-
-        if (numLeaves > 0 && leaves) {
-            ParallelFor(0, numLeaves, [&](int64_t leafIdx) {
-                const LeafT &leaf = leaves[leafIdx];
-                if (!leaf.isActive())
-                    return;
-
-                nanovdb::BBox<nanovdb::Coord> lb =
-                    hasBBox ? leaf.bbox()
-                            : nanovdb::BBox<nanovdb::Coord>(
-                                  leaf.origin(), leaf.origin() + nanovdb::Coord(7));
-                int lbMinX = std::max(lb.min()[0], gridBBox.min()[0]);
-                int lbMinY = std::max(lb.min()[1], gridBBox.min()[1]);
-                int lbMinZ = std::max(lb.min()[2], gridBBox.min()[2]);
-                int lbMaxX = std::min(lb.max()[0], gridBBox.max()[0]);
-                int lbMaxY = std::min(lb.max()[1], gridBBox.max()[1]);
-                int lbMaxZ = std::min(lb.max()[2], gridBBox.max()[2]);
-                if (lbMinX > lbMaxX || lbMinY > lbMaxY || lbMinZ > lbMaxZ)
-                    return;
-
-                float leafMax = bgVal;
-                if (hasMinMax) {
-                    leafMax = leaf.maximum();
-                } else {
-                    const float *vals = leaf.data()->mValues;
-                    for (uint32_t i = 0; i < LeafT::SIZE; ++i)
-                        leafMax = std::max(leafMax, vals[i]);
-                }
-                if (leafMax <= bgVal)
-                    return;
-
-                // Map leaf's active index bbox expanded by +-2 (conservatively covers
-                // filter slop delta=1 plus floor/ceil rounding) to world space.
-                const double exMin[3] = {double(lbMinX) - 2, double(lbMinY) - 2,
-                                         double(lbMinZ) - 2};
-                const double exMax[3] = {double(lbMaxX) + 2, double(lbMaxY) + 2,
-                                         double(lbMaxZ) + 2};
-                Bounds3f leafWorldBounds;
-                for (int corner = 0; corner < 8; ++corner) {
-                    nanovdb::Vec3R idxP((corner & 1) ? exMax[0] : exMin[0],
-                                        (corner & 2) ? exMax[1] : exMin[1],
-                                        (corner & 4) ? exMax[2] : exMin[2]);
-                    nanovdb::Vec3R wp = densityFloatGrid->indexToWorld(idxP);
-                    leafWorldBounds =
-                        Union(leafWorldBounds, Point3f(wp[0], wp[1], wp[2]));
-                }
-
-                Vector3f offMin = bounds.Offset(leafWorldBounds.pMin);
-                Vector3f offMax = bounds.Offset(leafWorldBounds.pMax);
-                int x0 = Clamp(int(std::floor(offMin.x * majorantGrid.res.x)), 0,
-                               majorantGrid.res.x - 1);
-                int x1 = Clamp(int(std::floor(offMax.x * majorantGrid.res.x)), 0,
-                               majorantGrid.res.x - 1);
-                int y0 = Clamp(int(std::floor(offMin.y * majorantGrid.res.y)), 0,
-                               majorantGrid.res.y - 1);
-                int y1 = Clamp(int(std::floor(offMax.y * majorantGrid.res.y)), 0,
-                               majorantGrid.res.y - 1);
-                int z0 = Clamp(int(std::floor(offMin.z * majorantGrid.res.z)), 0,
-                               majorantGrid.res.z - 1);
-                int z1 = Clamp(int(std::floor(offMax.z * majorantGrid.res.z)), 0,
-                               majorantGrid.res.z - 1);
-
-                const float *leafValues = leaf.data()->mValues;
-                for (int z = z0; z <= z1; ++z) {
-                    for (int y = y0; y <= y1; ++y) {
-                        for (int x = x0; x <= x1; ++x) {
-                            int cellIdx =
-                                x + majorantGrid.res.x * (y + majorantGrid.res.y * z);
-                            float cur =
-                                atomicMaxGrid[cellIdx].load(std::memory_order_relaxed);
-                            if (leafMax <= cur)
-                                continue;
-
-                            Bounds3f wb(
-                                bounds.Lerp(Point3f(Float(x) / majorantGrid.res.x,
-                                                    Float(y) / majorantGrid.res.y,
-                                                    Float(z) / majorantGrid.res.z)),
-                                bounds.Lerp(Point3f(Float(x + 1) / majorantGrid.res.x,
-                                                    Float(y + 1) / majorantGrid.res.y,
-                                                    Float(z + 1) / majorantGrid.res.z)));
-                            int nx0, nx1, ny0, ny1, nz0, nz1;
-                            ComputeCellIndexBounds(densityFloatGrid, wb, gridBBox, nx0,
-                                                   nx1, ny0, ny1, nz0, nz1);
-
-                            int ix0 = std::max(nx0, lbMinX);
-                            int ix1 = std::min(nx1, lbMaxX);
-                            if (ix0 > ix1)
-                                continue;
-                            int iy0 = std::max(ny0, lbMinY);
-                            int iy1 = std::min(ny1, lbMaxY);
-                            if (iy0 > iy1)
-                                continue;
-                            int iz0 = std::max(nz0, lbMinZ);
-                            int iz1 = std::min(nz1, lbMaxZ);
-                            if (iz0 > iz1)
-                                continue;
-
-                            float cellMax;
-                            if (ix0 == lbMinX && ix1 == lbMaxX && iy0 == lbMinY &&
-                                iy1 == lbMaxY && iz0 == lbMinZ && iz1 == lbMaxZ) {
-                                cellMax = leafMax;
-                            } else {
-                                cellMax = cur;
-                                for (int64_t nx = ix0; nx <= ix1; ++nx) {
-                                    uint32_t ox = (uint32_t(nx) & 7u) << 6;
-                                    for (int64_t ny = iy0; ny <= iy1; ++ny) {
-                                        uint32_t oxy = ox | ((uint32_t(ny) & 7u) << 3);
-                                        for (int64_t nz = iz0; nz <= iz1; ++nz) {
-                                            float v =
-                                                leafValues[oxy | (uint32_t(nz) & 7u)];
-                                            if (v > cellMax)
-                                                cellMax = v;
-                                        }
-                                    }
-                                }
-                            }
-
-                            while (cellMax > cur &&
-                                   !atomicMaxGrid[cellIdx].compare_exchange_weak(
-                                       cur, cellMax, std::memory_order_relaxed)) {
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        for (int i = 0; i < gridSize; ++i)
-            majorantGrid.voxels[i] = atomicMaxGrid[i].load(std::memory_order_relaxed);
-    } else {
-        ParallelFor(0, gridSize, [&](size_t index) {
-            // Indices into majorantGrid
-            int x = index % majorantGrid.res.x;
-            int y = (index / majorantGrid.res.x) % majorantGrid.res.y;
-            int z = index / (majorantGrid.res.x * majorantGrid.res.y);
-            CHECK_EQ(index, x + majorantGrid.res.x * (y + majorantGrid.res.y * z));
-
-            // World (aka medium) space bounds of this max grid cell
-            Bounds3f wb(bounds.Lerp(Point3f(Float(x) / majorantGrid.res.x,
-                                            Float(y) / majorantGrid.res.y,
-                                            Float(z) / majorantGrid.res.z)),
-                        bounds.Lerp(Point3f(Float(x + 1) / majorantGrid.res.x,
-                                            Float(y + 1) / majorantGrid.res.y,
-                                            Float(z + 1) / majorantGrid.res.z)));
-
-            // Compute corresponding NanoVDB index-space bounds in floating-point
-            // by transforming all 8 world-space cell corners, then round conservatively.
-            auto bbox = densityFloatGrid->indexBBox();
-            int nx0, nx1, ny0, ny1, nz0, nz1;
-            ComputeCellIndexBounds(densityFloatGrid, wb, bbox, nx0, nx1, ny0, ny1, nz0,
-                                   nz1);
-
-            float maxValue = 0;
-            auto accessor = densityFloatGrid->getAccessor();
-            // The inclusive upper bound can be INT_MAX.
-            for (int64_t nz = nz0; nz <= nz1; ++nz)
-                for (int64_t ny = ny0; ny <= ny1; ++ny)
-                    for (int64_t nx = nx0; nx <= nx1; ++nx)
-                        maxValue = std::max(
-                            maxValue, accessor.getValue({int(nx), int(ny), int(nz)}));
-
-            majorantGrid.Set(x, y, z, maxValue);
-        });
-    }
-
+    const Point3i res = majorantGrid.res;
+    ParallelFor(0, res.x * res.y * res.z, [&](int64_t index) {
+        int x = index % res.x, y = (index / res.x) % res.y, z = index / (res.x * res.y);
+        Bounds3f cell = majorantGrid.VoxelBounds(x, y, z);
+        Bounds3f wb(bounds.Lerp(cell.pMin), bounds.Lerp(cell.pMax));
+        majorantGrid.Set(x, y, z, MaxDensityInCell(densityFloatGrid, wb));
+    });
     LOG_VERBOSE("Finished nanovdb grid GetMaxDensityGrid()");
-#endif
 }
 
 std::string NanoVDBMedium::ToString() const {

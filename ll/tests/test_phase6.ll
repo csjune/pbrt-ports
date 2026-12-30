@@ -2627,7 +2627,7 @@ entry:
   %ok = icmp ne i32 %status, 0
   %nmp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
   %nm = load i32, ptr %nmp, align 4
-  %m_ok = icmp eq i32 %nm, 8
+  %m_ok = icmp eq i32 %nm, 9
   %parsed = and i1 %ok, %m_ok
   call void @p6_check(i1 %parsed)
   br i1 %parsed, label %sample, label %done
@@ -2646,7 +2646,8 @@ loop:
   %i = phi i32 [ 1, %sample ], [ %next, %advance ]
   %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %i
   call void @pbrt_material_bake(ptr %mat, ptr %textures, i32 %nt)
-  %subsurface = icmp sge i32 %i, 6
+  %relative = sub i32 %i, 6
+  %subsurface = icmp ult i32 %relative, 2
   br i1 %subsurface, label %sss, label %surface
 surface:
   %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %i, ptr %textures, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f { float 0.5, float 0.5 }, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, i32 0, ptr %prep)
@@ -2662,11 +2663,15 @@ check:
   %slot0 = select i1 %cd, ptr %v1p, ptr %v0p
   %slot = select i1 %cc, ptr %v2p, ptr %slot0
   %v = load <4 x float>, ptr %slot, align 16
-  %color = icmp eq i32 %i, 4
+  %wide = icmp eq i32 %i, 4
+  %narrow = icmp eq i32 %i, 8
+  %color = or i1 %wide, %narrow
   br i1 %color, label %hair, label %check_spectrum
 hair:
   ; HairBxDF::SigmaAFromReflectance at the four wavelengths above.
-  %hair_match = fcmp oeq <4 x float> %v, <float f0x7F800000, float f0x3CE34A32, float f0x3BD0C393, float f0x7F800000>
+  %third = select i1 %narrow, float f0x7F800000, float f0x3BD0C393
+  %hair_ref = insertelement <4 x float> <float f0x7F800000, float f0x3CE34A32, float 0.0, float f0x7F800000>, float %third, i32 2
+  %hair_match = fcmp oeq <4 x float> %v, %hair_ref
   %hair_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %hair_match)
   call void @p6_check(i1 %hair_ok)
   br label %advance

@@ -12,3 +12,4 @@ Material "diffuse" "texture reflectance" "weights"
 Material "subsurface" "spectrum sigma_a" "samples.spd" "spectrum sigma_s" [360 1 830 1]
 Material "subsurface" "spectrum reflectance" "samples.spd"
     "spectrum mfp" [360 1 465.5 1 635 2 830 2]
+Material "hair" "spectrum color" [465.5 0.375 465.75 0.375]

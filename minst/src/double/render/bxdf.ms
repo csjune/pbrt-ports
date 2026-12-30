@@ -291,7 +291,8 @@ pub fn material_bake(mp: usize, textures: usize, n_tex: i32) {
                     let hcr: f64 = rgb_t0.x
                     let hcg: f64 = rgb_t0.y
                     let h_eq_rg: bool = hcr == hcg
-                    if h_eq_rg && (hcg == rgb_t0.z) {
+                    // A gray RGB proxy need not imply a constant spectral curve.
+                    if h_eq_rg && (hcg == rgb_t0.z) && materials.material_curve(mp, 1) == 0 {
                         let hcr_hi: f64 = ffi.minnum_f64(hcr, 1.0)
                         let hcr_neg: bool = hcr_hi < 0.0
                         let hcr_zero: bool = hcr_hi == 0.0

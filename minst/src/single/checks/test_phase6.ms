@@ -838,7 +838,7 @@ fn t_p6_material_spectra() {
     scene.scene_init(sc)
     let status = parser.parse_scene_file(mem.literal("tests/data/spectrum/materials.pbrt"), sc)
     let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
-    let parsed = status != 0 && nm == 8
+    let parsed = status != 0 && nm == 9
     p6_check(parsed)
     if parsed {
         let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
@@ -852,7 +852,7 @@ fn t_p6_material_spectra() {
         while i < nm {
             let mat = mats + i as usize * layout.PBRT_MATERIAL_SIZE
             bxdf.material_bake(mat, texs, nt)
-            if i < 6 {
+            if i < 6 || i == 8 {
                 let ready = bxdf.bsdf_prepare(mats, i, texs, rec.zero_vec3f(), 0, z, x, uv, rec.zero_texture_diffs(), z, wl, 0, prep)
                 p6_check(ready != 0)
                 if ready != 0 {
@@ -863,10 +863,11 @@ fn t_p6_material_spectra() {
                         slot = layout.PBRT_PREPARED_BSDF_SPEC2
                     }
                     let v = codec.read_f32x4(prep + slot)
-                    if i == 4 {
+                    if i == 4 || i == 8 {
                         // Zero reflectance outside the support gives infinite absorption.
                         let inf = mem.f32_from_bits(0x7f800000)
-                        p6_check(v.x == inf && v.y == 0.027745340019464493 as f32 && v.z == 0.006370970513671637 as f32 && v.w == inf)
+                        let expected_z = if i == 8 { inf } else { 0.006370970513671637 as f32 }
+                        p6_check(v.x == inf && v.y == 0.027745340019464493 as f32 && v.z == expected_z && v.w == inf)
                     } else if i == 5 {
                         p6_check(v.x == 0.125 && v.y == 0.3125 && v.z == 0.4375 && v.w == 0.125)
                     } else {

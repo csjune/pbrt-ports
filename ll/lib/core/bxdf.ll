@@ -674,7 +674,11 @@ bk_hair_col:
   %h_eq_rg = fcmp oeq float %hcr, %hcg
   %h_eq_gb = fcmp oeq float %hcg, %hcb
   %h_is_gray = and i1 %h_eq_rg, %h_eq_gb
-  br i1 %h_is_gray, label %bk_hair_col_gray, label %bk_hair_col_rgb
+  ; Only RGB gray is constant. An arbitrary curve may have a gray RGB proxy.
+  %h_curve = call ptr @material_curve(ptr %mp, i32 1)
+  %h_rgb_only = icmp eq ptr %h_curve, null
+  %h_constant = and i1 %h_is_gray, %h_rgb_only
+  br i1 %h_constant, label %bk_hair_col_gray, label %bk_hair_col_rgb
 bk_hair_col_gray:
   ; Gray reflectance has wavelength-constant albedo -> pre-bake exact constant sigma_a!
   %hcr_hi = call float @llvm.minnum.f32(float %hcr, float 1.0)

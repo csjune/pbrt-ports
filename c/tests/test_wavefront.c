@@ -717,6 +717,33 @@ static void test_wavefront_medium_weights(void) {
     for (i32 i = 0; i < 4; ++i) EXPECT_TRUE(beta[i] == PBRT_MIN_NORMAL);
 }
 
+static void test_subsurface_dimensions(void) {
+    EXPECT_TRUE(wf_sample_dim_base(2, false) == 20);
+    EXPECT_TRUE(wf_sample_dim_base(2, true) == 26);
+    PbrtSamplerKind kinds[] = {PBRT_SAMPLER_SOBOL, PBRT_SAMPLER_INDEPENDENT};
+    for (usize i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        PbrtSampler sampler;
+        pbrt_sampler_init(&sampler, kinds[i], 8, pt2i(16, 16), PBRT_RAND_FAST_OWEN, 7);
+        Point2i pixel = pt2i(5, 9);
+        WfSssSamples ss = wf_gen_sss_samples(&sampler, pixel, 3, 2);
+        Float next = pbrt_sampler_get_1d(&sampler);
+        pbrt_sampler_start_pixel(&sampler, pixel, 3, 26);
+        EXPECT_TRUE(ss.bounce.direct_uc == pbrt_sampler_get_1d(&sampler));
+        Vec2f direct = pbrt_sampler_get_2d(&sampler);
+        EXPECT_TRUE(ss.bounce.direct_u.x == direct.x && ss.bounce.direct_u.y == direct.y);
+        EXPECT_TRUE(ss.bounce.indirect_uc == pbrt_sampler_get_1d(&sampler));
+        Vec2f indirect = pbrt_sampler_get_2d(&sampler);
+        EXPECT_TRUE(ss.bounce.indirect_u.x == indirect.x && ss.bounce.indirect_u.y == indirect.y);
+        EXPECT_TRUE(ss.bounce.indirect_rr == pbrt_sampler_get_1d(&sampler));
+        EXPECT_TRUE(ss.probe_uc == pbrt_sampler_get_1d(&sampler));
+        Vec2f probe = pbrt_sampler_get_2d(&sampler);
+        EXPECT_TRUE(ss.probe_u.x == probe.x && ss.probe_u.y == probe.y);
+        pbrt_sampler_start_pixel(&sampler, pixel, 3, wf_sample_dim_base(3, true));
+        EXPECT_TRUE(next == pbrt_sampler_get_1d(&sampler));
+        pbrt_sampler_destroy(&sampler);
+    }
+}
+
 static void test_signed_filter_batch(void) {
     PbrtRGBPixel dst = {};
     PbrtFilmTilePixel pixel = pbrt_tile_pixel_load(&dst);
@@ -1133,6 +1160,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== P5-D C23 CPU Tiled Wavefront Integrator Test Suite (%d threads) ===\n",
              sys_parallel_nthreads());
 
+    if (!filter || c_streq(filter, "sss_dimensions"))
+        TEST_RUN(subsurface_dimensions);
     if (!filter || c_streq(filter, "signed_batch"))
         TEST_RUN(signed_filter_batch);
     if (!filter || c_streq(filter, "camera_sample")) {

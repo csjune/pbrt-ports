@@ -82,16 +82,13 @@ const WfRaySamples = struct {
 };
 
 const WfSssSamples = struct {
-    probe_uc: Float = 0.0,
-    probe_u: Vec2 = .{},
-    direct_uc: Float = 0.0,
-    direct_u: Vec2 = .{},
-    indirect_u: Vec2 = .{},
-    indirect_rr: Float = 0.0,
+    bounce: WfRaySamples,
+    probe_uc: Float,
+    probe_u: Vec2,
 };
 
 inline fn sampleDimBase(depth: i32, has_subsurface: bool) i32 {
-    return 6 + (if (has_subsurface) @as(i32, 14) else @as(i32, 7)) * depth;
+    return 6 + (if (has_subsurface) @as(i32, 10) else @as(i32, 7)) * depth;
 }
 
 inline fn genRaySamples(
@@ -122,22 +119,11 @@ inline fn genSssSamples(
     sample_idx: i32,
     depth: i32,
 ) WfSssSamples {
-    // Subsurface dimensions immediately follow the 7 primary bounce dimensions.
-    sampler.startPixel(p_pixel, sample_idx, sampleDimBase(depth, true) + 7);
+    // v4 reuses this bounce's lighting, scattering and roulette samples
+    // at the exit. Only the probe segment needs three extra dimensions.
+    const bounce = genRaySamples(sampler, p_pixel, sample_idx, depth, true);
     const probe_uc = sampler.get1D();
-    const probe_u = sampler.get2D();
-    const direct_uc = sampler.get1D();
-    const direct_u = sampler.get2D();
-    const indirect_u = sampler.get2D();
-    const indirect_rr = sampler.get1D();
-    return .{
-        .probe_uc = probe_uc,
-        .probe_u = probe_u,
-        .direct_uc = direct_uc,
-        .direct_u = direct_u,
-        .indirect_u = indirect_u,
-        .indirect_rr = indirect_rr,
-    };
+    return .{ .bounce = bounce, .probe_uc = probe_uc, .probe_u = sampler.get2D() };
 }
 
 inline fn samplerCaptureState(s: *const sampling.Sampler) u64 {
@@ -2363,12 +2349,12 @@ fn stageSubsurface(
         // 1. Exit Direct Lighting (NEE) -> ShadowRayQueue
         if (scene.lights.len > 0 and sw_bsdf.flags().isNonSpecular()) {
             if (scene.light_sampler) |*lsampler| {
-                if (lsampler.sample(exit_ctx, ss.direct_uc)) |sl| {
+                if (lsampler.sample(exit_ctx, ss.bounce.direct_uc)) |sl| {
                     if (sl.light_idx >= 0 and sl.pmf > 0.0) {
                         const light = &scene.lights[@intCast(sl.light_idx)];
                         const ls = light.sampleLi(
                             exit_ctx,
-                            ss.direct_u,
+                            ss.bounce.direct_u,
                             &swl,
                             true,
                             tex.evalAlphaCallback,
@@ -2421,7 +2407,7 @@ fn stageSubsurface(
         }
 
         // 2. Exit Sw Continuation Ray -> next_rays
-        const bs = sw_bsdf.sampleFSwl(exit_wo, 0.5, ss.indirect_u, .radiance, BxDFReflTransFlags.all, &swl);
+        const bs = sw_bsdf.sampleFSwl(exit_wo, ss.bounce.indirect_uc, ss.bounce.indirect_u, .radiance, BxDFReflTransFlags.all, &swl);
         if (bs.valid and bs.pdf > 0.0 and math.cfIsfinite(bs.pdf) and spec.specAnyNonzero(bs.f)) {
             const abs_cos = Vec3.absDotNormal(bs.wi, ns);
             var next_beta = (betap * bs.f * spec.specSplat(abs_cos)) / spec.specSplat(bs.pdf);
@@ -2434,7 +2420,7 @@ fn stageSubsurface(
                 const max_c = spec.specMaxComp(rr_beta);
                 if (max_c < 1.0 and depth > 1) {
                     const q_rr = types.fmax(0.0, 1.0 - max_c);
-                    if (ss.indirect_rr < q_rr) {
+                    if (ss.bounce.indirect_rr < q_rr) {
                         next_beta = spec.specZero();
                     } else {
                         next_beta = next_beta / spec.specSplat(1.0 - q_rr);
@@ -2913,6 +2899,29 @@ test "wavefront boundary parameters and normalized medium weights" {
     const weight = media.mediumWeight(tiny, spec.specSplat(1), types.float_min);
     const beta = tiny * weight;
     for (0..4) |i| try std.testing.expectEqual(types.float_min, beta[i]);
+}
+
+test "wavefront subsurface exit reuses bounce dimensions and appends one probe" {
+    const t = std.testing;
+    try t.expectEqual(@as(i32, 20), sampleDimBase(2, false));
+    try t.expectEqual(@as(i32, 26), sampleDimBase(2, true));
+    for ([_]sampling.SamplerKind{ .sobol, .independent }) |kind| {
+        var sampler = try sampling.Sampler.init(t.allocator, kind, 8, Point2i.init(16, 16), .fast_owen, 7);
+        defer sampler.deinit(t.allocator);
+        const pixel = Point2i.init(5, 9);
+        const ss = genSssSamples(&sampler, pixel, 3, 2);
+        const next = sampler.get1D();
+        sampler.startPixel(pixel, 3, 26);
+        try t.expectEqual(sampler.get1D(), ss.bounce.direct_uc);
+        try t.expectEqual(sampler.get2D(), ss.bounce.direct_u);
+        try t.expectEqual(sampler.get1D(), ss.bounce.indirect_uc);
+        try t.expectEqual(sampler.get2D(), ss.bounce.indirect_u);
+        try t.expectEqual(sampler.get1D(), ss.bounce.indirect_rr);
+        try t.expectEqual(sampler.get1D(), ss.probe_uc);
+        try t.expectEqual(sampler.get2D(), ss.probe_u);
+        sampler.startPixel(pixel, 3, sampleDimBase(3, true));
+        try t.expectEqual(sampler.get1D(), next);
+    }
 }
 
 test "wavefront signed filter batches retain RGB and add in sample order" {

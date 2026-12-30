@@ -40,53 +40,6 @@ enum : u8 {
     WF_FLAG_ANY_NON_SPEC = 1u << 1,
 };
 
-typedef struct WfRaySamples {
-    Float   direct_uc;
-    Vec2f direct_u;
-    Float   indirect_uc;
-    Vec2f indirect_u;
-    Float   indirect_rr;
-} WfRaySamples;
-
-typedef struct WfSssSamples {
-    Float   probe_uc;
-    Vec2f probe_u;
-    Float   direct_uc;
-    Vec2f direct_u;
-    Vec2f indirect_u;
-    Float   indirect_rr;
-} WfSssSamples;
-
-PBRT_INLINE i32 wf_sample_dim_base(i32 depth, bool has_subsurface) {
-    return 6 + (has_subsurface ? 14 : 7) * depth;
-}
-
-PBRT_INLINE WfRaySamples wf_gen_ray_samples(PbrtSampler *sampler, Point2i p_pixel,
-                                            i32 sample_idx, i32 depth, bool has_subsurface) {
-    pbrt_sampler_start_pixel(sampler, p_pixel, sample_idx, wf_sample_dim_base(depth, has_subsurface));
-    WfRaySamples rs;
-    rs.direct_uc   = pbrt_sampler_get_1d(sampler);
-    rs.direct_u    = pbrt_sampler_get_2d(sampler);
-    rs.indirect_uc = pbrt_sampler_get_1d(sampler);
-    rs.indirect_u  = pbrt_sampler_get_2d(sampler);
-    rs.indirect_rr = pbrt_sampler_get_1d(sampler);
-    return rs;
-}
-
-PBRT_INLINE WfSssSamples wf_gen_sss_samples(PbrtSampler *sampler, Point2i p_pixel,
-                                            i32 sample_idx, i32 depth) {
-    /* Subsurface dimensions immediately follow the 7 primary bounce dimensions */
-    pbrt_sampler_start_pixel(sampler, p_pixel, sample_idx, wf_sample_dim_base(depth, true) + 7);
-    WfSssSamples ss;
-    ss.probe_uc    = pbrt_sampler_get_1d(sampler);
-    ss.probe_u     = pbrt_sampler_get_2d(sampler);
-    ss.direct_uc   = pbrt_sampler_get_1d(sampler);
-    ss.direct_u    = pbrt_sampler_get_2d(sampler);
-    ss.indirect_u  = pbrt_sampler_get_2d(sampler);
-    ss.indirect_rr = pbrt_sampler_get_1d(sampler);
-    return ss;
-}
-
 PBRT_INLINE u64 wf_sampler_capture_state(const PbrtSampler *s) {
     if (s->kind == PBRT_SAMPLER_HALTON) return (u64)s->halton_index;
     if (s->kind == PBRT_SAMPLER_SOBOL)  return (u64)s->sobol_index;
@@ -1776,12 +1729,12 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
         if (scene->n_lights > 0 && bxdf_is_non_specular(pbrt_bsdf_flags(&sw_bsdf))) {
             i32 lid = -1;
             Float light_pmf = PBRT_F(0.0);
-            if (pbrt_light_sampler_sample(&scene->light_sampler, exit_ctx, ss.direct_uc,
+            if (pbrt_light_sampler_sample(&scene->light_sampler, exit_ctx, ss.bounce.direct_uc,
                                           &lid, &light_pmf) &&
                 lid >= 0 && light_pmf > PBRT_F(0.0)) {
                 const PbrtLight *light = &scene->lights[lid];
                 PbrtLightLiSample ls = pbrt_light_sample_li(
-                    light, exit_ctx, ss.direct_u, &swl, true,
+                    light, exit_ctx, ss.bounce.direct_u, &swl, true,
                     pbrt_tex_eval_alpha, (void *)&scene->textures);
                 if (ls.valid && ls.pdf > PBRT_F(0.0) && spec_any_nonzero(ls.L)) {
                     Vec3f wi = ls.wi;
@@ -1810,7 +1763,7 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
         }
 
         /* 2. Exit Sw Continuation Ray -> next_rays */
-        BSDFSample bs = pbrt_bsdf_sample_f(&sw_bsdf, exit_wo, PBRT_F(0.5), ss.indirect_u,
+        BSDFSample bs = pbrt_bsdf_sample_f(&sw_bsdf, exit_wo, ss.bounce.indirect_uc, ss.bounce.indirect_u,
                                            PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &swl);
         if (bs.valid && bs.pdf > PBRT_F(0.0) && cf_isfinite(bs.pdf) && spec_any_nonzero(bs.f)) {
             Float abs_cos = v3_abs_dot_normal(bs.wi, ns);
@@ -1824,7 +1777,7 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
                 Float max_c = spec_max_comp(rr_beta);
                 if (max_c < PBRT_F(1.0) && depth > 1) {
                     Float q_rr = cf_max(PBRT_F(0.0), PBRT_F(1.0) - max_c);
-                    if (ss.indirect_rr < q_rr)
+                    if (ss.bounce.indirect_rr < q_rr)
                         next_beta = spec_zero();
                     else
                         next_beta = next_beta / spec_splat(PBRT_F(1.0) - q_rr);

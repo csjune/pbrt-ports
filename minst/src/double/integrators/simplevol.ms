@@ -219,15 +219,18 @@ pub fn li(sc: usize, ray: rec.Ray, wavelengths: usize, samp: usize, acc_d: usize
             radiance = vec.fadd_f64x4(radiance, lights.light_area_l(light, normal, st, wo, lams))
         }
         var uv: rec.TextureDiffs = rec.zero_texture_diffs()
-        if has_diffs {
+        // Only the unscattered camera path can project its neighboring rays.
+        let live_diffs: bool = has_diffs && depth == 0
+        var approximate: bool = has_diffs
+        if live_diffs {
             let projected: rec.TextureDiffsFlagResult = film_camera.project_ray_diffs(si, ray_diff)
             if projected.flag {
                 uv = projected.value
-            } else {
-                if cam_md != 0 {
-                    uv = film_camera.si_texture_diffs_approx(camera, ray.time, cam_md, scale, si)
-                }
+                approximate = false
             }
+        }
+        if approximate && cam_md != 0 {
+            uv = film_camera.si_texture_diffs_approx(camera, ray.time, cam_md, scale, si)
         }
         let action: i32 = surface(sc, si, samp, lams, uv)
         if action != 0 {
@@ -236,7 +239,7 @@ pub fn li(sc: usize, ray: rec.Ray, wavelengths: usize, samp: usize, acc_d: usize
             }
             return radiance
         }
-        if has_diffs {
+        if live_diffs {
             ray_interaction.skip_ray_diffs(si, ray_diff)
         }
         let inside: usize = si + layout.SURFACE_INTERACTION_INSIDE

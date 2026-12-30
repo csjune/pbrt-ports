@@ -1200,8 +1200,8 @@ public sealed class SimpleVolPathIntegrator : RayIntegrator
                     return false;
                 }
                 beta *= ps.p / ps.pdf;
-                ray.o = p;
-                ray.d = ps.wi;
+                // A phase event breaks the incoming ray differentials.
+                ray = new RayDifferential(p, ps.wi, ray.time, ray.medium);
                 scattered = true;
                 return false;
             }
@@ -1317,8 +1317,8 @@ public sealed class VolPathIntegrator : RayIntegrator
                         beta *= ps.p / ps.pdf;
                         r_l = r_u / ps.pdf;
                         prevIntrContext = new LightSampleContext((Interaction)intr);
-                        ray.o = pScat;
-                        ray.d = ps.wi;
+                        // A phase event breaks the incoming ray differentials.
+                        ray = new RayDifferential(pScat, ps.wi, ray.time, ray.medium);
                         specularBounce = false;
                         anyNonSpecularBounces = true;
                         continue;
@@ -2286,8 +2286,8 @@ public sealed class VolPathIntegrator : RayIntegrator
                     r_l = r_u / ps.pdf;
                     prevIntrContext = new LightSampleContext((Interaction)intr);
                     scattered = true;
-                    ray.o = p;
-                    ray.d = ps.wi;
+                    // A phase event breaks the incoming ray differentials.
+                    ray = new RayDifferential(p, ps.wi, ray.time, ray.medium);
                     specularBounce = false;
                     anyNonSpecularBounces = true;
                 }

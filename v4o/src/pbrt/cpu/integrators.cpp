@@ -1317,8 +1317,8 @@ SampledSpectrum SimpleVolPathIntegrator::Li(RayDifferential ray,
 
                                 // Update state for recursive evaluation of $L_\roman{i}$
                                 beta *= ps->p / ps->pdf;
-                                ray.o = p;
-                                ray.d = ps->wi;
+                                // A phase event breaks the incoming ray differentials.
+                                ray = RayDifferential(p, ps->wi, ray.time, ray.medium);
                                 scattered = true;
                                 return false;
 
@@ -1795,8 +1795,8 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
                     beta *= ps->p / ps->pdf;
                     r_l = r_u / ps->pdf;
                     prevIntrContext = LightSampleContext(intr);
-                    ray.o = res.scatterP;
-                    ray.d = ps->wi;
+                    // A phase event breaks the incoming ray differentials.
+                    ray = RayDifferential(res.scatterP, ps->wi, ray.time, ray.medium);
                     specularBounce = false;
                     anyNonSpecularBounces = true;
                     continue;

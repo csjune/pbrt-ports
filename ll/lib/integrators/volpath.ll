@@ -1357,7 +1357,12 @@ area:
   br label %material
 material:
   %surface_L = phi <4 x float> [ %L, %on_hit ], [ %lit, %area ]
-  br i1 %has_diffs, label %project, label %sample
+  ; Boundary crossings preserve camera differentials. Phase scattering does not.
+  %direct = icmp eq i32 %depth, 0
+  %live = and i1 %has_diffs, %direct
+  br i1 %has_diffs, label %footprint, label %sample
+footprint:
+  br i1 %direct, label %project, label %approximate
 project:
   %pair = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %ray_diff)
   %uv0 = extractvalue { %struct.TextureDiffs, i1 } %pair, 0
@@ -1379,7 +1384,7 @@ fail:
 finish:
   ret <4 x float> %surface_L
 skip:
-  br i1 %has_diffs, label %skip_diffs, label %boundary
+  br i1 %live, label %skip_diffs, label %boundary
 skip_diffs:
   call void @pbrt_skip_ray_diffs(ptr %si, ptr %ray_diff)
   br label %boundary

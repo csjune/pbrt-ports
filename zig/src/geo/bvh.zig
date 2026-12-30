@@ -3950,6 +3950,12 @@ fn alphaTri8AnyTail(
 // 9. CWBVH8 8-Box SIMD Slab Test, Instance & Generic Primitive Helpers
 // ============================================================================
 
+// The reciprocal of a nonzero, subnormal direction may overflow even
+// when the face distance is finite. The caller handles parallel rays.
+inline fn slabDistance(offset: Float, d: Float, inv: Float) Float {
+    return if (m.isfinite(inv)) offset * inv else offset / d;
+}
+
 fn evalCwbvh8NodeSlow(
     node: *const CWBVH8Node,
     ray: Ray,
@@ -4003,8 +4009,8 @@ fn evalCwbvh8NodeSlow(
                 }
             } else {
                 const inv = 1.0 / rd[axis];
-                var tn = (bmn[axis] - ro[axis]) * inv;
-                var tf = (bmx[axis] - ro[axis]) * inv;
+                var tn = slabDistance(bmn[axis] - ro[axis], rd[axis], inv);
+                var tf = slabDistance(bmx[axis] - ro[axis], rd[axis], inv);
                 if (tn > tf) {
                     const tmp = tn;
                     tn = tf;
@@ -5334,8 +5340,8 @@ fn boundsIntersectRayRange(b: Bounds3, ray: Ray, t_max_in: Float) ?struct { t0: 
             if (o < bmin or o > bmax) return null;
         } else {
             const inv = 1.0 / d;
-            var t_near = (bmin - o) * inv;
-            var t_far = (bmax - o) * inv;
+            var t_near = slabDistance(bmin - o, d, inv);
+            var t_far = slabDistance(bmax - o, d, inv);
             if (t_near > t_far) {
                 const tmp = t_near;
                 t_near = t_far;
@@ -5479,7 +5485,7 @@ pub const KdTree = struct {
                     }
                     node_idx = first_child;
                 } else {
-                    const t_split = (split_pos - ro) * inv_dir[ax_u];
+                    const t_split = slabDistance(split_pos - ro, rd, inv_dir[ax_u]);
                     if (t_split > t_max or t_split <= 0.0) {
                         node_idx = first_child;
                     } else if (t_split < t_min) {
@@ -5597,7 +5603,7 @@ pub const KdTree = struct {
                     }
                     node_idx = first_child;
                 } else {
-                    const t_split = (split_pos - ro) * inv_dir[ax_u];
+                    const t_split = slabDistance(split_pos - ro, rd, inv_dir[ax_u]);
                     if (t_split > t_max or t_split <= 0.0) {
                         node_idx = first_child;
                     } else if (t_split < t_min) {
@@ -6055,6 +6061,37 @@ test "SAH/Middle/Equal/HLBVH CWBVH8 + SIMD8 Tri8 vs brute-force reference and Kd
         }
     }
     try t.expect(total_hits > 250);
+}
+
+test "subnormal slab directions preserve finite crossings in BVH and KdTree" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const delta: Float = if (types.float_as_double) 0x1p-1026 else 0x1p-130;
+    var vertices = [_]Vec3{ Vec3.init(0, 2, -1), Vec3.init(1, 2, 0), Vec3.init(0, 2, 1) };
+    var indices = [_]i32{ 0, 1, 2 };
+    var mesh = TriangleMesh{ .p = &vertices, .indices = &indices, .n_verts = 3, .n_tris = 1 };
+    var builder = BVHBuilder.init();
+    defer builder.deinit(alloc);
+    _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+    var bvh = try builder.build(alloc);
+    defer bvh.deinit(alloc);
+    var kd = try builder.buildKdTree(alloc, .{});
+    defer kd.deinit(alloc);
+    const cases = [_]struct { Float, Float, bool }{
+        .{ -1, 1, true },  .{ 1, -1, false }, .{ 3, -1, true },
+        .{ 0, 1, true },   .{ 0, -1, false }, .{ 0, 0, true },
+        .{ -1, 0, false },
+    };
+    for (cases) |c| {
+        const ray = Ray.init(Vec3.init(c[0] * delta, 0, 0), Vec3.init(c[1] * delta, 1, 0), 0, -1);
+        inline for (.{ &bvh, &kd }) |accel| {
+            const hit = accel.intersect(ray, 2, null, null, 0);
+            try t.expectEqual(c[2], hit != null);
+            if (hit) |h| try t.expectEqual(@as(Float, 2), h.t_hit);
+            try t.expectEqual(c[2], accel.intersectP(ray, 2, null, null, 0));
+            try t.expect(!accel.intersectP(ray, 1, null, null, 0));
+        }
+    }
 }
 
 test "projected triangles retain extreme areas, hit distance and shadow visibility" {

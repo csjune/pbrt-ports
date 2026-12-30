@@ -2061,6 +2061,38 @@ static void test_fp64_high_offset_precision(void) {
 }
 #endif
 
+static void test_cwbvh8_subnormal_slabs(void) {
+    // A nonzero direction whose reciprocal overflows crosses x=0 at t=1.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float delta = 0x1p-1026;
+#else
+    const Float delta = 0x1p-130f;
+#endif
+    Vec3f points[] = { vec3(0, 2, -1), vec3(1, 2, 0), vec3(0, 2, 1) };
+    i32 indices[] = { 0, 1, 2 };
+    PbrtTriangleMesh mesh = { .n_verts = 3, .n_tris = 1, .p = points, .indices = indices };
+    PbrtBVHBuilder bb;
+    pbrt_bvh_builder_init(&bb);
+    pbrt_bvh_builder_add_trimesh(&bb, &mesh, 7, -1, -1, -1, -1);
+    PbrtBVH bvh;
+    EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
+    const struct { i32 origin, direction; bool hits; } cases[] = {
+        { -1, 1, true }, { 1, -1, false }, { 3, -1, true },
+        { 0, 1, true }, { 0, -1, false }, { 0, 0, true }, { -1, 0, false }
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        Ray r = ray_make(vec3(cases[i].origin * delta, 0, 0),
+                         vec3(cases[i].direction * delta, 1, 0), 0, -1);
+        Float t = 0;
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&bvh, r, 2, nullptr, nullptr, 0) == cases[i].hits);
+        EXPECT_TRUE(pbrt_bvh_intersect(&bvh, r, 2, nullptr, nullptr, 0, nullptr, &t) == cases[i].hits);
+        if (cases[i].hits) EXPECT_TRUE(t == 2);
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&bvh, r, 1, nullptr, nullptr, 0));
+    }
+    pbrt_bvh_destroy(&bvh);
+    pbrt_bvh_builder_destroy(&bb);
+}
+
 static void test_cwbvh8_slab_cancellation(void) {
     /* 10 triangles spanning [-10000, 0] in X with a target quad at y = 0, x in [-1, 0].
      * Rays starting just inside bmax.x with dx > 0 must never be dropped by slab cancellation. */
@@ -2147,6 +2179,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(loop_subdiv);
     TEST_RUN(cwbvh8_worker_order);
     TEST_RUN(cwbvh8_vs_bruteforce);
+    TEST_RUN(cwbvh8_subnormal_slabs);
     TEST_RUN(cwbvh8_slab_cancellation);
     TEST_RUN(instance_point_bounds);
     TEST_RUN(tlas_blas_instancing);

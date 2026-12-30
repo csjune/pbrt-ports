@@ -2776,6 +2776,12 @@ PBRT_NOINLINE static bool alpha_tri8_any_tail(
  * 6. CWBVH8 8-Box SIMD Slab Test, Instance & Generic Primitive Helpers
  * ============================================================================ */
 
+/* For a nonzero subnormal direction, 1/d can overflow even when the
+ * distance to the face is finite. A parallel ray is handled separately. */
+PBRT_INLINE Float slab_distance(Float offset, Float d, Float inv) {
+    return cf_isinf(inv) ? offset / d : offset * inv;
+}
+
 #ifdef PBRT_FLOAT_AS_DOUBLE
 PBRT_NOINLINE PBRT_COLD static u32 eval_cwbvh8_node_slow(
     const PbrtCWBVH8Node *node, Ray ray, Float cur_tmax, Float8 *out_tmin) {
@@ -2796,8 +2802,8 @@ PBRT_NOINLINE PBRT_COLD static u32 eval_cwbvh8_node_slow(
                 if (ro[a] < bmn[a] || ro[a] > bmx[a]) { ok = false; break; }
             } else {
                 Float inv = 1.0 / rd[a];
-                Float tn = (bmn[a] - ro[a]) * inv;
-                Float tf = (bmx[a] - ro[a]) * inv;
+                Float tn = slab_distance(bmn[a] - ro[a], rd[a], inv);
+                Float tf = slab_distance(bmx[a] - ro[a], rd[a], inv);
                 if (tn > tf) { Float tmp = tn; tn = tf; tf = tmp; }
                 tf *= pad;
                 if (tn > t0) t0 = tn;
@@ -2870,8 +2876,8 @@ PBRT_NOINLINE PBRT_COLD static u32 eval_cwbvh8_node_slow(
                 if (ro[a] < bmn[a] || ro[a] > bmx[a]) { ok = false; break; }
             } else {
                 f32 inv = 1.0f / rd[a];
-                f32 tn = (bmn[a] - ro[a]) * inv;
-                f32 tf = (bmx[a] - ro[a]) * inv;
+                f32 tn = slab_distance(bmn[a] - ro[a], rd[a], inv);
+                f32 tf = slab_distance(bmx[a] - ro[a], rd[a], inv);
                 if (tn > tf) { f32 tmp = tn; tn = tf; tf = tmp; }
                 tf *= pad;
                 if (tn > t0) t0 = tn;

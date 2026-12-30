@@ -1341,14 +1341,14 @@ static void test_measured_brdf_rgl(void) {
     /* Construct a valid minimal isotropic RGL binary tensor_file in memory.
      * RGL dtype 10 always stores 32-bit IEEE-754 floats on disk (even in FP64 builds). */
     f32 phi_i[1]     = { 0.0f };
-    f32 theta_i[2]   = { 0.0f, 1.57079632679f };
-    f32 wls[2]       = { 400.0f, 700.0f };
-    f32 ndf[4]       = { 1.0f, 1.0f, 1.0f, 1.0f };
-    f32 sigma[4]     = { 0.5f, 0.5f, 0.5f, 0.5f };
-    f32 vndf[8]      = { 1.0f, 2.0f, 1.0f, 2.0f,  1.0f, 2.0f, 1.0f, 2.0f };
-    f32 lum[8]       = { 1.0f, 1.0f, 2.0f, 2.0f,  1.0f, 1.0f, 2.0f, 2.0f };
+    f32 theta_i[2]   = { 0.2f, 1.57f };
+    f32 wls[2]       = { 362.7f, 828.125f };
+    f32 ndf[4]       = { 0.625f, 1, 0.375f, 0.8125f };
+    f32 sigma[4]     = { 0.5f, 0.3125f, 0.625f, 0.8125f };
+    f32 vndf[8]      = { 1, 2, 1, 2,  2, 3, 1, 2 };
+    f32 lum[8]       = { 1, 1, 2, 2,  2, 1, 3, 1 };
     f32 spec_d[16];
-    for (i32 i = 0; i < 16; ++i) spec_d[i] = 0.25f + 0.02f * (f32)i;
+    for (i32 i = 0; i < 16; ++i) spec_d[i] = (f32)(7 + i * 5 % 13) / 32;
     u8 desc[4] = { 't', 'e', 's', 't' };
     u8 jac[1]  = { 1 };
 
@@ -1405,15 +1405,45 @@ static void test_measured_brdf_rgl(void) {
     EXPECT_TRUE(mdata != nullptr);
     if (!mdata) return;
     EXPECT_EQ_I64(mdata->n_wavelengths, 2);
-    EXPECT_NEAR_F32(mdata->wavelengths[0], PBRT_F(400.0), PBRT_F(1e-6));
-    EXPECT_NEAR_F32(mdata->wavelengths[1], PBRT_F(700.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(mdata->wavelengths[0], 362.7f, 0);
+    EXPECT_NEAR_F32(mdata->wavelengths[1], 828.125f, 0);
 
-    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.42));
+    // CPU v4 uses Float spectra, binary32 interpolation weights, and
+    // different multiplication orders for direct and sampled evaluation.
+    SampledWavelengths swl = { .lambda = {409.875, 534.125, 627.75, 765} };
     PbrtBxDF mb = pbrt_bxdf_measured(mdata, &swl);
-    Vec3f wo = v3_norm(vec3(PBRT_F(0.25), PBRT_F(0.1), PBRT_F(0.963)));
-    BSDFSample bs = pbrt_bxdf_sample_f(&mb, wo, PBRT_F(0.5), vec2(PBRT_F(0.37), PBRT_F(0.61)),
-                                       PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
-    EXPECT_TRUE(bs.valid && bs.pdf > PBRT_F(0.0) && !spec_has_nan(bs.f));
+    Vec3f wo = vec3(PBRT_F(0.36), PBRT_F(0.48), PBRT_F(0.8));
+    Vec3f wi = vec3(-wo.y, wo.x, wo.z);
+    Vec2f u = vec2(0.328125, 0.453125);
+    Float pdf;
+    SampledSpectrum f = pbrt_bxdf_f_and_pdf(&mb, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &pdf);
+    SampledSpectrum direct = pbrt_bxdf_f(&mb, wo, wi, PBRT_TRANSPORT_RADIANCE);
+    BSDFSample bs = pbrt_bxdf_sample_f(&mb, wo, 0.5, u, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(bs.valid && bs.pdf > 0 && !spec_has_nan(bs.f));
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float4 expected_f = { 0x1.1812f12b4722fp-3, 0x1.23c0d9a25f903p-3, 0x1.2c8dcf2308edfp-3, 0x1.39748b631818bp-3 };
+    const Float expected_pdf = 0x1.e2f5dd1aa07efp-5;
+    const Vec3f expected_wi = { -0x1.05d80f53d5bdp-3, -0x1.575b05497b2cap-3, 0x1.f47d847fca7c8p-1 };
+    const Float4 expected_sample = { 0x1.a45bea5d017a4p-4, 0x1.b392661bc36b3p-4, 0x1.bf08f978700b7p-4, 0x1.cfd6edc6fcc4bp-4 };
+    const Float expected_sample_pdf = 0x1.61bfa9489d8bap-3;
+    const Float expected_pole_pdf = 0x1.45855605e1ddep+17;
+#else
+    const Float4 expected_f = { 0x1.1812fp-3, 0x1.23c0dap-3, 0x1.2c8dcep-3, 0x1.39748ap-3 };
+    const Float expected_pdf = 0x1.e2f5dcp-5;
+    const Vec3f expected_wi = { -0x1.05d7f2p-3, -0x1.575b1cp-3, 0x1.f47d82p-1 };
+    const Float4 expected_sample = { 0x1.a45beep-4, 0x1.b3926cp-4, 0x1.bf08fep-4, 0x1.cfd6f2p-4 };
+    const Float expected_sample_pdf = 0x1.61bfaep-3;
+    const Float expected_pole_pdf = 0x1.458556p+17;
+#endif
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_TRUE(f[i] == expected_f[i] && direct[i] == expected_f[i]);
+        EXPECT_TRUE(bs.f[i] == expected_sample[i]);
+    }
+    EXPECT_TRUE(pdf == expected_pdf && bs.pdf == expected_sample_pdf);
+    EXPECT_TRUE(bs.wi.x == expected_wi.x && bs.wi.y == expected_wi.y && bs.wi.z == expected_wi.z);
+    EXPECT_TRUE(pbrt_bxdf_pdf(&mb, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL) == pdf);
+    Vec3f pole = vec3(0, 0, 1);
+    EXPECT_TRUE(pbrt_bxdf_pdf(&mb, pole, pole, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL) == expected_pole_pdf);
     Float pe = pbrt_bxdf_pdf(&mb, wo, bs.wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
     SampledSpectrum fe = pbrt_bxdf_f(&mb, wo, bs.wi, PBRT_TRANSPORT_RADIANCE);
     EXPECT_NEAR_F32(pe, bs.pdf, PBRT_F(1e-3));
@@ -1422,12 +1452,17 @@ static void test_measured_brdf_rgl(void) {
     /* v4 protects the Jacobian, not the BRDF denominator. A power-of-two
        change to sigma must rescale f without changing direction or PDF. */
     for (i32 i = 0; i < 4; ++i) mdata->sigma.data[i] *= PBRT_F(0x1p-104);
-    BSDFSample tiny = pbrt_bxdf_sample_f(&mb, wo, PBRT_F(0.5), vec2(PBRT_F(0.37), PBRT_F(0.61)),
-                                         PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    BSDFSample tiny = pbrt_bxdf_sample_f(&mb, wo, 0.5, u, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
     SampledSpectrum ft = pbrt_bxdf_f(&mb, wo, bs.wi, PBRT_TRANSPORT_RADIANCE);
     EXPECT_TRUE(tiny.valid && tiny.pdf == bs.pdf);
     EXPECT_NEAR_F32(tiny.f[0] * PBRT_F(0x1p-104), bs.f[0], PBRT_F(1e-6));
     EXPECT_NEAR_F32(ft[0] * PBRT_F(0x1p-104), fe[0], PBRT_F(1e-6));
+    // A black spectral sample suppresses the combined PDF, while the
+    // standalone direction density is independent of the wavelengths.
+    for (i32 i = 0; i < 16; ++i) mdata->spectra.data[i] = 0;
+    f = pbrt_bxdf_f_and_pdf(&mb, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &pdf);
+    EXPECT_TRUE(spec_is_zero(f) && pdf == 0);
+    EXPECT_TRUE(pbrt_bxdf_pdf(&mb, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL) == expected_pdf);
     pbrt_measured_brdf_destroy(mdata);
 }
 

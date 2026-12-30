@@ -949,6 +949,28 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "double 0.0625, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB0000100000000",
                      "double 0.0625, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB00000E0000000",
                      "test_core.ll measured parameter weight")
+    # CPU v4 measured BRDF evaluation and samples use the working precision.
+    lo = s.index("define internal void @test_measured_brdf()")
+    hi = s.index("\n}", lo)
+    measured = s[lo:hi]
+    for single, double in (
+        ("f0x3FC1812F00000000", "f0x3FC1812F12B4722F"),
+        ("f0x3FC23C0DA0000000", "f0x3FC23C0D9A25F903"),
+        ("f0x3FC2C8DCE0000000", "f0x3FC2C8DCF2308EDF"),
+        ("f0x3FC39748A0000000", "f0x3FC39748B631818B"),
+        ("f0x3FAE2F5DC0000000", "f0x3FAE2F5DD1AA07EF"),
+        ("f0xBFC05D7F20000000", "f0xBFC05D80F53D5BD0"),
+        ("f0xBFC575B1C0000000", "f0xBFC575B05497B2CA"),
+        ("f0x3FEF47D820000000", "f0x3FEF47D847FCA7C8"),
+        ("f0x3FBA45BEE0000000", "f0x3FBA45BEA5D017A4"),
+        ("f0x3FBB3926C0000000", "f0x3FBB392661BC36B3"),
+        ("f0x3FBBF08FE0000000", "f0x3FBBF08F978700B7"),
+        ("f0x3FBCFD6F20000000", "f0x3FBCFD6EDC6FCC4B"),
+        ("f0x3FC61BFAE0000000", "f0x3FC61BFA9489D8BA"),
+        ("f0x4104585560000000", "f0x41045855605E1DDE"),
+    ):
+        measured = must_replace(measured, single, double, "test_core.ll measured BRDF")
+    s = s[:lo] + measured + s[hi:]
     # Exact CPU v4 results for the nonuniform Catmull-Rom test.
     s = must_replace(s, "%spline_inv = fcmp oeq double %inv, f0x3FB67B6900000000",
                      "%spline_inv = fcmp oeq double %inv, f0x3FB67B693C6A6386", "FP64 spline inv")

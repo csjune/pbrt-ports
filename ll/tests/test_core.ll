@@ -4085,6 +4085,78 @@ entry:
   ret void
 }
 
+declare i32 @pbrt_measured_bsdf_load(ptr)
+declare <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, ptr)
+declare float @pbrt_measured_bsdf_pdf(ptr, %struct.Vec3f, %struct.Vec3f)
+declare %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>)
+@n_measured_brdf = private unnamed_addr constant [19 x i8] c"core/measured_brdf\00"
+@measured_path = private unnamed_addr constant [25 x i8] c"tests/data/measured.bsdf\00"
+
+; Nonuniform 2x2 RGL table, one phi, two theta knots, 362.7f and 828.125f nm.
+; Check all four lanes and both density paths against CPU v4.
+define internal void @test_measured_brdf() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  %pdf = alloca float, align 4
+  call void @c_begin(ptr @n_measured_brdf)
+  %id = call i32 @pbrt_measured_bsdf_load(ptr @measured_path)
+  %loaded = icmp sge i32 %id, 0
+  call void @c_check(i1 %loaded)
+  br i1 %loaded, label %evaluate, label %done
+
+evaluate:
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  %slot = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  store i32 %id, ptr %slot, align 4
+  %x = fdiv float 9.0, 25.0
+  %y = fdiv float 12.0, 25.0
+  %z = fdiv float 4.0, 5.0
+  %ny = fneg float %y
+  %wo0 = insertvalue %struct.Vec3f poison, float %x, 0
+  %wo1 = insertvalue %struct.Vec3f %wo0, float %y, 1
+  %wo = insertvalue %struct.Vec3f %wo1, float %z, 2
+  %wi0 = insertvalue %struct.Vec3f poison, float %ny, 0
+  %wi1 = insertvalue %struct.Vec3f %wi0, float %x, 1
+  %wi = insertvalue %struct.Vec3f %wi1, float %z, 2
+  %f = call <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>, ptr %pdf)
+  %p = load float, ptr %pdf, align 4
+  %q = call float @pbrt_measured_bsdf_pdf(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %wi)
+  %s = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mat, %struct.Vec3f %wo, %struct.Vec2f { float 0.328125, float 0.453125 }, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>)
+  %sf = extractvalue %struct.BSDFSample %s, 0
+  %sx = extractvalue %struct.BSDFSample %s, 1, 0
+  %sy = extractvalue %struct.BSDFSample %s, 1, 1
+  %sz = extractvalue %struct.BSDFSample %s, 1, 2
+  %sp = extractvalue %struct.BSDFSample %s, 2
+  %pole = call float @pbrt_measured_bsdf_pdf(ptr %mat, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  %f_cmp = fcmp oeq <4 x float> %f, <float f0x3E0C0978, float f0x3E11E06D, float f0x3E1646E7, float f0x3E1CBA45>
+  %f_bits = bitcast <4 x i1> %f_cmp to i4
+  %f_ok = icmp eq i4 %f_bits, -1
+  call void @c_check(i1 %f_ok)
+  %sf_cmp = fcmp oeq <4 x float> %sf, <float f0x3DD22DF7, float f0x3DD9C936, float f0x3DDF847F, float f0x3DE7EB79>
+  %sf_bits = bitcast <4 x i1> %sf_cmp to i4
+  %sf_ok = icmp eq i4 %sf_bits, -1
+  call void @c_check(i1 %sf_ok)
+  %p_ok = fcmp oeq float %p, f0x3D717AEE
+  call void @c_check(i1 %p_ok)
+  %q_ok = fcmp oeq float %q, %p
+  call void @c_check(i1 %q_ok)
+  %sx_ok = fcmp oeq float %sx, f0xBE02EBF9
+  call void @c_check(i1 %sx_ok)
+  %sy_ok = fcmp oeq float %sy, f0xBE2BAD8E
+  call void @c_check(i1 %sy_ok)
+  %sz_ok = fcmp oeq float %sz, f0x3F7A3EC1
+  call void @c_check(i1 %sz_ok)
+  %sp_ok = fcmp oeq float %sp, f0x3E30DFD7
+  call void @c_check(i1 %sp_ok)
+  %pole_ok = fcmp oeq float %pole, f0x4822C2AB
+  call void @c_check(i1 %pole_ok)
+  br label %done
+done:
+  call void @c_end()
+  ret void
+}
+
+
 @n_uv_order = private unnamed_addr constant [14 x i8] c"core/uv_order\00"
 @uv_order_data = private constant [6 x float] [float -2.0, float 0.0, float 1.125, float 0.0, float 0.75, float 1.0]
 @uv_order_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr @uv_order_data, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
@@ -6083,6 +6155,7 @@ entry:
   call void @test_mesh_dimensions()
   call void @test_spline_order()
   call void @test_measured_knots()
+  call void @test_measured_brdf()
   call void @test_uv_order()
   call void @test_triangle_medium_vertex()
   call void @test_light_origin()

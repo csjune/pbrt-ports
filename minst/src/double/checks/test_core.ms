@@ -2582,6 +2582,48 @@ fn test_measured_knots() {
     c_end()
 }
 
+// Nonuniform 2x2 RGL table, one phi, two theta knots, 362.7f and 828.125f nm.
+// Check all four lanes and both density paths against CPU v4.
+fn test_measured_brdf() {
+    c_begin(mem.literal("core/measured_brdf"))
+    let id = bssrdf.measured_bsdf_load(mem.literal("tests/data/measured.bsdf"))
+    c_check(id >= 0)
+    if id < 0 {
+        c_end()
+        return
+    }
+    let mat = mem.stack(layout.PBRT_MATERIAL_SIZE, 16)
+    let pdf = mem.stack(8, 8)
+    mem.fill(mat, 0, layout.PBRT_MATERIAL_SIZE)
+    mem.store_i32(mat + layout.PBRT_MATERIAL_TEXTURE0, id)
+    let wo = rec.Vec3f { x: 0.36, y: 0.48, z: 0.8 }
+    let wi = rec.Vec3f { x: -wo.y, y: wo.x, z: wo.z }
+    let u = rec.Vec2f { x: 0.328125, y: 0.453125 }
+    let wl = rec.F64x4 { x: 409.875, y: 534.125, z: 627.75, w: 765.0 }
+    let f = bssrdf.measured_bsdf_f_and_pdf(mat, wo, wi, wl, pdf)
+    let p = mem.load_f64(pdf)
+    let sample = bssrdf.measured_bsdf_sample(mat, wo, u, wl)
+    let pole = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    let pole_pdf = bssrdf.measured_bsdf_pdf(mat, pole, pole)
+    c_check(bssrdf.measured_bsdf_pdf(mat, wo, wi) == p)
+    c_check(f.x == mem.f64_from_bits(0x3fc1812f12b4722f))
+    c_check(f.y == mem.f64_from_bits(0x3fc23c0d9a25f903))
+    c_check(f.z == mem.f64_from_bits(0x3fc2c8dcf2308edf))
+    c_check(f.w == mem.f64_from_bits(0x3fc39748b631818b))
+    c_check(p == mem.f64_from_bits(0x3fae2f5dd1aa07ef))
+    c_check(sample.wi.x == mem.f64_from_bits(0xbfc05d80f53d5bd0))
+    c_check(sample.wi.y == mem.f64_from_bits(0xbfc575b05497b2ca))
+    c_check(sample.wi.z == mem.f64_from_bits(0x3fef47d847fca7c8))
+    c_check(sample.f.x == mem.f64_from_bits(0x3fba45bea5d017a4))
+    c_check(sample.f.y == mem.f64_from_bits(0x3fbb392661bc36b3))
+    c_check(sample.f.z == mem.f64_from_bits(0x3fbbf08f978700b7))
+    c_check(sample.f.w == mem.f64_from_bits(0x3fbcfd6edc6fcc4b))
+    c_check(sample.pdf == mem.f64_from_bits(0x3fc61bfa9489d8ba))
+    c_check(pole_pdf == mem.f64_from_bits(0x41045855605e1dde))
+    c_end()
+}
+
+
 fn uv_reference(a: f64, b: f64, c: f64) -> f64 {
     let p: f64 = a * -2.0
     let q: f64 = b * 1.125
@@ -4014,6 +4056,7 @@ pub fn test_core_all() {
     test_mesh_dimensions()
     test_spline_order()
     test_measured_knots()
+    test_measured_brdf()
     test_uv_order()
     test_triangle_medium_vertex()
     test_light_origin()

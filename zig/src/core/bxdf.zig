@@ -2614,21 +2614,20 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
         shape: []const u64,
         vals: []const f32,
     };
-    const phi_vals = [_]f32{ 0.0, 1.0 };
-    const theta_vals = [_]f32{ 0.0, 1.5 };
-    const wl_vals = [_]f32{ 400.0, 700.0 };
-    const grid2x2 = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
-    const grid_2_2_2_2: [16]f32 = @splat(1.0);
-    const grid_2_2_2_2_2: [32]f32 = @splat(0.5);
+    const spectra = blk: {
+        var samples: [16]f32 = undefined;
+        for (&samples, 0..) |*v, i| v.* = @as(f32, @floatFromInt(7 + i * 5 % 13)) / 32;
+        break :blk samples;
+    };
     const specs = [_]FieldSpec{
-        .{ .name = "phi_i", .shape = &.{2}, .vals = &phi_vals },
-        .{ .name = "theta_i", .shape = &.{2}, .vals = &theta_vals },
-        .{ .name = "wavelengths", .shape = &.{2}, .vals = &wl_vals },
-        .{ .name = "ndf", .shape = &.{ 2, 2 }, .vals = &grid2x2 },
-        .{ .name = "sigma", .shape = &.{ 2, 2 }, .vals = &grid2x2 },
-        .{ .name = "vndf", .shape = &.{ 2, 2, 2, 2 }, .vals = &grid_2_2_2_2 },
-        .{ .name = "luminance", .shape = &.{ 2, 2, 2, 2 }, .vals = &grid_2_2_2_2 },
-        .{ .name = "spectra", .shape = &.{ 2, 2, 2, 2, 2 }, .vals = &grid_2_2_2_2_2 },
+        .{ .name = "phi_i", .shape = &.{1}, .vals = &.{0} },
+        .{ .name = "theta_i", .shape = &.{2}, .vals = &.{ 0.2, 1.57 } },
+        .{ .name = "wavelengths", .shape = &.{2}, .vals = &.{ 362.7, 828.125 } },
+        .{ .name = "ndf", .shape = &.{ 2, 2 }, .vals = &.{ 0.625, 1, 0.375, 0.8125 } },
+        .{ .name = "sigma", .shape = &.{ 2, 2 }, .vals = &.{ 0.5, 0.3125, 0.625, 0.8125 } },
+        .{ .name = "vndf", .shape = &.{ 1, 2, 2, 2 }, .vals = &.{ 1, 2, 1, 2, 2, 3, 1, 2 } },
+        .{ .name = "luminance", .shape = &.{ 1, 2, 2, 2 }, .vals = &.{ 1, 1, 2, 2, 2, 1, 3, 1 } },
+        .{ .name = "spectra", .shape = &.{ 1, 2, 2, 2, 2 }, .vals = &spectra },
     };
 
     // Compute header size to know exact data offsets
@@ -2674,15 +2673,50 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
     try t.expect(mdata.isotropic);
     try t.expectEqual(@as(usize, 2), mdata.wavelengths.len);
 
-    const swl = spec.sampleVisibleWavelengths(0.5);
+    // CPU v4 uses Float spectra, binary32 interpolation weights, and
+    // different multiplication orders for direct and sampled evaluation.
+    const swl = SampledWavelengths{ .lambda = .{ 409.875, 534.125, 627.75, 765 } };
     const mbxdf = BxDF.initMeasured(&mdata, &swl);
-    const wo = Vec3.init(0.2, 0.3, 0.9327379).norm();
-    const ms = mbxdf.sampleF(wo, 0.5, Vec2.init(0.3, 0.4), .radiance, BxDFReflTransFlags.all);
+    const wo = Vec3.init(0.36, 0.48, 0.8);
+    const wi = Vec3.init(-wo.y, wo.x, wo.z);
+    const u = Vec2.init(0.328125, 0.453125);
+    const ms = mbxdf.sampleF(wo, 0.5, u, .radiance, .all);
     try t.expect(ms.valid and ms.pdf > 0.0 and ms.f[0] > 0.0);
+    const expected = if (Float == f64) .{
+        .f = Float4{ 0x1.1812f12b4722fp-3, 0x1.23c0d9a25f903p-3, 0x1.2c8dcf2308edfp-3, 0x1.39748b631818bp-3 },
+        .pdf = @as(Float, 0x1.e2f5dd1aa07efp-5),
+        .wi = Vec3.init(-0x1.05d80f53d5bdp-3, -0x1.575b05497b2cap-3, 0x1.f47d847fca7c8p-1),
+        .sample = Float4{ 0x1.a45bea5d017a4p-4, 0x1.b392661bc36b3p-4, 0x1.bf08f978700b7p-4, 0x1.cfd6edc6fcc4bp-4 },
+        .sample_pdf = @as(Float, 0x1.61bfa9489d8bap-3),
+        .pole_pdf = @as(Float, 0x1.45855605e1ddep+17),
+    } else .{
+        .f = Float4{ 0x1.1812fp-3, 0x1.23c0dap-3, 0x1.2c8dcep-3, 0x1.39748ap-3 },
+        .pdf = @as(Float, 0x1.e2f5dcp-5),
+        .wi = Vec3.init(-0x1.05d7f2p-3, -0x1.575b1cp-3, 0x1.f47d82p-1),
+        .sample = Float4{ 0x1.a45beep-4, 0x1.b3926cp-4, 0x1.bf08fep-4, 0x1.cfd6f2p-4 },
+        .sample_pdf = @as(Float, 0x1.61bfaep-3),
+        .pole_pdf = @as(Float, 0x1.458556p+17),
+    };
+    var pdf: Float = 0;
+    const f = mbxdf.fAndPdf(wo, wi, .radiance, .all, &pdf);
+    try t.expectEqual(expected.f, f);
+    try t.expectEqual(expected.f, mbxdf.f(wo, wi, .radiance));
+    try t.expectEqual(expected.pdf, pdf);
+    try t.expectEqual(pdf, mbxdf.pdf(wo, wi, .radiance, .all));
+    try t.expectEqual(expected.wi, ms.wi);
+    try t.expectEqual(expected.sample, ms.f);
+    try t.expectEqual(expected.sample_pdf, ms.pdf);
+    const pole = Vec3.init(0, 0, 1);
+    try t.expectEqual(expected.pole_pdf, mbxdf.pdf(pole, pole, .radiance, .all));
     var pdf_check: Float = 0.0;
     const f_check = mbxdf.fAndPdf(wo, ms.wi, .radiance, BxDFReflTransFlags.all, &pdf_check);
     try t.expectApproxEqRel(ms.pdf, pdf_check, if (types.float_as_double) 1e-6 else 1e-3);
     try t.expectApproxEqRel(ms.f[0], f_check[0], if (types.float_as_double) 1e-6 else 1e-3);
+    // A black spectrum suppresses only the combined PDF.
+    @memset(mdata.spectra.data, 0);
+    try t.expectEqual(spec.specZero(), mbxdf.fAndPdf(wo, wi, .radiance, .all, &pdf));
+    try t.expectEqual(@as(Float, 0), pdf);
+    try t.expectEqual(expected.pdf, mbxdf.pdf(wo, wi, .radiance, .all));
 }
 
 test "v4 conductor rounding and scattering inside the coating" {

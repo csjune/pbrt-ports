@@ -14,7 +14,6 @@ use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.spectrum
-use render.accel_extra
 use render.bssrdf
 use render.bvh
 use render.bxdf
@@ -238,8 +237,8 @@ fn t_p6_accel() {
     mem.fill(bvh_hl, 0, bsz as usize)
     mem.fill(bvh_kd, 0, bsz as usize)
     bvh.bvh_build(bvh_sah, mesh, 1)
-    accel_extra.hlbvh_build(bvh_hl, mesh, 1, 0, 0, 0, 0)
-    accel_extra.kdtree_build(bvh_kd, mesh, 1, 0, 0, 0, 0)
+    bvh.hlbvh_build(bvh_hl, mesh, 1, 0, 0, 0, 0)
+    bvh.kdtree_build(bvh_kd, mesh, 1, 0, 0, 0, 0)
     let ro1: rec.Vec3f = linalg_shims.vec3_make(-1.0 as f32, 0.0 as f32, 5.0 as f32)
     let rd1: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, -1.0 as f32)
     let h0_1: i32 = bvh.bvh_intersect(bvh_sah, ro1, rd1, 100.0 as f32, si0)

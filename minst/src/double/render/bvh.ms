@@ -1451,12 +1451,21 @@ pub fn bvh_build_all(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, 
 }
 
 pub fn bvh_build_ex(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n_shapes: i32, curves_2: usize, n_curves: i32, instances: usize, n_instances: i32, textures: usize) -> i32 {
-    return bvh_build_config(bvh, meshes, n_meshes, shapes_2, n_shapes, curves_2, n_curves, instances, n_instances, textures, 4)
+    return bvh_build_config(bvh, meshes, n_meshes, shapes_2, n_shapes, curves_2, n_curves, instances, n_instances, textures, 4, 0)
+}
+
+pub fn hlbvh_build(bvh: usize, meshes: usize, n_meshes: i32, shapes: usize, n_shapes: i32, curves: usize, n_curves: i32) {
+    bvh_build_config(bvh, meshes, n_meshes, shapes, n_shapes, curves, n_curves, 0, 0, 0, -3, 0)
+}
+
+pub fn kdtree_build(bvh: usize, meshes: usize, n_meshes: i32, shapes: usize, n_shapes: i32, curves: usize, n_curves: i32) {
+    bvh_build_config(bvh, meshes, n_meshes, shapes, n_shapes, curves, n_curves, 0, 0, 0, -4, 0)
 }
 
 // Positive values set the SAH primitive limit. -1 selects equal counts
 // and -2 selects midpoint splitting, both with a single-primitive stop.
-pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n_shapes: i32, curves_2: usize, n_curves: i32, instances: usize, n_instances: i32, textures: usize, policy: i32) -> i32 {
+// -3 builds an HLBVH and -4 builds a kd-tree using the same inputs.
+pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n_shapes: i32, curves_2: usize, n_curves: i32, instances: usize, n_instances: i32, textures: usize, policy: i32, settings: usize) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let raw_bprims: usize = mem.stack(8, 8)
     let node_cnt: usize = mem.stack(4, 4)
@@ -1518,7 +1527,8 @@ pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usiz
             let has_mt: bool = n_threads > 1
             let bprims: usize = alloc_aligned64(tot64 * layout.BVH_BUILD_PRIM_SIZE as i64, raw_bprims)
             let ordered: usize = ffi.lml_alloc_zero_with_hugepage_hint(tot64 << 3)
-            let nodes: usize = ffi.lml_alloc_zero_with_hugepage_hint(((tot64 << 1) + 512) * layout.LINEAR_BVH_NODE_SIZE as i64)
+            let node_bytes: i64 = if policy == -4 { layout.MBVH8_PACK_SIZE as i64 } else { ((tot64 << 1) + 512) * layout.LINEAR_BVH_NODE_SIZE as i64 }
+            let nodes: usize = ffi.lml_alloc_zero_with_hugepage_hint(node_bytes)
             let bp_n: bool = bprims == 0
             let ord_n: bool = ordered == 0
             let nd_n: bool = nodes == 0
@@ -1636,7 +1646,33 @@ pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usiz
                     var visit_run_ser: bool = false
                     var nodes_fin: usize = 0
                     var nc: i32 = 0
-                    if pii >= 32768 && has_mt && policy > 0 {
+                    var kd: usize = 0
+                    if policy == -4 {
+                        kd = accel_extra.build_kdtree(bprims, pii, ordered, settings)
+                        ffi.lml_free(mem.load_usize(raw_bprims))
+                        if kd == 0 {
+                            ffi.lml_free(nodes)
+                            ffi.lml_free(ordered)
+                            mem.fill(bvh, 0, layout.PBRT_BVH_SIZE)
+                            return 0
+                        }
+                        // No binary nodes. Retain the same primitive context
+                        // the wide leaf dispatcher uses for alpha and instances.
+                        nodes_fin = nodes
+                        mem.store_usize(nodes + layout.MBVH8_PACK_INSTANCES, instances)
+                        mem.store_i32(nodes + layout.MBVH8_PACK_N_INSTANCES, ni_c)
+                        mem.store_usize(nodes + layout.MBVH8_PACK_TEXTURES, textures)
+                    } else if policy == -3 {
+                        nc = accel_extra.build_hlbvh(bprims, pii, nodes, ordered, settings)
+                        ffi.lml_free(mem.load_usize(raw_bprims))
+                        if nc == 0 {
+                            ffi.lml_free(nodes)
+                            ffi.lml_free(ordered)
+                            mem.fill(bvh, 0, layout.PBRT_BVH_SIZE)
+                            return 0
+                        }
+                        nodes_fin = nodes
+                    } else if pii >= 32768 && has_mt && policy > 0 {
                         let nsl_r_raw: i32 = pii >> 14
                         let nsl_r_a: i32 = if nsl_r_raw < 16 { 16 } else { nsl_r_raw }
                         let nsl_r: i32 = if nsl_r_a > 64 { 64 } else { nsl_r_a }
@@ -2015,7 +2051,8 @@ pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usiz
                         nodes_fin = nodes
                         nc = nc_ser
                     }
-                    let wb: rec.Bounds3f = codec.read_bounds3f(nodes_fin)
+                    let wb_ptr: usize = if kd == 0 { nodes_fin } else { kd + layout.KD_TREE_WORLD_BOUNDS }
+                    let wb: rec.Bounds3f = codec.read_bounds3f(wb_ptr)
                     mem.store_usize(bvh + layout.PBRT_BVH_NODES, nodes_fin)
                     mem.store_i32(bvh + layout.PBRT_BVH_N_NODES, nc)
                     mem.store_usize(bvh + layout.PBRT_BVH_PRIMS, ordered)
@@ -2027,8 +2064,15 @@ pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usiz
                     mem.store_i32(bvh + layout.PBRT_BVH_N_SHAPES, n_shapes)
                     mem.store_usize(bvh + layout.PBRT_BVH_CURVES, curves_2)
                     mem.store_i32(bvh + layout.PBRT_BVH_N_CURVES, n_curves)
-                    mem.store_usize(bvh + layout.PBRT_BVH_KDTREE, 0)
-                    mbvh8_upgrade(bvh, instances, ni_c, textures, tot_t64)
+                    mem.store_usize(bvh + layout.PBRT_BVH_KDTREE, kd)
+                    if kd == 0 {
+                        mbvh8_upgrade(bvh, instances, ni_c, textures, tot_t64)
+                        // A plain binary fallback cannot dispatch instances or alpha.
+                        if (ni_c > 0 || textures != 0) && mem.load_i32(bvh + layout.PBRT_BVH_N_NODES) >= 0 {
+                            bvh_free(bvh)
+                            return 0
+                        }
+                    }
                     return 1
                 }
                 let raw_bp_e: usize = mem.load_usize(raw_bprims)
@@ -5486,8 +5530,135 @@ fn materialize_tri(bvh: usize, pack: usize, hit_state: usize, rd: rec.Vec3f, t: 
     shapes.tri_fill_si_lane(wmesh, wmid, wtid, rd, t, wb0, wb1, wb2, out_si, lane_p0x)
 }
 
-fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, out_si: usize) -> i32 {
+fn finish_hit(bvh: usize, pack: usize, hit_state: usize, ro: rec.Vec3f, rd: rec.Vec3f, distance: f64, out_si: usize) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
+    let hs_wk_p: usize = hit_state + layout.MBVH8_HIT_STATE_WIN_KIND
+    let hs_ht_p: usize = hit_state + layout.MBVH8_HIT_STATE_HIT
+    let fin_wk: i32 = mem.load_i32(hs_wk_p)
+    if fin_wk == 1 {
+        materialize_tri(bvh, pack, hit_state, rd, distance, out_si)
+        return 1
+    }
+    if fin_wk == 2 {
+        let curves_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
+        let wcid: i32 = mem.load_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_CID)
+        let wcs: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_S)
+        let wcv: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_V)
+        let wchw: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_HW)
+        let wcnh: rec.Vec3f = codec.read_vec3f(hit_state + layout.MBVH8_HIT_STATE_WIN_NHIT)
+        let wcvp: usize = curves.curve_resolve(curves_fin, wcid as i64, resolved_curve)
+        curves.curve_fill_si(wcvp, wcid, ro, rd, distance, wcs, wcv, wchw, wcnh, out_si)
+        return 1
+    }
+    if fin_wk != 3 {
+        let fin_hit: i32 = mem.load_i32(hs_ht_p)
+        return fin_hit
+    }
+    let shapes_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_SHAPES)
+    let wsid: i32 = mem.load_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_CID)
+    let wbu: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_S)
+    let wbv: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_V)
+    shapes_ext.bilinear_fill_si(shapes_fin + wsid as i64 as usize * layout.PBRT_SHAPE_SIZE, wsid, rd, distance, wbu, wbv, out_si)
+    return 1
+}
+
+// Kd references need the same alpha rejection, instancing and hit
+// materialization as ordinary BVH leaves. A null output requests a shadow test.
+fn kdtree_query(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f64, out_si: usize) -> i32 {
+    let todo: usize = mem.stack(1536, 8)
+    let t0: usize = mem.stack(8, 8)
+    let t1: usize = mem.stack(8, 8)
+    let kd: usize = mem.load_usize(bvh + layout.PBRT_BVH_KDTREE)
+    let pack: usize = mem.load_usize(bvh + layout.PBRT_BVH_NODES)
+    let nodes: usize = mem.load_usize(kd + layout.KD_TREE_NODES)
+    let ids: usize = mem.load_usize(kd + layout.KD_TREE_PRIM_INDICES)
+    let box: rec.Bounds3f = codec.read_bounds3f(kd + layout.KD_TREE_WORLD_BOUNDS)
+    if !intersection.ray_box(box, ro, rd, limit, true, t0, t1) { return 0 }
+    let hit_state: usize = mem.stack(layout.MBVH8_HIT_STATE_SIZE, 16)
+    let cv_prep: usize = mem.stack(layout.CURVE_RAY_PREP_SIZE, 16)
+    let shadow: bool = out_si == 0
+    if shadow {
+        codec.write_vec3f(cv_prep + layout.CURVE_RAY_PREP_ORIGIN, ro)
+        codec.write_vec3f(cv_prep + layout.CURVE_RAY_PREP_RAY_DIRECTION, rd)
+    } else {
+        mem.store_f64(hit_state + layout.MBVH8_HIT_STATE_TMAX, limit)
+        mem.store_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_KIND, 0)
+        mem.store_i32(hit_state + layout.MBVH8_HIT_STATE_HIT, 0)
+        codec.write_vec3f(hit_state + layout.MBVH8_HIT_STATE_RO, ro)
+        codec.write_vec3f(hit_state + layout.MBVH8_HIT_STATE_RD, rd)
+    }
+    let zero: f64 = 0.0
+    let one: f64 = 1.0
+    let inverse: rec.Vec3f = linalg_shims.vec3_make(one / rd.x, one / rd.y, one / rd.z)
+    var index: i32 = 0
+    var sp: i32 = 0
+    var tmin: f64 = mem.load_f64(t0)
+    var tmax: f64 = mem.load_f64(t1)
+    var best: f64 = limit
+    loop {
+        let node: usize = nodes + index as usize * layout.KD_NODE_SIZE
+        let flags: i32 = mem.load_i32(node + layout.KD_NODE_FLAGS)
+        let axis: i32 = flags & 3
+        let value: i32 = (flags as u32 >> 2 as u32) as i32
+        let split: f64 = mem.load_f64(node + layout.KD_NODE_SPLIT)
+        if axis != 3 {
+            let origin: f64 = v3_axis(ro, axis)
+            let direction: f64 = v3_axis(rd, axis)
+            let inv: f64 = v3_axis(inverse, axis)
+            let offset: f64 = split - origin
+            let parallel: bool = direction == zero
+            let coplanar: bool = parallel && offset == zero
+            let plane: f64 = if parallel { zero } else { if ffi.fabs_f64(inv) < mem.f64_from_bits(0x7ff0000000000000) { offset * inv } else { offset / direction } }
+            let low: bool = origin < split || (origin == split && direction <= zero)
+            let first: i32 = if low { index + 1 } else { value }
+            let second: i32 = if low { value } else { index + 1 }
+            if !coplanar && (plane > tmax || !(plane > zero)) {
+                index = first
+            } else if !coplanar && plane < tmin {
+                index = second
+            } else {
+                // The builder caps the depth at the 64-entry stack capacity.
+                let dst: usize = todo + sp as usize * layout.KD_TODO_SIZE
+                mem.store_i32(dst + layout.KD_TODO_NODE, second)
+                mem.store_f64(dst + layout.KD_TODO_T_MIN, if coplanar { tmin } else { plane })
+                mem.store_f64(dst + layout.KD_TODO_T_MAX, tmax)
+                sp = sp + 1
+                index = first
+                if !coplanar { tmax = plane }
+            }
+            continue
+        }
+        let base: i32 = mem.f64_bits(split) as i64 as i32
+        var i: i32 = 0
+        while i < value {
+            let id: i32 = mem.load_i32(ids + (base + i) as usize * 4)
+            if shadow {
+                if mbvh8_leaf_ext_p_cold(id, 32769, bvh, pack, limit, cv_prep) != 0 { return 1 }
+            } else {
+                mbvh8_leaf_ext_cold(id, 32769, bvh, pack, hit_state, out_si)
+                best = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_TMAX)
+            }
+            i = i + 1
+        }
+        // Coplanar intervals can overlap. A far pending node may
+        // precede a closer sibling on the stack.
+        while sp > 0 {
+            let top: usize = todo + (sp - 1) as usize * layout.KD_TODO_SIZE
+            if mem.load_f64(top + layout.KD_TODO_T_MIN) <= best { break }
+            sp = sp - 1
+        }
+        if sp == 0 { break }
+        sp = sp - 1
+        let next_node: usize = todo + sp as usize * layout.KD_TODO_SIZE
+        index = mem.load_i32(next_node + layout.KD_TODO_NODE)
+        tmin = mem.load_f64(next_node + layout.KD_TODO_T_MIN)
+        tmax = mem.load_f64(next_node + layout.KD_TODO_T_MAX)
+    }
+    if shadow { return 0 }
+    return finish_hit(bvh, pack, hit_state, ro, rd, best, out_si)
+}
+
+fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, out_si: usize) -> i32 {
     let stack_p: usize = mem.stack(8, 8)
     let cap_p: usize = mem.stack(8, 8)
     let inline_stk: usize = mem.stack(2048, 16)
@@ -5697,32 +5868,7 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
     let final_stk: usize = mem.load_usize(stack_p)
     let final_cap: i64 = mem.load_i64(cap_p)
     mbvh8_stack_release(final_stk, final_cap)
-    let fin_wk: i32 = mem.load_i32(hs_wk_p)
-    if fin_wk == 1 {
-        materialize_tri(bvh, pack, hit_state, rd, pop_cur_tm, out_si)
-        return 1
-    }
-    if fin_wk == 2 {
-        let curves_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
-        let wcid: i32 = mem.load_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_CID)
-        let wcs: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_S)
-        let wcv: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_V)
-        let wchw: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_HW)
-        let wcnh: rec.Vec3f = codec.read_vec3f(hit_state + layout.MBVH8_HIT_STATE_WIN_NHIT)
-        let wcvp: usize = curves.curve_resolve(curves_fin, wcid as i64, resolved_curve)
-        curves.curve_fill_si(wcvp, wcid, ro, rd, pop_cur_tm, wcs, wcv, wchw, wcnh, out_si)
-        return 1
-    }
-    if fin_wk != 3 {
-        let fin_hit: i32 = mem.load_i32(hs_ht_p)
-        return fin_hit
-    }
-    let shapes_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_SHAPES)
-    let wsid: i32 = mem.load_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_CID)
-    let wbu: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_S)
-    let wbv: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_V)
-    shapes_ext.bilinear_fill_si(shapes_fin + wsid as i64 as usize * layout.PBRT_SHAPE_SIZE, wsid, rd, pop_cur_tm, wbu, wbv, out_si)
-    return 1
+    return finish_hit(bvh, pack, hit_state, ro, rd, pop_cur_tm, out_si)
 }
 
 fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64) -> i32 {
@@ -6858,7 +7004,7 @@ pub fn bvh_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, out
     }
     let kd: usize = mem.load_usize(bvh + layout.PBRT_BVH_KDTREE)
     if kd != 0 {
-        let kdr: i32 = accel_extra.kdtree_intersect(bvh, ro, rd, tmax_in, out_si)
+        let kdr: i32 = kdtree_query(bvh, ro, rd, tmax_in, out_si)
         return kdr
     }
     if !((n_nodes > 0) && nonnull_n) {
@@ -6882,7 +7028,7 @@ pub fn bvh_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64) -> i
     }
     let kd: usize = mem.load_usize(bvh + layout.PBRT_BVH_KDTREE)
     if kd != 0 {
-        let kdr: i32 = accel_extra.kdtree_intersect_p(bvh, ro, rd, tmax)
+        let kdr: i32 = kdtree_query(bvh, ro, rd, tmax, 0)
         return kdr
     }
     if !((n_nodes > 0) && nonnull_np) {

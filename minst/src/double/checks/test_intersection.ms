@@ -4,7 +4,6 @@ use abi.records as rec
 use numeric.linalg_shims as vec
 use checks.scene_files
 use render.bvh
-use render.accel_extra
 use scene.parser
 use scene.scene
 use tables.rgb2spec_init
@@ -80,7 +79,7 @@ fn check_slabs(kd: bool) -> bool {
         mem.store_i32(indices + 4, 1)
         mem.store_i32(indices + 8, 2)
         init_mesh(mesh, points, indices, 3, 1)
-        accel_extra.kdtree_build(tree, mesh, 1, 0, 0, 0, 0)
+        bvh.kdtree_build(tree, mesh, 1, 0, 0, 0, 0)
     } else {
         if !build(tree, mesh, points, indices, 1) { return false }
     }
@@ -115,7 +114,7 @@ fn kd_siblings() -> bool {
         i = i + 1
     }
     init_mesh(mesh, points, indices, 12, 4)
-    accel_extra.kdtree_build(tree, mesh, 1, 0, 0, 0, 0)
+    bvh.kdtree_build(tree, mesh, 1, 0, 0, 0, 0)
     let rd: rec.Vec3f = vec.vec3_make(zero, one, zero)
     let center: bool = check_ray(tree, rec.zero_vec3f(), rd, 2.0 as f64, 0)
     let left: bool = check_ray(tree, vec.vec3_make(-0.125 as f64, zero, zero), rd, 3.0 as f64, 1)
@@ -295,6 +294,19 @@ fn edge_scene(source: usize, face: i32) -> bool {
 
 pub fn test_intersection() {
     rgb2spec_init.colorspace_init_builtins()
+    // Object placement and alpha cutouts must also work without the SAH builder.
+    let bvh_instance: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\"\nWorldBegin\nObjectBegin \"target\"\nShape \"trianglemesh\" \"point3 P\" [-1 -1 1 1 -1 1 0 1 1] \"integer indices\" [0 1 2]\nObjectEnd\nAttributeBegin\nScale 1 1 4\nObjectInstance \"target\"\nAttributeEnd\n")
+    ffi.lml_test_record(mem.literal("intersection/bvh_instance"), edge_scene(bvh_instance, 0) as i32)
+    let bvh_alpha: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\"\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 2 1 -1 2 0 1 2] \"integer indices\" [0 1 2] \"float alpha\" 0\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4] \"integer indices\" [0 1 2]\n")
+    ffi.lml_test_record(mem.literal("intersection/bvh_alpha"), edge_scene(bvh_alpha, 0) as i32)
+    let hlbvh_instance: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"hlbvh\"\nWorldBegin\nObjectBegin \"target\"\nShape \"trianglemesh\" \"point3 P\" [-1 -1 1 1 -1 1 0 1 1] \"integer indices\" [0 1 2]\nObjectEnd\nAttributeBegin\nScale 1 1 4\nObjectInstance \"target\"\nAttributeEnd\n")
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_instance"), edge_scene(hlbvh_instance, 0) as i32)
+    let hlbvh_alpha: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"hlbvh\"\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 2 1 -1 2 0 1 2] \"integer indices\" [0 1 2] \"float alpha\" 0\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4] \"integer indices\" [0 1 2]\n")
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_alpha"), edge_scene(hlbvh_alpha, 0) as i32)
+    let kdtree_instance: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"kdtree\"\nWorldBegin\nObjectBegin \"target\"\nShape \"trianglemesh\" \"point3 P\" [-1 -1 1 1 -1 1 0 1 1] \"integer indices\" [0 1 2]\nObjectEnd\nAttributeBegin\nScale 1 1 4\nObjectInstance \"target\"\nAttributeEnd\n")
+    ffi.lml_test_record(mem.literal("intersection/kdtree_instance"), edge_scene(kdtree_instance, 0) as i32)
+    let kdtree_alpha: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"kdtree\"\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 2 1 -1 2 0 1 2] \"integer indices\" [0 1 2] \"float alpha\" 0\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4] \"integer indices\" [0 1 2]\n")
+    ffi.lml_test_record(mem.literal("intersection/kdtree_alpha"), edge_scene(kdtree_alpha, 0) as i32)
     let equal_scene: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"equal\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8 9 10 11]\n")
     ffi.lml_test_record(mem.literal("intersection/edge_equal"), edge_scene(equal_scene, 0) as i32)
     let middle_scene: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"middle\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8 9 10 11]\n")

@@ -10,7 +10,6 @@ use numeric.animated
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.spectrum
-use render.accel_extra
 use render.bvh
 use render.bxdf
 use render.curves
@@ -941,90 +940,83 @@ pub fn scene_finalize(sc: usize) -> i32 {
     let ak: i32 = mem.load_i32(sc + layout.PBRT_SCENE_ACCEL_KIND)
     let aux_b: usize = mem.load_usize(sc + layout.PBRT_SCENE_ACCEL_AUX)
     let settings: usize = if aux_b == 0 { 0 } else { aux_b + layout.PBRT_SCENE_AUX_SIZE }
-    if ak == 1 {
-        accel_extra.kdtree_build_config(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, settings)
-    } else {
-        if ak == 2 {
-            accel_extra.hlbvh_build(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves)
-        } else {
-            let tex_bvh: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-            var insts: usize = 0
-            var n_insts: i32 = 0
-            if aux_b != 0 {
-                let pr_b_arr: usize = mem.load_usize(aux_b + layout.PBRT_SCENE_AUX_PROTOTYPES)
-                let npr_b: i32 = mem.load_i32(aux_b + layout.PBRT_SCENE_AUX_N_PROTOTYPES)
-                var psi: i32 = 0
-                var exit_pr_sync_loop: i32 = 0
-                loop {
-                    if psi >= npr_b {
-                        exit_pr_sync_loop = 0
+    let tex_bvh: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+    var insts: usize = 0
+    var n_insts: i32 = 0
+    if aux_b != 0 {
+        let pr_b_arr: usize = mem.load_usize(aux_b + layout.PBRT_SCENE_AUX_PROTOTYPES)
+        let npr_b: i32 = mem.load_i32(aux_b + layout.PBRT_SCENE_AUX_N_PROTOTYPES)
+        var psi: i32 = 0
+        var exit_pr_sync_loop: i32 = 0
+        loop {
+            if psi >= npr_b {
+                exit_pr_sync_loop = 0
+                break
+            }
+            let pr_b: usize = mem.load_usize(pr_b_arr + psi as i64 as usize * 8)
+            if pr_b != 0 {
+                var visit_pr_sync_re: bool = false
+                let pr_lt_p: usize = pr_b + layout.PBRT_PROTO_LAST_TEXTURES
+                let pr_lt: usize = mem.load_usize(pr_lt_p)
+                let pr_ib: i32 = mem.load_i32(pr_b + layout.PBRT_PROTO_IS_BUILT)
+                if pr_ib == 0 {
+                    visit_pr_sync_re = true
+                } else {
+                    if pr_lt != tex_bvh {
+                        var visit_pr_patch_lt: bool = false
+                        let pr_bvh_p: usize = pr_b + layout.PBRT_PROTO_BVH
+                        let pb_nd: usize = mem.load_usize(pr_bvh_p + layout.PBRT_BVH_NODES)
+                        let pb_nn: i32 = mem.load_i32(pr_bvh_p + layout.PBRT_BVH_N_NODES)
+                        let is_empty_bvh0: bool = pb_nn == 0
+                        if is_empty_bvh0 && (pb_nd == 0) {
+                            visit_pr_patch_lt = true
+                        } else {
+                            let is_mbvh0: bool = pb_nn < 0
+                            let is_mbvh1: bool = pb_nd != 0
+                            let had_tex: bool = pr_lt != 0
+                            let has_tex_now: bool = tex_bvh != 0
+                            let pm0: bool = is_mbvh0 && is_mbvh1
+                            if pm0 && (had_tex && has_tex_now) {
+                                mem.store_usize(pb_nd + layout.MBVH8_PACK_TEXTURES, tex_bvh)
+                                visit_pr_patch_lt = true
+                            } else {
+                                visit_pr_sync_re = true
+                            }
+                        }
+                        if visit_pr_patch_lt {
+                            mem.store_usize(pr_lt_p, tex_bvh)
+                        }
+                    }
+                }
+                if visit_pr_sync_re {
+                    let re_ok: i32 = proto_finalize(pr_b, tex_bvh)
+                    if re_ok == 0 {
+                        exit_pr_sync_loop = 1
                         break
                     }
-                    let pr_b: usize = mem.load_usize(pr_b_arr + psi as i64 as usize * 8)
-                    if pr_b != 0 {
-                        var visit_pr_sync_re: bool = false
-                        let pr_lt_p: usize = pr_b + layout.PBRT_PROTO_LAST_TEXTURES
-                        let pr_lt: usize = mem.load_usize(pr_lt_p)
-                        let pr_ib: i32 = mem.load_i32(pr_b + layout.PBRT_PROTO_IS_BUILT)
-                        if pr_ib == 0 {
-                            visit_pr_sync_re = true
-                        } else {
-                            if pr_lt != tex_bvh {
-                                var visit_pr_patch_lt: bool = false
-                                let pr_bvh_p: usize = pr_b + layout.PBRT_PROTO_BVH
-                                let pb_nd: usize = mem.load_usize(pr_bvh_p + layout.PBRT_BVH_NODES)
-                                let pb_nn: i32 = mem.load_i32(pr_bvh_p + layout.PBRT_BVH_N_NODES)
-                                let is_empty_bvh0: bool = pb_nn == 0
-                                if is_empty_bvh0 && (pb_nd == 0) {
-                                    visit_pr_patch_lt = true
-                                } else {
-                                    let is_mbvh0: bool = pb_nn < 0
-                                    let is_mbvh1: bool = pb_nd != 0
-                                    let had_tex: bool = pr_lt != 0
-                                    let has_tex_now: bool = tex_bvh != 0
-                                    let pm0: bool = is_mbvh0 && is_mbvh1
-                                    if pm0 && (had_tex && has_tex_now) {
-                                        mem.store_usize(pb_nd + layout.MBVH8_PACK_TEXTURES, tex_bvh)
-                                        visit_pr_patch_lt = true
-                                    } else {
-                                        visit_pr_sync_re = true
-                                    }
-                                }
-                                if visit_pr_patch_lt {
-                                    mem.store_usize(pr_lt_p, tex_bvh)
-                                }
-                            }
-                        }
-                        if visit_pr_sync_re {
-                            let re_ok: i32 = proto_finalize(pr_b, tex_bvh)
-                            if re_ok == 0 {
-                                exit_pr_sync_loop = 1
-                                break
-                            }
-                        }
-                    }
-                    let psi1: i32 = psi + 1
-                    psi = psi1
                 }
-                if exit_pr_sync_loop != 0 {
-                    return 0
-                }
-                let inst_l: usize = mem.load_usize(aux_b + layout.PBRT_SCENE_AUX_INSTANCES)
-                let ninst_l: i32 = mem.load_i32(aux_b + layout.PBRT_SCENE_AUX_N_INSTANCES)
-                insts = inst_l
-                n_insts = ninst_l
-            } else {
-                insts = 0
-                n_insts = 0
             }
-            let limit: i32 = if settings == 0 { 4 } else { mem.load_i32(settings) }
-            let max_prims: i32 = if limit <= 0 { 4 } else { if limit > 255 { 255 } else { limit } }
-            let policy: i32 = if ak == 3 { -1 } else { if ak == 4 { -2 } else { max_prims } }
-            let ok_b: i32 = bvh.bvh_build_config(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, insts, n_insts, tex_bvh, policy)
-            if ok_b == 0 {
-                return 0
-            }
+            let psi1: i32 = psi + 1
+            psi = psi1
         }
+        if exit_pr_sync_loop != 0 {
+            return 0
+        }
+        let inst_l: usize = mem.load_usize(aux_b + layout.PBRT_SCENE_AUX_INSTANCES)
+        let ninst_l: i32 = mem.load_i32(aux_b + layout.PBRT_SCENE_AUX_N_INSTANCES)
+        insts = inst_l
+        n_insts = ninst_l
+    } else {
+        insts = 0
+        n_insts = 0
+    }
+    let limit: i32 = if settings == 0 { 4 } else { mem.load_i32(settings) }
+    let max_prims: i32 = if limit <= 0 { 4 } else { if limit > 255 { 255 } else { limit } }
+    let split: i32 = if ak == 3 { -1 } else { if ak == 4 { -2 } else { max_prims } }
+    let policy: i32 = if ak == 1 { -4 } else { if ak == 2 { -3 } else { split } }
+    let ok_b: i32 = bvh.bvh_build_config(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, insts, n_insts, tex_bvh, policy, settings)
+    if ok_b == 0 {
+        return 0
     }
     let wb: rec.Bounds3f = codec.read_bounds3f(bvh_2 + layout.PBRT_BVH_WORLD_BOUNDS)
     let bm_texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)

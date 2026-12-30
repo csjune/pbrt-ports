@@ -236,8 +236,14 @@ public class LightParityTests
         lights.Add(sky);
         portal.PDF_Le(new Ray(default, -outside), out _, out Float pdfDir);
         Assert.True(pdfDir > 0);
-        Assert.Equal((pdfDir + UniformSpherePDF()) / 2,
-            Bdpt.InfiniteLightDensity(lights, new UniformLightSampler([portal, sky]), -outside));
+        UniformLightSampler both = new([portal, sky]);
+        Assert.Equal((pdfDir + UniformSpherePDF()) / 2, Bdpt.InfiniteLightDensity(lights, both, -outside));
+        Assert.Equal(UniformSpherePDF() / 2, Bdpt.InfiniteLightIncidentDensity(lights, both, default, outside));
+        Float shiftedPDF = portal.PDF_Li(shifted, outside, false);
+        Assert.Equal((shiftedPDF + UniformSpherePDF()) / 2,
+            Bdpt.InfiniteLightIncidentDensity(lights, both, shifted, outside));
+        Assert.Equal((shiftedPDF + UniformSpherePDF()) / 2,
+            Bdpt.InfiniteLightIncidentDensity(lights, both, default, outside, portal, shiftedPDF));
     }
 
     [Fact]

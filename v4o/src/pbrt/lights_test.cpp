@@ -66,6 +66,15 @@ TEST(PortalLight, DirectAndEmissionDensitiesUseDifferentWindows) {
     EXPECT_GT(pdfDir, 0);
     EXPECT_EQ(InfiniteLightDensity(lights, &both, -outside),
               (pdfDir + UniformSpherePDF()) / 2);
+    EXPECT_EQ(InfiniteLightIncidentDensity(lights, &both, origin, outside),
+              UniformSpherePDF() / 2);
+    Float shiftedPDF = portal.PDF_Li(shifted, outside, false);
+    EXPECT_EQ(InfiniteLightIncidentDensity(lights, &both, shifted, outside),
+              (shiftedPDF + UniformSpherePDF()) / 2);
+    // A selected direction may round outside its original window.
+    EXPECT_EQ(InfiniteLightIncidentDensity(lights, &both, origin, outside, &portal,
+                                          shiftedPDF),
+              (shiftedPDF + UniformSpherePDF()) / 2);
 }
 
 TEST(Scene, LightSetupDoesNotWaitForCamera) {

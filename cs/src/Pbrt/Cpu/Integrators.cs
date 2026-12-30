@@ -23,6 +23,7 @@ public abstract partial class Integrator
     public Primitive? aggregate;
     public List<Light> lights;
     public List<Light> infiniteLights = [];
+    internal readonly bool hasPortalLight;
 
     // Integrator Protected Methods
     protected Integrator(Primitive? aggregate, List<Light> lights)
@@ -36,7 +37,10 @@ public abstract partial class Integrator
         {
             light.Preprocess(sceneBounds);
             if (light.Type() == LightType.Infinite)
+            {
                 infiniteLights.Add(light);
+                hasPortalLight |= light is PortalImageInfiniteLight;
+            }
         }
     }
 

@@ -65,6 +65,7 @@ class Integrator {
     Primitive aggregate;
     std::vector<Light> lights;
     std::vector<Light> infiniteLights;
+    bool hasPortalLight = false;
 
   protected:
     // Integrator Protected Methods
@@ -75,8 +76,10 @@ class Integrator {
         LOG_VERBOSE("Scene bounds %s", sceneBounds);
         for (auto &light : lights) {
             light.Preprocess(sceneBounds);
-            if (light.Type() == LightType::Infinite)
+            if (light.Type() == LightType::Infinite) {
                 infiniteLights.push_back(light);
+                hasPortalLight |= light.Is<PortalImageInfiniteLight>();
+            }
         }
         hasNullMaterial = aggregate ? aggregate.HasNullMaterial() : false;
     }
@@ -367,6 +370,9 @@ class LightPathIntegrator : public ImageTileIntegrator {
     PowerLightSampler lightSampler;
 };
 
+Float InfiniteLightIncidentDensity(const std::vector<Light> &lights, LightSampler sampler,
+                                   LightSampleContext ctx, Vector3f wi,
+                                   Light selected = {}, Float selectedPDF = 0);
 Float InfiniteLightDensity(const std::vector<Light> &infiniteLights,
                            LightSampler lightSampler, Vector3f w);
 

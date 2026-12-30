@@ -2857,9 +2857,35 @@ SampledSpectrum G(const Integrator &integrator, Sampler sampler, const Vertex &v
     return g * integrator.Tr(v0.GetInteraction(), v1.GetInteraction(), lambda, sampler);
 }
 
+// Only the s=1 strategy draws a direction from the receiver's visible window.
+// For the selected light reuse SampleLi's density, including at window edges.
+Float InfiniteLightIncidentDensity(const std::vector<Light> &lights, LightSampler sampler,
+                                   LightSampleContext ctx, Vector3f wi,
+                                   Light selected, Float selectedPDF) {
+    Float pdf = 0;
+    for (Light light : lights) {
+        Float dirPDF = light == selected ? selectedPDF : light.PDF_Li(ctx, wi);
+        pdf += dirPDF * sampler.PMF(light);
+    }
+    return pdf;
+}
+
+static LightSampleContext BDPTLightContext(const Vertex &receiver, Vector3f wo) {
+    if (receiver.type != VertexType::Surface)
+        return LightSampleContext(receiver.GetInteraction());
+    const SurfaceInteraction &si = receiver.si;
+    LightSampleContext ctx(si);
+    BxDFFlags flags = receiver.bsdf.Flags();
+    if (IsReflective(flags) && !IsTransmissive(flags))
+        ctx.pi = si.OffsetRayOrigin(wo);
+    else if (IsTransmissive(flags) && !IsReflective(flags))
+        ctx.pi = si.OffsetRayOrigin(-wo);
+    return ctx;
+}
+
 Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVertices,
                 Vertex *cameraVertices, Vertex &sampled, Float cameraPdfDir, int s, int t,
-                LightSampler lightSampler) {
+                LightSampler lightSampler, Float sampledDirectPDF) {
     if (s + t == 2)
         return 1;
     Float sumRi = 0;
@@ -2913,6 +2939,31 @@ Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVer
     if (qsMinus)
         a7 = {&qsMinus->pdfRev, qs->PDF(integrator, pt, *qsMinus)};
 
+    // The running ratios use the full emission density so that they also
+    // describe paths with two or more light vertices. Rescale just the
+    // direct strategy, never the ratio propagated past that strategy.
+    Float directScale = 1;
+    if (integrator.hasPortalLight) {
+        const Vertex &endpoint = s == 0 ? *pt : lightVertices[0];
+        if (endpoint.IsInfiniteLight() && !endpoint.IsDeltaLight()) {
+            Float emission = remap0(s == 0 ? endpoint.pdfRev : endpoint.pdfFwd);
+            if (s == 1) {
+                if (sampledDirectPDF == 0)
+                    return 0;
+                directScale = emission / sampledDirectPDF;
+            } else {
+                const Vertex &receiver = s == 0 ? *ptMinus : lightVertices[1];
+                Vector3f wi = s == 0 ? -Vector3f(endpoint.ng())
+                                     : receiver.GetInteraction().wo;
+                Vector3f wo = s == 0 ? receiver.GetInteraction().wo
+                                     : (s == 2 ? pt->p() : lightVertices[2].p()) - receiver.p();
+                Float direct = InfiniteLightIncidentDensity(
+                    integrator.infiniteLights, lightSampler, BDPTLightContext(receiver, wo), wi);
+                directScale = direct / emission;
+            }
+        }
+    }
+
     // Consider hypothetical connection strategies along the camera subpath
     Float ri = 1;
     for (int i = t - 1; i > 0; --i) {
@@ -2920,7 +2971,7 @@ Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVer
         // See https://github.com/mmp/pbrt-v4/issues/347
         if (i == 1) ri /= splatScale;
         if (!cameraVertices[i].delta && !cameraVertices[i - 1].delta)
-            sumRi += ri;
+            sumRi += s == 0 && i == t - 1 ? ri * directScale : ri;
     }
 
     // Consider hypothetical connection strategies along the light subpath
@@ -2930,8 +2981,10 @@ Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVer
         bool deltaLightvertex =
             i > 0 ? lightVertices[i - 1].delta : lightVertices[0].IsDeltaLight();
         if (!lightVertices[i].delta && !deltaLightvertex)
-            sumRi += ri;
+            sumRi += i == 1 ? ri * directScale : ri;
     }
+    if (s == 1)
+        sumRi *= directScale;
 
     // See https://github.com/mmp/pbrt-v4/issues/347
     if (t == 1) sumRi *= splatScale;
@@ -3070,7 +3123,7 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
 
     // Perform connection and write contribution to _L_
     Vertex sampled;
-    Float cameraPdfDir = 0;
+    Float cameraPdfDir = 0, sampledDirectPDF = 0;
     if (s == 0) {
         // Interpret the camera subpath as a complete path
         const Vertex &pt = cameraVertices[t - 1];
@@ -3117,19 +3170,7 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
                 Light light = sampledLight->light;
                 Float p_l = sampledLight->p;
 
-                LightSampleContext ctx;
-                if (pt.IsOnSurface()) {
-                    const SurfaceInteraction &si = pt.GetInteraction().AsSurface();
-                    ctx = LightSampleContext(si);
-                    // Try to nudge the light sampling position to correct side of the
-                    // surface
-                    BxDFFlags flags = pt.bsdf.Flags();
-                    if (IsReflective(flags) && !IsTransmissive(flags))
-                        ctx.pi = si.OffsetRayOrigin(si.wo);
-                    else if (IsTransmissive(flags) && !IsReflective(flags))
-                        ctx.pi = si.OffsetRayOrigin(-si.wo);
-                } else
-                    ctx = LightSampleContext(pt.GetInteraction());
+                LightSampleContext ctx = BDPTLightContext(pt, pt.GetInteraction().wo);
                 pstd::optional<LightLiSample> lightWeight =
                     light.SampleLi(ctx, sampler.Get2D(), lambda);
                 if (lightWeight && lightWeight->L && lightWeight->pdf > 0) {
@@ -3138,6 +3179,10 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
                         ei, lightWeight->L / (lightWeight->pdf * p_l), 0);
                     sampled.pdfFwd = sampled.PDFLightOrigin(integrator.infiniteLights, pt,
                                                             lightSampler);
+                    if (integrator.hasPortalLight && light.Type() == LightType::Infinite)
+                        sampledDirectPDF = InfiniteLightIncidentDensity(
+                            integrator.infiniteLights, lightSampler, ctx, lightWeight->wi,
+                            light, lightWeight->pdf);
                     L = pt.beta * pt.f(sampled, TransportMode::Radiance) * sampled.beta;
                     if (pt.IsOnSurface())
                         L *= AbsDot(lightWeight->wi, pt.ns());
@@ -3182,7 +3227,7 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
     pathLength << s + t - 2;
     // Compute MIS weight for connection strategy
     Float misWeight = L ? MISWeight(integrator, splatScale, lightVertices, cameraVertices,
-                                    sampled, cameraPdfDir, s, t, lightSampler)
+                                    sampled, cameraPdfDir, s, t, lightSampler, sampledDirectPDF)
                         : 0.f;
     PBRT_DBG("MIS weight for (s,t) = (%d, %d) connection: %f\n", s, t, misWeight);
     DCHECK(!IsNaN(misWeight));

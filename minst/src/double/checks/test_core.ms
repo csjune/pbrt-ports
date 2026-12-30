@@ -2560,8 +2560,8 @@ fn check_triangle_emission(light: usize, mesh: usize) {
     c_check(y_ok)
 }
 
-fn check_knot(knots: usize, size: i32, x: f64, sample: bool, idx: i32, left: f64, right: f64) {
-    let pw: rec.ParamWeight = bssrdf.measured_param_weights(knots, size, x, sample)
+fn check_knot(knots: usize, size: i32, x: f64, idx: i32, left: f64, right: f64) {
+    let pw: rec.ParamWeight = bssrdf.measured_param_weights(knots, size, x)
     let a: bool = pw.index == idx
     let b: bool = pw.weight0 == left
     let c: bool = pw.weight1 == right
@@ -2572,14 +2572,13 @@ fn check_knot(knots: usize, size: i32, x: f64, sample: bool, idx: i32, left: f64
 
 fn test_measured_knots() {
     c_begin(mem.literal("core/measured_knots"))
-    check_knot(fixtures.near_knots(), 1, 1.0, false, 0, 1.0, 0.0)
-    check_knot(fixtures.near_knots(), 3, -1.0, true, 0, 1.0, 0.0)
-    check_knot(fixtures.near_knots(), 3, 1.0, false, 0, 0.00048804283142089844, 0.9995119571685791)
-    check_knot(fixtures.near_knots(), 3, 1.00048828125, true, 1, 1.0, 0.0)
-    check_knot(fixtures.near_knots(), 3, 1.500244140625, false, 1, 0.5, 0.5)
-    check_knot(fixtures.near_knots(), 3, 3.0, true, 1, 0.0, 1.0)
-    check_knot(fixtures.wide_knots(), 2, 0.0625, false, 0, 0.9374999403953552, 0.06250005960464478)
-    check_knot(fixtures.wide_knots(), 2, 0.0625, true, 0, 0.9374999403953552, 0.06250005215406418)
+    check_knot(fixtures.near_knots(), 1, 1.0, 0, 1.0, 0.0)
+    check_knot(fixtures.near_knots(), 3, -1.0, 0, 1.0, 0.0)
+    check_knot(fixtures.near_knots(), 3, 1.0, 0, 0.00048804283142089844, 0.9995119571685791)
+    check_knot(fixtures.near_knots(), 3, 1.00048828125, 1, 1.0, 0.0)
+    check_knot(fixtures.near_knots(), 3, 1.500244140625, 1, 0.5, 0.5)
+    check_knot(fixtures.near_knots(), 3, 3.0, 1, 0.0, 1.0)
+    check_knot(fixtures.wide_knots(), 2, 0.0625, 0, 0.9374999403953552, 0.06250005215406418)
     c_end()
 }
 

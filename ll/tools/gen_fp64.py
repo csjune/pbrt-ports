@@ -945,10 +945,10 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "call void @check_illuminant(i32 4, double f0x405CDCF5C0000000, double f0x405B867260000000, double f0x4066CA85A0000000)",
                      "call void @check_illuminant(i32 4, double f0x405CDCF4DA898667, double f0x405B86726F8BB278, double f0x4066CA862BD1C597)",
                      "test_core.ll illuminant 4")
-    # Sample uses Float for the knot difference; Evaluate and Invert use float.
-    s = must_replace(s, "double 0.0625, i1 true, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB0000100000000",
-                     "double 0.0625, i1 true, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB00000E0000000",
-                     "test_core.ll sampled parameter weight")
+    # All measured lookups subtract knots in Float, then round the weight.
+    s = must_replace(s, "double 0.0625, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB0000100000000",
+                     "double 0.0625, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB00000E0000000",
+                     "test_core.ll measured parameter weight")
     # Exact CPU v4 results for the nonuniform Catmull-Rom test.
     s = must_replace(s, "%spline_inv = fcmp oeq double %inv, f0x3FB67B6900000000",
                      "%spline_inv = fcmp oeq double %inv, f0x3FB67B693C6A6386", "FP64 spline inv")
@@ -3318,16 +3318,14 @@ def patch_float_bits_ll(text: str) -> str:
 
 
 def measured_float_boundaries(s: str) -> str:
-    # PiecewiseLinear2D stores binary32 tables and returns float from both
-    # fetch lambdas and Evaluate. Keep the wider LL containers, but round
-    # *before* any subsequent use. Prefix sums and lookup FMAs use double.
+    # Tables, sampling fetches and scalar distributions use binary32.
+    # Spectral Evaluate4, prefix sums and interpolation FMAs retain Float.
     boundaries = {
         "pl2d_init_raw": "px py unit stored",
         "pl2d_init_cdf": "px py cf mf inv_t cc_sc dst_sc mc_sc",
         "pl2d_sample2_pw": "ri_mv ra_mv m_rv cvi0 cvi1 cmvi cva0 cva1 cmva fc0 fc1 fc",
         "pl2d_eval0": "value",
         "pl2d_eval2_pw": "res",
-        "pl2d_eval3_spec4_pw": "scaled",
     }
     for fn, names in boundaries.items():
         start = s.index(f"@{fn}(")
@@ -3352,18 +3350,14 @@ def patch_bssrdf_ll(text: str) -> str:
     s = measured_float_boundaries(generic_transform(text))
     s = must_replace(s, "double %rho0, double f0x3FEFF7CED916872B)",
                      "double %rho0, double f0x3FEFF7CEE0000000)", "BSSRDF radius quantile")
-    # PiecewiseLinear2D stores both weights in float. Sample computes the
-    # width in Float, while Evaluate/Invert subtract two float knots.
+    # The CPU uses a binary32 floor even when computing the Jacobian in double.
+    lo = s.index("define internal double @rgl_jacobian(")
+    hi = s.index("\n}", lo)
+    s = s[:lo] + s[lo:hi].replace("f0x3EB0C6F7A0B5ED8D", "f0x3EB0C6F7A0000000") + s[hi:]
+    # PiecewiseLinear2D stores both interpolation weights in float.
     lo = s.index("define dso_local %struct.ParamWeight @pbrt_measured_param_weights(")
     hi = s.index("\n}", lo)
-    lookup = must_replace(
-        s[lo:hi], "  %dp = fsub double %p1, %p0",
-        """  %width = fsub double %p1, %p0
-  %width_f = fptrunc double %width to float
-  %eval_width = fpext float %width_f to double
-  %dp = select i1 %sampling, double %width, double %eval_width""",
-        "measured parameter width",
-    )
+    lookup = s[lo:hi]
     lookup = must_replace(
         lookup, """  %w1 = call double @bss_clamp_nan(double %t_sel, double 0.0, double 1.0)
   %w0 = fsub double 1.0, %w1""",

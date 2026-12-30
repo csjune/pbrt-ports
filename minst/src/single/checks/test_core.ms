@@ -2518,8 +2518,8 @@ fn check_triangle_emission(light: usize, mesh: usize) {
     c_check(y_ok)
 }
 
-fn check_knot(knots: usize, size: i32, x: f32, sample: bool, idx: i32, left: f32, right: f32) {
-    let pw: rec.ParamWeight = bssrdf.measured_param_weights(knots, size, x, sample)
+fn check_knot(knots: usize, size: i32, x: f32, idx: i32, left: f32, right: f32) {
+    let pw: rec.ParamWeight = bssrdf.measured_param_weights(knots, size, x)
     let a: bool = pw.index == idx
     let b: bool = pw.weight0 == left
     let c: bool = pw.weight1 == right
@@ -2530,14 +2530,13 @@ fn check_knot(knots: usize, size: i32, x: f32, sample: bool, idx: i32, left: f32
 
 fn test_measured_knots() {
     c_begin(mem.literal("core/measured_knots"))
-    check_knot(fixtures.near_knots(), 1, 1.0 as f32, false, 0, 1.0 as f32, 0.0 as f32)
-    check_knot(fixtures.near_knots(), 3, -1.0 as f32, true, 0, 1.0 as f32, 0.0 as f32)
-    check_knot(fixtures.near_knots(), 3, 1.0 as f32, false, 0, 0.00048804283 as f32, 0.99951196 as f32)
-    check_knot(fixtures.near_knots(), 3, 1.0004883 as f32, true, 1, 1.0 as f32, 0.0 as f32)
-    check_knot(fixtures.near_knots(), 3, 1.5002441 as f32, false, 1, 0.5 as f32, 0.5 as f32)
-    check_knot(fixtures.near_knots(), 3, 3.0 as f32, true, 1, 0.0 as f32, 1.0 as f32)
-    check_knot(fixtures.wide_knots(), 2, 0.0625 as f32, false, 0, 0.93749994 as f32, 0.06250006 as f32)
-    check_knot(fixtures.wide_knots(), 2, 0.0625 as f32, true, 0, 0.93749994 as f32, 0.06250006 as f32)
+    check_knot(fixtures.near_knots(), 1, 1.0 as f32, 0, 1.0 as f32, 0.0 as f32)
+    check_knot(fixtures.near_knots(), 3, -1.0 as f32, 0, 1.0 as f32, 0.0 as f32)
+    check_knot(fixtures.near_knots(), 3, 1.0 as f32, 0, 0.00048804283 as f32, 0.99951196 as f32)
+    check_knot(fixtures.near_knots(), 3, 1.0004883 as f32, 1, 1.0 as f32, 0.0 as f32)
+    check_knot(fixtures.near_knots(), 3, 1.5002441 as f32, 1, 0.5 as f32, 0.5 as f32)
+    check_knot(fixtures.near_knots(), 3, 3.0 as f32, 1, 0.0 as f32, 1.0 as f32)
+    check_knot(fixtures.wide_knots(), 2, 0.0625 as f32, 0, 0.93749994 as f32, 0.06250006 as f32)
     c_end()
 }
 

@@ -4050,15 +4050,15 @@ declare float @pbrt_tri_point_uv(ptr captures(none), i32, %struct.Vec3f, ptr cap
 declare void @pbrt_tri_fill_si(ptr, i32, i32, %struct.Vec3f, float, float, float, float, ptr) nounwind memory(read, argmem: readwrite)
 
 %struct.ParamWeight = type { i32, float, float }
-declare %struct.ParamWeight @pbrt_measured_param_weights(ptr captures(none), i32, float, i1) nounwind memory(argmem: read)
+declare %struct.ParamWeight @pbrt_measured_param_weights(ptr captures(none), i32, float) nounwind memory(argmem: read)
 @n_measured_knots = private unnamed_addr constant [20 x i8] c"core/measured_knots\00"
 ; A middle knot less than 1e-3 from uniform still defines the actual cell.
 @near_knots = private constant [3 x float] [float 0.0, float 1.00048828125, float 2.0]
 @wide_knots = private constant [2 x float] [float f0xB3800000, float 1.0]
 
-define internal void @check_knot(ptr captures(none) %knots, i32 %size, float %x, i1 %sample, i32 %idx, float %left, float %right) nounwind {
+define internal void @check_knot(ptr captures(none) %knots, i32 %size, float %x, i32 %idx, float %left, float %right) nounwind {
 entry:
-  %pw = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %knots, i32 %size, float %x, i1 %sample)
+  %pw = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %knots, i32 %size, float %x)
   %i = extractvalue %struct.ParamWeight %pw, 0
   %u = extractvalue %struct.ParamWeight %pw, 1
   %v = extractvalue %struct.ParamWeight %pw, 2
@@ -4074,14 +4074,13 @@ entry:
 define internal void @test_measured_knots() nounwind {
 entry:
   call void @c_begin(ptr @n_measured_knots)
-  call void @check_knot(ptr @near_knots, i32 1, float 1.0, i1 false, i32 0, float 1.0, float 0.0)
-  call void @check_knot(ptr @near_knots, i32 3, float -1.0, i1 true, i32 0, float 1.0, float 0.0)
-  call void @check_knot(ptr @near_knots, i32 3, float 1.0, i1 false, i32 0, float f0x39FFE000, float f0x3F7FE004)
-  call void @check_knot(ptr @near_knots, i32 3, float 1.00048828125, i1 true, i32 1, float 1.0, float 0.0)
-  call void @check_knot(ptr @near_knots, i32 3, float 1.500244140625, i1 false, i32 1, float 0.5, float 0.5)
-  call void @check_knot(ptr @near_knots, i32 3, float 3.0, i1 true, i32 1, float 0.0, float 1.0)
-  call void @check_knot(ptr @wide_knots, i32 2, float 0.0625, i1 false, i32 0, float f0x3F6FFFFF, float f0x3D800008)
-  call void @check_knot(ptr @wide_knots, i32 2, float 0.0625, i1 true, i32 0, float f0x3F6FFFFF, float f0x3D800008)
+  call void @check_knot(ptr @near_knots, i32 1, float 1.0, i32 0, float 1.0, float 0.0)
+  call void @check_knot(ptr @near_knots, i32 3, float -1.0, i32 0, float 1.0, float 0.0)
+  call void @check_knot(ptr @near_knots, i32 3, float 1.0, i32 0, float f0x39FFE000, float f0x3F7FE004)
+  call void @check_knot(ptr @near_knots, i32 3, float 1.00048828125, i32 1, float 1.0, float 0.0)
+  call void @check_knot(ptr @near_knots, i32 3, float 1.500244140625, i32 1, float 0.5, float 0.5)
+  call void @check_knot(ptr @near_knots, i32 3, float 3.0, i32 1, float 0.0, float 1.0)
+  call void @check_knot(ptr @wide_knots, i32 2, float 0.0625, i32 0, float f0x3F6FFFFF, float f0x3D800008)
   call void @c_end()
   ret void
 }

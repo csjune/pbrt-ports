@@ -3901,8 +3901,8 @@ ret_null:
 ; ============================================================================
 
 ; PiecewiseLinear2D: even a nearly uniform table can move the active cell.
-; In FP64, Sample and Evaluate/Invert use different knot-width precision.
-define dso_local %struct.ParamWeight @pbrt_measured_param_weights(ptr captures(none) %vals, i32 %sz, float %param, i1 %sampling) nounwind memory(argmem: read) alwaysinline {
+; All lookups subtract the promoted knots, then store binary32 weights.
+define dso_local %struct.ParamWeight @pbrt_measured_param_weights(ptr captures(none) %vals, i32 %sz, float %param) nounwind memory(argmem: read) alwaysinline {
 entry:
   %is1 = icmp sle i32 %sz, 1
   br i1 %is1, label %ret_one, label %search
@@ -4266,7 +4266,7 @@ wl_loop:
   %k = phi i32 [ 0, %entry ], [ %k1, %wl_blend ]
   %acc = phi <4 x float> [ zeroinitializer, %entry ], [ %acc1, %wl_blend ]
   %lam = extractelement <4 x float> %lams, i32 %k
-  %pw2 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %pv2, i32 %n2, float %lam, i1 false)
+  %pw2 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %pv2, i32 %n2, float %lam)
   %idx2 = extractvalue %struct.ParamWeight %pw2, 0
   %w20 = extractvalue %struct.ParamWeight %pw2, 1
   %w21 = extractvalue %struct.ParamWeight %pw2, 2
@@ -4809,6 +4809,19 @@ inv_finish:
 ; (Fused f_and_pdf kills 50% pl2d_invert2; shared pw0/pw1 + lml_sincosf)
 ; ============================================================================
 
+define internal float @rgl_jacobian(float %dot_om, float %uwm_x, float %sin_m) nounwind memory(none) alwaysinline {
+entry:
+  ; Round Pi to Float before squaring it. The Jacobian floor is 1e-6f.
+  %twopi2 = fmul float f0x40C90FDB, f0x40490FDB
+  %j0 = fmul float %twopi2, %uwm_x
+  %j1 = fmul float %j0, %sin_m
+  %j_gt = fcmp ogt float %j1, f0x358637BD
+  %j_cl = select i1 %j_gt, float %j1, float f0x358637BD
+  %j4 = fmul float 4.0, %dot_om
+  %jac = fmul float %j4, %j_cl
+  ret float %jac
+}
+
 define internal <4 x float> @rgl_bsdf_f_and_pdf(ptr noalias captures(none) %rgl, %struct.Vec3f %wo_in, %struct.Vec3f %wi_in, <4 x float> %lams, ptr noalias captures(none) %out_pdf) nounwind {
 entry:
   %has_pdf = icmp ne ptr %out_pdf, null
@@ -4855,10 +4868,9 @@ flip_chk:
   br i1 %hl_ok, label %eval, label %ret0
 
 eval:
-  %ihl = fdiv float 1.0, %hl
-  %wmx = fmul float %hx, %ihl
-  %wmy = fmul float %hy, %ihl
-  %wmz = fmul float %hz, %ihl
+  %wmx = fdiv float %hx, %hl
+  %wmy = fdiv float %hy, %hl
+  %wmz = fdiv float %hz, %hl
 
   %theta_o = call float @pbrt_safe_acosf(float %woz)
   %phi_o = call float @pbrt_cpu_atan2f(float %woy, float %wox)
@@ -4878,8 +4890,8 @@ eval:
   %th_arr = load ptr, ptr %th_arr_p, align 8
 
   ; Compute (pw0, pw1) ONCE and share across pl_vn, pl_sp, pl_lm!
-  %pw0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 false)
-  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o, i1 false)
+  %pw0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o)
+  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o)
 
   %is_iso = icmp ne i32 %iso, 0
   %phi_diff = fsub float %phi_m, %phi_o
@@ -4921,10 +4933,12 @@ eval:
   %ok0 = and i1 %d_pos, %d_fin
   %ok1 = and i1 %n_ge0, %n_fin
   %f_ok = and i1 %ok0, %ok1
-  %sc_raw = fdiv float %ndf_v, %den
-  %sc = select i1 %f_ok, float %sc_raw, float 0.0
-  %vsc = call <4 x float> @splat4_b(float %sc)
-  %f_res = fmul <4 x float> %fr, %vsc
+  ; Evaluate multiplies before division. Sample_f uses one scalar scale.
+  %ndf4 = call <4 x float> @splat4_b(float %ndf_v)
+  %den4 = call <4 x float> @splat4_b(float %den)
+  %num = fmul <4 x float> %fr, %ndf4
+  %value = fdiv <4 x float> %num, %den4
+  %f_res = select i1 %f_ok, <4 x float> %value, <4 x float> zeroinitializer
   br i1 %has_pdf, label %do_pdf, label %done
 
 do_pdf:
@@ -4938,19 +4952,17 @@ do_pdf:
   %d1 = fadd float %d0, %d1.mul
   %dot_om.mul = fmul float %woz, %wmz
   %dot_om = fadd float %d1, %dot_om.mul
-  %j0 = fmul float f0x419DE9E6, %uwm_x ; 2 * Pi^2 * u_wm.x
-  %j1 = fmul float %j0, %sin_m
-  %j_gt = fcmp ogt float %j1, f0x358637BD ; 1e-6
-  %j_cl = select i1 %j_gt, float %j1, float f0x358637BD
-  %j4 = fmul float 4.0, %dot_om
-  %jac = fmul float %j4, %j_cl
+  %jac = call float @rgl_jacobian(float %dot_om, float %uwm_x, float %sin_m)
   %jac_ok = fcmp ogt float %jac, 0.0
   %p_num = fmul float %vndf_pdf, %lum_pdf
   %p_div = fdiv float %p_num, %jac
   %p_pos = fcmp ogt float %p_div, 0.0
   %p_fin = fcmp olt float %p_div, f0x7F800000
   %p_ok0 = and i1 %jac_ok, %p_pos
-  %p_ok = and i1 %p_ok0, %p_fin
+  %p_valid = and i1 %p_ok0, %p_fin
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %f_res)
+  %nonzero = icmp eq i32 %black, 0
+  %p_ok = and i1 %p_valid, %nonzero
   %p_out = select i1 %p_ok, float %p_div, float 0.0
   store float %p_out, ptr %out_pdf, align 4
   br label %done
@@ -5004,10 +5016,9 @@ flip_chk:
   br i1 %hl_ok, label %eval, label %ret0
 
 eval:
-  %ihl = fdiv float 1.0, %hl
-  %wmx = fmul float %hx, %ihl
-  %wmy = fmul float %hy, %ihl
-  %wmz = fmul float %hz, %ihl
+  %wmx = fdiv float %hx, %hl
+  %wmy = fdiv float %hy, %hl
+  %wmz = fdiv float %hz, %hl
 
   %theta_o = call float @pbrt_safe_acosf(float %woz)
   %theta_m = call float @pbrt_safe_acosf(float %wmz)
@@ -5022,44 +5033,17 @@ eval:
   %n_th = load i32, ptr %nth_p, align 4
   %th_arr = load ptr, ptr %th_arr_p, align 8
 
-  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o, i1 false)
+  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o)
 
   %is_iso = icmp ne i32 %iso, 0
-  %nphi_le1 = icmp sle i32 %n_phi, 1
-  %iso_fast = and i1 %is_iso, %nphi_le1
-  br i1 %iso_fast, label %eval_iso, label %eval_aniso
-
-eval_iso:
-  ; Isotropic (n_phi <= 1): skip phi_o atan2 & pw0 lookup; compute relative azimuth with 1 atan2
-  %wox2 = fmul float %wox, %wox
-  %wor2.mul = fmul float %woy, %woy
-  %wor2 = fadd float %wox2, %wor2.mul
-  %wo_xy0 = fcmp ole float %wor2, 0.0
-  %wox_u = select i1 %wo_xy0, float 1.0, float %wox
-  %woy_u = select i1 %wo_xy0, float 0.0, float %woy
-  %n_wmx_woy = fneg float %wmx
-  %ry_0 = fmul float %n_wmx_woy, %woy_u
-  %ry.mul = fmul float %wmy, %wox_u
-  %ry = fadd float %ry_0, %ry.mul
-  %rx_0 = fmul float %wmx, %wox_u
-  %rx.mul = fmul float %wmy, %woy_u
-  %rx = fadd float %rx_0, %rx.mul
-  %phi_rel = call float @pbrt_cpu_atan2f(float %ry, float %rx)
-  br label %eval_join
-
-eval_aniso:
+  ; Subtract the two rounded angles, including the single-phi case.
   %phi_o = call float @pbrt_cpu_atan2f(float %woy, float %wox)
   %phi_m = call float @pbrt_cpu_atan2f(float %wmy, float %wmx)
   %phi_arr_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 4
   %phi_arr = load ptr, ptr %phi_arr_p, align 8
-  %pw0_a = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 false)
+  %pw0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o)
   %phi_diff = fsub float %phi_m, %phi_o
-  %phi_m_a = select i1 %is_iso, float %phi_diff, float %phi_m
-  br label %eval_join
-
-eval_join:
-  %pw0 = phi %struct.ParamWeight [ { i32 0, float 1.0, float 0.0 }, %eval_iso ], [ %pw0_a, %eval_aniso ]
-  %phi_m_use = phi float [ %phi_rel, %eval_iso ], [ %phi_m_a, %eval_aniso ]
+  %phi_m_use = select i1 %is_iso, float %phi_diff, float %phi_m
 
   %uwm_x = call float @rgl_theta2u(float %theta_m)
   %uwm_y0 = call float @rgl_phi2u(float %phi_m_use)
@@ -5088,12 +5072,7 @@ eval_join:
   %dot_om.mul = fmul float %woz, %wmz
   %dot_om = fadd float %d1, %dot_om.mul
 
-  %j0 = fmul float f0x419DE9E6, %uwm_x ; 2 * Pi^2 * u_wm.x
-  %j1 = fmul float %j0, %sin_m
-  %j_gt = fcmp ogt float %j1, f0x358637BD ; 1e-6
-  %j_cl = select i1 %j_gt, float %j1, float f0x358637BD
-  %j4 = fmul float 4.0, %dot_om
-  %jac = fmul float %j4, %j_cl
+  %jac = call float @rgl_jacobian(float %dot_om, float %uwm_x, float %sin_m)
   %jac_ok = fcmp ogt float %jac, 0.0
   br i1 %jac_ok, label %finish, label %ret0
 
@@ -5137,8 +5116,8 @@ flip_chk:
   %phi_arr = load ptr, ptr %phi_arr_p, align 8
   %th_arr = load ptr, ptr %th_arr_p, align 8
 
-  %pw0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 true)
-  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o, i1 true)
+  %pw0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o)
+  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o)
 
   %pl_ndf = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 7
   %pl_sig = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 8
@@ -5202,12 +5181,7 @@ eval_sample:
   %dot_om.mul = fmul float %woz, %ct_cl
   %dot_om = fadd float %d1, %dot_om.mul
 
-  %j0 = fmul float f0x419DE9E6, %uwm_x ; 2 * Pi^2 * u_wm.x
-  %j1 = fmul float %j0, %sin_m
-  %j_gt = fcmp ogt float %j1, f0x358637BD ; 1e-6
-  %j_cl = select i1 %j_gt, float %j1, float f0x358637BD
-  %j4 = fmul float 4.0, %dot_om
-  %jac = fmul float %j4, %j_cl
+  %jac = call float @rgl_jacobian(float %dot_om, float %uwm_x, float %sin_m)
   %jac_ok = fcmp ogt float %jac, 0.0
   br i1 %jac_ok, label %calc_pdf, label %ret0
 
@@ -5220,10 +5194,7 @@ calc_pdf:
   br i1 %tp_ok, label %calc_fr, label %ret0
 
 calc_fr:
-  ; The spectrum uses Evaluate weights even when reached via Sample_f.
-  %eval0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 false)
-  %eval1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o, i1 false)
-  %fr0 = call <4 x float> @pl2d_eval3_spec4_pw(ptr %pl_sp, %struct.Vec2f %u_warp, %struct.ParamWeight %eval0, %struct.ParamWeight %eval1, <4 x float> %lams)
+  %fr0 = call <4 x float> @pl2d_eval3_spec4_pw(ptr %pl_sp, %struct.Vec2f %u_warp, %struct.ParamWeight %pw0, %struct.ParamWeight %pw1, <4 x float> %lams)
   %uwo_x = call float @rgl_theta2u(float %theta_o)
   %uwo_y = call float @rgl_phi2u(float %phi_o)
   %uwo0 = insertvalue %struct.Vec2f undef, float %uwo_x, 0

@@ -2336,8 +2336,8 @@ fn rgl_parse_tensor(buf: usize, len_value: i64) -> usize {
 }
 
 // PiecewiseLinear2D: even a nearly uniform table can move the active cell.
-// In FP64, Sample and Evaluate/Invert use different knot-width precision.
-pub fn measured_param_weights(vals: usize, sz: i32, param: f32, sampling_2: bool) -> rec.ParamWeight {
+// All lookups subtract the promoted knots, then store binary32 weights.
+pub fn measured_param_weights(vals: usize, sz: i32, param: f32) -> rec.ParamWeight {
     if sz <= 1 {
         let r0: rec.ParamWeight = rec.ParamWeight { index: 0, weight0: 0.0, weight1: 0.0 }
         let r1: rec.ParamWeight = vec.with_param_weight_1(r0, 1.0 as f32)
@@ -2565,7 +2565,7 @@ fn pl2d_eval3_spec4_pw(pl: usize, pos: rec.Vec2f, pw0: rec.ParamWeight, pw1: rec
     var acc: rec.F32x4 = rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     var acc1: rec.F32x4 = rec.zero_f32x4()
     loop {
-        let pw2: rec.ParamWeight = measured_param_weights(pv2, n2, vec.at_f32x4(lams, k as i32), false)
+        let pw2: rec.ParamWeight = measured_param_weights(pv2, n2, vec.at_f32x4(lams, k as i32))
         let w20: f32 = pw2.weight0
         let w21: f32 = pw2.weight1
         let wl_off: i64 = pw2.index as i64 * nth64
@@ -2952,6 +2952,14 @@ fn pl2d_invert2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
     return res
 }
 
+fn rgl_jacobian(dot_om: f32, uwm_x: f32, sin_m: f32) -> f32 {
+    // Round Pi to the working precision before squaring it.
+    let pi: f32 = 3.141592653589793 as f32
+    let factor: f32 = (2.0 as f32 * pi * pi * uwm_x) * sin_m
+    let floor: f32 = 1e-6 as f32
+    return (4.0 as f32 * dot_om) * (if factor > floor { factor } else { floor })
+}
+
 fn rgl_bsdf_f_and_pdf(rgl: usize, wo_in: rec.Vec3f, wi_in: rec.Vec3f, lams: rec.F32x4, out_pdf: usize) -> rec.F32x4 {
     let has_pdf: bool = out_pdf != 0
     let woz0: f32 = wo_in.z
@@ -2973,10 +2981,9 @@ fn rgl_bsdf_f_and_pdf(rgl: usize, wo_in: rec.Vec3f, wi_in: rec.Vec3f, lams: rec.
         let hl: f32 = ffi.sqrt_f32(h2b + (hz * hz))
         let hl_ok0: bool = hl > 0.0 as f32
         if hl_ok0 && (hl < mem.f32_from_bits(0x7f800000)) {
-            let ihl: f32 = 1.0 as f32 / hl
-            let wmx: f32 = hx * ihl
-            let wmy: f32 = hy * ihl
-            let wmz: f32 = hz * ihl
+            let wmx: f32 = hx / hl
+            let wmy: f32 = hy / hl
+            let wmz: f32 = hz / hl
             let theta_o: f32 = float_bits.safe_acosf(woz)
             let phi_o: f32 = ffi.lml_atan2f(woy, wox)
             let theta_m: f32 = float_bits.safe_acosf(wmz)
@@ -2986,8 +2993,8 @@ fn rgl_bsdf_f_and_pdf(rgl: usize, wo_in: rec.Vec3f, wi_in: rec.Vec3f, lams: rec.
             let n_th: i32 = mem.load_i32(rgl + layout.RGL_BSDF_DATA_N_THETA)
             let phi_arr: usize = mem.load_usize(rgl + layout.RGL_BSDF_DATA_PHI)
             let th_arr: usize = mem.load_usize(rgl + layout.RGL_BSDF_DATA_THETA)
-            let pw0: rec.ParamWeight = measured_param_weights(phi_arr, n_phi, phi_o, false)
-            let pw1: rec.ParamWeight = measured_param_weights(th_arr, n_th, theta_o, false)
+            let pw0: rec.ParamWeight = measured_param_weights(phi_arr, n_phi, phi_o)
+            let pw1: rec.ParamWeight = measured_param_weights(th_arr, n_th, theta_o)
             let is_iso: bool = iso != 0
             let phi_m_use: f32 = if is_iso { phi_m - phi_o } else { phi_m }
             let uwo_x: f32 = rgl_theta2u(theta_o)
@@ -3014,9 +3021,9 @@ fn rgl_bsdf_f_and_pdf(rgl: usize, wo_in: rec.Vec3f, wi_in: rec.Vec3f, lams: rec.
             let n_fin: bool = ndf_v < mem.f32_from_bits(0x7f800000)
             let ok0: bool = d_pos && d_fin
             let f_ok: bool = ok0 && (n_ge0 && n_fin)
-            let sc: f32 = if f_ok { ndf_v / den } else { 0.0 as f32 }
-            let vsc: rec.F32x4 = splat4_b(sc)
-            let f_res: rec.F32x4 = vec.fmul_f32x4(fr, vsc)
+            // Evaluate multiplies before division. Sample_f uses one scalar scale.
+            let num = vec.fmul_f32x4(fr, splat4_b(ndf_v))
+            let f_res = if f_ok { vec.fdiv_f32x4(num, splat4_b(den)) } else { rec.zero_f32x4() }
             if !has_pdf {
                 return f_res
             }
@@ -3026,14 +3033,12 @@ fn rgl_bsdf_f_and_pdf(rgl: usize, wo_in: rec.Vec3f, wi_in: rec.Vec3f, lams: rec.
             let d0: f32 = wox * wmx
             let d1: f32 = d0 + (woy * wmy)
             let dot_om: f32 = d1 + (woz * wmz)
-            let j1: f32 = (19.739208 as f32 * uwm_x) * sin_m
-            let j_cl: f32 = if j1 > 1e-6 as f32 { j1 } else { 1e-6 as f32 }
-            let jac: f32 = (4.0 as f32 * dot_om) * j_cl
+            let jac: f32 = rgl_jacobian(dot_om, uwm_x, sin_m)
             let jac_ok: bool = jac > 0.0 as f32
             let p_div: f32 = (vndf_pdf * lum_pdf) / jac
             let p_pos: bool = p_div > 0.0 as f32
             let p_fin: bool = p_div < mem.f32_from_bits(0x7f800000)
-            let p_out: f32 = if (jac_ok && p_pos) && p_fin { p_div } else { 0.0 as f32 }
+            let p_out: f32 = if jac_ok && p_pos && p_fin && spectrum.spec_is_black(f_res) == 0 { p_div } else { 0.0 as f32 }
             mem.store_f32(out_pdf, p_out)
             return f_res
         }
@@ -3073,40 +3078,23 @@ fn rgl_bsdf_pdf(rgl: usize, wo_in: rec.Vec3f, wi_in: rec.Vec3f) -> f32 {
     if !(hl_ok0 && (hl < mem.f32_from_bits(0x7f800000))) {
         return 0.0 as f32
     }
-    let ihl: f32 = 1.0 as f32 / hl
-    let wmx: f32 = hx * ihl
-    let wmy: f32 = hy * ihl
-    let wmz: f32 = hz * ihl
+    let wmx: f32 = hx / hl
+    let wmy: f32 = hy / hl
+    let wmz: f32 = hz / hl
     let theta_o: f32 = float_bits.safe_acosf(woz)
     let theta_m: f32 = float_bits.safe_acosf(wmz)
     let iso: i32 = mem.load_i32(rgl + layout.RGL_BSDF_DATA_ISOTROPIC)
     let n_phi: i32 = mem.load_i32(rgl + layout.RGL_BSDF_DATA_N_PHI)
     let n_th: i32 = mem.load_i32(rgl + layout.RGL_BSDF_DATA_N_THETA)
     let th_arr: usize = mem.load_usize(rgl + layout.RGL_BSDF_DATA_THETA)
-    let pw1: rec.ParamWeight = measured_param_weights(th_arr, n_th, theta_o, false)
+    let pw1: rec.ParamWeight = measured_param_weights(th_arr, n_th, theta_o)
     let is_iso: bool = iso != 0
-    var pw0: rec.ParamWeight = rec.zero_param_weight()
-    var phi_m_use: f32 = 0.0
-    if is_iso && (n_phi <= 1) {
-        let wox2: f32 = wox * wox
-        let wo_xy0: bool = (wox2 + (woy * woy)) <= 0.0 as f32
-        let wox_u: f32 = if wo_xy0 { 1.0 as f32 } else { wox }
-        let woy_u: f32 = if wo_xy0 { 0.0 as f32 } else { woy }
-        let ry_0: f32 = -wmx * woy_u
-        let ry: f32 = ry_0 + (wmy * wox_u)
-        let rx_0: f32 = wmx * wox_u
-        let phi_rel: f32 = ffi.lml_atan2f(ry, rx_0 + (wmy * woy_u))
-        pw0 = rec.ParamWeight { index: 0, weight0: 1.0 as f32, weight1: 0.0 as f32 }
-        phi_m_use = phi_rel
-    } else {
-        let phi_o: f32 = ffi.lml_atan2f(woy, wox)
-        let phi_m: f32 = ffi.lml_atan2f(wmy, wmx)
-        let phi_arr: usize = mem.load_usize(rgl + layout.RGL_BSDF_DATA_PHI)
-        let pw0_a: rec.ParamWeight = measured_param_weights(phi_arr, n_phi, phi_o, false)
-        let phi_m_a: f32 = if is_iso { phi_m - phi_o } else { phi_m }
-        pw0 = pw0_a
-        phi_m_use = phi_m_a
-    }
+    // Subtract the two rounded angles, including the single-phi case.
+    let phi_o: f32 = ffi.lml_atan2f(woy, wox)
+    let phi_m: f32 = ffi.lml_atan2f(wmy, wmx)
+    let phi_arr: usize = mem.load_usize(rgl + layout.RGL_BSDF_DATA_PHI)
+    let pw0: rec.ParamWeight = measured_param_weights(phi_arr, n_phi, phi_o)
+    let phi_m_use: f32 = if is_iso { phi_m - phi_o } else { phi_m }
     let uwm_x: f32 = rgl_theta2u(theta_m)
     let uwm_y0: f32 = rgl_phi2u(phi_m_use)
     let uwm_yf: f32 = ffi.floor_f32(uwm_y0)
@@ -3121,9 +3109,7 @@ fn rgl_bsdf_pdf(rgl: usize, wo_in: rec.Vec3f, wi_in: rec.Vec3f) -> f32 {
     let d0: f32 = wox * wmx
     let d1: f32 = d0 + (woy * wmy)
     let dot_om: f32 = d1 + (woz * wmz)
-    let j1: f32 = (19.739208 as f32 * uwm_x) * sin_m
-    let j_cl: f32 = if j1 > 1e-6 as f32 { j1 } else { 1e-6 as f32 }
-    let jac: f32 = (4.0 as f32 * dot_om) * j_cl
+    let jac: f32 = rgl_jacobian(dot_om, uwm_x, sin_m)
     if !(jac > 0.0 as f32) {
         return 0.0 as f32
     }
@@ -3150,8 +3136,8 @@ fn rgl_bsdf_sample(rgl: usize, wo_in: rec.Vec3f, u: rec.Vec2f, lams: rec.F32x4) 
     let n_th: i32 = mem.load_i32(rgl + layout.RGL_BSDF_DATA_N_THETA)
     let phi_arr: usize = mem.load_usize(rgl + layout.RGL_BSDF_DATA_PHI)
     let th_arr: usize = mem.load_usize(rgl + layout.RGL_BSDF_DATA_THETA)
-    let pw0: rec.ParamWeight = measured_param_weights(phi_arr, n_phi, phi_o, true)
-    let pw1: rec.ParamWeight = measured_param_weights(th_arr, n_th, theta_o, true)
+    let pw0: rec.ParamWeight = measured_param_weights(phi_arr, n_phi, phi_o)
+    let pw1: rec.ParamWeight = measured_param_weights(th_arr, n_th, theta_o)
     let pl_ndf: usize = rgl + layout.RGL_BSDF_DATA_NDF
     let pl_sig: usize = rgl + layout.RGL_BSDF_DATA_SIGMA
     let pl_vn: usize = rgl + layout.RGL_BSDF_DATA_VNDF
@@ -3192,9 +3178,7 @@ fn rgl_bsdf_sample(rgl: usize, wo_in: rec.Vec3f, u: rec.Vec2f, lams: rec.F32x4) 
     let d0: f32 = wox * wmx
     let d1: f32 = d0 + (woy * wmy)
     let dot_om: f32 = d1 + (woz * ct_cl)
-    let j1: f32 = (19.739208 as f32 * uwm_x) * sin_m
-    let j_cl: f32 = if j1 > 1e-6 as f32 { j1 } else { 1e-6 as f32 }
-    let jac: f32 = (4.0 as f32 * dot_om) * j_cl
+    let jac: f32 = rgl_jacobian(dot_om, uwm_x, sin_m)
     if !(jac > 0.0 as f32) {
         return rec.zero_bsdfsample()
     }
@@ -3203,9 +3187,7 @@ fn rgl_bsdf_sample(rgl: usize, wo_in: rec.Vec3f, u: rec.Vec2f, lams: rec.F32x4) 
     if !(tp_pos && (tot_pdf < mem.f32_from_bits(0x7f800000))) {
         return rec.zero_bsdfsample()
     }
-    let eval0: rec.ParamWeight = measured_param_weights(phi_arr, n_phi, phi_o, false)
-    let eval1: rec.ParamWeight = measured_param_weights(th_arr, n_th, theta_o, false)
-    let fr0: rec.F32x4 = pl2d_eval3_spec4_pw(pl_sp, u_warp, eval0, eval1, lams)
+    let fr0: rec.F32x4 = pl2d_eval3_spec4_pw(pl_sp, u_warp, pw0, pw1, lams)
     let uwo_x: f32 = rgl_theta2u(theta_o)
     let uwo_y: f32 = rgl_phi2u(phi_o)
     let uwo0: rec.Vec2f = rec.Vec2f { x: uwo_x, y: 0.0 }

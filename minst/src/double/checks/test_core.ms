@@ -4786,6 +4786,24 @@ fn test_coating_dielectric_conductor_parity() {
     chk_f32_bits(coat_bs.f.x, 0.5658508590495983)
     chk_f32_bits(coat_bs.pdf, 0.23743411426073682)
 
+    // A black base cannot supply a reflection. A single active lane can.
+    codec.write_vec3f(mats + layout.PBRT_MATERIAL_RGB0, rec.zero_vec3f())
+    bxdf.material_bake(mats, 0, 0)
+    bxdf.bsdf_f_and_pdf_diff_reg(mats, 0, 0, rec.zero_vec3f(), 0, id_n, id_t, rec.zero_vec2f(), rec.zero_texture_diffs(), coat_w, coat_w, lams, 0, 0, p_fp)
+    let black_pdf = mem.load_f64(p_fp)
+    chk_f32_bits(black_pdf, 0.040749927028017607)
+    let black_raw = bxdf.bsdf_pdf_diff_reg(mats, 0, 0, rec.zero_vec3f(), 0, id_n, id_t, rec.zero_vec2f(), rec.zero_texture_diffs(), coat_w, coat_w, lams, 0)
+    chk_f32_bits(black_raw, black_pdf)
+    let black_ready = bxdf.bsdf_prepare(mats, 0, 0, rec.zero_vec3f(), 0, id_n, id_t, rec.zero_vec2f(), rec.zero_texture_diffs(), coat_w, lams, 0, prep)
+    c_check(black_ready == 1)
+    chk_f32_bits(bxdf.bsdf_prepared_pdf(prep, id_n, coat_w, lams), black_pdf)
+    bxdf.bsdf_prepared_f_and_pdf(prep, id_n, coat_w, lams, 0, p_fp)
+    chk_f32_bits(mem.load_f64(p_fp), black_pdf)
+    let back = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+    chk_f32_bits(bxdf.bsdf_prepared_pdf(prep, id_n, back, lams), 0.0079577490518695365)
+    codec.write_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.5 })
+    chk_f32_bits(bxdf.bsdf_prepared_pdf(prep, id_n, coat_w, lams), coat_pdf)
+
     let dwo: rec.Vec3f = linalg_shims.vec3_make(-0.7360190153121948, -0.15664035081863403, 0.658589243888855)
     let du0: rec.Vec2f = rec.Vec2f { x: 0.10431221127510071, y: 0.0 }
     let du: rec.Vec2f = vec.with_vec2f_1(du0, 0.8217762112617493)

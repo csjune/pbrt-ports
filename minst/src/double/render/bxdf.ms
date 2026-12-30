@@ -1869,6 +1869,14 @@ fn bsdf_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_id
     }
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
     let kind: i32 = surface_kind(mem.load_i32(mp))
+    if kind == 4 || kind == 5 {
+        // The TRT estimator needs the actual base spectrum, including textures.
+        let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
+        if bsdf_prepare(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, footprint, wo_w, lams, reg, prep) == 0 {
+            return 0.0
+        }
+        return bsdf_prepared_pdf(prep, ns, wi_w, lams)
+    }
     match kind {
         0 => {
         }
@@ -1932,24 +1940,6 @@ fn bsdf_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_id
                     let tr_e: rec.TrowbridgeReitz = maybe_reg_tr(tr_e0, reg)
                     let pe: f64 = materials.dielectric_pdf(wo, wi, tr_e, pe_eta)
                     return pe
-                }
-                4 => {
-                    let pcd_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                    let pcd_eta: f64 = mat_load_eta_lam(mp, lams.x)
-                    let tr_cd0: rec.TrowbridgeReitz = mat_load_tr0_cdiff(mp, pcd_bf, textures, p, face_idx, uv, footprint, ns)
-                    let tr_cd: rec.TrowbridgeReitz = maybe_reg_tr(tr_cd0, reg)
-                    let pcd: f64 = materials.coated_pdf(wo, wi, tr_cd, pcd_eta, 0, rec.zero_trowbridge_reitz(), mp)
-                    return pcd
-                }
-                5 => {
-                    let pcc_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                    let pcc_eta: f64 = mat_load_eta_lam(mp, lams.x)
-                    let tr_cct0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, pcc_bf, 0, textures, p, face_idx, uv, footprint, ns)
-                    let tr_ccb0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, pcc_bf, 1, textures, p, face_idx, uv, footprint, ns)
-                    let tr_cct: rec.TrowbridgeReitz = maybe_reg_tr(tr_cct0, reg)
-                    let tr_ccb: rec.TrowbridgeReitz = maybe_reg_tr(tr_ccb0, reg)
-                    let pcc: f64 = materials.coated_pdf(wo, wi, tr_cct, pcc_eta, 1, tr_ccb, mp)
-                    return pcc
                 }
                 7 => {
                     let ph_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
@@ -3388,7 +3378,8 @@ pub fn bsdf_prepared_pdf(prep: usize, ns: rec.Vec3f, wi_w: rec.Vec3f, lams: rec.
                     let cd_eta: f64 = mem.load_f64(prep + layout.PBRT_PREPARED_BSDF_F0)
                     let tr_cd: rec.TrowbridgeReitz = codec.read_trowbridge_reitz(prep + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0)
                     let cd_mp: usize = mem.load_usize(prep + layout.PBRT_PREPARED_BSDF_MATERIAL)
-                    let pcd: f64 = materials.coated_pdf(wo, wi, tr_cd, cd_eta, 0, rec.zero_trowbridge_reitz(), cd_mp)
+                    let cd_s0 = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
+                    let pcd: f64 = materials.coated_pdf(wo, wi, tr_cd, cd_eta, 0, cd_s0, rec.zero_f64x4(), rec.zero_trowbridge_reitz(), cd_mp)
                     return pcd
                 }
                 5 => {
@@ -3396,7 +3387,9 @@ pub fn bsdf_prepared_pdf(prep: usize, ns: rec.Vec3f, wi_w: rec.Vec3f, lams: rec.
                     let tr_cct: rec.TrowbridgeReitz = codec.read_trowbridge_reitz(prep + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0)
                     let tr_ccb: rec.TrowbridgeReitz = codec.read_trowbridge_reitz(prep + layout.PBRT_PREPARED_BSDF_DISTRIBUTION1)
                     let cc_mp: usize = mem.load_usize(prep + layout.PBRT_PREPARED_BSDF_MATERIAL)
-                    let pcc: f64 = materials.coated_pdf(wo, wi, tr_cct, cc_eta, 1, tr_ccb, cc_mp)
+                    let cc_s0 = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
+                    let cc_s1 = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
+                    let pcc: f64 = materials.coated_pdf(wo, wi, tr_cct, cc_eta, 1, cc_s0, cc_s1, tr_ccb, cc_mp)
                     return pcc
                 }
                 7 => {

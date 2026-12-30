@@ -1508,6 +1508,8 @@ entry_unused:""",
         ("coat_imp", "f0x3FACFA7800000000", "f0x3FB0BB613605690B"),
         ("coat_sample_f", "f0x3F5E8F7EE0000000", "f0x3FE21B7342C1024C"),
         ("coat_sample_pdf", "f0x3F56332960000000", "f0x3FCE643DB5DA3011"),
+        ("black_pdf", "f0x3FA4DD2C80000000", "f0x3FA4DD2CA7CCA860"),
+        ("coat_back_pdf", "f0x3F804C2700000000", "f0x3F804C26FF6BA1C8"),
     ):
         s = must_replace(
             s,

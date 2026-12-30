@@ -7566,6 +7566,31 @@ entry:
   call void @chk_f32_bits(float %coat_sample_f, float f0x3AF47BF7)
   call void @chk_f32_bits(float %coat_sample_pdf, float f0x3AB1994B)
 
+  ; A black substrate makes the sampled bottom reflection invalid.
+  ; A single nonzero wavelength restores the complete TRT estimate.
+  store %struct.Vec3f zeroinitializer, ptr %m0_r0, align 4
+  call void @pbrt_material_bake(ptr %m0, ptr null, i32 0)
+  %black_f = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %id_n, %struct.Vec3f %id_t, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %coat_w, %struct.Vec3f %coat_w, <4 x float> %lams, i32 0, i32 0, ptr %p_fp)
+  %black_pdf = load float, ptr %p_fp, align 4
+  call void @chk_f32_bits(float %black_pdf, float f0x3D26E964)
+  %black_raw = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %id_n, %struct.Vec3f %id_t, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %coat_w, %struct.Vec3f %coat_w, <4 x float> %lams, i32 0)
+  call void @chk_f32_bits(float %black_raw, float %black_pdf)
+  %black_ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %id_n, %struct.Vec3f %id_t, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %coat_w, <4 x float> %lams, i32 0, ptr %prep)
+  %black_valid = icmp eq i32 %black_ready, 1
+  call void @c_check(i1 %black_valid)
+  %black_prep = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %id_n, %struct.Vec3f %coat_w, <4 x float> %lams)
+  call void @chk_f32_bits(float %black_prep, float %black_pdf)
+  %black_prep_f = call <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %id_n, %struct.Vec3f %coat_w, <4 x float> %lams, i32 0, ptr %p_fp)
+  %black_joint = load float, ptr %p_fp, align 4
+  call void @chk_f32_bits(float %black_joint, float %black_pdf)
+  %back = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %coat_back_pdf = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %id_n, %struct.Vec3f %back, <4 x float> %lams)
+  call void @chk_f32_bits(float %coat_back_pdf, float f0x3C026138)
+  %substrate = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
+  store <4 x float> <float 0.0, float 0.0, float 0.0, float 0.5>, ptr %substrate, align 16
+  %one_lane = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %id_n, %struct.Vec3f %coat_w, <4 x float> %lams)
+  call void @chk_f32_bits(float %one_lane, float %coat_pdf)
+
   ; 2. Rough dielectric reflection and transmission
   %dwo = call %struct.Vec3f @pbrt_vec3_make(float f0xBF3C6BBE, float f0xBE206654, float f0x3F28994E)
   %du0 = insertvalue %struct.Vec2f undef, float f0x3DD5A1A4, 0

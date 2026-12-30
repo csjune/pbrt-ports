@@ -1960,7 +1960,7 @@ entry:
 ret0:
   br i1 %want_pdf, label %ret0_st, label %ret0_fin
 ret0_st:
-  %pdf_r0 = call float @coated_pdf(%struct.Vec3f %wo_pdf_in, %struct.Vec3f %wi_pdf_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, %struct.TrowbridgeReitz %tr_bot, ptr %mp)
+  %pdf_r0 = call float @coated_pdf(%struct.Vec3f %wo_pdf_in, %struct.Vec3f %wi_pdf_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot, ptr %mp)
   store float %pdf_r0, ptr %out_pdf, align 4
   br label %ret0_fin
 ret0_fin:
@@ -2290,14 +2290,14 @@ average:
   br i1 %want_pdf, label %calc_pdf, label %ret_f_only
 calc_pdf:
   ; Share the stand-alone PDF estimator, not the BSDF's sampled directions.
-  %pdf = call float @coated_pdf(%struct.Vec3f %wo_pdf_in, %struct.Vec3f %wi_pdf_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, %struct.TrowbridgeReitz %tr_bot, ptr %mp)
+  %pdf = call float @coated_pdf(%struct.Vec3f %wo_pdf_in, %struct.Vec3f %wi_pdf_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot, ptr %mp)
   store float %pdf, ptr %out_pdf, align 4
   br label %ret_f_only
 ret_f_only:
   ret <4 x float> %result
 }
 
-define internal float @coated_pdf(%struct.Vec3f %wo_in, %struct.Vec3f %wi_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, %struct.TrowbridgeReitz %tr_bot, ptr %mp) nounwind {
+define internal float @coated_pdf(%struct.Vec3f %wo_in, %struct.Vec3f %wi_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot, ptr %mp) nounwind {
 entry:
   %rng = alloca %struct.PbrtRNG, align 8
   %woz0 = extractvalue %struct.Vec3f %wo_in, 2
@@ -2312,7 +2312,7 @@ entry:
   %same = fcmp ogt float %pz, 0.0
   br i1 %same, label %eval, label %ret0
 ret0:
-  ret float 0.0
+  br label %blend
 eval:
   %count_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 20
   %count = load i32, ptr %count_p, align 4
@@ -2344,8 +2344,16 @@ one_sample:
 
   %wos_p = extractvalue %struct.BSDFSample %wos, 2
   %wis_p = extractvalue %struct.BSDFSample %wis, 2
-  %wos_ok = fcmp ogt float %wos_p, 0.0
-  %wis_ok = fcmp ogt float %wis_p, 0.0
+  %wos_f = extractvalue %struct.BSDFSample %wos, 0
+  %wos_black = call i32 @pbrt_spec_is_black(<4 x float> %wos_f)
+  %wos_active = icmp eq i32 %wos_black, 0
+  %wos_positive = fcmp ogt float %wos_p, 0.0
+  %wos_ok = and i1 %wos_active, %wos_positive
+  %wis_f = extractvalue %struct.BSDFSample %wis, 0
+  %wis_black = call i32 @pbrt_spec_is_black(<4 x float> %wis_f)
+  %wis_active = icmp eq i32 %wis_black, 0
+  %wis_positive = fcmp ogt float %wis_p, 0.0
+  %wis_ok = and i1 %wis_active, %wis_positive
   %both_ok = and i1 %wos_ok, %wis_ok
   br i1 %both_ok, label %trt, label %finish
 
@@ -2371,10 +2379,13 @@ trt_rough_top:
   %u2y = call float @pbrt_rng_uniform_f32(ptr %rng)
   %u2a = insertvalue %struct.Vec2f poison, float %u2x, 0
   %u2 = insertvalue %struct.Vec2f %u2a, float %u2y, 1
-  %one4 = call <4 x float> @spec_splat(float 1.0)
-  %rs = call %struct.BSDFSample @bottom_sample(%struct.Vec3f %nwos, %struct.Vec2f %u2, i32 %is_cond, <4 x float> %one4, <4 x float> %one4, %struct.TrowbridgeReitz %tr_bot)
+  %rs = call %struct.BSDFSample @bottom_sample(%struct.Vec3f %nwos, %struct.Vec2f %u2, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot)
   %rs_p = extractvalue %struct.BSDFSample %rs, 2
-  %rs_ok = fcmp ogt float %rs_p, 0.0
+  %rs_f = extractvalue %struct.BSDFSample %rs, 0
+  %rs_black = call i32 @pbrt_spec_is_black(<4 x float> %rs_f)
+  %rs_active = icmp eq i32 %rs_black, 0
+  %rs_positive = fcmp ogt float %rs_p, 0.0
+  %rs_ok = and i1 %rs_active, %rs_positive
   br i1 %rs_ok, label %trt_rs_ok, label %finish
 
 trt_rs_ok:
@@ -2408,7 +2419,11 @@ finish:
   br i1 %more, label %one_sample, label %average
 average:
   ; v4 Lerp(.9f, 1/(4*Pi), pdfSum/nSamples). 1-.9f is not .1f.
-  %avg = fdiv float %pdf_sum, %nsamples
+  %estimate = fdiv float %pdf_sum, %nsamples
+  br label %blend
+blend:
+  ; The opaque base cannot transmit. v4 retains its uniform PDF component.
+  %avg = phi float [ %estimate, %average ], [ 0.0, %ret0 ]
   %omt = fsub float 1.0, f0x3F666666
   %base = fmul float %omt, f0x3DA2F983
   %weighted = fmul float f0x3F666666, %avg
@@ -4925,6 +4940,8 @@ go:
   switch i32 %kind, label %build_frame [
     i32 0, label %p_diff
     i32 3, label %p_dtrans
+    i32 4, label %p_coated
+    i32 5, label %p_coated
     i32 6, label %p_zero
     i32 8, label %p_zero
     i32 9, label %p_mix
@@ -4937,8 +4954,6 @@ build_frame:
   switch i32 %kind, label %p_diff [
     i32 1, label %p_cond
     i32 2, label %p_diel
-    i32 4, label %p_cdiff
-    i32 5, label %p_ccond
     i32 7, label %p_hair
     i32 11, label %p_meas
   ]
@@ -5060,27 +5075,24 @@ p_dtrans:
   %pdf_dt = call float @dtrans_pdf(float %dt_pr_f, float %dt_pt_f, i1 %sh_dt, float %wiz_dt)
   ret float %pdf_dt
 
-p_cdiff:
-  %pcd_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
-  %pcd_bf = load i32, ptr %pcd_bfp, align 4
-  %pcd_lam0 = extractelement <4 x float> %lams, i32 0
-  %pcd_eta = call float @mat_load_eta_lam(ptr %mp, float %pcd_lam0)
-  %tr_cd0 = call %struct.TrowbridgeReitz @mat_load_tr0_cdiff(ptr %mp, i32 %pcd_bf, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %tr_cd = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cd0, i32 %reg)
-  %pcd = call float @coated_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cd, float %pcd_eta, i32 0, %struct.TrowbridgeReitz zeroinitializer, ptr %mp)
-  ret float %pcd
+p_coated:
+  %coating = call float @material_coated_pdf(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, %struct.Vec3f %wi_w, <4 x float> %lams, i32 %reg)
+  ret float %coating
+}
 
-p_ccond:
-  %pcc_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
-  %pcc_bf = load i32, ptr %pcc_bfp, align 4
-  %pcc_lam0 = extractelement <4 x float> %lams, i32 0
-  %pcc_eta = call float @mat_load_eta_lam(ptr %mp, float %pcc_lam0)
-  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %pcc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %pcc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %tr_cct = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cct0, i32 %reg)
-  %tr_ccb = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_ccb0, i32 %reg)
-  %pcc = call float @coated_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cct, float %pcc_eta, i32 1, %struct.TrowbridgeReitz %tr_ccb, ptr %mp)
-  ret float %pcc
+; The TRT estimator must sample the actual base, including its textures.
+; Keep the temporary prepared record out of recursive mix frames.
+define internal float @material_coated_pdf(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, %struct.Vec3f %wi_w, <4 x float> %lams, i32 %reg) nounwind noinline {
+entry:
+  %prep = alloca %struct.PbrtPreparedBSDF, align 16
+  %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, <4 x float> %lams, i32 %reg, ptr %prep)
+  %ok = icmp ne i32 %ready, 0
+  br i1 %ok, label %evaluate, label %empty
+evaluate:
+  %pdf = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi_w, <4 x float> %lams)
+  ret float %pdf
+empty:
+  ret float 0.0
 }
 
 define dso_local float @pbrt_bsdf_pdf_diff_reg(ptr captures(none) %mats, i32 %mat_id, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, %struct.Vec3f %wi_w, <4 x float> %lams, i32 %reg) nounwind {
@@ -6240,7 +6252,9 @@ pp_cdiff:
   %tr_cd = load %struct.TrowbridgeReitz, ptr %cd_tr_p, align 4
   %cd_mp_p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 11
   %cd_mp = load ptr, ptr %cd_mp_p, align 8
-  %pcd = call float @coated_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cd, float %cd_eta, i32 0, %struct.TrowbridgeReitz zeroinitializer, ptr %cd_mp)
+  %cd_s0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
+  %cd_s0 = load <4 x float>, ptr %cd_s0_p, align 16
+  %pcd = call float @coated_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cd, float %cd_eta, i32 0, <4 x float> %cd_s0, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, ptr %cd_mp)
   ret float %pcd
 
 pp_ccond:
@@ -6252,7 +6266,11 @@ pp_ccond:
   %tr_ccb = load %struct.TrowbridgeReitz, ptr %cc_tr1_p, align 4
   %cc_mp_p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 11
   %cc_mp = load ptr, ptr %cc_mp_p, align 8
-  %pcc = call float @coated_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cct, float %cc_eta, i32 1, %struct.TrowbridgeReitz %tr_ccb, ptr %cc_mp)
+  %cc_s0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
+  %cc_s0 = load <4 x float>, ptr %cc_s0_p, align 16
+  %cc_s1_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 9
+  %cc_s1 = load <4 x float>, ptr %cc_s1_p, align 16
+  %pcc = call float @coated_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cct, float %cc_eta, i32 1, <4 x float> %cc_s0, <4 x float> %cc_s1, %struct.TrowbridgeReitz %tr_ccb, ptr %cc_mp)
   ret float %pcc
 
 pp_hair:

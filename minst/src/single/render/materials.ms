@@ -913,7 +913,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
         if !want_pdf {
             return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
         }
-        let pdf_r0: f32 = coated_pdf(wo_pdf_in, wi_pdf_in, tr_top, eta_top, is_cond, tr_bot, mp)
+        let pdf_r0: f32 = coated_pdf(wo_pdf_in, wi_pdf_in, tr_top, eta_top, is_cond, base_a, base_b, tr_bot, mp)
         mem.store_f32(out_pdf, pdf_r0)
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }
@@ -1221,20 +1221,21 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
     if !want_pdf {
         return result
     }
-    let pdf: f32 = coated_pdf(wo_pdf_in, wi_pdf_in, tr_top, eta_top, is_cond, tr_bot, mp)
+    let pdf: f32 = coated_pdf(wo_pdf_in, wi_pdf_in, tr_top, eta_top, is_cond, base_a, base_b, tr_bot, mp)
     mem.store_f32(out_pdf, pdf)
     return result
 }
 
-pub fn coated_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, tr_top: rec.TrowbridgeReitz, eta_top: f32, is_cond: i32, tr_bot: rec.TrowbridgeReitz, mp: usize) -> f32 {
+pub fn coated_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, tr_top: rec.TrowbridgeReitz, eta_top: f32, is_cond: i32, base_a: rec.F32x4, base_b: rec.F32x4, tr_bot: rec.TrowbridgeReitz, mp: usize) -> f32 {
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
     let flip: bool = wo_in.z < 0.0 as f32
     let nwo: rec.Vec3f = linalg_shims.vec3_neg(wo_in)
     let nwi: rec.Vec3f = linalg_shims.vec3_neg(wi_in)
     let wo: rec.Vec3f = if flip { nwo } else { wo_in }
     let wi: rec.Vec3f = if flip { nwi } else { wi_in }
+    let base: f32 = (1.0 as f32 - 0.9 as f32) * 0.07957747 as f32
     if !((wo.z * wi.z) > 0.0 as f32) {
-        return 0.0 as f32
+        return base
     }
     let count: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_SAMPLE_COUNT)
     let samples_value: i32 = ffi.smax_i32(count, 1)
@@ -1260,7 +1261,7 @@ pub fn coated_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, tr_top: rec.TrowbridgeReit
         let wis: rec.BSDFSample = dielectric_sample_flags(wi, uc1, u1, tr_top, eta_top, 1, 2)
         let wis_p: f32 = wis.pdf
         let wos_ok: bool = wos.pdf > 0.0 as f32
-        if wos_ok && (wis_p > 0.0 as f32) {
+        if wos_ok && (wis_p > 0.0 as f32) && spectrum.spec_is_black(wos.f) == 0 && spectrum.spec_is_black(wis.f) == 0 {
             let nwos: rec.Vec3f = linalg_shims.vec3_neg(wos.wi)
             let nwis: rec.Vec3f = linalg_shims.vec3_neg(wis.wi)
             let tsm: bool = tr_is_smooth(tr_top)
@@ -1274,10 +1275,9 @@ pub fn coated_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, tr_top: rec.TrowbridgeReit
                 let u2y: f32 = film_camera.rng_uniform_f32(rng)
                 let u2a: rec.Vec2f = rec.Vec2f { x: u2x, y: 0.0 }
                 let u2: rec.Vec2f = vec.with_vec2f_1(u2a, u2y)
-                let one4: rec.F32x4 = spec_splat(1.0 as f32)
-                let rs: rec.BSDFSample = bottom_sample(nwos, u2, is_cond, one4, one4, tr_bot)
+                let rs: rec.BSDFSample = bottom_sample(nwos, u2, is_cond, base_a, base_b, tr_bot)
                 let rs_p: f32 = rs.pdf
-                if rs_p > 0.0 as f32 {
+                if rs_p > 0.0 as f32 && spectrum.spec_is_black(rs.f) == 0 {
                     let nrs: rec.Vec3f = linalg_shims.vec3_neg(rs.wi)
                     let bsm: bool = tr_is_smooth(tr_bot)
                     if (is_cond != 0) && bsm {
@@ -1309,7 +1309,6 @@ pub fn coated_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, tr_top: rec.TrowbridgeReit
         p_top = pdf_sum
     }
     let avg: f32 = pdf_sum / nsamples
-    let base: f32 = (1.0 as f32 - 0.9 as f32) * 0.07957747 as f32
     return base + (0.9 as f32 * avg)
 }
 

@@ -1404,12 +1404,12 @@ static SampledSpectrum path_sample_ld(const PbrtScene *scene,
         return spec_zero();
 
     if (ls.is_delta) {
-        return (ls.L * f) / spec_splat(p_l);
+        return pbrt_mis_direct(1, ls.L, f, p_l);
     }
     if (defer_pdf)
         p_b = pbrt_bsdf_pdf(bsdf, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
     Float w_l = pbrt_power_heuristic(1, p_l, 1, p_b);
-    return (ls.L * f) * spec_splat(w_l / p_l);
+    return pbrt_mis_direct(w_l, ls.L, f, p_l);
 }
 
 static SampledSpectrum path_li(const PbrtScene *scene,
@@ -1446,7 +1446,7 @@ static SampledSpectrum path_li(const PbrtScene *scene,
                     Float p_l = pbrt_light_sampler_pmf(&scene->light_sampler, prev_intr_ctx, lid) *
                               pbrt_light_pdf_li(light, prev_intr_ctx, rd.ray.d, true);
                     Float w_b = pbrt_power_heuristic(1, p_b, 1, p_l);
-                    L = L + beta * Le * spec_splat(w_b);
+                    L = L + pbrt_mis_emission(beta, w_b, Le);
                 }
             }
             break;
@@ -1465,7 +1465,7 @@ static SampledSpectrum path_li(const PbrtScene *scene,
                                                      si.area_light_id) *
                               pbrt_light_pdf_li(area_l, prev_intr_ctx, rd.ray.d, true);
                     Float w_b = pbrt_power_heuristic(1, p_b, 1, p_l);
-                    L = L + beta * Le * spec_splat(w_b);
+                    L = L + pbrt_mis_emission(beta, w_b, Le);
                 }
             }
         }

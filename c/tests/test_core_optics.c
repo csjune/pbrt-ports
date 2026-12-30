@@ -1726,7 +1726,10 @@ static u32 f32_to_bits(f32 f) {
 }
 
 static void test_frame_dielectric_conductor_parity(void) {
-    /* 1. Frame::FromLocal exact GCC x_y_z FMA order */
+    /* 1. Frame::FromLocal rounds both products before they cancel. */
+    Frame tilted = frame_from_z(vec3(PBRT_F(0.6), 0, PBRT_F(0.8)));
+    Vec3f horizontal = frame_from_local(tilted, vec3(PBRT_F(0.8), 0, PBRT_F(0.6)));
+    EXPECT_TRUE(horizontal.z == 0);
     Frame fr = {
         .x = vec3(bits_to_f32(0x3ef025b4u), bits_to_f32(0x3f6217f6u), PBRT_F(0.0)),
         .y = vec3(bits_to_f32(0x3ef45bf3u), bits_to_f32(0xbe81c62cu), bits_to_f32(0x3f5766cau)),
@@ -1735,9 +1738,9 @@ static void test_frame_dielectric_conductor_parity(void) {
     Vec3f fv = vec3(bits_to_f32(0x3f6f9818u), bits_to_f32(0xbe9ef25cu), bits_to_f32(0xbf248d04u));
     Vec3f fw = frame_from_local(fr, fv);
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_EQ_I64((i64)f32_to_bits(fw.x), (i64)0xbe3f5395u);
+    EXPECT_EQ_I64((i64)f32_to_bits(fw.x), (i64)0xbe3f5398u);
     EXPECT_EQ_I64((i64)f32_to_bits(fw.y), (i64)0x3f945826u);
-    EXPECT_EQ_I64((i64)f32_to_bits(fw.z), (i64)0x3db06b56u);
+    EXPECT_EQ_I64((i64)f32_to_bits(fw.z), (i64)0x3db06b54u);
 
     /* 2. Rough Dielectric Sample_f CPU dotWoWm (transmission & reflection) */
     PbrtBxDF diel = pbrt_bxdf_dielectric(PBRT_F(1.5), tr_make(PBRT_F(0.1), PBRT_F(0.1)));
@@ -1783,9 +1786,9 @@ static void test_frame_dielectric_conductor_parity(void) {
     EXPECT_EQ_I64((i64)f32_to_bits(rwt.z), (i64)0xbe50b7e7u);
 #else
     (void)f32_to_bits;
-    EXPECT_NEAR_F32(fw.x, bits_to_f32(0xbe3f5395u), 1e-6);
-    EXPECT_NEAR_F32(fw.y, bits_to_f32(0x3f945826u), 1e-6);
-    EXPECT_NEAR_F32(fw.z, bits_to_f32(0x3db06b56u), 1e-6);
+    EXPECT_TRUE(fw.x == -0x1.7ea72bee24480p-3);
+    EXPECT_TRUE(fw.y == 0x1.28b04b913f340p+0);
+    EXPECT_TRUE(fw.z == 0x1.60d6a97aab400p-4);
     PbrtBxDF diel = pbrt_bxdf_dielectric(1.5, tr_make(0.1, 0.1));
     Vec3f dwo = vec3(bits_to_f32(0xbf3c6bbeu), bits_to_f32(0xbe206654u), bits_to_f32(0x3f28994eu));
     Vec2f du = vec2(bits_to_f32(0x3dd5a1a4u), bits_to_f32(0x3f525fedu));

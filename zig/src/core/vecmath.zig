@@ -942,13 +942,16 @@ pub const Frame = extern struct {
         return .{ .x = Vec3.dot(v, f.x), .y = Vec3.dot(v, f.y), .z = Vec3.dot(v, f.z) };
     }
     pub inline fn fromLocal(f: Frame, v: Vec3) Vec3 {
-        return .{
-            .x = m.cfFma(v.z, f.z.x, m.cfFma(v.y, f.y.x, v.x * f.x.x)),
-            .y = m.cfFma(v.z, f.z.y, m.cfFma(v.y, f.y.y, v.x * f.x.y)),
-            .z = m.cfFma(v.z, f.z.z, m.cfFma(v.y, f.y.z, v.x * f.x.z)),
-        };
+        // Frame::FromLocal rounds each product, including for AO and sampled lights.
+        return f.x.scale(v.x).add(f.y.scale(v.y)).add(f.z.scale(v.z));
     }
 };
+
+test "Frame.fromLocal rounds the two cancelling products separately" {
+    const f = Frame.fromZ(Vec3.init(0.6, 0, 0.8));
+    const world = f.fromLocal(Vec3.init(0.8, 0, 0.6));
+    try std.testing.expectEqual(@as(Float, 0), world.z);
+}
 
 /// Clarberg Equal-Area Octahedral Square <-> Sphere mapping (exact pbrt-v4).
 pub inline fn equalAreaSquareToSphere(p: Vec2) Vec3 {

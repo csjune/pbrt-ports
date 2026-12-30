@@ -807,6 +807,17 @@ static void test_glass_differentials(void) {
     EXPECT_TRUE(!pbrt_si_spawn_ray_diff(&si, &rd, wi, PBRT_BXDF_SPECULAR_TRANS, 1).has_diffs);
 }
 
+/* Rounding the MIS ratio first or regrouping emitted light changes
+ * these results in both FP32 and FP64. Delta lights use weight one. */
+static void test_path_mis_order(void) {
+    Float third = PBRT_F(1.0) / 3;
+    SampledSpectrum seven = spec_splat(7);
+    EXPECT_TRUE(pbrt_mis_direct(0.875, spec_splat(9), spec_splat(0.375), 3)[0] == 0.984375);
+    EXPECT_TRUE(pbrt_mis_direct(1, seven, spec_splat(1), 3)[0] == PBRT_F(7.0) / 3);
+    EXPECT_TRUE(pbrt_mis_emission(spec_splat(third), 0.75, seven)[0] == 1.75);
+    EXPECT_TRUE(pbrt_mis_emission(spec_splat(0.75), third, seven)[0] == 1.75);
+}
+
 /* A pair of specular transmissions through an eta=1.33 sphere. v4's
  * (f * absCos) / pdf consumes a roulette dimension on exit. Moving the
  * division before the product rounds the second beta to exactly one. */
@@ -921,6 +932,7 @@ int c_main(int argc, char **argv) {
     c_printf("=== P5-A C23 Path / VolPath / SimplePath / SimpleVolPath / AO / RandomWalk Test Suite ===\n");
 
     if (!filter || c_streq(filter, "glass")) {
+        TEST_RUN(path_mis_order);
         TEST_RUN(glass_surface_weight);
         TEST_RUN(glass_differentials);
         TEST_RUN(glass_grazing_origin);

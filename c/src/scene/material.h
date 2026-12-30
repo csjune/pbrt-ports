@@ -79,8 +79,7 @@ PBRT_INLINE Vec3f pbrt_bsdf_to_local_pdf_wi(const PbrtBSDF *bsdf, Vec3f v) {
 }
 
 PBRT_INLINE Vec3f pbrt_bsdf_from_local(const PbrtBSDF *bsdf, Vec3f v) {
-    Frame f = bsdf->shading_frame;
-    return v3_add(v3_add(v3_scale(f.x, v.x), v3_scale(f.y, v.y)), v3_scale(f.z, v.z));
+    return frame_from_local(bsdf->shading_frame, v);
 }
 
 PBRT_INLINE u32 pbrt_bsdf_flags(const PbrtBSDF *bsdf) {

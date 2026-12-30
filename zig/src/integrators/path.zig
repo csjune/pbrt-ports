@@ -1483,13 +1483,13 @@ fn pathSampleLd(
     if (!(p_l > 0.0) or !math.cfIsfinite(p_l)) return spec.specZero();
 
     if (ls.is_delta) {
-        return (ls.L * f) / spec.specSplat(p_l);
+        return common.misDirect(1, ls.L, f, p_l);
     }
     if (defer_pdf) {
         p_b = bsdf.pdf(wo, wi, .radiance, BxDFReflTransFlags.all);
     }
     const w_l = sampling.powerHeuristic(1, p_l, 1, p_b);
-    return (ls.L * f) * spec.specSplat(w_l / p_l);
+    return common.misDirect(w_l, ls.L, f, p_l);
 }
 
 fn pathLi(
@@ -1528,7 +1528,7 @@ fn pathLi(
                     const l_pmf: Float = if (scene.light_sampler) |*ls| ls.pmf(prev_intr_ctx, lid) else 0.0;
                     const p_l = l_pmf * light.pdfLi(prev_intr_ctx, rd.ray.d, true);
                     const w_b = sampling.powerHeuristic(1, p_b, 1, p_l);
-                    L = L + beta * Le * spec.specSplat(w_b);
+                    L = L + common.misEmission(beta, w_b, Le);
                 }
             }
             break;
@@ -1555,7 +1555,7 @@ fn pathLi(
                     const l_pmf: Float = if (scene.light_sampler) |*ls| ls.pmf(prev_intr_ctx, si.area_light_id) else 0.0;
                     const p_l = l_pmf * area_l.pdfLi(prev_intr_ctx, rd.ray.d, true);
                     const w_b = sampling.powerHeuristic(1, p_b, 1, p_l);
-                    L = L + beta * Le * spec.specSplat(w_b);
+                    L = L + common.misEmission(beta, w_b, Le);
                 }
             }
         }

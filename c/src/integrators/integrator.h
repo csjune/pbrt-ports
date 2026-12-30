@@ -71,6 +71,18 @@ static inline SampledSpectrum pbrt_surface_weight(SampledSpectrum f, Float abs_c
     return (f * spec_splat(abs_cos)) / spec_splat(pdf);
 }
 
+/* Path and SPPM apply the MIS weight first. Each product is rounded
+ * separately, and SampleLd divides the resulting spectrum by the PDF. */
+static inline SampledSpectrum pbrt_mis_direct(Float weight, SampledSpectrum L,
+                                               SampledSpectrum f_cos, Float pdf) {
+    return (spec_splat(weight) * L * f_cos) / spec_splat(pdf);
+}
+
+static inline SampledSpectrum pbrt_mis_emission(SampledSpectrum beta, Float weight,
+                                                 SampledSpectrum Le) {
+    return beta * spec_splat(weight) * Le;
+}
+
 /* Intersect the segment as a whole, as in v4 Integrator::Unoccluded.
  * VolPath and BDPT instead use their own medium-aware transmittance. */
 static inline bool pbrt_surface_unoccluded(const PbrtScene *scene,

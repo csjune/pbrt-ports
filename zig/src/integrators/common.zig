@@ -95,6 +95,26 @@ pub inline fn surfaceWeight(f: SampledSpectrum, abs_cos: Float, pdf: Float) Samp
     return (f * spec.specSplat(abs_cos)) / spec.specSplat(pdf);
 }
 
+/// Path and SPPM apply the MIS weight before multiplying by the
+/// scattering term. Dividing the weight by the PDF first changes rounding.
+pub inline fn misDirect(weight: Float, L: SampledSpectrum, f_cos: SampledSpectrum, pdf: Float) SampledSpectrum {
+    return (spec.specSplat(weight) * L * f_cos) / spec.specSplat(pdf);
+}
+
+pub inline fn misEmission(beta: SampledSpectrum, weight: Float, Le: SampledSpectrum) SampledSpectrum {
+    return beta * spec.specSplat(weight) * Le;
+}
+
+test "Path and SPPM apply MIS weights before dividing by the light PDF" {
+    const testing = @import("std").testing;
+    const third: Float = 1.0 / 3.0;
+    const seven = spec.specSplat(7);
+    try testing.expectEqual(@as(Float, 0.984375), misDirect(0.875, spec.specSplat(9), spec.specSplat(0.375), 3)[0]);
+    try testing.expectEqual(@as(Float, 7.0 / 3.0), misDirect(1, seven, spec.specSplat(1), 3)[0]);
+    try testing.expectEqual(@as(Float, 1.75), misEmission(spec.specSplat(third), 0.75, seven)[0]);
+    try testing.expectEqual(@as(Float, 1.75), misEmission(spec.specSplat(0.75), third, seven)[0]);
+}
+
 /// Whole-segment occlusion check (matches v4 Integrator::Unoccluded).
 pub inline fn surfaceUnoccluded(
     scene: *const sc.Scene,

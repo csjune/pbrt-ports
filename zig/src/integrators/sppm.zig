@@ -413,11 +413,11 @@ fn sppmSampleLd(
 
     const p_l = sl.pmf * ls.pdf;
     if (ls.is_delta) {
-        return (ls.L * f) * spec.specSplat(1.0 / p_l);
+        return common.misDirect(1, ls.L, f, p_l);
     }
 
     const w_l = sampling.powerHeuristic(1, p_l, 1, p_b);
-    return (ls.L * f) * spec.specSplat(w_l / p_l);
+    return common.misDirect(w_l, ls.L, f, p_l);
 }
 
 fn sppmCameraWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) void {
@@ -498,7 +498,7 @@ fn sppmCameraWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) void 
                                 const pmf = if (scene.light_sampler) |*ls| ls.pmf(prev_ctx, ilid) else @as(Float, 0.0);
                                 const p_l = pmf * lt.pdfLi(prev_ctx, rd.ray.d, true);
                                 const w_b = sampling.powerHeuristic(1, p_b, 1, p_l);
-                                L = L + beta * (spec.specSplat(w_b) * Le);
+                                L = L + common.misEmission(beta, w_b, Le);
                             }
                         }
                         sppmAddLd(&pixel.ld, ctx, L, swl.secondary_terminated);
@@ -547,7 +547,7 @@ fn sppmCameraWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) void 
                             const pmf = if (scene.light_sampler) |*ls| ls.pmf(prev_ctx, si.area_light_id) else @as(Float, 0.0);
                             const p_l = pmf * alt.pdfLi(prev_ctx, rd.ray.d, true);
                             const w_l = sampling.powerHeuristic(1, p_b, 1, p_l);
-                            break :blk beta * (spec.specSplat(w_l) * Le);
+                            break :blk common.misEmission(beta, w_l, Le);
                         };
                         sppmAddLd(&pixel.ld, ctx, L_emit, swl.secondary_terminated);
                     }

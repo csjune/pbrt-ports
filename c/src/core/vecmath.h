@@ -789,11 +789,8 @@ PBRT_INLINE Vec3f frame_to_local(Frame f, Vec3f v) {
 }
 
 PBRT_INLINE Vec3f frame_from_local(Frame f, Vec3f v) {
-    return (Vec3f){
-        cf_fma(v.z, f.z.x, cf_fma(v.y, f.y.x, v.x * f.x.x)),
-        cf_fma(v.z, f.z.y, cf_fma(v.y, f.y.y, v.x * f.x.y)),
-        cf_fma(v.z, f.z.z, cf_fma(v.y, f.y.z, v.x * f.x.z))
-    };
+    /* Frame::FromLocal rounds each product, including for AO and sampled lights. */
+    return v3_add(v3_add(v3_scale(f.x, v.x), v3_scale(f.y, v.y)), v3_scale(f.z, v.z));
 }
 
 /* Clarberg Equal-Area Octahedral Square <-> Sphere mapping (exact pbrt-v4) */

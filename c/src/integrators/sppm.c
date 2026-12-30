@@ -299,10 +299,10 @@ static SampledSpectrum sppm_sample_ld(const SPPMCtx *ctx, const SurfaceInteracti
 
     Float p_l = pmf * ls.pdf;
     if (ls.is_delta)
-        return (ls.L * f) * (PBRT_F(1.0) / p_l);
+        return pbrt_mis_direct(1, ls.L, f, p_l);
 
     Float w_l = pbrt_power_heuristic(1, p_l, 1, p_b);
-    return (ls.L * f) * (w_l / p_l);
+    return pbrt_mis_direct(w_l, ls.L, f, p_l);
 }
 
 static void sppm_camera_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid, void *raw) {
@@ -379,7 +379,7 @@ static void sppm_camera_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid, void
                                 Float p_l = pbrt_light_sampler_pmf(&scene->light_sampler, prev_ctx, ilid) *
                                           pbrt_light_pdf_li(lt, prev_ctx, rd.ray.d, true);
                                 Float w_b = pbrt_power_heuristic(1, p_b, 1, p_l);
-                                L = L + beta * (w_b * Le);
+                                L = L + pbrt_mis_emission(beta, w_b, Le);
                             }
                         }
                         sppm_add_ld(&pixel->ld, ctx, L, swl.secondary_terminated);
@@ -420,7 +420,7 @@ static void sppm_camera_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid, void
                                                              si.area_light_id) *
                                       pbrt_light_pdf_li(alt, prev_ctx, rd.ray.d, true);
                             Float w_l = pbrt_power_heuristic(1, p_b, 1, p_l);
-                            L_emit = beta * (w_l * Le);
+                            L_emit = pbrt_mis_emission(beta, w_l, Le);
                         }
                         sppm_add_ld(&pixel->ld, ctx, L_emit, swl.secondary_terminated);
                     }

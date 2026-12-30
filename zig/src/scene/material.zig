@@ -117,8 +117,7 @@ pub const BSDF = struct {
     }
 
     pub inline fn fromLocal(self: *const BSDF, v: Vec3) Vec3 {
-        const frame = self.shading_frame;
-        return frame.x.scale(v.x).add(frame.y.scale(v.y)).add(frame.z.scale(v.z));
+        return self.shading_frame.fromLocal(v);
     }
 
     pub inline fn flags(self: *const BSDF) BxDFFlags {

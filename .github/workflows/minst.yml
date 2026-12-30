@@ -14,6 +14,7 @@ on:
       - tools/check_*.py
       - tools/parity_cases.py
       - tools/render_cases.py
+      - tools/pgo/surface.pbrt
       - .github/actions/compare-cpp/**
       - tools/test_parity.py
   pull_request:
@@ -28,6 +29,7 @@ on:
       - tools/check_*.py
       - tools/parity_cases.py
       - tools/render_cases.py
+      - tools/pgo/surface.pbrt
       - .github/actions/compare-cpp/**
       - tools/test_parity.py
   workflow_dispatch:

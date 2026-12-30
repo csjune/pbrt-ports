@@ -197,7 +197,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                     if original != selected:
                         raise ValueError(f'Expected {original} surface, got {selected}')
                 results = ((reference, expected, 'reference'), (renderer, actual, 'candidate'))
-                if case.name.startswith(('integrator/', 'measured/')):
+                if case.name.startswith(('integrator/', 'measured/', 'mlt-chain/', 'lanczos/')):
                     for _, image, label in results:
                         stage = f'{label} integrator response'
                         if previous.get(label) == image:

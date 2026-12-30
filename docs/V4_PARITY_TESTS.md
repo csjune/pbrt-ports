@@ -124,7 +124,7 @@ first equals sign separates the option from its value. A second equals
 sign in a filename survives unchanged, while `--quiet=true=ignored` and
 empty boolean values must fail before writing an image.
 
-The suite contains 1,809 cases, 2,318 seed comparisons and 528 four-thread replays
+The suite contains 1,815 cases, 2,342 seed comparisons and 528 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -135,6 +135,20 @@ must produce positive radiance. Multi-seed cases must respond to a seed change.
 The AO controls check that forcing diffuse materials preserves the hemisphere
 sample on ordinary surfaces. ACES cases also exercise D60 normalization
 and the conversion of float RGB pixels to sRGB for PFM output.
+
+The `mlt-chain/*` and `lanczos/*` cases reproduce the inputs from
+[#218](https://github.com/csjune/pbrt-ports/issues/218) with seeds 0 through 3.
+Each seed is compared separately. The MLT cases use 50 chains per seed,
+10,000 bootstrap samples and a depth limit of four. The CLI overrides the
+scene's mutation budget with 512 for the room and 2,048 for the portal.
+This exercises 400 chains per renderer and precision. The check compares
+final pixels. It does not log individual acceptance decisions.
+
+The Lanczos cases apply a radius-three sinc filter to the
+[surface scene](../tools/pgo/surface.pbrt) at 48×32 and 192×128.
+Signed weights can nearly cancel at eight samples per pixel. The comparison
+retains large finite values and checks 64 samples per pixel independently.
+Run just these cases with `--case 'mlt-chain/*' --case 'lanczos/*'`.
 
 The `cloud/*` cases use transformed procedural clouds with default, smooth and
 spectral coefficients. Simple volume, volume, wavefront, BDPT and MLT paths

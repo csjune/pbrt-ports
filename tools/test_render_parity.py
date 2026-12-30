@@ -27,7 +27,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
                 'media': 114, 'nanovdb': 2, 'cloud': 15, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
-                'measured': 25, 'light': 42, 'image-light': 72,
+                'measured': 25, 'mlt-chain': 2, 'lanczos': 4, 'light': 42, 'image-light': 72,
                 'texture': 147, 'filtering': 7, 'spectrum': 22, 'invert': 8, 'conductor': 8, 'terminal': 4,
                 'outer-scale': 10,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
@@ -294,6 +294,32 @@ class CaseTests(unittest.TestCase):
                     self.assertEqual(sum(c.probabilities), 1)
                     self.assertTrue(c.replay)
 
+    def test_long_chain_budgets_and_signed_filters(self):
+        bank = {c.name: c for c in cases() if c.name.startswith(('mlt-chain/', 'lanczos/'))}
+        for case in bank.values():
+            self.assertEqual(case.seeds, (0, 1, 2, 3))
+            self.assertEqual(case.flags[0], '--spp')
+            self.assertIn('"integer xresolution" %d "integer yresolution" %d' % case.size, case.text)
+            self.assertIn('"bool savefp16" false', case.text)
+        for name, size, budget in (('room', (24, 16), '512'), ('portal', (10, 10), '2048')):
+            case = bank[f'mlt-chain/{name}']
+            self.assertEqual(case.size, size)
+            self.assertEqual(case.flags, ('--spp', budget))
+            self.assertEqual(case.text.count('Integrator '), 1)
+            self.assertIn('Integrator "mlt" "integer mutationsperpixel" 128', case.text)
+            self.assertIn('"integer bootstrapsamples" 10000 "integer chains" 50 "integer maxdepth" 4', case.text)
+        portal = bank['mlt-chain/portal']
+        red_green = struct.pack('<6f', 10, .5, .5, .5, 10, .5)
+        self.assertEqual(decode_pfm(dict(portal.files)['rg.pfm'], 2, 2), red_green * 2)
+        self.assertIn('"point3 portal"', portal.text)
+        for size in ((48, 32), (192, 128)):
+            width, height = size
+            low, high = (bank[f'lanczos/{width}x{height}/{spp}'] for spp in (8, 64))
+            self.assertEqual(low.size, size)
+            self.assertEqual(low.text, high.text)
+            self.assertIn('PixelFilter "sinc" "float xradius" [3] "float yradius" [3]', low.text)
+            self.assertEqual((low.flags, high.flags), (('--spp', '8'), ('--spp', '64')))
+
     def test_random_walk_boundary_and_deep_paths(self):
         bank = {c.name: c for c in cases() if c.name.startswith('integrator/randomwalk/')}
         boundary = bank['integrator/randomwalk/interface']
@@ -466,13 +492,14 @@ class OutputTests(unittest.TestCase):
 
     @patch('check_render_parity.render')
     def test_integrators_require_seed_response(self, run):
-        case = Case('integrator/probe', 'test', (4, 37), size=(1, 1))
         a, b = pixel(1), pixel(2)
-        run.side_effect = [a, a, a, a]
-        failure, = compare(case, Path('v4'), Path('port'), 1)
-        self.assertIn('Identical output', failure)
-        run.side_effect = [a, a, b, b]
-        self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+        for group in ('integrator', 'measured', 'mlt-chain', 'lanczos'):
+            case = Case(f'{group}/probe', 'test', (4, 37), size=(1, 1))
+            run.side_effect = [a, a, a, a]
+            failure, = compare(case, Path('v4'), Path('port'), 1)
+            self.assertIn('Identical output', failure, group)
+            run.side_effect = [a, a, b, b]
+            self.assertFalse(compare(case, Path('v4'), Path('port'), 1), group)
 
     def test_preview_uses_latest_channels_and_flips_rows(self):
         create = b'\x04\0out\0' + struct.pack('<3i', 1, 2, 3) + b'R\0G\0B\0'

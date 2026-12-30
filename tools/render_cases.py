@@ -8,6 +8,7 @@ light, intersection and medium paths, including rare grazing shadow rays.
 from dataclasses import dataclass
 from functools import cache
 from math import prod
+from pathlib import Path
 import struct
 import zlib
 
@@ -993,6 +994,51 @@ AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
             scene = medium_scene(medium, sky, objects='').format(
                 integrator=f'Integrator "simplevolpath" "integer maxdepth" {depth}')
             yield Case(f'integrator/simplevolpath/{name}/d{depth}', scene, (4, 37), replay=True)
+
+
+def long_chains():
+    # A single flipped acceptance decision can change all remaining
+    # proposals in that chain. Keep the image from each seed separate.
+    mlt = ('Integrator "mlt" "integer mutationsperpixel" 128 "integer bootstrapsamples" 10000 '
+           '"integer chains" 50 "integer maxdepth" 4')
+    room_text = '\n'.join(mlt if line.startswith('Integrator ') else line.format(iterations=4)
+                          for line in PHOTON_ROOM.splitlines()) + '\n'
+    # Override the scene's shorter budget in both fixtures.
+    yield Case('mlt-chain/room', room_text, (0, 1, 2, 3), ('--spp', '512'))
+
+    # Two identical rows of red and green texels behind the aperture.
+    environment = b'PF\n2 2\n-1.0\n' + struct.pack('<6f', 10, .5, .5, .5, 10, .5) * 2
+    portal = f'''LookAt 0 0.5 3  0 0 0  0 1 0
+Camera "perspective" "float fov" 50
+Sampler "independent" "integer pixelsamples" 64
+{mlt}
+Film "rgb" "bool savefp16" false "integer xresolution" 10 "integer yresolution" 10
+WorldBegin
+LightSource "infinite" "string filename" "rg.pfm"
+    "point3 portal" [-1 -0.5 -2  1 -0.5 -2  1 1.5 -2  -1 1.5 -2]
+AttributeBegin
+    Material "diffuse" "rgb reflectance" [0.7 0.7 0.7]
+    Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
+        "point3 P" [-2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2]
+AttributeEnd
+'''
+    yield Case('mlt-chain/portal', portal, (0, 1, 2, 3), ('--spp', '2048'),
+               (10, 10), files=(('rg.pfm', environment),))
+
+
+def signed_filters():
+    # The signed weights can almost cancel at 8 spp. Preserve the full
+    # floating-point result and compare the higher sample budget separately.
+    surface = (Path(__file__).parent / 'pgo' / 'surface.pbrt').read_text(encoding='utf-8')
+    for width, height in ((48, 32), (192, 128)):
+        film = (f'Film "rgb" "float whitebalance" 6500.04 "bool savefp16" false '
+                f'"integer xresolution" {width} "integer yresolution" {height}')
+        scene = ('PixelFilter "sinc" "float xradius" [3] "float yradius" [3]\n' +
+                 '\n'.join(film if line.startswith('Film ') else line
+                           for line in surface.splitlines()) + '\n')
+        for spp in (8, 64):
+            yield Case(f'lanczos/{width}x{height}/{spp}', scene, (0, 1, 2, 3),
+                       ('--spp', str(spp)), (width, height))
 
 
 def sampling():
@@ -2195,6 +2241,8 @@ def cases(fp64=False):
     yield from custom_spectra()
     yield from nanovdb(fp64)
     yield from integrators()
+    yield from long_chains()
+    yield from signed_filters()
     yield from photon_grids(fp64)
     yield from photon_previews()
     yield from measured()

@@ -5,6 +5,7 @@
 // rejecting bare +/-/./1e+/trailing junk), and high-throughput direct float/int array scanners.
 const std = @import("std");
 const types = @import("../sys/types.zig");
+const number = @import("number.zig");
 const fs = @import("../sys/fs.zig");
 const deflate = @import("../codec/deflate.zig");
 
@@ -89,7 +90,7 @@ pub const ParseError = struct {
 };
 
 // ============================================================================
-// 2. Character Classification Table & Powers of 10 (Clinger Fast Path)
+// 2. Character Classification Table
 // ============================================================================
 
 const CH_WS: u8 = 1 << 0; // ' ', '\t', '\n', '\r'
@@ -115,13 +116,6 @@ pub inline fn isWsByte(c: u8) bool {
 pub inline fn isDelimByte(c: u8) bool {
     return (char_cls[c] & CH_DELIM) != 0;
 }
-
-// Exact IEEE-754 double powers of 10 (10^0 .. 10^22 fit in 53-bit significand with 0 ULP error)
-const pow10_exact = [23]f64{
-    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-    1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-};
 
 pub fn tokenSnippet(s: []const u8) []const u8 {
     return if (s.len <= 64) s else s[0..64];
@@ -820,124 +814,21 @@ pub fn parseI64(s: []const u8) ?i64 {
 /// Strict #556 IEEE-754 double parser with Clinger fast path and exact fallback.
 /// Rejects bare +, -, ., +., -., 1e, 1e+, 1e-, trailing junk, inf, nan, true/false.
 pub fn parseF64(s: []const u8) ?f64 {
-    if (s.len == 0) return null;
-
-    // Fast path for single ASCII digit '0'..'9'
-    if (s.len == 1) {
-        const d: u8 = s[0] -% '0';
-        if (d < 10) return @floatFromInt(d);
-        return null;
-    }
-
-    var idx: usize = 0;
-    var neg = false;
-    if (s[idx] == '-') {
-        neg = true;
-        idx += 1;
-    } else if (s[idx] == '+') {
-        idx += 1;
-    }
-    if (idx >= s.len) return null;
-
-    var sig: u64 = 0;
-    var sig_digits: i32 = 0;
-    var exp10: i32 = 0;
-    var any_digit = false;
-    var sig_overflow = false;
-
-    // Integer part
-    while (idx < s.len) {
-        const d: u8 = s[idx] -% '0';
-        if (d >= 10) break;
-        any_digit = true;
-        if (sig == 0 and d == 0) {
-            idx += 1;
-            continue;
-        }
-        if (sig_digits < 15) {
-            sig = sig * 10 + @as(u64, d);
-            sig_digits += 1;
-        } else {
-            sig_overflow = true;
-            if (exp10 < 1000000) exp10 += 1;
-        }
-        idx += 1;
-    }
-
-    // Fractional part
-    if (idx < s.len and s[idx] == '.') {
-        idx += 1;
-        while (idx < s.len) {
-            const d: u8 = s[idx] -% '0';
-            if (d >= 10) break;
-            any_digit = true;
-            if (sig == 0 and d == 0) {
-                if (exp10 > -1000000) exp10 -= 1;
-                idx += 1;
-                continue;
-            }
-            if (sig_digits < 15) {
-                sig = sig * 10 + @as(u64, d);
-                sig_digits += 1;
-                if (exp10 > -1000000) exp10 -= 1;
-            } else {
-                sig_overflow = true;
-            }
-            idx += 1;
-        }
-    }
-
-    // Reject bare '+', '-', '.', '+.', '-.', or non-digit prefix
-    if (!any_digit) return null;
-
-    // Optional exponent (must have >= 1 digit!)
-    if (idx < s.len and (s[idx] == 'e' or s[idx] == 'E')) {
-        idx += 1;
-        var eneg = false;
-        if (idx < s.len and (s[idx] == '-' or s[idx] == '+')) {
-            eneg = (s[idx] == '-');
-            idx += 1;
-        }
-        if (idx >= s.len) return null; // Reject "1e", "1e+", "1e-"
-        var ev: i32 = 0;
-        var exp_digits = false;
-        while (idx < s.len) {
-            const d: u8 = s[idx] -% '0';
-            if (d >= 10) break;
-            exp_digits = true;
-            if (ev < 100000) ev = ev * 10 + @as(i32, d);
-            idx += 1;
-        }
-        if (!exp_digits) return null;
-        exp10 += if (eneg) -ev else ev;
-    }
-
-    // Reject trailing junk (e.g. "1.2.3", "12abc", "1e2x")
-    if (idx != s.len) return null;
-
-    if (sig == 0) {
-        return if (neg) -0.0 else 0.0;
-    }
-
-    // Clinger fast exact path (<= 15 sig digits & |exp10| <= 22: single IEEE-754 rounding!)
-    if (!sig_overflow and exp10 >= -22 and exp10 <= 22) {
-        var v: f64 = @floatFromInt(sig);
-        if (exp10 > 0) {
-            v *= pow10_exact[@intCast(exp10)];
-        } else if (exp10 < 0) {
-            v /= pow10_exact[@intCast(-exp10)];
-        }
-        return if (neg) -v else v;
-    }
-
-    // Exact Eisel-Lemire + MP fallback (syntax has already been strictly validated above)
-    return std.fmt.parseFloat(f64, s) catch null;
+    return number.parse(f64, s, false);
 }
 
-/// Strict #556 parser targeting active `types.Float` (f32 or f64).
+/// Strict #556 parser targeting the active renderer precision.
 pub fn parseFloat(s: []const u8) ?Float {
-    const dv = parseF64(s) orelse return null;
-    return @floatCast(dv);
+    return number.parse(Float, s, false);
+}
+
+/// CLI arguments additionally permit hexadecimal numbers and check range.
+pub fn parseCliFloat(s: []const u8) ?Float {
+    return number.parse(Float, s, true);
+}
+
+test "number submodule tests" {
+    _ = number;
 }
 
 // ============================================================================

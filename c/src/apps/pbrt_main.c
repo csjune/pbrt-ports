@@ -8,6 +8,7 @@
  *   --displacement-edge-scale, --format, --upgrade, --toply, --help
  */
 #include "integrators/integrator.h"
+#include "scene/number.h"
 #include "sys/display.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
@@ -51,14 +52,27 @@ static void pbrt_usage(const char *msg) {
         "  --upgrade                     Upgrade a pbrt-v3 scene to pbrt-v4 format.\n");
 }
 
+static bool parse_cli_token(const char *s, usize len, Float *out) {
+    if (pbrt_parse_cli_float(s, len, out)) return true;
+    // Keep the C driver's explicit inf/infinity/nan spellings. Numeric
+    // overflow must not masquerade as a literal infinity.
+    const char *p = s;
+    while (*p == ' ' || (*p >= '\t' && *p <= '\r')) ++p;
+    if (*p == '-' || *p == '+') ++p;
+    if ((*p | 32) != 'i' && (*p | 32) != 'n') return false;
+    const char *end = nullptr;
+    f64 value = c_strtod(s, &end);
+    if (end != s + len) return false;
+    *out = (Float)value;
+    return true;
+}
+
 static bool parse_csv_floats(const char *s, Float *out, i32 expected) {
     const char *p = s;
     for (i32 i = 0; i < expected; ++i) {
-        const char *end = nullptr;
-        f64 v = c_strtod(p, &end);
-        if (!end || end == p) return false;
-        out[i] = (Float)v;
-        p = end;
+        const char *first = p;
+        while (*p && *p != ',') ++p;
+        if (!parse_cli_token(first, (usize)(p - first), &out[i])) return false;
         if (i + 1 < expected) {
             if (*p != ',') return false;
             ++p;
@@ -257,9 +271,8 @@ int c_main(int argc, char **argv) {
             opts.outfile_override = val;
         } else if (match_flag(arg, "displacement-edge-scale", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "displacement-edge-scale", &val)) return 1;
-            const char *end = nullptr;
-            opts.displacement_edge_scale = (Float)c_strtod(val, &end);
-            if (!end || *end != '\0' || opts.displacement_edge_scale <= PBRT_F(0.0)) {
+            if (!parse_cli_token(val, strlen(val), &opts.displacement_edge_scale) ||
+                opts.displacement_edge_scale <= PBRT_F(0.0)) {
                 pbrt_usage("invalid --displacement-edge-scale value");
                 return 1;
             }

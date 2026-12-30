@@ -86,8 +86,7 @@ fn parseCsvFloats(s: []const u8, out: []Float) bool {
     var idx: usize = 0;
     while (it.next()) |part| {
         if (idx >= out.len) return false;
-        const v = lexer.parseF64(part) orelse return false;
-        out[idx] = @floatCast(v);
+        out[idx] = lexer.parseCliFloat(part) orelse return false;
         idx += 1;
     }
     return idx == out.len;
@@ -221,7 +220,7 @@ pub fn main(init: std.process.Init) !u8 {
             opts.outfile_override = val;
         } else if (matchFlag(arg, "displacement-edge-scale", &eq)) {
             const val = consumeValue(args, &arg_i, eq, "displacement-edge-scale") orelse return 1;
-            const s = lexer.parseF64(val) orelse {
+            const s = lexer.parseCliFloat(val) orelse {
                 printUsage("invalid --displacement-edge-scale value");
                 return 1;
             };
@@ -229,7 +228,7 @@ pub fn main(init: std.process.Init) !u8 {
                 printUsage("invalid --displacement-edge-scale value");
                 return 1;
             }
-            opts.displacement_edge_scale = @floatCast(s);
+            opts.displacement_edge_scale = s;
         } else if (matchFlag(arg, "disable-pixel-jitter", &eq)) {
             opts.disable_pixel_jitter = true;
         } else if (matchFlag(arg, "disable-wavelength-jitter", &eq)) {

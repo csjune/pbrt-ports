@@ -1,12 +1,13 @@
 // c/src/scene/lexer.c — Zero-CRT C23 PBRT-v4 Streaming/Mmap Lexer & Fast #556 Number Parsers.
 #include "scene/parser.h"
+#include "scene/number.h"
 #include "codec/codec.h"
 #include "sys/io_fmt.h"
 #include "sys/mem.h"
 #include "sys/syscall.h"
 
 // ============================================================================
-// Character Classification Table & Powers of 10 (Clinger Fast Path)
+// Character Classification Table
 // ============================================================================
 
 enum : u8 {
@@ -27,13 +28,6 @@ static const u8 g_char_cls[256] = {
 
 PBRT_INLINE bool is_ws_byte(u8 c)    { return (g_char_cls[c] & CH_WS) != 0; }
 PBRT_INLINE bool is_delim_byte(u8 c) { return (g_char_cls[c] & CH_DELIM) != 0; }
-
-// Exact IEEE-754 double powers of 10 (10^0 .. 10^22 fit in 53-bit significand with 0 ULP error)
-static const f64 g_pow10_exact[23] = {
-    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-    1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
-};
 
 // ============================================================================
 // Error Helpers & Scratch Buffer
@@ -502,165 +496,13 @@ bool pbrt_lex_parse_i64(const char *s, usize len, i64 *out) {
 }
 
 bool pbrt_lex_parse_f64(const char *s, usize len, f64 *out) {
-    if (!s || len == 0)
-        return false;
-
-    const char *p   = s;
-    const char *end = s + len;
-
-    // Fast path for single ASCII digit '0'..'9'
-    if (len == 1) {
-        u8 d = (u8)(s[0] - '0');
-        if (d < 10u) {
-            if (out) *out = (f64)d;
-            return true;
-        }
-        return false;
-    }
-
-    bool neg = false;
-    if (*p == '-') {
-        neg = true;
-        ++p;
-    } else if (*p == '+') {
-        ++p;
-    }
-    if (p >= end)
-        return false;
-
-    u64 sig = 0;
-    i32 sig_digits = 0;
-    i32 exp10 = 0;
-    bool any_digit = false;
-    bool sig_overflow = false;
-
-    // Integer part
-    while (p < end) {
-        u8 d = (u8)(*p - '0');
-        if (d >= 10u)
-            break;
-        any_digit = true;
-        if (sig == 0 && d == 0) {
-            ++p;
-            continue;
-        }
-        if (PBRT_LIKELY(sig_digits < 15)) {
-            sig = sig * 10ull + (u64)d;
-            ++sig_digits;
-        } else {
-            sig_overflow = true;
-            if (exp10 < 1000000)
-                ++exp10;
-        }
-        ++p;
-    }
-
-    // Fractional part
-    if (p < end && *p == '.') {
-        ++p;
-        while (p < end) {
-            u8 d = (u8)(*p - '0');
-            if (d >= 10u)
-                break;
-            any_digit = true;
-            if (sig == 0 && d == 0) {
-                if (exp10 > -1000000)
-                    --exp10;
-                ++p;
-                continue;
-            }
-            if (PBRT_LIKELY(sig_digits < 15)) {
-                sig = sig * 10ull + (u64)d;
-                ++sig_digits;
-                if (exp10 > -1000000)
-                    --exp10;
-            } else {
-                sig_overflow = true;
-            }
-            ++p;
-        }
-    }
-
-    // Reject bare '+', '-', '.', '+.', '-.', or non-digit prefix
-    if (PBRT_UNLIKELY(!any_digit))
-        return false;
-
-    // Optional exponent (must have >= 1 digit!)
-    if (p < end && (*p == 'e' || *p == 'E')) {
-        ++p;
-        bool eneg = false;
-        if (p < end && (*p == '-' || *p == '+')) {
-            eneg = (*p == '-');
-            ++p;
-        }
-        if (PBRT_UNLIKELY(p >= end))
-            return false; // Reject "1e", "1e+", "1e-"
-        i32 ev = 0;
-        bool exp_digits = false;
-        while (p < end) {
-            u8 d = (u8)(*p - '0');
-            if (d >= 10u)
-                break;
-            exp_digits = true;
-            if (ev < 100000)
-                ev = ev * 10 + (i32)d;
-            ++p;
-        }
-        if (PBRT_UNLIKELY(!exp_digits))
-            return false;
-        exp10 += eneg ? -ev : ev;
-    }
-
-    // Reject trailing junk (e.g. "1.2.3", "12abc", "1e2x")
-    if (PBRT_UNLIKELY(p != end))
-        return false;
-
-    if (sig == 0) {
-        if (out)
-            *out = neg ? -0.0 : 0.0;
-        return true;
-    }
-
-    // Clinger fast exact path (<= 15 sig digits & |exp10| <= 22: single IEEE-754 rounding!)
-    if (PBRT_LIKELY(!sig_overflow && exp10 >= -22 && exp10 <= 22)) {
-        f64 v = (f64)sig;
-        if (exp10 > 0)
-            v *= g_pow10_exact[exp10];
-        else if (exp10 < 0)
-            v /= g_pow10_exact[-exp10];
-        if (out)
-            *out = neg ? -v : v;
-        return true;
-    }
-
-    // Fallback to c_strtod for >15 digits or large/small exponents (syntax already strictly validated)
-    char stack_buf[128];
-    char *tmp = stack_buf;
-    if (PBRT_UNLIKELY(len + 1 > sizeof(stack_buf))) {
-        tmp = (char *)sys_alloc(len + 1);
-        if (!tmp)
-            return false;
-    }
-    memcpy(tmp, s, len);
-    tmp[len] = '\0';
-    const char *endp = nullptr;
-    f64 val = c_strtod(tmp, &endp);
-    bool ok = (endp == tmp + len);
-    if (tmp != stack_buf)
-        sys_free(tmp);
-    if (!ok)
-        return false;
-    if (out)
-        *out = val;
-    return true;
+    return pbrt_parse_number(s, len, false, false, out);
 }
 
 bool pbrt_lex_parse_f32(const char *s, usize len, Float *out) {
-    f64 dv = 0.0;
-    if (!pbrt_lex_parse_f64(s, len, &dv))
-        return false;
-    if (out)
-        *out = (Float)dv;
+    f64 value;
+    if (!pbrt_parse_number(s, len, sizeof(Float) == 4, false, &value)) return false;
+    if (out) *out = (Float)value;
     return true;
 }
 

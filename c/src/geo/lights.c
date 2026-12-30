@@ -91,10 +91,16 @@ PbrtOctVec pbrt_oct_vec_encode(Vec3f v) {
     return (PbrtOctVec){ oct_encode_comp(ox), oct_encode_comp(oy) };
 }
 
+/* The stored coordinates are decoded with 65535.f in CPU v4. Convert the
+ * decoded fractions to Float only after the binary32 arithmetic, even in FP64. */
+PBRT_INLINE float decode_bound_coord(u16 q) {
+    return (float)q / 65535.f;
+}
+
 Vec3f pbrt_oct_vec_decode(PbrtOctVec ov) {
     Vec3f v;
-    v.x = -PBRT_F(1.0) + PBRT_F(2.0) * ((Float)ov.x / PBRT_F(65535.0));
-    v.y = -PBRT_F(1.0) + PBRT_F(2.0) * ((Float)ov.y / PBRT_F(65535.0));
+    v.x = (Float)(-1.f + 2.f * decode_bound_coord(ov.x));
+    v.y = (Float)(-1.f + 2.f * decode_bound_coord(ov.y));
     v.z = PBRT_F(1.0) - (cf_fabs(v.x) + cf_fabs(v.y));
     if (v.z < PBRT_F(0.0)) {
         Float xo = v.x;
@@ -1551,16 +1557,20 @@ static PbrtCompactLightBounds clb_make(const PbrtLightBounds *lb, Bounds3f allb)
     return cb;
 }
 
+PBRT_INLINE Float clb_decode_cos(u32 q) {
+    return (Float)(2.f * ((float)q / 32767.f) - 1.f);
+}
+
 /* v4 decodes both endpoints in world space, then averages. A center in
  * half-grid units is not equivalent after Float rounding at large offsets. */
 PBRT_INLINE Bounds3f clb_bounds(const PbrtCompactLightBounds *cb, Bounds3f allb) {
     return (Bounds3f){
-        { cf_lerp((Float)cb->qb[0][0] / PBRT_F(65535.0), allb.pmin.x, allb.pmax.x),
-          cf_lerp((Float)cb->qb[0][1] / PBRT_F(65535.0), allb.pmin.y, allb.pmax.y),
-          cf_lerp((Float)cb->qb[0][2] / PBRT_F(65535.0), allb.pmin.z, allb.pmax.z) },
-        { cf_lerp((Float)cb->qb[1][0] / PBRT_F(65535.0), allb.pmin.x, allb.pmax.x),
-          cf_lerp((Float)cb->qb[1][1] / PBRT_F(65535.0), allb.pmin.y, allb.pmax.y),
-          cf_lerp((Float)cb->qb[1][2] / PBRT_F(65535.0), allb.pmin.z, allb.pmax.z) }
+        { cf_lerp((Float)decode_bound_coord(cb->qb[0][0]), allb.pmin.x, allb.pmax.x),
+          cf_lerp((Float)decode_bound_coord(cb->qb[0][1]), allb.pmin.y, allb.pmax.y),
+          cf_lerp((Float)decode_bound_coord(cb->qb[0][2]), allb.pmin.z, allb.pmax.z) },
+        { cf_lerp((Float)decode_bound_coord(cb->qb[1][0]), allb.pmin.x, allb.pmax.x),
+          cf_lerp((Float)decode_bound_coord(cb->qb[1][1]), allb.pmin.y, allb.pmax.y),
+          cf_lerp((Float)decode_bound_coord(cb->qb[1][2]), allb.pmin.z, allb.pmax.z) }
     };
 }
 
@@ -1599,8 +1609,8 @@ static void clb_prepare_siblings(PbrtLightSampler *ls, i32 n_pairs) {
             s->wx[k] = w.x;
             s->wy[k] = w.y;
             s->wz[k] = w.z;
-            s->cos_o[k] = PBRT_F(2.0) * ((Float)b->q_cos_theta_o / PBRT_F(32767.0)) - PBRT_F(1.0);
-            s->cos_e[k] = PBRT_F(2.0) * ((Float)b->q_cos_theta_e / PBRT_F(32767.0)) - PBRT_F(1.0);
+            s->cos_o[k] = clb_decode_cos(b->q_cos_theta_o);
+            s->cos_e[k] = clb_decode_cos(b->q_cos_theta_e);
             s->phi[k] = b->phi;
             s->two_sided[k] = b->two_sided;
         }
@@ -1635,7 +1645,9 @@ PBRT_INLINE LightPair clb_importance2(const LightSiblingPair *s, Vec3f p,
     LightPair cp = cx > cb ? one : cx * cb + sx * sb;
     LightPair cpi = one;
     if (has_normal) {
-        LightPair ci = __builtin_elementwise_abs(x*n.x + y*n.y + z*n.z);
+        // Receiver normals use the compensated dot product, unlike vector axes.
+        LightPair ci = {v3_abs_dot_normal(vec3(x[0], y[0], z[0]), n),
+                        v3_abs_dot_normal(vec3(x[1], y[1], z[1]), n)};
         LightPair si = __builtin_elementwise_sqrt(__builtin_elementwise_maxnum(one - ci*ci, zero));
         cpi = ci > cb ? one : ci * cb + si * sb;
     }
@@ -1650,8 +1662,8 @@ PBRT_INLINE LightPair clb_importance2(const LightSiblingPair *s, Vec3f p,
 
 PBRT_INLINE Float clb_importance(const PbrtCompactLightBounds *cb, Vec3f p, Vec3f n, Bounds3f allb) {
     Bounds3f b = clb_bounds(cb, allb);
-    Float cos_o = PBRT_F(2.0) * ((Float)cb->q_cos_theta_o / PBRT_F(32767.0)) - PBRT_F(1.0);
-    Float cos_e = PBRT_F(2.0) * ((Float)cb->q_cos_theta_e / PBRT_F(32767.0)) - PBRT_F(1.0);
+    Float cos_o = clb_decode_cos(cb->q_cos_theta_o);
+    Float cos_e = clb_decode_cos(cb->q_cos_theta_e);
     Vec3f w = pbrt_oct_vec_decode(cb->w);
     return eval_light_bounds_importance(b, w, cb->phi, cos_o, cos_e, cb->two_sided != 0, p, n);
 }
@@ -2821,7 +2833,7 @@ bool pbrt_light_bounds(const PbrtLight *l, PbrtLightBounds *out_bounds) {
         Vec3f p = xf_point(&l->render_from_light, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));
         Float phi = PBRT_F(4.0) * PBRT_PI * l->scale * light_emission_peak(&l->spec);
         *out_bounds = pbrt_light_bounds_make((Bounds3f){ p, p }, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)),
-                                             phi, -PBRT_F(1.0), PBRT_F(0.0), false);
+                                             phi, -PBRT_F(1.0), cf_cos(PBRT_PI_OVER_2), false);
         return true;
     }
 
@@ -2867,7 +2879,7 @@ bool pbrt_light_bounds(const PbrtLight *l, PbrtLightBounds *out_bounds) {
                   (Float)((i64)w * h);
         Vec3f p = xf_point(&l->render_from_light, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));
         *out_bounds = pbrt_light_bounds_make((Bounds3f){ p, p }, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)),
-                                             phi, -PBRT_F(1.0), PBRT_F(0.0), false);
+                                             phi, -PBRT_F(1.0), cf_cos(PBRT_PI_OVER_2), false);
         return true;
     }
 
@@ -2889,7 +2901,7 @@ bool pbrt_light_bounds(const PbrtLight *l, PbrtLightBounds *out_bounds) {
         phi *= l->scale * l->shape.area * PBRT_PI;
         PbrtDirCone nb = pbrt_lshape_normal_bounds(&l->shape);
         *out_bounds = pbrt_light_bounds_make(pbrt_lshape_bounds(&l->shape),
-                                             nb.w, phi, nb.cos_theta, PBRT_F(0.0), l->two_sided);
+                                             nb.w, phi, nb.cos_theta, cf_cos(PBRT_PI_OVER_2), l->two_sided);
         return true;
     }
     }

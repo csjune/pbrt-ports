@@ -2217,6 +2217,27 @@ static void test_achromatic_spectrum(void) {
     pbrt_medium_destroy(&m);
 }
 
+/* CPU v4's compact bounds use binary32 fractions even with double positions.
+ * The oblique normal also separates compensated and ordinary dot products. */
+static void test_light_tree_directional_pdf(void) {
+    Vec3f positions[] = {vec3(0, 2, 0), vec3(1, 3, -2), vec3(-1, 3, -1)};
+    PbrtLight lights[3];
+    for (i32 i = 0; i < 3; ++i)
+        pbrt_light_init_point(&lights[i], xf_translate(positions[i]), pbrt_spec_param_const(1), 1, -1);
+    PbrtLightSampler ls;
+    pbrt_light_sampler_init(&ls, PBRT_LSAMPLER_BVH, lights, 3);
+    Vec3f n = v3_norm(vec3(3, -4, 12));
+    PbrtLightSampleCtx ctx = {.p = vec3(-0.875, -0.75, 1.125), .n = n, .ns = n};
+    Float expected = sizeof(Float) == 4 ? 0x1.d5459p-3f : 0x1.d544f161961aap-3;
+    i32 index = -1;
+    Float pdf = 0;
+    EXPECT_TRUE(pbrt_light_sampler_sample(&ls, ctx, 0.5, &index, &pdf));
+    EXPECT_TRUE(index == 1 && pdf == expected);
+    EXPECT_TRUE(pbrt_light_sampler_pmf(&ls, ctx, 1) == expected);
+    pbrt_light_sampler_destroy(&ls);
+    for (i32 i = 0; i < 3; ++i) pbrt_light_destroy(&lights[i]);
+}
+
 static void test_light_samplers(void) {
     constexpr i32 N_LIGHTS = 22;
     PbrtLight lights[N_LIGHTS];
@@ -3079,6 +3100,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(triangle_medium_vertex);
     TEST_RUN(diffuse_area_lights);
+    TEST_RUN(light_tree_directional_pdf);
     TEST_RUN(light_samplers);
     TEST_RUN(light_tree_intervals);
     TEST_RUN(deep_light_trails);

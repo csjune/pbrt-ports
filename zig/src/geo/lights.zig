@@ -76,6 +76,11 @@ pub fn boundSubtendedDirections(b: Bounds3, p: Vec3) DirectionCone {
     return .{ .w = w, .cos_theta = cos_theta_max };
 }
 
+// CPU v4 decodes these coordinates with 65535.f, including in FP64 builds.
+inline fn decodeBoundCoord(q: u16) f32 {
+    return @as(f32, @floatFromInt(q)) / 65535.0;
+}
+
 inline fn octEncodeComp(f: Float) u16 {
     const v = types.fclamp((f + 1.0) * 0.5, 0.0, 1.0) * 65535.0;
     // v4 uses std::round (half away from zero), not ties-to-even.
@@ -100,8 +105,8 @@ pub const OctahedralVector = extern struct {
 
     pub fn decode(ov: OctahedralVector) Vec3 {
         var v = Vec3{
-            .x = -1.0 + 2.0 * (@as(Float, @floatFromInt(ov.x)) / 65535.0),
-            .y = -1.0 + 2.0 * (@as(Float, @floatFromInt(ov.y)) / 65535.0),
+            .x = -1.0 + 2.0 * decodeBoundCoord(ov.x),
+            .y = -1.0 + 2.0 * decodeBoundCoord(ov.y),
             .z = 0.0,
         };
         v.z = 1.0 - (m.cfFabs(v.x) + m.cfFabs(v.y));
@@ -1899,6 +1904,10 @@ pub const CompactLightBoundsFlags = packed struct(u32) {
     _pad: u1 = 0,
 };
 
+inline fn clbDecodeCos(q: u15) Float {
+    return 2.0 * (@as(f32, @floatFromInt(q)) / 32767.0) - 1.0;
+}
+
 inline fn clbQuantizeCos(c_in: Float) u15 {
     const c = types.fclamp(c_in, -1.0, 1.0);
     const q = m.cfFloor(32767.0 * ((c + 1.0) * 0.5));
@@ -1943,22 +1952,22 @@ pub const CompactLightBounds = extern struct {
     pub inline fn bounds(cb: *const CompactLightBounds, allb: Bounds3) Bounds3 {
         return .{
             .pmin = Vec3.init(
-                types.flerp(@as(Float, @floatFromInt(cb.qb[0][0])) / 65535.0, allb.pmin.x, allb.pmax.x),
-                types.flerp(@as(Float, @floatFromInt(cb.qb[0][1])) / 65535.0, allb.pmin.y, allb.pmax.y),
-                types.flerp(@as(Float, @floatFromInt(cb.qb[0][2])) / 65535.0, allb.pmin.z, allb.pmax.z),
+                types.flerp(decodeBoundCoord(cb.qb[0][0]), allb.pmin.x, allb.pmax.x),
+                types.flerp(decodeBoundCoord(cb.qb[0][1]), allb.pmin.y, allb.pmax.y),
+                types.flerp(decodeBoundCoord(cb.qb[0][2]), allb.pmin.z, allb.pmax.z),
             ),
             .pmax = Vec3.init(
-                types.flerp(@as(Float, @floatFromInt(cb.qb[1][0])) / 65535.0, allb.pmin.x, allb.pmax.x),
-                types.flerp(@as(Float, @floatFromInt(cb.qb[1][1])) / 65535.0, allb.pmin.y, allb.pmax.y),
-                types.flerp(@as(Float, @floatFromInt(cb.qb[1][2])) / 65535.0, allb.pmin.z, allb.pmax.z),
+                types.flerp(decodeBoundCoord(cb.qb[1][0]), allb.pmin.x, allb.pmax.x),
+                types.flerp(decodeBoundCoord(cb.qb[1][1]), allb.pmin.y, allb.pmax.y),
+                types.flerp(decodeBoundCoord(cb.qb[1][2]), allb.pmin.z, allb.pmax.z),
             ),
         };
     }
 
     pub inline fn importance(cb: *const CompactLightBounds, p: Vec3, n: Vec3, allb: Bounds3) Float {
         const b = cb.bounds(allb);
-        const cos_o = 2.0 * (@as(Float, @floatFromInt(cb.flags.q_cos_theta_o)) / 32767.0) - 1.0;
-        const cos_e = 2.0 * (@as(Float, @floatFromInt(cb.flags.q_cos_theta_e)) / 32767.0) - 1.0;
+        const cos_o = clbDecodeCos(cb.flags.q_cos_theta_o);
+        const cos_e = clbDecodeCos(cb.flags.q_cos_theta_e);
         const w = cb.w.decode();
         return evalLightBoundsImportance(b, w, cb.phi, cos_o, cos_e, cb.flags.two_sided != 0, p, n);
     }
@@ -2030,7 +2039,11 @@ inline fn clbImportance2(s: *const LightSiblingPair, p: Vec3, n: Vec3, has_norma
     const cp = @select(Float, cx > cb, one, cx * cb + sx * sb);
     var cpi = one;
     if (has_normal) {
-        const ci = @abs(x * @as(LightPair, @splat(n.x)) + y * @as(LightPair, @splat(n.y)) + z * @as(LightPair, @splat(n.z)));
+        // Receiver normals use the compensated dot product, unlike vector axes.
+        const ci = LightPair{
+            Vec3.init(x[0], y[0], z[0]).absDotNormal(n),
+            Vec3.init(x[1], y[1], z[1]).absDotNormal(n),
+        };
         const si = @sqrt(@max(one - ci * ci, zero));
         cpi = @select(Float, ci > cb, one, ci * cb + si * sb);
     }
@@ -2142,7 +2155,7 @@ pub const PointLight = struct {
     pub fn bounds(self: *const PointLight) LightBounds {
         const p = self.render_from_light.applyPoint(Vec3.zero());
         const p_phi = 4.0 * types.pi * self.scale * lightEmissionPeak(&self.I);
-        return LightBounds.init(Bounds3{ .pmin = p, .pmax = p }, Vec3.init(0.0, 0.0, 1.0), p_phi, -1.0, 0.0, false);
+        return LightBounds.init(Bounds3{ .pmin = p, .pmax = p }, Vec3.init(0.0, 0.0, 1.0), p_phi, -1.0, m.cfCos(types.pi_over_2), false);
     }
 };
 
@@ -2717,7 +2730,7 @@ pub const GoniometricLight = struct {
         const p_phi = self.scale * lightEmissionPeak(&self.I) * 4.0 * types.pi * sum_y /
             @as(Float, @floatFromInt(@as(i64, w) * @as(i64, h)));
         const p = self.render_from_light.applyPoint(Vec3.zero());
-        return LightBounds.init(Bounds3{ .pmin = p, .pmax = p }, Vec3.init(0.0, 0.0, 1.0), p_phi, -1.0, 0.0, false);
+        return LightBounds.init(Bounds3{ .pmin = p, .pmax = p }, Vec3.init(0.0, 0.0, 1.0), p_phi, -1.0, m.cfCos(types.pi_over_2), false);
     }
 };
 
@@ -3544,7 +3557,7 @@ pub const DiffuseAreaLight = struct {
         }
         p_phi *= self.scale * self.shape.area * types.pi;
         const nb = self.shape.normalBounds();
-        return LightBounds.init(self.shape.bounds(), nb.w, p_phi, nb.cos_theta, 0.0, self.two_sided);
+        return LightBounds.init(self.shape.bounds(), nb.w, p_phi, nb.cos_theta, m.cfCos(types.pi_over_2), self.two_sided);
     }
 };
 
@@ -4177,8 +4190,8 @@ pub const BVHLightSampler = struct {
                 s.wx[k] = w.x;
                 s.wy[k] = w.y;
                 s.wz[k] = w.z;
-                s.cos_o[k] = 2.0 * (@as(Float, @floatFromInt(b.flags.q_cos_theta_o)) / 32767.0) - 1.0;
-                s.cos_e[k] = 2.0 * (@as(Float, @floatFromInt(b.flags.q_cos_theta_e)) / 32767.0) - 1.0;
+                s.cos_o[k] = clbDecodeCos(b.flags.q_cos_theta_o);
+                s.cos_e[k] = clbDecodeCos(b.flags.q_cos_theta_e);
                 s.phi[k] = b.phi;
                 s.two_sided[k] = @floatFromInt(b.flags.two_sided);
             }
@@ -5047,6 +5060,24 @@ test "DiffuseAreaLight: Triangle, Textured BLP, Sphere, Disk, Cylinder, alpha & 
     const cyl_li = cyl_light.sampleLi(ctx, Vec2.init(0.5, 0.75), &swl, false, null, null);
     try t.expect(cyl_li.valid);
     try t.expectApproxEqRel(cyl_li.pdf, cyl_light.pdfLi(ctx, cyl_li.wi, false), 1e-4);
+}
+
+test "Light tree uses v4 quantization and a compensated receiver normal" {
+    const alloc = std.testing.allocator;
+    var store = LightStore.init();
+    defer store.deinit(alloc);
+    for ([_]Vec3{ Vec3.init(0, 2, 0), Vec3.init(1, 3, -2), Vec3.init(-1, 3, -1) }) |p| {
+        _ = try store.add(alloc, Light.initPoint(Transform.translate(p), SpecParam.constant(1), 1, -1));
+    }
+    var ls = try LightSampler.init(alloc, .bvh, store.slice());
+    defer ls.deinit(alloc);
+    const n = Vec3.init(3, -4, 12).norm();
+    const ctx = LightSampleContext.surface(Vec3.init(-0.875, -0.75, 1.125), Vec3.zero(), n, n, 0);
+    const expected: Float = if (types.float_as_double) 0x1.d544f161961aap-3 else 0x1.d5459p-3;
+    const selected = ls.sample(ctx, 0.5).?;
+    try std.testing.expectEqual(1, selected.light_idx);
+    try std.testing.expectEqual(expected, selected.pmf);
+    try std.testing.expectEqual(expected, ls.pmf(ctx, 1));
 }
 
 test "All 4 Light Samplers: PMF sums to 1.0, BVH tree parity, deep trails & ISS-45/49" {

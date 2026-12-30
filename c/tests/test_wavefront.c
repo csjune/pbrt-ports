@@ -16,6 +16,7 @@
  *      reporting render speed (s, Mrays/s) and mean RGB vs pbrt-v4.
  */
 #include "integrators/integrator.h"
+#include "integrators/wavefront_medium.h"
 #include "integrators/wavefront_rng.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
@@ -648,6 +649,33 @@ static void test_wavefront_medium_position(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_wavefront_medium_weights(void) {
+    // The squared lengths underflow or overflow at the extremes.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float distances[] = {0x1p-600, 8, 0x1p600};
+    const Float maj = 6;
+#else
+    const Float distances[] = {0x1p-80f, 8, 0x1p80f};
+    const Float maj = 25;
+#endif
+    const Vec3f o = vec3(0, 0, 0);
+    for (i32 i = 0; i < 3; ++i) {
+        Vec3f d = vec3(0, distances[i], 0);
+        EXPECT_TRUE(wf_shadow_boundary_parameter(o, d, v3_scale(d, 0.5)) == 0.5);
+        EXPECT_TRUE(wf_shadow_boundary_parameter(o, d, o) == 0);
+        EXPECT_TRUE(wf_shadow_boundary_parameter(o, o, d) == 0);
+    }
+    // Direct division is one ulp above multiplication by 1/maj.
+    Float u = PBRT_F(5.0) * (PBRT_F(1.0) / maj);
+    EXPECT_TRUE(wf_sample_medium_mode(5, 0, maj, u) == 0);
+    EXPECT_TRUE(wf_sample_medium_mode(0, 5, maj, u) == 1);
+    EXPECT_TRUE(wf_sample_medium_mode(1, 3, 4, 1) == 1);
+    SampledSpectrum tiny = spec_splat(PBRT_MIN_NORMAL);
+    SampledSpectrum weight = wf_medium_weight(tiny, spec_splat(1), PBRT_MIN_NORMAL);
+    SampledSpectrum beta = tiny * weight;
+    for (i32 i = 0; i < 4; ++i) EXPECT_TRUE(beta[i] == PBRT_MIN_NORMAL);
+}
+
 static void test_wavefront_seeds(void) {
     Point2i pixel = {5, 7};
     u64 path = wf_medium_path_seed(pixel, 3, 1, 11);
@@ -672,6 +700,19 @@ static void test_wavefront_seeds(void) {
     EXPECT_TRUE(shadow == 0x6111707d18ca8fe3ULL);
     EXPECT_TRUE(direction == 0xd3ae0236adeafd1fULL);
 #endif
+    // Five free-flight draws for a non-unit direction, signed zero and
+    // a finite hit distance. The first two are the distance and mode.
+    path = wf_medium_path_seed((Point2i){10, 31}, 19, 2, -7);
+    PbrtRNG rng = pbrt_rng_make(wf_hash_ray_seed(vec3(1, -2, 0.5), 4),
+                                wf_hash_vec_seed(vec3(0.5, -0.0, -1)) ^ path);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const FloatBits expected[] = {4601642712434184122ULL, 4606142951142690959ULL,
+                                  4606798747549317419ULL, 4598361951928325813ULL,
+                                  4606446741632240495ULL};
+#else
+    const FloatBits expected[] = {1062331104, 1026828124, 1060687156, 1043908202, 1064977629};
+#endif
+    for (i32 i = 0; i < 5; ++i) EXPECT_TRUE(Float_to_bits(pbrt_rng_float(&rng)) == expected[i]);
 }
 
 static void test_rng_dimension_restart(void) {
@@ -967,6 +1008,8 @@ int c_main(int argc, char **argv) {
 
     if (!filter || c_streq(filter, "seeds"))
         TEST_RUN(wavefront_seeds);
+    if (!filter || c_streq(filter, "medium_weights"))
+        TEST_RUN(wavefront_medium_weights);
     if (!filter || c_streq(filter, "medium_position"))
         TEST_RUN(wavefront_medium_position);
     if (!filter || c_streq(filter, "cornell"))

@@ -1553,13 +1553,31 @@ const WfMediumSampleCbCtx = struct {
     scattered: bool,
 };
 
-inline fn sampleMediumMode(p_absorb: Float, p_scatter: Float, p_null: Float, u_val: Float) i32 {
-    const p_as = p_absorb + p_scatter;
-    const up = u_val * (p_as + p_null);
-    if (up < p_absorb) return 0;
-    if (up < p_as) return 1;
-    if (p_null > 0.0) return 2;
-    return if (p_scatter > 0.0) 1 else 0;
+// Use the refined hit point. Squared lengths can underflow or overflow
+// while the boundary parameter itself remains representable.
+inline fn shadowBoundaryParameter(o: Vec3, d: Vec3, hit: Vec3) Float {
+    const delta = o.sub(hit);
+    const p2 = delta.lenSq();
+    const d2 = d.lenSq();
+    if (p2 < types.float_min or d2 < types.float_min or math.cfIsinf(p2) or math.cfIsinf(d2)) {
+        const ps = delta.abs().maxComp();
+        const ds = d.abs().maxComp();
+        if (ps == 0 or ds == 0) return 0;
+        return (ps / ds) * (delta.div(ps).len() / d.div(ds).len());
+    }
+    return math.cfSqrt(p2) / math.cfSqrt(d2);
+}
+
+inline fn sampleMediumMode(sa: Float, ss: Float, maj: Float, u: Float) usize {
+    const pa = sa / maj;
+    const ps = ss / maj;
+    const weights = [_]Float{ pa, ps, types.fmax(0.0, 1.0 - pa - ps) };
+    return sampling.sampleDiscrete(&weights, u, null, null) orelse 0;
+}
+
+// Normalize the event weight before applying it to the path.
+inline fn mediumWeight(T: SampledSpectrum, sigma: SampledSpectrum, pdf: Float) SampledSpectrum {
+    return T * sigma / spec.specSplat(pdf);
 }
 
 fn mediumSampleCb(
@@ -1596,12 +1614,7 @@ fn mediumSampleCb(
         }
     }
 
-    const inv_maj0 = 1.0 / sigma_maj[0];
-    const p_absorb = types.fmax(0.0, mp.sigma_a[0] * inv_maj0);
-    const p_scatter = types.fmax(0.0, mp.sigma_s[0] * inv_maj0);
-    const p_null = types.fmax(0.0, 1.0 - p_absorb - p_scatter);
-
-    const mode = sampleMediumMode(p_absorb, p_scatter, p_null, cb.u_mode);
+    const mode = sampleMediumMode(mp.sigma_a[0], mp.sigma_s[0], sigma_maj[0], cb.u_mode);
     if (mode == 0) {
         // Absorption
         cb.beta = spec.specZero();
@@ -1613,9 +1626,9 @@ fn mediumSampleCb(
             cb.beta = spec.specZero();
             return false;
         }
-        const vpr = spec.specSplat(pr);
-        cb.beta = (cb.beta * T_maj * mp.sigma_s) / vpr;
-        cb.r_u = (cb.r_u * T_maj * mp.sigma_s) / vpr;
+        const weight = mediumWeight(T_maj, mp.sigma_s, pr);
+        cb.beta *= weight;
+        cb.r_u *= weight;
         cb.scattered = true;
         cb.scatter_p = p;
         cb.scatter_g = mp.g;
@@ -1628,10 +1641,10 @@ fn mediumSampleCb(
             cb.beta = spec.specZero();
             return false;
         }
-        const vpr = spec.specSplat(pr);
-        cb.beta = (cb.beta * T_maj * sigma_n) / vpr;
-        cb.r_u = (cb.r_u * T_maj * sigma_n) / vpr;
-        cb.r_l = (cb.r_l * T_maj * sigma_maj) / vpr;
+        const weight = mediumWeight(T_maj, sigma_n, pr);
+        cb.beta *= weight;
+        cb.r_u *= weight;
+        cb.r_l *= mediumWeight(T_maj, sigma_maj, pr);
         cb.u_mode = cb.rng.nextFloat();
         return specIsFiniteAndNonzero(cb.beta) and specIsFiniteAndNonzero(cb.r_u);
     }
@@ -1791,10 +1804,10 @@ fn stageSampleMedium(
                 if (!(T_rem[0] > 0.0) or !math.cfIsfinite(T_rem[0])) {
                     continue;
                 }
-                const vt0 = spec.specSplat(T_rem[0]);
-                beta = (cb.beta * T_rem) / vt0;
-                r_u = (cb.r_u * T_rem) / vt0;
-                r_l = (cb.r_l * T_rem) / vt0;
+                const weight = T_rem / spec.specSplat(T_rem[0]);
+                beta = cb.beta * weight;
+                r_u = cb.r_u * weight;
+                r_l = cb.r_l * weight;
                 if (!specIsFiniteAndNonzero(beta) or !specIsFiniteAndNonzero(r_u)) {
                     continue;
                 }
@@ -2484,10 +2497,10 @@ fn shadowTrCb(
     }
 
     const sigma_n = spec.specClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-    const vpr = spec.specSplat(pr);
-    cb.T_ray = (cb.T_ray * T_maj * sigma_n) / vpr;
-    cb.tr_r_l = (cb.tr_r_l * T_maj * sigma_maj) / vpr;
-    cb.tr_r_u = (cb.tr_r_u * T_maj * sigma_n) / vpr;
+    const weight = mediumWeight(T_maj, sigma_n, pr);
+    cb.T_ray *= weight;
+    cb.tr_r_l *= mediumWeight(T_maj, sigma_maj, pr);
+    cb.tr_r_u *= weight;
 
     const denom = spec.specAvg(cb.tr_r_l + cb.tr_r_u);
     if (!(denom > 0.0) or !specIsFiniteAndNonzero(cb.T_ray)) {
@@ -2496,7 +2509,7 @@ fn shadowTrCb(
     }
 
     const tr_est = cb.T_ray / spec.specSplat(denom);
-    if (spec.specMaxComp(tr_est) < 0.05) {
+    if (spec.specMaxComp(tr_est) < @as(f32, 0.05)) {
         const q_rr: Float = 0.75;
         if (cb.rng.nextFloat() < q_rr) {
             cb.T_ray = spec.specZero();
@@ -2520,7 +2533,7 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
     if (!ctx.has_media and !ctx.has_interface) {
         for (0..n) |idx| {
             const ray = sq.ray[idx];
-            const occluded = (ray.d.lenSq() > 0.0) and
+            const occluded = (ray.d.abs().maxComp() > 0.0) and
                 scene.accel.intersectP(
                     ray,
                     sq.t_max[idx],
@@ -2546,12 +2559,12 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
     // Full volumetric transmittance + transparent interface skipping path.
     for (0..n) |idx| {
         var ray = sq.ray[idx];
-        var t_max = sq.t_max[idx];
+        const t_max = sq.t_max[idx];
         const pidx = sq.pixel_idx[idx];
 
         // Per-ray fast path when ray is in vacuum and scene has no transparent interfaces.
         if (ray.medium_id < 0 and !ctx.has_interface) {
-            const occluded = (ray.d.lenSq() > 0.0) and
+            const occluded = (ray.d.abs().maxComp() > 0.0) and
                 scene.accel.intersectP(
                     ray,
                     t_max,
@@ -2572,7 +2585,7 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
         }
 
         const swl = sq.swl[idx];
-        const p_target = ray.at(1.0);
+        const p_target = ray.at(t_max);
         const orig_dir = ray.d;
 
         const path = mediumPathSeed(st.pixels.p_pixel[pidx], st.pixels.sample_idx[pidx], sq.depth[idx], ctx.render_seed);
@@ -2583,8 +2596,8 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
         var tr_r_l = spec.specSplat(1.0);
 
         while (true) {
-            const d2 = ray.d.lenSq();
-            if (!(d2 > 0.0) or !math.cfIsfinite(d2)) break;
+            const size = ray.d.abs().maxComp();
+            if (!(size > 0.0) or !math.cfIsfinite(size)) break;
 
             const hit_opt = scene.accel.intersect(
                 ray,
@@ -2595,10 +2608,8 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
             );
 
             var hit_si = SurfaceInteraction{};
-            var t_hit = t_max;
             if (hit_opt) |h| {
                 hit_si = h.si;
-                t_hit = h.t_hit;
                 const mk = resolveMaterial(scene, &hit_si);
                 if (mk != .none) {
                     T_ray = spec.specZero();
@@ -2608,7 +2619,7 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
 
             if (ray.medium_id >= 0) {
                 if (scene.media.getConst(ray.medium_id)) |med| {
-                    const t_end = if (hit_opt != null) t_hit else t_max;
+                    const t_end = if (hit_opt != null) shadowBoundaryParameter(ray.o, ray.d, hit_si.p) else t_max;
                     var handled_achrom = false;
                     if (med.* == .nanovdb and med.nanovdb.tracking.density != null) {
                         const dg = med.nanovdb.tracking.density.?;
@@ -2645,10 +2656,10 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
                             T_ray = spec.specZero();
                             break;
                         }
-                        const vt0 = spec.specSplat(T_rem[0]);
-                        T_ray = (cb.T_ray * T_rem) / vt0;
-                        tr_r_l = (cb.tr_r_l * T_rem) / vt0;
-                        tr_r_u = (cb.tr_r_u * T_rem) / vt0;
+                        const weight = T_rem / spec.specSplat(T_rem[0]);
+                        T_ray = cb.T_ray * weight;
+                        tr_r_l = cb.tr_r_l * weight;
+                        tr_r_u = cb.tr_r_u * weight;
                     }
                 }
             }
@@ -2668,13 +2679,12 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
                 break;
             }
             ray = Ray.init(next_o, next_d, ray.time, next_med);
-            t_max = 1.0 - wf_shadow_eps;
         }
 
         if (specIsFiniteAndNonzero(T_ray)) {
             const mis_denom = spec.specAvg(sq.r_u[idx] * tr_r_u + sq.r_l[idx] * tr_r_l);
             if (mis_denom > 0.0 and math.cfIsfinite(mis_denom)) {
-                const contrib = (sq.Ld[idx] * T_ray) / spec.specSplat(mis_denom);
+                const contrib = sq.Ld[idx] * (T_ray / spec.specSplat(mis_denom));
                 if (specIsFiniteAndNonzero(contrib)) {
                     st.pixels.L[pidx] = st.pixels.L[pidx] + contrib;
                 }
@@ -3306,6 +3316,27 @@ fn verifyFilmFiniteAndPositive(scene: *const sc.Scene, splat_scale: Float) !stru
     };
 }
 
+test "wavefront boundary parameters and normalized medium weights" {
+    const distances = if (Float == f64) [_]Float{ 0x1p-600, 8, 0x1p600 } else [_]Float{ 0x1p-80, 8, 0x1p80 };
+    const o = Vec3.zero();
+    for (distances) |distance| {
+        const d = Vec3.init(0, distance, 0);
+        try std.testing.expectEqual(@as(Float, 0.5), shadowBoundaryParameter(o, d, d.scale(0.5)));
+        try std.testing.expectEqual(@as(Float, 0), shadowBoundaryParameter(o, d, o));
+        try std.testing.expectEqual(@as(Float, 0), shadowBoundaryParameter(o, o, d));
+    }
+    // Direct division is one ulp above multiplication by 1/maj.
+    const maj: Float = if (Float == f64) 6 else 25;
+    const u: Float = 5 * (1 / maj);
+    try std.testing.expectEqual(@as(usize, 0), sampleMediumMode(5, 0, maj, u));
+    try std.testing.expectEqual(@as(usize, 1), sampleMediumMode(0, 5, maj, u));
+    try std.testing.expectEqual(@as(usize, 1), sampleMediumMode(1, 3, 4, 1));
+    const tiny = spec.specSplat(types.float_min);
+    const weight = mediumWeight(tiny, spec.specSplat(1), types.float_min);
+    const beta = tiny * weight;
+    for (0..4) |i| try std.testing.expectEqual(types.float_min, beta[i]);
+}
+
 test "medium samples distinguish paths even when the ray is fixed" {
     const pixel = Point2i{ .x = 5, .y = 7 };
     const path = mediumPathSeed(pixel, 3, 1, 11);
@@ -3326,6 +3357,15 @@ test "wavefront medium and shadow seeds preserve the raw ray components" {
     try std.testing.expectEqual(@as(u64, if (Float == f64) 0x31f392ebab40b227 else 0xda322d0622415610), medium);
     try std.testing.expectEqual(@as(u64, if (Float == f64) 0x7c26e92feb2ee593 else 0x6111707d18ca8fe3), shadow);
     try std.testing.expectEqual(@as(u64, if (Float == f64) 0xae3142605a676da3 else 0xd3ae0236adeafd1f), direction);
+
+    const path = mediumPathSeed(.{ .x = 10, .y = 31 }, 19, 2, -7);
+    var rng = PbrtRNG.init(hashRaySeed(Vec3.init(1, -2, 0.5), 4), hashVecSeed(Vec3.init(0.5, -0.0, -1)) ^ path);
+    const Bits = if (Float == f64) u64 else u32;
+    const expected = if (Float == f64)
+        [_]Bits{ 4601642712434184122, 4606142951142690959, 4606798747549317419, 4598361951928325813, 4606446741632240495 }
+    else
+        [_]Bits{ 1062331104, 1026828124, 1060687156, 1043908202, 1064977629 };
+    for (expected) |bits| try std.testing.expectEqual(bits, @as(Bits, @bitCast(rng.nextFloat())));
 }
 
 test "samplerSeekCached matches startPixel across all dimension-indexed samplers" {

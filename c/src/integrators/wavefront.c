@@ -21,6 +21,7 @@
  *   - Full RGBFilm / GBufferFilm (PbrtVisibleSurface) / SpectralFilm support.
  */
 #include "integrators/integrator.h"
+#include "integrators/wavefront_medium.h"
 #include "integrators/wavefront_rng.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
@@ -1091,15 +1092,6 @@ typedef struct WfMediumSampleCbCtx {
     bool            scattered;
 } WfMediumSampleCbCtx;
 
-PBRT_INLINE i32 wf_sample_medium_mode(Float p_absorb, Float p_scatter, Float p_null, Float u) {
-    Float p_as = p_absorb + p_scatter;
-    Float up = u * (p_as + p_null);
-    if (up < p_absorb) return 0;
-    if (up < p_as)     return 1;
-    if (p_null > PBRT_F(0.0)) return 2;
-    return (p_scatter > PBRT_F(0.0)) ? 1 : 0;
-}
-
 static bool wf_medium_sample_cb(Vec3f p, PbrtMediumProps mp,
                                 SampledSpectrum sigma_maj, SampledSpectrum T_maj,
                                 void *raw) {
@@ -1131,12 +1123,7 @@ static bool wf_medium_sample_cb(Vec3f p, PbrtMediumProps mp,
         }
     }
 
-    Float inv_maj0  = PBRT_F(1.0) / sigma_maj[0];
-    Float p_absorb  = cf_max(PBRT_F(0.0), mp.sigma_a[0] * inv_maj0);
-    Float p_scatter = cf_max(PBRT_F(0.0), mp.sigma_s[0] * inv_maj0);
-    Float p_null    = cf_max(PBRT_F(0.0), PBRT_F(1.0) - p_absorb - p_scatter);
-
-    i32 mode = wf_sample_medium_mode(p_absorb, p_scatter, p_null, cb->u_mode);
+    i32 mode = wf_sample_medium_mode(mp.sigma_a[0], mp.sigma_s[0], sigma_maj[0], cb->u_mode);
     if (mode == 0) {
         /* Absorption */
         cb->beta = spec_zero();
@@ -1148,9 +1135,9 @@ static bool wf_medium_sample_cb(Vec3f p, PbrtMediumProps mp,
             cb->beta = spec_zero();
             return false;
         }
-        SampledSpectrum vpr = spec_splat(pr);
-        cb->beta      = (cb->beta * T_maj * mp.sigma_s) / vpr;
-        cb->r_u       = (cb->r_u  * T_maj * mp.sigma_s) / vpr;
+        SampledSpectrum weight = wf_medium_weight(T_maj, mp.sigma_s, pr);
+        cb->beta *= weight;
+        cb->r_u *= weight;
         cb->scattered = true;
         cb->scatter_p = p;
         cb->scatter_g = mp.g;
@@ -1163,10 +1150,10 @@ static bool wf_medium_sample_cb(Vec3f p, PbrtMediumProps mp,
             cb->beta = spec_zero();
             return false;
         }
-        SampledSpectrum vpr = spec_splat(pr);
-        cb->beta = (cb->beta * T_maj * sigma_n)   / vpr;
-        cb->r_u  = (cb->r_u  * T_maj * sigma_n)   / vpr;
-        cb->r_l  = (cb->r_l  * T_maj * sigma_maj) / vpr;
+        SampledSpectrum weight = wf_medium_weight(T_maj, sigma_n, pr);
+        cb->beta *= weight;
+        cb->r_u *= weight;
+        cb->r_l *= wf_medium_weight(T_maj, sigma_maj, pr);
         cb->u_mode = pbrt_rng_float(cb->rng);
         return spec_is_finite_and_nonzero(cb->beta) && spec_is_finite_and_nonzero(cb->r_u);
     }
@@ -1296,10 +1283,10 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                 /* #535 guard on post-SampleT_maj T_maj[0] */
                 if (!(T_rem[0] > PBRT_F(0.0)) || !cf_isfinite(T_rem[0]))
                     continue;
-                SampledSpectrum vt0 = spec_splat(T_rem[0]);
-                beta = (cb.beta * T_rem) / vt0;
-                r_u  = (cb.r_u  * T_rem) / vt0;
-                r_l  = (cb.r_l  * T_rem) / vt0;
+                SampledSpectrum weight = T_rem / spec_splat(T_rem[0]);
+                beta = cb.beta * weight;
+                r_u = cb.r_u * weight;
+                r_l = cb.r_l * weight;
                 if (!spec_is_finite_and_nonzero(beta) || !spec_is_finite_and_nonzero(r_u))
                     continue;
             }
@@ -1832,10 +1819,10 @@ static bool wf_shadow_tr_cb(Vec3f p, PbrtMediumProps mp,
     }
 
     SampledSpectrum sigma_n = spec_clamp_zero(sigma_maj - mp.sigma_a - mp.sigma_s);
-    SampledSpectrum vpr = spec_splat(pr);
-    cb->T_ray  = (cb->T_ray  * T_maj * sigma_n)   / vpr;
-    cb->tr_r_l = (cb->tr_r_l * T_maj * sigma_maj) / vpr;
-    cb->tr_r_u = (cb->tr_r_u * T_maj * sigma_n)   / vpr;
+    SampledSpectrum weight = wf_medium_weight(T_maj, sigma_n, pr);
+    cb->T_ray *= weight;
+    cb->tr_r_l *= wf_medium_weight(T_maj, sigma_maj, pr);
+    cb->tr_r_u *= weight;
 
     Float denom = spec_avg(cb->tr_r_l + cb->tr_r_u);
     if (!(denom > PBRT_F(0.0)) || !spec_is_finite_and_nonzero(cb->T_ray)) {
@@ -1844,7 +1831,7 @@ static bool wf_shadow_tr_cb(Vec3f p, PbrtMediumProps mp,
     }
 
     SampledSpectrum tr_est = cb->T_ray / spec_splat(denom);
-    if (spec_max_comp(tr_est) < PBRT_F(0.05)) {
+    if (spec_max_comp(tr_est) < 0.05f) {
         constexpr Float q_rr = PBRT_F(0.75);
         if (pbrt_rng_float(cb->rng) < q_rr) {
             cb->T_ray = spec_zero();
@@ -1867,7 +1854,7 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
     if (!ctx->has_media && !ctx->has_interface) {
         for (i32 i = 0; i < n; ++i) {
             Ray ray = sq->ray[i];
-            bool occluded = (v3_len_sq(ray.d) > PBRT_F(0.0)) &&
+            bool occluded = (v3_max_comp(v3_abs(ray.d)) > 0) &&
                             pbrt_scene_intersect_p(scene, ray, sq->t_max[i], PBRT_ALPHA_U_HASH);
             if (!occluded) {
                 Float denom = spec_avg(sq->r_u[i] + sq->r_l[i]);
@@ -1892,7 +1879,7 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
 
         /* Per-ray fast path when ray is in vacuum and scene has no transparent interfaces */
         if (ray.medium_id < 0 && !ctx->has_interface) {
-            bool occluded = (v3_len_sq(ray.d) > PBRT_F(0.0)) &&
+            bool occluded = (v3_max_comp(v3_abs(ray.d)) > 0) &&
                             pbrt_scene_intersect_p(scene, ray, t_max, PBRT_ALPHA_U_HASH);
             if (!occluded) {
                 Float denom = spec_avg(sq->r_u[i] + sq->r_l[i]);
@@ -1906,7 +1893,7 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
         }
 
         SampledWavelengths swl = sq->swl[i];
-        Vec3f p_target = ray_at(ray, PBRT_F(1.0));
+        Vec3f p_target = ray_at(ray, t_max);
         Vec3f orig_dir = ray.d;
 
         u64 path = wf_medium_path_seed(st->pixels.p_pixel[pidx], st->pixels.sample_idx[pidx],
@@ -1918,8 +1905,8 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
         SampledSpectrum tr_r_l = spec_splat(PBRT_F(1.0));
 
         for (;;) {
-            Float d2 = v3_len_sq(ray.d);
-            if (!(d2 > PBRT_F(0.0)) || !cf_isfinite(d2)) break;
+            Float size = v3_max_comp(v3_abs(ray.d));
+            if (!(size > 0) || !cf_isfinite(size)) break;
 
             SurfaceInteraction si;
             Float t_hit = t_max;
@@ -1936,7 +1923,7 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
             if (ray.medium_id >= 0) {
                 const PbrtMedium *med = pbrt_medium_store_get_const(&scene->media, ray.medium_id);
                 if (med) {
-                    Float t_end = hit ? t_hit : t_max;
+                    Float t_end = hit ? wf_shadow_boundary_parameter(ray.o, ray.d, si.p) : t_max;
                     bool handled_achrom = false;
                     if (med->kind == PBRT_MEDIUM_NANOVDB && med->tracking.density != nullptr) {
                         handled_achrom = pbrt_medium_nvdb_ratio_track_achrom_acc(
@@ -1957,10 +1944,10 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                             T_ray = spec_zero();
                             break;
                         }
-                        SampledSpectrum vt0 = spec_splat(T_rem[0]);
-                        T_ray  = (cb.T_ray  * T_rem) / vt0;
-                        tr_r_l = (cb.tr_r_l * T_rem) / vt0;
-                        tr_r_u = (cb.tr_r_u * T_rem) / vt0;
+                        SampledSpectrum weight = T_rem / spec_splat(T_rem[0]);
+                        T_ray = cb.T_ray * weight;
+                        tr_r_l = cb.tr_r_l * weight;
+                        tr_r_u = cb.tr_r_u * weight;
                     }
                 }
             }
@@ -1977,13 +1964,12 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
             if (v3_dot(next_d, orig_dir) <= PBRT_F(0.0))
                 break;
             ray = ray_make(next_o, next_d, ray.time, next_med);
-            t_max = PBRT_F(1.0) - WF_SHADOW_EPS;
         }
 
         if (spec_is_finite_and_nonzero(T_ray)) {
             Float mis_denom = spec_avg(sq->r_u[i] * tr_r_u + sq->r_l[i] * tr_r_l);
             if (mis_denom > PBRT_F(0.0) && cf_isfinite(mis_denom)) {
-                SampledSpectrum contrib = (sq->Ld[i] * T_ray) / spec_splat(mis_denom);
+                SampledSpectrum contrib = sq->Ld[i] * (T_ray / spec_splat(mis_denom));
                 if (spec_is_finite_and_nonzero(contrib))
                     st->pixels.L[pidx] = st->pixels.L[pidx] + contrib;
             }

@@ -1,0 +1,30 @@
+#pragma once
+#include "core/sampling.h"
+#include "core/spectrum.h"
+
+/* The intersection point can differ from ray(tHit) after refinement.
+ * Shadow transmittance stops at that point. Preserve a finite ratio even
+ * when either squared length is subnormal or overflowing. */
+PBRT_INLINE Float wf_shadow_boundary_parameter(Vec3f o, Vec3f d, Vec3f hit) {
+    Vec3f delta = v3_sub(o, hit);
+    Float p2 = v3_len_sq(delta), d2 = v3_len_sq(d);
+    if (p2 < PBRT_MIN_NORMAL || d2 < PBRT_MIN_NORMAL || cf_isinf(p2) || cf_isinf(d2)) {
+        Float ps = v3_max_comp(v3_abs(delta)), ds = v3_max_comp(v3_abs(d));
+        if (ps == 0 || ds == 0) return 0;
+        return (ps / ds) * (v3_len(v3_div(delta, ps)) / v3_len(v3_div(d, ds)));
+    }
+    return cf_sqrt(p2) / cf_sqrt(d2);
+}
+
+PBRT_INLINE i32 wf_sample_medium_mode(Float sa, Float ss, Float maj, Float u) {
+    Float pa = sa / maj, ps = ss / maj;
+    Float weights[3] = {pa, ps, cf_max(0, 1 - pa - ps)};
+    return pbrt_sample_discrete(weights, 3, u, nullptr, nullptr);
+}
+
+/* Normalize the event weight before applying it to the path. Multiplying
+ * the path first can underflow even when the normalized weight is one. */
+PBRT_INLINE SampledSpectrum wf_medium_weight(SampledSpectrum T, SampledSpectrum sigma,
+                                            Float pdf) {
+    return T * sigma / spec_splat(pdf);
+}

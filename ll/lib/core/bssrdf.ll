@@ -1938,10 +1938,13 @@ entry:
   %ss_tmp = alloca <4 x float>, align 16
   %f3p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 3
   %f9p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
+  %f10p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 10
   %f11p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 11
   %bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 17
   %mode = load i32, ptr %f3p, align 4
   %eta_raw = load float, ptr %f9p, align 4
+  %scale = load float, ptr %f10p, align 4
+  %scale_v = call <4 x float> @splat4_b(float %scale)
   %g_raw = load float, ptr %f11p, align 4
   %bflags = load i32, ptr %bfp, align 4
   %tbl = call ptr @pbrt_bssrdf_table_get_or_create(float %g_raw, float %eta_raw)
@@ -1999,7 +2002,8 @@ rmfp_m_dy:
 rmfp_eval:
   %mfp_v = phi <4 x float> [ %mfp_bk, %rmfp_m_bk ], [ %mfp_dy, %rmfp_m_dy ]
   %rd_cl = call <4 x float> @bss_clamp_nan4(<4 x float> %rd_rm, <4 x float> zeroinitializer, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
-  %mfp_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %mfp_v, <4 x float> zeroinitializer)
+  %mfp_scaled = fmul <4 x float> %scale_v, %mfp_v
+  %mfp_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %mfp_scaled, <4 x float> zeroinitializer)
   call void @pbrt_subsurface_from_diffuse(ptr %tbl, <4 x float> %rd_cl, <4 x float> %mfp_cl, ptr %sa_tmp, ptr %ss_tmp)
   %sa_r = load <4 x float>, ptr %sa_tmp, align 16
   %ss_r = load <4 x float>, ptr %ss_tmp, align 16
@@ -2047,8 +2051,10 @@ sig_ss_dy:
   br label %sig_eval
 sig_eval:
   %ss_v = phi <4 x float> [ %ss_bk, %sig_ss_bk ], [ %ss_dy, %sig_ss_dy ]
-  %sa_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %sa_v, <4 x float> zeroinitializer)
-  %ss_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %ss_v, <4 x float> zeroinitializer)
+  %sa_scaled = fmul <4 x float> %scale_v, %sa_v
+  %sa_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %sa_scaled, <4 x float> zeroinitializer)
+  %ss_scaled = fmul <4 x float> %scale_v, %ss_v
+  %ss_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %ss_scaled, <4 x float> zeroinitializer)
   %st_s = fadd <4 x float> %sa_cl, %ss_cl
   %st_ok0 = fcmp ogt <4 x float> %st_s, zeroinitializer
   %st_ok1 = fcmp olt <4 x float> %st_s, <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>

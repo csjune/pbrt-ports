@@ -4286,8 +4286,6 @@ m_sss:
 sss_ld_pre:
   %sa_pre0 = load %struct.Vec3f, ptr %sss_sa, align 4
   %ss_pre0 = load %struct.Vec3f, ptr %sss_ss, align 4
-  %sa_pre = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sa_pre0, float %sss_sc)
-  %ss_pre = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %ss_pre0, float %sss_sc)
   br label %sss_apply
 sss_chk_sig:
   ; Case 2: sigma_a / sigma_s directly specified
@@ -4304,8 +4302,6 @@ sss_rd_sig:
   %ss_pl0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %sss_def_ss)
   %ss_pl0_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_sigma_s, ptr %rgb_cs)
   store ptr %ss_pl0_cs, ptr %rgb1_slot, align 8
-  %sa_pl = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sa_pl0, float %sss_sc)
-  %ss_pl = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %ss_pl0, float %sss_sc)
   br label %sss_apply
 sss_chk_ref:
   ; Case 3: reflectance (+ optional mfp) mode -> f3 = 1
@@ -4322,18 +4318,17 @@ sss_rd_ref:
   %mfp_pl0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_mfp, %struct.Vec3f %sss_one)
   %mfp_pl0_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_mfp, ptr %rgb_cs)
   store ptr %mfp_pl0_cs, ptr %rgb1_slot, align 8
-  %mfp_pl = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %mfp_pl0, float %sss_sc)
   br label %sss_apply
 sss_use_def:
-  ; Case 4: nothing specified -> v4 defaults (0.0011, 0.0024, 0.014) & (2.55, 3.21, 3.77) * scale
-  %sa_def = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sss_def_sa, float %sss_sc)
-  %ss_def = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sss_def_ss, float %sss_sc)
+  ; Case 4: use the default coefficients from v4.
   br label %sss_apply
 sss_apply:
   %sss_mode = phi i32 [ 0, %sss_ld_pre ], [ 0, %sss_rd_sig ], [ 1, %sss_rd_ref ], [ 0, %sss_use_def ]
-  %f4_sss = phi %struct.Vec3f [ %sa_pre, %sss_ld_pre ], [ %sa_pl, %sss_rd_sig ], [ %rf_pl, %sss_rd_ref ], [ %sa_def, %sss_use_def ]
-  %f5_sss = phi %struct.Vec3f [ %ss_pre, %sss_ld_pre ], [ %ss_pl, %sss_rd_sig ], [ %mfp_pl, %sss_rd_ref ], [ %ss_def, %sss_use_def ]
+  %f4_sss = phi %struct.Vec3f [ %sa_pre0, %sss_ld_pre ], [ %sa_pl0, %sss_rd_sig ], [ %rf_pl, %sss_rd_ref ], [ %sss_def_sa, %sss_use_def ]
+  %f5_sss = phi %struct.Vec3f [ %ss_pre0, %sss_ld_pre ], [ %ss_pl0, %sss_rd_sig ], [ %mfp_pl0, %sss_rd_ref ], [ %sss_def_ss, %sss_use_def ]
   %g_s = phi float [ 0.0, %sss_ld_pre ], [ %g_s0, %sss_rd_sig ], [ %g_s0, %sss_rd_ref ], [ %g_s0, %sss_use_def ]
+  ; Keep the RGB inputs intact until the spectra are evaluated at the sampled wavelengths.
+  store float %sss_sc, ptr %f10, align 4
   store i32 %sss_mode, ptr %f3, align 4
   store %struct.Vec3f %f4_sss, ptr %f4, align 4
   store %struct.Vec3f %f5_sss, ptr %f5, align 4

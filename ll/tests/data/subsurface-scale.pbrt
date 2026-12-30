@@ -1,0 +1,5 @@
+WorldBegin
+Material "subsurface" "string name" "Apple" "float scale" 3
+Material "subsurface" "rgb sigma_a" [0.003 0.0034 0.046] "rgb sigma_s" [2.29 2.39 1.97] "float scale" 3
+Material "subsurface" "rgb reflectance" [0.5 0.75 0.25] "rgb mfp" [0.25 0.5 0.75] "float scale" 3
+Shape "sphere"

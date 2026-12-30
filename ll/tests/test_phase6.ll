@@ -950,6 +950,8 @@ entry:
   %m3_r0 = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 7
   %m3_r1 = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 8
   %m3_et = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 9
+  %m3_scale = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 10
+  store float 1.0, ptr %m3_scale, align 4
   store i32 10, ptr %m3_k, align 4
   store %struct.Vec3f %sa_v, ptr %m3_c0, align 4
   store %struct.Vec3f %ss_v, ptr %m3_c1, align 4
@@ -2434,6 +2436,71 @@ done:
   ret void
 }
 
+@t_sss_scale = private unnamed_addr constant [33 x i8] c"phase6/subsurface_spectral_scale\00"
+@s_sss_scale = private unnamed_addr constant [33 x i8] c"tests/data/subsurface-scale.pbrt\00"
+declare <4 x float> @pbrt_subsurface_f(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+
+; Scaling the RGB coefficients first changes the fitted spectrum. Verify the
+; inputs to both material modes and that the fitted spectrum uses the scale.
+define internal void @t_p6_subsurface_scale() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_sss_scale)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_sss_scale, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %n = load i32, ptr %np, align 4
+  %count_ok = icmp eq i32 %n, 4
+  %parsed = and i1 %ok, %count_ok
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %inspect, label %done
+inspect:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %mats = load ptr, ptr %mp, align 8
+  %apple = fdiv float 229.0, 100.0
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %inspect ], [ %next, %loop ]
+  %cp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %i, i32 5, i32 0
+  %sp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %i, i32 10
+  %r = load float, ptr %cp, align 4
+  %scale = load float, ptr %sp, align 4
+  %mfp = icmp eq i64 %i, 3
+  %expected = select i1 %mfp, float 0.25, float %apple
+  %raw = fcmp oeq float %r, %expected
+  %three = fcmp oeq float %scale, 3.0
+  call void @p6_check(i1 %raw)
+  call void @p6_check(i1 %three)
+  %next = add i64 %i, 1
+  br i1 %mfp, label %evaluate, label %loop
+evaluate:
+  %preset = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1
+  %direct = getelementptr %struct.PbrtMaterial, ptr %mats, i64 2
+  call void @pbrt_material_bake(ptr %preset, ptr null, i32 0)
+  %z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %wl = fadd <4 x float> zeroinitializer, <float 510.0, float 560.0, float 610.0, float 660.0>
+  %baked = call <4 x float> @pbrt_subsurface_f(ptr %preset, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl)
+  %dynamic = call <4 x float> @pbrt_subsurface_f(ptr %direct, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl)
+  %scale_p = getelementptr %struct.PbrtMaterial, ptr %preset, i64 0, i32 10
+  store float 0.0, ptr %scale_p, align 4
+  %disabled = call <4 x float> @pbrt_subsurface_f(ptr %preset, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl)
+  %a = extractelement <4 x float> %baked, i32 0
+  %b = extractelement <4 x float> %dynamic, i32 0
+  %c = extractelement <4 x float> %disabled, i32 0
+  %positive = fcmp ogt float %a, 0.0
+  %same = fcmp oeq float %a, %b
+  %zero = fcmp oeq float %c, 0.0
+  call void @p6_check(i1 %positive)
+  call void @p6_check(i1 %same)
+  call void @p6_check(i1 %zero)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 @t_light_scale = private unnamed_addr constant [31 x i8] c"phase6/photometric_light_scale\00"
 @s_scale_file = private unnamed_addr constant [28 x i8] c"tests/data/light-scale.pbrt\00"
 @scale_ref = private constant [6 x float] [
@@ -3295,6 +3362,7 @@ entry:
   call void @t_p6_accel()
   call void @t_p6_shapes()
   call void @t_p6_mats()
+  call void @t_p6_subsurface_scale()
   call void @t_p6_image_scale()
   call void @t_p6_tex()
   call void @t_p6_patterns()

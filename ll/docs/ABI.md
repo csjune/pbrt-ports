@@ -358,19 +358,22 @@ Both walks keep the triangle ID and UV footprint at each surface vertex. The cam
 ; Light Le emission sample: 0:L, 1:p, 2:d, 3:n, 4:pdf_pos, 5:pdf_dir, 6:has_normal, 7:valid, 8:p_err, 9:uv
 %struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32, %struct.Vec3f, %struct.Vec2f }
 
-; BDPT subpath vertex: 0:type (0=Camera, 1=Light, 2=Surface), 1:delta,
+; BDPT subpath vertex: 0:type (0=Camera, 1=Light, 2=Surface, 3=Medium), 1:delta,
 ; 2:shutter time, 3:parallel orthographic screen area (zero for all other vertices),
 ; 4:beta, 5:pdf_fwd, 6:pdf_rev, 7:p, 8:p_err, 9:wo, 10:ng, 11:ns, 12:dpdu, 13:uv,
 ; 14:mat_id, 15:light_id (-2=escaped inf, -1=none, >=0=light idx),
 ; 16:is_on_surface, 17:is_inf_light, 18:regularize BSDF after a non-specular event,
 ; 19:triangle id, 20:UV and position differentials, or sampled rho in field 0
 ; when forcing a diffuse BSDF.
+; 21,22:inside/outside medium ids (-1 for vacuum). Equal for non-transitions.
+; 23:Henyey-Greenstein phase parameter for medium vertices.
 ; Field 0: dudx, dvdx, dudy, dvdy. Fields 1 and 2: dpdx and dpdy in render space.
 %struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.BDPTVertex = type {
   i32, i32, float, float, <4 x float>, float, float,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
-  %struct.Vec3f, %struct.Vec2f, i32, i32, i32, i32, i32, i32, %struct.TextureDiffs
+  %struct.Vec3f, %struct.Vec2f, i32, i32, i32, i32, i32, i32, %struct.TextureDiffs,
+  i32, i32, float
 }
 
 ; Kelemen Primary Sample Space MLT

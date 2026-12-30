@@ -58,7 +58,8 @@
   i32, i32, float, float, <4 x float>, float, float,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec2f,
-  i32, i32, i32, i32, i32, i32, %struct.TextureDiffs
+  i32, i32, i32, i32, i32, i32, %struct.TextureDiffs,
+  i32, i32, float
 }
 
 ; MLT Primary Sample (32 bytes): 0:value, 1:last_mod, 2:value_backup, 3:mod_backup

@@ -7,7 +7,8 @@
   i32, i32, float, float, <4 x float>, float, float,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec2f,
-  i32, i32, i32, i32, i32, i32, %struct.TextureDiffs
+  i32, i32, i32, i32, i32, i32, %struct.TextureDiffs,
+  i32, i32, float
 }
 
 declare i1 @pbrt_bdpt_vertex_is_connectible(ptr, ptr, <4 x float>)
@@ -76,6 +77,10 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
 %struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, float }
 %struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
 %struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32, %struct.Vec3f, %struct.Vec2f }
+%struct.PbrtSampler = type {
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float],
+  i64, i64, [64 x i64]
+}
 %struct.MLTSampler = type {
   %struct.PbrtRNG, float, float, i32,
   ptr, i32, i32,
@@ -147,6 +152,12 @@ declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %
 declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
 declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr)
 declare float @pbrt_mlt_erf_inv(float) nounwind memory(none)
+declare void @pbrt_sampler_init(ptr, i32, i32, i32)
+declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
+declare float @pbrt_sampler_get_1d(ptr)
+declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
+declare <4 x float> @pbrt_bdpt_transmittance(ptr, ptr, ptr, <4 x float>, ptr, ptr, i32)
+declare i32 @pbrt_bdpt_gen_camera_subpath(ptr, %struct.Ray, <4 x float>, ptr, ptr, ptr, i32, ptr, ptr, float, ptr, float)
 declare void @pbrt_mlt_sampler_init(ptr, i64, i32, float, float, i32)
 declare void @pbrt_mlt_sampler_free(ptr)
 declare void @pbrt_mlt_sampler_start_iteration(ptr)
@@ -549,6 +560,147 @@ entry:
   %expected = fmul float 5.0, %d
   %same = fcmp oeq float %r, %expected
   call void @p7_chk(i1 %same)
+  ret void
+}
+
+; Single segments without connecting to film. Both absorbing intervals
+; have length five, one starting beyond an interface.
+@p7_medium_name = private unnamed_addr constant [28 x i8] c"phase7/bdpt_medium_tracking\00", align 1
+@p7_medium_file = private unnamed_addr constant [28 x i8] c"tests/data/bdpt-medium.pbrt\00", align 1
+define internal void @test_p7_medium() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %samp = alloca %struct.PbrtSampler, align 32
+  %ms = alloca %struct.MLTSampler, align 8
+  %path = alloca [2 x %struct.BDPTVertex], align 32
+  %next = getelementptr %struct.BDPTVertex, ptr %path, i64 1
+  call void @p7_begin(ptr @p7_medium_name)
+  call void @pbrt_colorspace_init_builtins()
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @p7_medium_file, ptr %sc)
+  %loaded = icmp ne i32 %parsed, 0
+  call void @p7_chk(i1 %loaded)
+  br i1 %loaded, label %finalize, label %exit
+finalize:
+  %status = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 24
+  %n = load i32, ptr %np, align 4
+  %two = icmp eq i32 %n, 2
+  %ready = and i1 %ok, %two
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %setup, label %exit
+setup:
+  %endp = getelementptr %struct.BDPTVertex, ptr null, i64 2
+  %size = ptrtoint ptr %endp to i64
+  call void @llvm.memset.p0.i64(ptr %path, i8 0, i64 %size, i1 false)
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  call void @pbrt_sampler_init(ptr %samp, i32 1, i32 4096, i32 11)
+  %above = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 7.0)
+  %below = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float 0.0, float -4.0)
+  %inside = getelementptr %struct.BDPTVertex, ptr %path, i64 0, i32 21
+  %outside = getelementptr %struct.BDPTVertex, ptr %path, i64 0, i32 22
+  %target = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 7
+  store i32 -1, ptr %inside, align 4
+  store i32 -1, ptr %outside, align 4
+  store %struct.Vec3f %below, ptr %target, align 4
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 11, float f0x3C23D70A, float f0x3E99999A, i32 3)
+  call void @pbrt_mlt_sampler_start_stream(ptr %ms, i32 2)
+  %ms_idx = getelementptr %struct.MLTSampler, ptr %ms, i64 0, i32 11
+  %clear = call <4 x float> @pbrt_bdpt_transmittance(ptr %sc, ptr %path, ptr %next, <4 x float> %lams, ptr %ms, ptr @pbrt_mlt_sampler_get_1d, i32 0)
+  %clear_x = extractelement <4 x float> %clear, i32 0
+  %vis = fcmp oeq float %clear_x, 1.0
+  call void @p7_chk(i1 %vis)
+  %d0 = load i32, ptr %ms_idx, align 4
+  %unchanged = icmp eq i32 %d0, 0
+  call void @p7_chk(i1 %unchanged)
+  store %struct.Vec3f %above, ptr %target, align 4
+  %shadow = call <4 x float> @pbrt_bdpt_transmittance(ptr %sc, ptr %path, ptr %next, <4 x float> %lams, ptr %ms, ptr @pbrt_mlt_sampler_get_1d, i32 1)
+  %d1 = load i32, ptr %ms_idx, align 4
+  %one_rng = icmp eq i32 %d1, 2
+  call void @p7_chk(i1 %one_rng)
+  call void @pbrt_mlt_sampler_free(ptr %ms)
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %setup ], [ %i1, %loop ]
+  %whole = phi i32 [ 0, %setup ], [ %whole1, %loop ]
+  %split = phi i32 [ 0, %setup ], [ %split1, %loop ]
+  call void @pbrt_sampler_start_pixel(ptr %samp, i32 0, i32 0, i32 %i, i32 0)
+  store i32 0, ptr %inside, align 4
+  store %struct.Vec3f %below, ptr %target, align 4
+  %direct = call <4 x float> @pbrt_bdpt_transmittance(ptr %sc, ptr %path, ptr %next, <4 x float> %lams, ptr %samp, ptr @pbrt_sampler_get_1d, i32 0)
+  %direct_x = extractelement <4 x float> %direct, i32 0
+  %dpass = fcmp oeq float %direct_x, 1.0
+  %dcount = zext i1 %dpass to i32
+  %whole1 = add i32 %whole, %dcount
+  store i32 -1, ptr %inside, align 4
+  store %struct.Vec3f %above, ptr %target, align 4
+  %boundary = call <4 x float> @pbrt_bdpt_transmittance(ptr %sc, ptr %path, ptr %next, <4 x float> %lams, ptr %samp, ptr @pbrt_sampler_get_1d, i32 1)
+  %boundary_x = extractelement <4 x float> %boundary, i32 0
+  %bpass = fcmp oeq float %boundary_x, 1.0
+  %bcount = zext i1 %bpass to i32
+  %split1 = add i32 %split, %bcount
+  %i1 = add i32 %i, 1
+  %again = icmp slt i32 %i1, 4096
+  br i1 %again, label %loop, label %check
+check:
+  %wlo = icmp sgt i32 %whole1, 1350
+  %whi = icmp slt i32 %whole1, 1660
+  %whole_ok = and i1 %wlo, %whi
+  call void @p7_chk(i1 %whole_ok)
+  %slo = icmp sgt i32 %split1, 1350
+  %shi = icmp slt i32 %split1, 1660
+  %split_ok = and i1 %slo, %shi
+  call void @p7_chk(i1 %split_ok)
+
+  ; A purely scattering medium always creates a phase vertex. Stopping
+  ; at this vertex must not consume a phase sample.
+  call void @pbrt_sampler_start_pixel(ptr %samp, i32 0, i32 0, i32 0, i32 0)
+  %dir = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %r0 = insertvalue %struct.Ray zeroinitializer, %struct.Vec3f %dir, 1
+  %r1 = insertvalue %struct.Ray %r0, float 0.375, 2
+  %ray = insertvalue %struct.Ray %r1, i32 1, 3
+  %count = call i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, <4 x float> %lams, ptr %samp, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, i32 2, ptr %path, ptr null, float 1.0, ptr null, float 1.0)
+  %count_ok = icmp eq i32 %count, 2
+  call void @p7_chk(i1 %count_ok)
+  %dim_p = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 5
+  %dim = load i32, ptr %dim_p, align 4
+  %dim_ok = icmp eq i32 %dim, 4
+  call void @p7_chk(i1 %dim_ok)
+  %kind = load i32, ptr %next, align 4
+  %is_medium = icmp eq i32 %kind, 3
+  call void @p7_chk(i1 %is_medium)
+  %connectible = call i1 @pbrt_bdpt_vertex_is_connectible(ptr %sc, ptr %next, <4 x float> %lams)
+  call void @p7_chk(i1 %connectible)
+  %g_p = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 23
+  %g = load float, ptr %g_p, align 4
+  %g_ok = fcmp oeq float %g, 0.25
+  call void @p7_chk(i1 %g_ok)
+  %time_p = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 2
+  %time = load float, ptr %time_p, align 4
+  %time_ok = fcmp oeq float %time, 0.375
+  call void @p7_chk(i1 %time_ok)
+  %medium_p = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 22
+  %medium = load i32, ptr %medium_p, align 4
+  %medium_ok = icmp eq i32 %medium, 1
+  call void @p7_chk(i1 %medium_ok)
+  %point = load %struct.Vec3f, ptr %target, align 4
+  %z = extractvalue %struct.Vec3f %point, 2
+  %in_front = fcmp olt float %z, 0.0
+  call void @p7_chk(i1 %in_front)
+  %pdf_p = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 5
+  %pdf = load float, ptr %pdf_p, align 4
+  %pdf_ok = fcmp ogt float %pdf, 0.0
+  call void @p7_chk(i1 %pdf_ok)
+  %beta_p = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 4
+  %beta = load float, ptr %beta_p, align 4
+  %beta_ok = fcmp oeq float %beta, 1.0
+  call void @p7_chk(i1 %beta_ok)
+  br label %exit
+exit:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
   ret void
 }
 
@@ -3259,6 +3411,7 @@ define dso_local void @test_phase7_all() nounwind {
 entry:
   call void @test_p7_budget()
   call void @test_p7_hero()
+  call void @test_p7_medium()
   call void @test_p7_unit()
   call void @test_p7_rotation()
   call void @test_p7_trajectory()

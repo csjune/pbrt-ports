@@ -157,12 +157,17 @@ make -C zig FLOAT_AS_DOUBLE=1 test
 make -C c PGO=0 apps test check-zero-crt
 make -C c PGO=0 FLOAT_AS_DOUBLE=1 apps test check-zero-crt
 (cd ll && lml lint && lml test && make PGO=0 && python3 tests/check_packages.py)
-(cd ll && make PGO=0 FLOAT_AS_DOUBLE=1 && make PGO=0 FLOAT_AS_DOUBLE=1 test)
+(cd ll && lml lint && make PGO=0 FLOAT_AS_DOUBLE=1 && make PGO=0 FLOAT_AS_DOUBLE=1 test)
+make -C minst all
+python3 tools/check_minst_cli.py --check-libraries minst/build
+make -C minst FLOAT_AS_DOUBLE=1 all
+python3 tools/check_minst_cli.py --check-libraries --fp64 minst/build-double
 
-# 2. Shared CLI & parity checks (substitute PORT and unmodified v4 REF)
+# 2. Shared CLI & parity checks (set PORT and REF to distinct CPU builds of the same precision)
 python3 tools/check_parity_cli.py "$PORT" -v
 python3 tools/check_parity_cli.py "$PORT" --reference "$REF" --strict -v
 python3 tools/check_path_parity.py "$PORT" "$REF"
+python3 tools/check_path_parity.py "$PORT" "$REF" --exact --compare-mix --compare-functions --seeds 2 --spp 32
 python3 tools/check_film_cli.py c/build/pbrt ll/build/pbrt
 python3 ll/tests/check_film.py ll/build/pbrt
 python3 tools/check_portal_bdpt.py c/build/pbrt ll/build/pbrt

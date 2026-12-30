@@ -108,11 +108,21 @@ compare each executable's single-thread output against its four-thread output.
 The v4o CI job runs the complete comparison against the pinned v4 fork in
 both precisions. The [Linux cpp job](../cpp/README.md#linux-x64-ci-checks)
 uses the matching v4o renderer for the same scenes, camera checks, strict
-CLI controls and exact two-seed path comparisons. The [C# job](../cs/README.md#compare-cpu-renderers)
-uses the standalone cpp renderer in the matching precision. Even for
+CLI controls and exact two-seed path comparisons. On Linux x64, C, Zig,
+LLVM, [C#](../cs/README.md#compare-cpu-renderers) and Minst use the
+[same comparisons against cpp](../.github/actions/compare-cpp/action.yml)
+in FP32 and FP64. The Minst workflow builds and tests all seven standalone
+tools before it runs the comparison. Even for
 identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
+
+The [CLI flag checks](../tools/check_cli_flags.py) also compare jittered and
+centered samples. A bare `--disable-pixel-jitter` enables the switch, and a
+later `--DisablePIXEL_Jitter=FaLse` restores the default pixels. Only the
+first equals sign separates the option from its value. A second equals
+sign in a filename survives unchanged, while `--quiet=true=ignored` and
+empty boolean values must fail before writing an image.
 
 The suite contains 1,809 cases, 2,318 seed comparisons and 528 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,

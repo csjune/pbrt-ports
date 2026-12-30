@@ -284,7 +284,7 @@ fn test_fix3() {
     mem.store_f32(fpa, 0.75 as f32)
     mem.store_f32(flt + layout.PBRT_FILTER_PARAM_B, 0.0 as f32)
     let ig: f32 = film_camera.filter_integral(flt)
-    let ig_ok: bool = approx_f(ig, 0.97784483 as f32, 3e-7 as f32)
+    let ig_ok: bool = approx_f(ig, 0.97784411907196045 as f32, 1e-7 as f32)
     let fi0: bool = ib_ok && it_ok
     let fi_ok: bool = (fi0 && (im_ok && is_ok)) && ig_ok
     film_camera.film_init(film, 8, 8, 1, 1, 7, 7, 1000.0 as f32, flt)

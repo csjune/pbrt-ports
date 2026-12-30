@@ -1077,7 +1077,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
     }
     let perr: rec.Vec3f = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_POSITION_ERROR)
     let has_n: bool = le_hn != 0
-    if has_n && mem.load_i32(lt) == 3 {
+    if has_n && mem.load_i32(lt) == 3 && lights.light_is_delta(lt) == 0 {
         let u_c0 = film_camera.sampler_get_2d(samp)
         if bdpt.bdpt_camera_sample_wi(cam, film, path_time, le_p, u_c0, cs) != 0 {
             let c0_wi = mem.load_f64(cs)

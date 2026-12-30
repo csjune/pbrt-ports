@@ -14,6 +14,7 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
 use numeric.spectrum
+use render.lights
 use render.gbuffer
 use render.film_aux
 use render.realistic_cam
@@ -553,6 +554,33 @@ fn check_reverse(cam: usize, film: usize, ref: rec.Vec3f, position: f64, directi
         p7_chk(rel_close(raster.x, x, eps))
         p7_chk(rel_close(raster.y, y, eps))
     }
+}
+
+fn test_p7_hidden() {
+    p7_begin(mem.literal("phase7/invisible_area_light"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let les = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let path = mem.literal("build/p7_hidden.pbrt")
+    scene.scene_init(sc)
+    scene_files.write_text(path, mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"orthographic\"\nIntegrator \"lightpath\" \"integer maxdepth\" 0\nWorldBegin\nAreaLightSource \"diffuse\" \"bool twosided\" true \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"point3 P\" [-1 -1 1.75 1 -1 1.75 1 1 1.75 -1 1 1.75] \"integer indices\" [0 2 1 0 3 2] \"float alpha\" 0\n"))
+    let parsed = parser.parse_scene_file(path, sc) != 0
+    ffi.lml_fs_remove(path)
+    let ready = parsed && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) > 0
+    p7_chk(ready)
+    if ready {
+        let lt = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let meshes = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+        let u = rec.Vec2f { x: 0.25, y: 0.75 }
+        let swl = spectrum.swl_sample_visible(0.5)
+        // Invisible at t=1 but still able to illuminate the next vertex.
+        p7_chk(lights.light_is_delta(lt) != 0)
+        p7_chk(bdpt.light_sample_le(lt, meshes, u, u, 0.5, swl.lambda, les) != 0)
+        p7_chk(mem.load_f64(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) > 0.0)
+        mem.store_i32(lt + layout.PBRT_LIGHT_FLAGS, 1)
+        p7_chk(lights.light_is_delta(lt) == 0)
+    }
+    scene.scene_free(sc)
+    p7_end()
 }
 
 fn test_p7_gbuffer() {
@@ -1541,6 +1569,7 @@ pub fn test_phase7_all() {
     test_p7_budget()
     test_p7_hero()
     test_p7_unit()
+    test_p7_hidden()
     test_p7_gbuffer()
     test_p7_strategies()
     test_p7_masked()

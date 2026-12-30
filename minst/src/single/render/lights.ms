@@ -3186,6 +3186,11 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
 
 pub fn light_is_delta(light: usize) -> i32 {
     let k: i32 = mem.load_i32(light + layout.PBRT_LIGHT_KIND)
+    // Zero-alpha area emitters illuminate other surfaces but are invisible
+    // to the camera. v4 classifies them as delta-position lights for MIS.
+    if k == 3 {
+        return (mem.load_i32(light + layout.PBRT_LIGHT_FLAGS) >> 1) & 1
+    }
     let k0: bool = k == 0
     let k1: bool = k == 1
     let k2: bool = k == 2

@@ -79,7 +79,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
             TextureEvaluator texEval;
             // Compute differentials for position and $(u,v)$ at intersection point
             const bool needsDiffs = w.material->NeedsDifferentials();
-            Vector3f dpdx, dpdy;
+            Vector3f dpdx{}, dpdy{};
             Float dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
             if (!disableTexFilter &&
                 (needsDiffs || (w.depth == 0 && initializeVisibleSurface))) {
@@ -122,7 +122,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
                 if (normalMap) {
                     // Call _NormalMap()_ to find shading geometry
                     NormalBumpEvalContext bctx =
-                        w.GetNormalBumpEvalContext(dudx, dudy, dvdx, dvdy);
+                        w.GetNormalBumpEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy);
                     Vector3f dpdvs;
                     NormalMap(*normalMap, bctx, &dpdus, &dpdvs);
                     ns = Normal3f(Normalize(Cross(dpdus, dpdvs)));
@@ -133,7 +133,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
                     if (displacement)
                         DCHECK(texEval.CanEvaluate({displacement}, {}));
                     NormalBumpEvalContext bctx =
-                        w.GetNormalBumpEvalContext(dudx, dudy, dvdx, dvdy);
+                        w.GetNormalBumpEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy);
                     Vector3f dpdvs;
                     BumpMap(texEval, displacement, bctx, &dpdus, &dpdvs);
                     ns = Normal3f(Normalize(Cross(dpdus, dpdvs)));
@@ -144,7 +144,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
             // Get BSDF at intersection point
             SampledWavelengths lambda = w.lambda;
             MaterialEvalContext ctx =
-                w.GetMaterialEvalContext(dudx, dudy, dvdx, dvdy, ns, dpdus);
+                w.GetMaterialEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy, ns, dpdus);
             using ConcreteBxDF = typename ConcreteMaterial::BxDF;
             ConcreteBxDF bxdf = w.material->GetBxDF(texEval, ctx, lambda);
             BSDF bsdf(ctx.ns, ctx.dpdus, &bxdf);

@@ -295,15 +295,18 @@ template <typename ConcreteMaterial>
 struct MaterialEvalWorkItem {
     // MaterialEvalWorkItem Public Methods
     PBRT_CPU_GPU
-    NormalBumpEvalContext GetNormalBumpEvalContext(Float dudx, Float dudy, Float dvdx,
-                                                   Float dvdy) const {
+    NormalBumpEvalContext GetNormalBumpEvalContext(Vector3f dpdx, Vector3f dpdy, Float dudx,
+                                                   Float dudy, Float dvdx, Float dvdy) const {
         NormalBumpEvalContext ctx;
         ctx.p = Point3f(pi);
+        ctx.dpdx = dpdx;
+        ctx.dpdy = dpdy;
         ctx.uv = uv;
         ctx.dudx = dudx;
         ctx.dudy = dudy;
         ctx.dvdx = dvdx;
         ctx.dvdy = dvdy;
+        ctx.n = n;
         ctx.shading.n = ns;
         ctx.shading.dpdu = dpdus;
         ctx.shading.dpdv = dpdvs;
@@ -314,15 +317,17 @@ struct MaterialEvalWorkItem {
     }
 
     PBRT_CPU_GPU
-    MaterialEvalContext GetMaterialEvalContext(Float dudx, Float dudy, Float dvdx,
-                                               Float dvdy, Normal3f ns,
-                                               Vector3f dpdus) const {
+    MaterialEvalContext GetMaterialEvalContext(Vector3f dpdx, Vector3f dpdy, Float dudx,
+                                               Float dudy, Float dvdx, Float dvdy,
+                                               Normal3f ns, Vector3f dpdus) const {
         MaterialEvalContext ctx;
         ctx.wo = wo;
         ctx.n = n;
         ctx.ns = ns;
         ctx.dpdus = dpdus;
         ctx.p = Point3f(pi);
+        ctx.dpdx = dpdx;
+        ctx.dpdy = dpdy;
         ctx.uv = uv;
         ctx.dudx = dudx;
         ctx.dudy = dudy;

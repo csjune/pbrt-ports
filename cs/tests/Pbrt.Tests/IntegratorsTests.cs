@@ -403,6 +403,30 @@ public class IntegratorsTests
     }
 
     [Fact]
+    public void MaterialWorkItemCarriesPositionDifferentialsAndGeometricNormal()
+    {
+        MaterialEvalWorkItem w = new() { n = new Normal3f(0, 0, 1), ns = new Normal3f(0, 1, 0), faceIndex = 7 };
+        Vector3f dx = new(1, 2, 3), dy = new(-4, 5, 6);
+        var bump = w.GetNormalBumpEvalContext(dx, dy, 1, 2, 3, 4);
+        var material = w.GetMaterialEvalContext(dx, dy, 1, 2, 3, 4, w.ns, w.dpdus);
+        Assert.Equal(w.ns, bump.shading.n);
+        Assert.Equal(w.ns, material.ns);
+        void Check(TextureEvalContext ctx)
+        {
+            Assert.Equal(dx, ctx.dpdx);
+            Assert.Equal(dy, ctx.dpdy);
+            Assert.Equal(w.n, ctx.n);
+            Assert.Equal(7, ctx.faceIndex);
+            Assert.Equal(1, ctx.dudx);
+            Assert.Equal(2, ctx.dudy);
+            Assert.Equal(3, ctx.dvdx);
+            Assert.Equal(4, ctx.dvdy);
+        }
+        Check(bump);
+        Check(material.tex);
+    }
+
+    [Fact]
     public void MediumSampleQueuePushRayWorkItemPreservesDepth()
     {
         MediumSampleQueue queue = new(4);

@@ -76,7 +76,7 @@ public sealed partial class WavefrontPathIntegrator
             if (normalMap != null)
             {
                 // Call _NormalMap()_ to find shading geometry
-                NormalBumpEvalContext bctx = w.GetNormalBumpEvalContext(dudx, dudy, dvdx, dvdy);
+                NormalBumpEvalContext bctx = w.GetNormalBumpEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy);
                 NormalMap(normalMap, bctx, out dpdus, out Vector3f dpdvs);
                 ns = new Normal3f(Normalize(Cross(dpdus, dpdvs)));
                 ns = FaceForward(ns, w.n);
@@ -85,7 +85,7 @@ public sealed partial class WavefrontPathIntegrator
             {
                 // Call _BumpMap()_ to find shading geometry
                 DCHECK(texEval.CanEvaluate([displacement], []));
-                NormalBumpEvalContext bctx = w.GetNormalBumpEvalContext(dudx, dudy, dvdx, dvdy);
+                NormalBumpEvalContext bctx = w.GetNormalBumpEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy);
                 BumpMap(texEval, displacement, bctx, out dpdus, out Vector3f dpdvs);
                 ns = new Normal3f(Normalize(Cross(dpdus, dpdvs)));
                 ns = FaceForward(ns, w.n);
@@ -93,7 +93,7 @@ public sealed partial class WavefrontPathIntegrator
 
             // Get BSDF at intersection point
             SampledWavelengths lambda = w.lambda;
-            MaterialEvalContext ctx = w.GetMaterialEvalContext(dudx, dudy, dvdx, dvdy, ns, dpdus);
+            MaterialEvalContext ctx = w.GetMaterialEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy, ns, dpdus);
             if (!w.material.TryGetInlineBxDF(texEval, in ctx, ref lambda, out InlineBxDF inlineBxdf))
                 return;
             BSDF bsdf = new(ctx.ns, ctx.dpdus, in inlineBxdf);

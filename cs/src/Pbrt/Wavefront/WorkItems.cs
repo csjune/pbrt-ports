@@ -244,11 +244,15 @@ public struct MediumScatterWorkItem
 public struct MaterialEvalWorkItem
 {
     // MaterialEvalWorkItem Public Methods
-    public readonly NormalBumpEvalContext GetNormalBumpEvalContext(Float dudx, Float dudy, Float dvdx, Float dvdy)
+    public readonly NormalBumpEvalContext GetNormalBumpEvalContext(Vector3f dpdx, Vector3f dpdy, Float dudx,
+                                                                   Float dudy, Float dvdx, Float dvdy)
     {
         NormalBumpEvalContext ctx = new()
         {
             p = new Point3f(pi),
+            dpdx = dpdx,
+            dpdy = dpdy,
+            n = n,
             uv = uv,
             dudx = dudx,
             dudy = dudy,
@@ -264,12 +268,12 @@ public struct MaterialEvalWorkItem
         return ctx;
     }
 
-    public readonly MaterialEvalContext GetMaterialEvalContext(Float dudx, Float dudy, Float dvdx, Float dvdy,
+    public readonly MaterialEvalContext GetMaterialEvalContext(Vector3f dpdx, Vector3f dpdy, Float dudx,
+                                                               Float dudy, Float dvdx, Float dvdy,
                                                                Normal3f ns, Vector3f dpdus) =>
         new()
         {
-            tex = new TextureEvalContext(new Point3f(pi), new Vector3f(), new Vector3f(), n, uv, dudx, dudy, dvdx,
-                                         dvdy, faceIndex),
+            tex = new TextureEvalContext(new Point3f(pi), dpdx, dpdy, n, uv, dudx, dudy, dvdx, dvdy, faceIndex),
             wo = wo,
             ns = ns,
             dpdus = dpdus

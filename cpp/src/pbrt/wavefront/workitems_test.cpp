@@ -13,6 +13,30 @@
 
 using namespace pbrt;
 
+TEST(MaterialEvalWorkItem, CarriesPositionDifferentialsAndGeometricNormal) {
+    MaterialEvalWorkItem<DiffuseMaterial> w{};
+    w.n = Normal3f(0, 0, 1);
+    w.ns = Normal3f(0, 1, 0);
+    w.faceIndex = 7;
+    Vector3f dx(1, 2, 3), dy(-4, 5, 6);
+    auto bump = w.GetNormalBumpEvalContext(dx, dy, 1, 2, 3, 4);
+    auto material = w.GetMaterialEvalContext(dx, dy, 1, 2, 3, 4, w.ns, w.dpdus);
+    EXPECT_EQ(w.ns, bump.shading.n);
+    EXPECT_EQ(w.ns, material.ns);
+    auto check = [&](TextureEvalContext ctx) {
+        EXPECT_EQ(dx, ctx.dpdx);
+        EXPECT_EQ(dy, ctx.dpdy);
+        EXPECT_EQ(w.n, ctx.n);
+        EXPECT_EQ(7, ctx.faceIndex);
+        EXPECT_EQ(1, ctx.dudx);
+        EXPECT_EQ(2, ctx.dudy);
+        EXPECT_EQ(3, ctx.dvdx);
+        EXPECT_EQ(4, ctx.dvdy);
+    };
+    check(bump);
+    check(material);
+}
+
 TEST(MediumSampleQueue, PushRayWorkItemPreservesDepth) {
     Allocator alloc;
     MediumSampleQueue queue(4, alloc);

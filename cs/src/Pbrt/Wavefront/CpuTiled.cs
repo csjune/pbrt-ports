@@ -643,13 +643,13 @@ public sealed partial class WavefrontPathIntegrator
             Image? normalMap = w.material.GetNormalMap();
             if (normalMap != null)
             {
-                NormalBumpEvalContext bctx = w.GetNormalBumpEvalContext(dudx, dudy, dvdx, dvdy);
+                NormalBumpEvalContext bctx = w.GetNormalBumpEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy);
                 NormalMap(normalMap, bctx, out dpdus, out Vector3f dpdvs);
                 ns = FaceForward(new Normal3f(Normalize(Cross(dpdus, dpdvs))), w.n);
             }
             else if (displacement != null)
             {
-                NormalBumpEvalContext bctx = w.GetNormalBumpEvalContext(dudx, dudy, dvdx, dvdy);
+                NormalBumpEvalContext bctx = w.GetNormalBumpEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy);
                 BumpMap(texEval, displacement, bctx, out dpdus, out Vector3f dpdvs);
                 ns = FaceForward(new Normal3f(Normalize(Cross(dpdus, dpdvs))), w.n);
             }
@@ -657,7 +657,7 @@ public sealed partial class WavefrontPathIntegrator
             SampledWavelengths lambda = w.lambda;
             MaterialEvalContext ctx;
             if (w.material.NeedsTextureEvalContext)
-                ctx = w.GetMaterialEvalContext(dudx, dudy, dvdx, dvdy, ns, dpdus);
+                ctx = w.GetMaterialEvalContext(dpdx, dpdy, dudx, dudy, dvdx, dvdy, ns, dpdus);
             else
             {
                 ctx = default;

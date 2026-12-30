@@ -16,6 +16,7 @@ use numeric.spectrum
 use render.bssrdf
 use render.env_map
 use render.film_camera
+use render.intersection
 use render.lights
 use render.media
 use render.realistic_cam
@@ -2030,8 +2031,18 @@ fn consume_string_arena(lex: usize, arena: usize) -> usize {
     return dup
 }
 
+// A failed constructor must survive concatenation, even if rounding makes
+// the final matrix invertible. Preserve the missing inverse like v4 until
+// Identity or Transform replaces the affected endpoint. Geometry retains
+// its original fallback after WorldBegin.
+fn invalid_inverse(ctx: usize, xf: usize) {
+    if mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD) == 0 {
+        mem.fill(xf + layout.TRANSFORM_INVERSE, 255, layout.SQUARE_MATRIX4_SIZE)
+    }
+}
+
 // Parse 16 floats inside [ ... ] into column-major -> row-major Transform
-fn parse_matrix16(lex: usize, out_xf: usize) {
+fn parse_matrix16(ctx: usize, lex: usize, out_xf: usize) {
     let a: usize = mem.stack(128, 32)
     let inverse: usize = mem.stack(128, 32)
     let k0: i32 = lexer.lex_peek(lex)
@@ -2055,6 +2066,7 @@ fn parse_matrix16(lex: usize, out_xf: usize) {
     let ok_value: i32 = linalg_shims.mat4_invert(a, inverse)
     if ok_value == 0 {
         linalg_shims.xform_identity(out_xf)
+        invalid_inverse(ctx, out_xf)
         return
     }
     linalg_shims.mat4_transpose(a, out_xf + layout.TRANSFORM_MATRIX)
@@ -2687,6 +2699,38 @@ pub fn render_space_for_name(name: usize) -> i32 {
     return -1
 }
 
+fn camera_finite3(v: rec.Vec3f) -> bool {
+    let inf = mem.f64_from_bits(0x7ff0000000000000)
+    return ffi.fabs_f64(v.x) < inf && ffi.fabs_f64(v.y) < inf && ffi.fabs_f64(v.z) < inf
+}
+
+fn camera_matrix_finite(matrix: usize) -> bool {
+    var offset: usize = 0
+    while offset < layout.SQUARE_MATRIX4_SIZE {
+        if !(ffi.fabs_f64(mem.load_f64(matrix + offset)) < mem.f64_from_bits(0x7ff0000000000000)) {
+            return false
+        }
+        offset = offset + 8
+    }
+    return true
+}
+
+// Validate both stored directions. Re-invert only the original CTM and
+// keep the actual inverse for the camera, including its rounding.
+fn camera_endpoint(ctm: usize) -> bool {
+    let world = ctm + layout.TRANSFORM_INVERSE
+    let scratch = mem.stack(layout.SQUARE_MATRIX4_SIZE, 16)
+    if !camera_matrix_finite(ctm) || !camera_matrix_finite(world) {
+        return false
+    }
+    if linalg_shims.mat4_invert(ctm, scratch) == 0 || !camera_matrix_finite(scratch) {
+        return false
+    }
+    // Non-affine transforms are valid if the camera origin stays finite.
+    let w = mem.load_f64(world + 120)
+    return w != 0.0 && camera_finite3(linalg_shims.mat4_apply_point(world, rec.zero_vec3f()))
+}
+
 // A Camera fixes its frame at declaration. A later Option changes the next
 // Camera only. The graphics state and named coordinate systems stay in
 // world space, and each medium keeps its own declaration-time transform.
@@ -2708,9 +2752,15 @@ fn snapshot_render_space(ctx: usize, state: usize) -> bool {
     let frame = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER
     let world = mem.stack(animated.SIZE, 16)
     let render = mem.stack(animated.SIZE, 16)
-    if !animated.init(world, start, finish, t0, t1) || !animated.camera_frame(world, mode, render, frame) {
-        directive_error(ctx + layout.PBRT_PARSE_CTX_CAMERA_LOCATION, mem.literal("Camera transform cannot be decomposed.\n"))
-        return false
+    let previous = ctx + layout.PBRT_PARSE_CTX_CAMERA_MOTION
+    if !camera_endpoint(c0) || !camera_endpoint(c1) || !animated.init(world, start, finish, t0, t1) || !animated.camera_frame(world, mode, render, frame) {
+        // Report only the final declaration, after validating its shutter.
+        mem.store_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_ERROR, mem.literal("Camera transform is invalid or cannot be decomposed.\n"))
+        ffi.lml_free(mem.load_usize(previous))
+        mem.store_usize(previous, 0)
+        linalg_shims.xform_identity(frame)
+        codec.write_vec3f(ctx + layout.PBRT_PARSE_CTX_RENDER_ORIGIN, rec.zero_vec3f())
+        return true
     }
 
     // Most stationary cameras require only the original inline transform.
@@ -2724,7 +2774,6 @@ fn snapshot_render_space(ctx: usize, state: usize) -> bool {
         mem.copy(motion, render, animated.SIZE)
         mem.copy(motion + animated.SIZE, frame, layout.TRANSFORM_SIZE)
     }
-    let previous = ctx + layout.PBRT_PARSE_CTX_CAMERA_MOTION
     ffi.lml_free(mem.load_usize(previous))
     mem.store_usize(previous, motion)
     let origin = linalg_shims.mat4_apply_point(frame, rec.zero_vec3f())
@@ -6652,6 +6701,11 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     let sy: f64 = lexer.lex_next_f32(lex)
                                     let sz: f64 = lexer.lex_next_f32(lex)
                                     linalg_shims.xform_scale(sx, sy, sz, xf)
+                                    // The scale constructor substitutes identity for zero axes
+                                    // and for finite values whose reciprocals overflow.
+                                    if mem.load_f64(xf) != sx || mem.load_f64(xf + 40) != sy || mem.load_f64(xf + 80) != sz {
+                                        invalid_inverse(ctx, xf)
+                                    }
                                     ctm_concat(ctx, xf)
                                     continue
                                 }
@@ -6799,7 +6853,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                         84 => {
                             let e_xf: i32 = ffi.lml_str_eq(dir, mem.literal("Transform"))
                             if e_xf != 0 {
-                                parse_matrix16(lex, xf)
+                                parse_matrix16(ctx, lex, xf)
                                 let st_xf: usize = cur_state(ctx)
                                 let xf_bits: i32 = mem.load_i32(st_xf + layout.PBRT_GFX_STATE_ACTIVE_TRANSFORMS)
                                 if (xf_bits & 1) != 0 {
@@ -7132,7 +7186,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                         67 => {
                             let e_cxf: i32 = ffi.lml_str_eq(dir, mem.literal("ConcatTransform"))
                             if e_cxf != 0 {
-                                parse_matrix16(lex, xf)
+                                parse_matrix16(ctx, lex, xf)
                                 ctm_concat(ctx, xf)
                                 continue
                             }
@@ -7144,11 +7198,15 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 }
                                 let cam_t: usize = consume_string_arena(lex, arena)
                                 parse_params(ctx, lex, pl, arena)
-                                if mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD) != 0 || !snapshot_render_space(ctx, cur_state(ctx)) {
+                                if mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD) != 0 {
                                     exit_tok_loop = 1
                                     break
                                 }
                                 read_camera_parameters(ctx, cam_t, pl)
+                                if !snapshot_render_space(ctx, cur_state(ctx)) {
+                                    exit_tok_loop = 1
+                                    break
+                                }
                                 visit_reset_arena = true
                             } else {
                                 let e_cs: i32 = ffi.lml_str_eq(dir, mem.literal("ColorSpace"))
@@ -7416,7 +7474,13 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 let ev: rec.Vec3f = linalg_shims.vec3_make(ex, ey, ez)
                                 let lv: rec.Vec3f = linalg_shims.vec3_make(lx, ly, lz)
                                 let uv: rec.Vec3f = linalg_shims.vec3_make(ux, uy, uz)
-                                linalg_shims.xform_look_at(ev, lv, uv, xf)
+                                // Separately normalizing proportional vectors can invent a nonzero
+                                // cross product. Check the original inputs without losing tiny products.
+                                let view_delta = linalg_shims.vec3_sub(lv, ev)
+                                let view_axis = intersection.cross_for_direction(uv, view_delta)
+                                if !linalg_shims.try_xform_look_at(ev, lv, uv, xf) || !(linalg_shims.vec3_len_sq(view_axis) > 0.0) {
+                                    invalid_inverse(ctx, xf)
+                                }
                                 ctm_concat(ctx, xf)
                                 continue
                             }
@@ -7444,6 +7508,9 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 let az: f64 = lexer.lex_next_f32(lex)
                                 let av: rec.Vec3f = linalg_shims.vec3_make(ax, ay, az)
                                 linalg_shims.xform_rotate_deg(ang, av, xf)
+                                if !(linalg_shims.vec3_len_sq(av) > 0.0) || !camera_finite3(av) {
+                                    invalid_inverse(ctx, xf)
+                                }
                                 ctm_concat(ctx, xf)
                                 continue
                             }

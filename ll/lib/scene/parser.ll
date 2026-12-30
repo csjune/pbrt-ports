@@ -218,6 +218,7 @@ declare float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare i32 @pbrt_mat4_swaps_handedness(ptr)
@@ -234,7 +235,7 @@ declare void @pbrt_xform_identity(ptr)
 declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
 declare void @pbrt_xform_scale(float, float, float, ptr)
 declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
-declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
+declare i1 @pbrt_try_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare i32 @pbrt_mat4_invert(ptr, ptr)
 declare void @pbrt_mat4_transpose(ptr, ptr)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
@@ -3683,6 +3684,24 @@ ret_null:
   ret ptr null
 }
 
+; A failed constructor must survive concatenation, even if rounding makes
+; the final matrix invertible. Preserve the missing inverse like v4 until
+; Identity or Transform replaces the affected endpoint. Geometry retains
+; its original fallback after WorldBegin.
+define internal void @invalid_inverse(ptr %ctx, ptr %xf) nounwind {
+entry:
+  %world_flag = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 15
+  %world = load i32, ptr %world_flag, align 4
+  %options = icmp eq i32 %world, 0
+  br i1 %options, label %mark, label %done
+mark:
+  %inv = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  call void @llvm.memset.p0.i64(ptr %inv, i8 -1, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
+  br label %done
+done:
+  ret void
+}
+
 ; Parse 16 floats inside [ ... ] into column-major -> row-major Transform
 define internal void @parse_matrix16(ptr %ctx, ptr %lex, ptr %out_xf) nounwind {
 entry:
@@ -3726,13 +3745,7 @@ transpose:
   br label %inv_done
 inv_fb:
   call void @pbrt_xform_identity(ptr %out_xf)
-  ; Keep the original camera matrix until the two endpoints can be checked.
-  %world_flag = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 15
-  %world = load i32, ptr %world_flag, align 4
-  %options = icmp eq i32 %world, 0
-  br i1 %options, label %keep_matrix, label %inv_done
-keep_matrix:
-  call void @pbrt_mat4_transpose(ptr %a, ptr %out_xf)
+  call void @invalid_inverse(ptr %ctx, ptr %out_xf)
   br label %inv_done
 inv_done:
   ret void
@@ -4492,41 +4505,76 @@ finish_add:
   ret i32 %mid
 }
 
-; v4 CameraWorld: change the origin, not the world axes. Keep the graphics
-; state and named coordinate systems in world space. Snapshot the product
-; on declaration so a later Camera never changes earlier media.
-define internal void @update_render_space(ptr %ctx) nounwind {
+define internal i1 @camera_finite3(%struct.Vec3f %v) nounwind memory(none) {
 entry:
-  %rcs_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 70
-  %wfr_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 71
-  %cwfc_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 17
-  %orig_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 68
-  %rcs = load i32, ptr %rcs_p, align 4
-  %is_world = icmp eq i32 %rcs, 1
-  br i1 %is_world, label %set_world, label %chk_cam
-set_world:
-  call void @pbrt_xform_identity(ptr %wfr_p)
-  store %struct.Vec3f zeroinitializer, ptr %orig_p, align 4
-  ret void
-chk_cam:
-  %is_cam = icmp eq i32 %rcs, 2
-  %cwfc_m = getelementptr %struct.Transform, ptr %cwfc_p, i64 0, i32 0
-  %cam_o = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %cwfc_m, %struct.Vec3f zeroinitializer)
-  store %struct.Vec3f %cam_o, ptr %orig_p, align 4
-  br i1 %is_cam, label %set_cam, label %set_cw
-set_cam:
-  call void @llvm.memcpy.p0.p0.i64(ptr %wfr_p, ptr %cwfc_p, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
-  ret void
-set_cw:
-  call void @pbrt_xform_translate(%struct.Vec3f %cam_o, ptr %wfr_p)
-  ret void
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %fx = fcmp olt float %ax, f0x7F800000
+  %fy = fcmp olt float %ay, f0x7F800000
+  %fz = fcmp olt float %az, f0x7F800000
+  %xy = and i1 %fx, %fy
+  %ok = and i1 %xy, %fz
+  ret i1 %ok
+}
+
+define internal i1 @camera_matrix_finite(ptr captures(none) %m) nounwind memory(argmem: read) {
+entry:
+  br label %test
+test:
+  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %p = getelementptr float, ptr %m, i64 %i
+  %x = load float, ptr %p, align 4
+  %ax = call float @llvm.fabs.f32(float %x)
+  %finite = fcmp olt float %ax, f0x7F800000
+  br i1 %finite, label %advance, label %fail
+advance:
+  %next = add nuw i64 %i, 1
+  %done = icmp eq i64 %next, 16
+  br i1 %done, label %success, label %test
+success:
+  ret i1 true
+fail:
+  ret i1 false
+}
+
+; Validate both stored directions. Re-invert only the original CTM and
+; keep the actual inverse for the camera, including its rounding.
+define internal i1 @camera_endpoint(ptr %ctm) nounwind {
+entry:
+  %scratch = alloca %struct.SquareMatrix4, align 32
+  %world = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 1
+  %forward = call i1 @camera_matrix_finite(ptr %ctm)
+  %backward = call i1 @camera_matrix_finite(ptr %world)
+  %stored = and i1 %forward, %backward
+  br i1 %stored, label %invert, label %fail
+invert:
+  %ok = call i32 @pbrt_mat4_invert(ptr %ctm, ptr %scratch)
+  %valid = icmp ne i32 %ok, 0
+  br i1 %valid, label %check, label %fail
+check:
+  ; Non-affine transforms are valid if the camera origin stays finite.
+  %finite = call i1 @camera_matrix_finite(ptr %scratch)
+  %wp = getelementptr float, ptr %world, i64 15
+  %w = load float, ptr %wp, align 4
+  %nonzero = fcmp one float %w, 0.0
+  %project = and i1 %finite, %nonzero
+  br i1 %project, label %origin, label %fail
+origin:
+  %p = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %world, %struct.Vec3f zeroinitializer)
+  %result = call i1 @camera_finite3(%struct.Vec3f %p)
+  ret i1 %result
+fail:
+  ret i1 false
 }
 
 ; Freeze the named camera, transform times, and render-space frame at Camera.
 ; The scene takes ownership only when the final camera is committed.
 define internal void @snapshot_render_space(ptr %ctx, ptr %state, ptr %start) nounwind {
 entry:
-  %scratch = alloca %struct.SquareMatrix4, align 32
   %finish = alloca %struct.Transform, align 32
   %end = getelementptr %struct.PbrtGfxState, ptr %state, i64 0, i32 13
   %ctm = load %struct.Transform, ptr %end, align 16
@@ -4544,20 +4592,16 @@ entry:
   %t0 = load float, ptr %t0p, align 4
   %t1 = load float, ptr %t1p, align 4
   %mode = load i32, ptr %mp, align 4
-  %moving = call i1 @pbrt_transforms_differ(ptr %state, ptr %end)
-  br i1 %moving, label %check_inverse, label %build
-check_inverse:
-  %v0 = call i32 @pbrt_mat4_invert(ptr %state, ptr %scratch)
-  %v1 = call i32 @pbrt_mat4_invert(ptr %end, ptr %scratch)
-  %both = and i32 %v0, %v1
-  %invertible = icmp ne i32 %both, 0
-  br i1 %invertible, label %build, label %record
+  %v0 = call i1 @camera_endpoint(ptr %state)
+  %v1 = call i1 @camera_endpoint(ptr %end)
+  %both = and i1 %v0, %v1
+  br i1 %both, label %build, label %record
 build:
   %ok = call i1 @pbrt_camera_frame(ptr %start, ptr %finish, float %t0, float %t1, i32 %mode, ptr %frame, ptr %slot)
   br label %record
 record:
   ; A later Camera replaces both the saved location and transform status.
-  %valid = phi i1 [ false, %check_inverse ], [ %ok, %build ]
+  %valid = phi i1 [ false, %entry ], [ %ok, %build ]
   %status = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 85
   %failed = xor i1 %valid, true
   store i1 %failed, ptr %status, align 1
@@ -4571,7 +4615,9 @@ fallback:
   %old = load ptr, ptr %slot, align 8
   call void @lml_free(ptr %old)
   store ptr null, ptr %slot, align 8
-  call void @update_render_space(ptr %ctx)
+  call void @pbrt_xform_identity(ptr %frame)
+  %reset = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 68
+  store %struct.Vec3f zeroinitializer, ptr %reset, align 4
   ret void
 }
 
@@ -4722,7 +4768,7 @@ read_lens:
 }
 
 @err_cam_shutter = private unnamed_addr constant [46 x i8] c"Camera shutterclose must exceed shutteropen.\0A\00", align 1
-@err_cam_motion = private unnamed_addr constant [49 x i8] c"Animated camera transform cannot be decomposed.\0A\00", align 1
+@err_cam_motion = private unnamed_addr constant [54 x i8] c"Camera transform is invalid or cannot be decomposed.\0A\00", align 1
 @err_cam_lens = private unnamed_addr constant [39 x i8] c"Realistic camera requires a lensfile.\0A\00", align 1
 @err_cam_invalid = private unnamed_addr constant [43 x i8] c"Could not read realistic camera lensfile.\0A\00", align 1
 
@@ -10216,24 +10262,21 @@ do_scale:
   %sy = call float @pbrt_lex_next_f32(ptr %lex)
   %sz = call float @pbrt_lex_next_f32(ptr %lex)
   call void @pbrt_xform_scale(float %sx, float %sy, float %sz, ptr %xf)
-  ; The generic scale constructor substitutes identity for a zero axis.
-  ; Camera validation needs to distinguish that case from a static pair.
-  %sx_zero = fcmp oeq float %sx, 0.0
-  %sy_zero = fcmp oeq float %sy, 0.0
-  %sz_zero = fcmp oeq float %sz, 0.0
-  %xy_zero = or i1 %sx_zero, %sy_zero
-  %axis_zero = or i1 %xy_zero, %sz_zero
-  %scale_flag = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 15
-  %scale_world = load i32, ptr %scale_flag, align 4
-  %scale_options = icmp eq i32 %scale_world, 0
-  %keep_scale = and i1 %axis_zero, %scale_options
-  br i1 %keep_scale, label %raw_scale, label %apply_scale
-raw_scale:
-  %scale_y = getelementptr inbounds float, ptr %xf, i64 5
-  %scale_z = getelementptr inbounds float, ptr %xf, i64 10
-  store float %sx, ptr %xf, align 4
-  store float %sy, ptr %scale_y, align 4
-  store float %sz, ptr %scale_z, align 4
+  ; The scale constructor substitutes identity for zero axes and for
+  ; finite values whose reciprocals overflow.
+  %scale_y = getelementptr float, ptr %xf, i64 5
+  %scale_z = getelementptr float, ptr %xf, i64 10
+  %stored_x = load float, ptr %xf, align 4
+  %stored_y = load float, ptr %scale_y, align 4
+  %stored_z = load float, ptr %scale_z, align 4
+  %sx_ok = fcmp oeq float %stored_x, %sx
+  %sy_ok = fcmp oeq float %stored_y, %sy
+  %sz_ok = fcmp oeq float %stored_z, %sz
+  %xy_ok = and i1 %sx_ok, %sy_ok
+  %scale_ok = and i1 %xy_ok, %sz_ok
+  br i1 %scale_ok, label %apply_scale, label %invalid_scale
+invalid_scale:
+  call void @invalid_inverse(ptr %ctx, ptr %xf)
   br label %apply_scale
 apply_scale:
   call void @ctm_concat(ptr %ctx, ptr %xf)
@@ -10246,6 +10289,15 @@ do_rotate:
   %az = call float @pbrt_lex_next_f32(ptr %lex)
   %av = call %struct.Vec3f @pbrt_vec3_make(float %ax, float %ay, float %az)
   call void @pbrt_xform_rotate_deg(float %ang, %struct.Vec3f %av, ptr %xf)
+  %axis_sq = call float @pbrt_vec3_len_sq(%struct.Vec3f %av)
+  %axis_nonzero = fcmp ogt float %axis_sq, 0.0
+  %axis_finite = call i1 @camera_finite3(%struct.Vec3f %av)
+  %axis_ok = and i1 %axis_nonzero, %axis_finite
+  br i1 %axis_ok, label %apply_rotation, label %invalid_rotation
+invalid_rotation:
+  call void @invalid_inverse(ptr %ctx, ptr %xf)
+  br label %apply_rotation
+apply_rotation:
   call void @ctm_concat(ptr %ctx, ptr %xf)
   br label %tok_loop
 
@@ -10262,7 +10314,20 @@ do_lookat:
   %ev = call %struct.Vec3f @pbrt_vec3_make(float %ex, float %ey, float %ez)
   %lv = call %struct.Vec3f @pbrt_vec3_make(float %lx, float %ly, float %lz)
   %uv = call %struct.Vec3f @pbrt_vec3_make(float %ux, float %uy, float %uz)
-  call void @pbrt_xform_look_at(%struct.Vec3f %ev, %struct.Vec3f %lv, %struct.Vec3f %uv, ptr %xf)
+  %view_ok = call i1 @pbrt_try_xform_look_at(%struct.Vec3f %ev, %struct.Vec3f %lv, %struct.Vec3f %uv, ptr %xf)
+  br i1 %view_ok, label %check_up, label %invalid_view
+check_up:
+  ; Separately normalizing proportional vectors can invent a nonzero
+  ; cross product. Check the original inputs without losing tiny products.
+  %view_delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %lv, %struct.Vec3f %ev)
+  %view_axis = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %uv, %struct.Vec3f %view_delta)
+  %view_length2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %view_axis)
+  %independent = fcmp ogt float %view_length2, 0.0
+  br i1 %independent, label %apply_lookat, label %invalid_view
+invalid_view:
+  call void @invalid_inverse(ptr %ctx, ptr %xf)
+  br label %apply_lookat
+apply_lookat:
   call void @ctm_concat(ptr %ctx, ptr %xf)
   br label %tok_loop
 

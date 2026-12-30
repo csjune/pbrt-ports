@@ -1565,6 +1565,33 @@ static void test_final_camera_validation(void) {
         { "", "\"realistic\" \"string lensfile\" \"\"", "lensfile" },
         { "", "\"realistic\" \"string lensfile\" \"missing-lens.dat\"", "missing-lens.dat" },
         { "", "\"realistic\" \"string lensfile\" \"broken-lens.dat\"", "broken-lens.dat" },
+        { "Rotate 32 0 0 0", "\"perspective\"", "transform" },
+        { "ActiveTransform StartTime LookAt 0 0 0 0 0 1 0 0 1 ActiveTransform All", "\"perspective\"", "transform" },
+        { "ConcatTransform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1]", "\"perspective\"", "transform" },
+        { "Rotate 35 2 4 5 Scale 0 1 1 Rotate 32 3 4 1", "\"perspective\"", "transform" },
+        { "Scale 1 0 1", "\"perspective\"", "transform" },
+        { "Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1]", "\"spherical\"", "transform" },
+        { "Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]", "\"orthographic\"", "transform" },
+        { "ActiveTransform StartTime Scale 0 1 1 ActiveTransform All", "\"perspective\"", "transform" },
+        { "ActiveTransform EndTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All", "\"orthographic\"", "transform" },
+        { "LookAt 0 0 0 0 0 0 0 1 0", "\"perspective\"", "transform" },
+        { "LookAt 0 0 0 0 0 1 0 0 0", "\"perspective\"", "transform" },
+        { "LookAt 0 0 0 0 0 1 0 0 1", "\"perspective\"", "transform" },
+        { "LookAt 0 0 0 1 2 3 3 6 9", "\"perspective\"", "transform" },
+        { "Scale 1 0 1", "\"realistic\"", "transform" },
+        { "Scale 1 0 1", "\"realistic\" \"float shutterclose\" 0", "shutterclose" },
+        /* Finite inputs can overflow the matrix, its inverse, or the camera position. */
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        { "Transform [1e200 0 0 0  0 1e200 0 0  0 0 1e200 0  1 0 0 1]", "\"perspective\"", "transform" },
+        { "Scale 1e200 1 1 Scale 1e200 1 1", "\"perspective\"", "transform" },
+        { "Scale 1e-200 1 1 Scale 1e-200 1 1", "\"perspective\"", "transform" },
+        { "Transform [1e-200 0 0 0  0 1 0 0  0 0 1 0  -1e199 0 0 2e199]", "\"perspective\"", "transform" },
+#else
+        { "Transform [1e20 0 0 0  0 1e20 0 0  0 0 1e20 0  1 0 0 1]", "\"perspective\"", "transform" },
+        { "Scale 1e20 1 1 Scale 1e20 1 1", "\"perspective\"", "transform" },
+        { "Scale 1e-20 1 1 Scale 1e-20 1 1", "\"perspective\"", "transform" },
+        { "Transform [1e-20 0 0 0  0 1 0 0  0 0 1 0  -1e19 0 0 2e19]", "\"perspective\"", "transform" },
+#endif
         { "ActiveTransform EndTime Scale 1 0 1 ActiveTransform All", "\"perspective\"", "transform" },
         { "ActiveTransform EndTime Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1] ActiveTransform All", "\"perspective\"", "transform" },
         { "ActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All", "\"orthographic\"", "transform" },
@@ -1590,10 +1617,34 @@ static void test_final_camera_validation(void) {
         if (ok) pbrt_scene_destroy(&scene);
     }
     (void)sys_unlink(lens);
+    const char *valid_xf[] = {
+        sizeof(Float) == 4 ? "Scale 3.4028234663852886e38 1 1" : "Scale 1.7976931348623157e308 1 1",
+        "Scale 1 -1 1",
+        "ActiveTransform EndTime Scale 1 2 3 ActiveTransform All",
+        "Transform [1 0 0 0.25  0 1 0 0  0 0 1 0  0 0 0 1]",
+        "LookAt 0 0 -1 0 0 1 0 1 0",
+    };
+    for (usize i = 0; i < ARRAY_LEN(valid_xf); ++i) {
+        char src[512];
+        c_snprintf(src, sizeof(src), "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n"
+                   "%s\nCamera \"perspective\"\nWorldBegin\nScale 0 1 1\n", valid_xf[i]);
+        bool ok = pbrt_scene_build_string(src, strlen(src), name, &opts, &scene, &err);
+        EXPECT_TRUE(ok && !err.has_error);
+        if (ok) pbrt_scene_destroy(&scene);
+    }
     const char *valid =
         "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n"
         "Camera \"realistic\" \"string lensfile\" \"missing-lens.dat\"\n"
         "Camera \"spherical\" \"float shutterclose\" 0\n"
+        "Rotate 32 0 0 0\n"
+        "Camera \"perspective\"\n"
+        "Identity\n"
+        "LookAt 0 0 0 0 0 1 0 0 1\n"
+        "Camera \"perspective\"\n"
+        "Identity\n"
+        "Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]\n"
+        "Camera \"perspective\"\n"
+        "Identity\n"
         "ActiveTransform EndTime Scale 1 0 1 ActiveTransform All\n"
         "Camera \"perspective\"\n"
         "Identity\n"
@@ -1601,7 +1652,15 @@ static void test_final_camera_validation(void) {
         "WorldBegin\n";
     bool ok = pbrt_scene_build_string(valid, strlen(valid), name, &opts, &scene, &err);
     EXPECT_TRUE(ok && !err.has_error && scene.camera.kind == PBRT_CAM_ORTHOGRAPHIC);
-    if (ok) pbrt_scene_destroy(&scene);
+    if (ok) {
+        Mat4 id = mat4_identity();
+        for (i32 r = 0; r < 4; ++r) for (i32 c = 0; c < 4; ++c) {
+            EXPECT_TRUE(scene.render_from_world.m.m[r][c] == id.m[r][c]);
+            EXPECT_TRUE(scene.camera.render_from_camera.start_xf.m.m[r][c] == id.m[r][c]);
+            EXPECT_TRUE(scene.camera.render_from_camera.end_xf.m.m[r][c] == id.m[r][c]);
+        }
+        pbrt_scene_destroy(&scene);
+    }
 
     const char *bad[] = { "50 5 junk 1.5 30", "50 5 1.5 30x", "50 5 nan 30", "50 5 1.5 30 0" };
     for (usize i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {

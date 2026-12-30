@@ -103,6 +103,7 @@ declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare void @pbrt_xform_identity(ptr)
+declare i1 @pbrt_transforms_differ(ptr, ptr) nounwind memory(argmem: read)
 declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
 declare float @pbrt_spec_avg(<4 x float>)
@@ -1555,6 +1556,28 @@ entry:
 @s_cam_scale = private unnamed_addr constant [148 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AActiveTransform EndTime Scale 1 0 1 ActiveTransform All\0ACamera \22perspective\22\0AWorldBegin\0A\00"
 @s_cam_raw = private unnamed_addr constant [183 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AActiveTransform EndTime Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1] ActiveTransform All\0ACamera \22perspective\22\0AWorldBegin\0A\00"
 @s_cam_singular = private unnamed_addr constant [186 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All\0ACamera \22orthographic\22\0AWorldBegin\0A\00"
+@s_cam_linear = private unnamed_addr constant [124 x i8] c"ActiveTransform EndTime Transform [1 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_static_scale = private unnamed_addr constant [45 x i8] c"Scale 1 0 1\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_static_matrix = private unnamed_addr constant [80 x i8] c"Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1]\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_static_origin = private unnamed_addr constant [80 x i8] c"Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_start = private unnamed_addr constant [91 x i8] c"ActiveTransform StartTime Scale 0 1 1 ActiveTransform All\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_chain = private unnamed_addr constant [77 x i8] c"Rotate 17 1 2 3 Scale 0 1 1 Rotate 43 2 3 4\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_saved = private unnamed_addr constant [142 x i8] c"ConcatTransform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1] CoordinateSystem \22bad\22 Identity CoordSysTransform \22bad\22\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_axis = private unnamed_addr constant [49 x i8] c"Rotate 32 0 0 0\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_direction = private unnamed_addr constant [58 x i8] c"LookAt 2 3 4 2 3 4 0 1 0\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_up = private unnamed_addr constant [58 x i8] c"LookAt 0 0 0 0 0 1 0 0 0\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_parallel = private unnamed_addr constant [59 x i8] c"LookAt 0 0 0 0 0 1 0 0 -2\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_tripled = private unnamed_addr constant [58 x i8] c"LookAt 0 0 0 1 2 3 3 6 9\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_opposite = private unnamed_addr constant [63 x i8] c"LookAt 0 0 0 1 2 3 -7 -14 -21\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_close = private unnamed_addr constant [140 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ALookAt 0 0 0 1 2 3 1 2 3.0000002384185791015625\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_tiny = private unnamed_addr constant [129 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ALookAt 0 0 0 1e-18 0 0 1e-18 1e-28 0\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_huge = private unnamed_addr constant [126 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ALookAt 0 0 0 1e18 0 0 1e18 1e17 0\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_overflow = private unnamed_addr constant [183 x i8] c"Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_inverse_overflow = private unnamed_addr constant [193 x i8] c"Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_static_only = private unnamed_addr constant [139 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ATransform [1 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_recover = private unnamed_addr constant [315 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AActiveTransform EndTime Translate 1 0 0 ActiveTransform All\0ACamera \22perspective\22\0AIdentity\0AActiveTransform StartTime Transform [1 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All\0ACamera \22realistic\22\0AIdentity\0ACamera \22perspective\22\0AWorldBegin\0AScale 1 0 1\0A\00"
+@s_cam_projective = private unnamed_addr constant [141 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ATransform [1 0 0 0.5  0 1 0 0  0 0 1 0  0 0 0 1]\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_cam_extreme = private unnamed_addr constant [112 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AScale 1e-30 1e30 -1\0ACamera \22perspective\22\0AWorldBegin\0A\00"
 @s_cam_replaced = private unnamed_addr constant [308 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0ACamera \22realistic\22 \22string lensfile\22 \22no-such-camera-lens.dat\22\0ACamera \22perspective\22 \22float shutteropen\22 1 \22float shutterclose\22 1\0AActiveTransform EndTime Scale 1 0 1 ActiveTransform All\0ACamera \22perspective\22\0AIdentity\0ACamera \22orthographic\22\0AWorldBegin\0A\00"
 
 define internal void @camera_rejected(ptr %sc, ptr %text) nounwind {
@@ -1574,6 +1597,7 @@ entry:
 define internal void @test_p7_camera_validation() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
+  %identity = alloca %struct.Transform, align 32
   call void @p7_begin(ptr @n_camera_errors)
   %saved = call i32 @test_write_scene(ptr @p_bad_lens, ptr @s_bad_lens)
   %written = icmp ne i32 %saved, 0
@@ -1587,14 +1611,61 @@ entry:
   call void @camera_rejected(ptr %sc, ptr @s_cam_scale)
   call void @camera_rejected(ptr %sc, ptr @s_cam_raw)
   call void @camera_rejected(ptr %sc, ptr @s_cam_singular)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_linear)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_static_scale)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_static_matrix)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_static_origin)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_start)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_chain)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_saved)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_axis)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_direction)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_up)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_parallel)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_tripled)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_opposite)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_overflow)
+  call void @camera_rejected(ptr %sc, ptr @s_cam_inverse_overflow)
   %invalid = call i32 @test_write_scene(ptr @p_bad_lens, ptr @s_bad_token)
   call void @camera_rejected(ptr %sc, ptr @s_cam_broken)
+  ; Keep near-parallel and differently scaled inputs with a real cross product.
+  %view_close = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_close, i32 0)
+  call void @pbrt_scene_free(ptr %sc)
+  %view_tiny = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_tiny, i32 0)
+  call void @pbrt_scene_free(ptr %sc)
+  %view_huge = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_huge, i32 0)
+  call void @pbrt_scene_free(ptr %sc)
+  %static_only = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_static_only, i32 0)
+  call void @pbrt_scene_free(ptr %sc)
+  %recover = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_recover, i32 0)
+  br i1 %recover, label %check_recovery, label %release
+check_recovery:
+  ; A valid replacement must have neither stale motion nor a failed inverse.
+  call void @pbrt_xform_identity(ptr %identity)
+  %motion_slot = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 0, i32 2
+  %motion = load ptr, ptr %motion_slot, align 8
+  %stationary = icmp eq ptr %motion, null
+  %xf = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 1
+  %inv = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  %m = call i1 @pbrt_transforms_differ(ptr %xf, ptr %identity)
+  %mi = call i1 @pbrt_transforms_differ(ptr %inv, ptr %identity)
+  %stale = or i1 %m, %mi
+  %reset = xor i1 %stale, true
+  %cleared = and i1 %stationary, %reset
+  call void @p7_chk(i1 %cleared)
+  br label %release
+release:
+  call void @pbrt_scene_free(ptr %sc)
+  %projective = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_projective, i32 0)
+  call void @pbrt_scene_free(ptr %sc)
+  %extreme = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_extreme, i32 0)
+  call void @pbrt_scene_free(ptr %sc)
   %replaced = call i1 @p7_parse_scene(ptr %sc, ptr @s_cam_replaced, i32 0)
   call void @pbrt_scene_free(ptr %sc)
   ; More failed loads than available lens slots must not block a valid one.
   br label %retry
 retry:
-  %i = phi i32 [ 0, %entry ], [ %i1, %retry ]
+  %i = phi i32 [ 0, %release ], [ %i1, %retry ]
   %id = call i32 @pbrt_realistic_lens_load_mask(ptr @p_bad_lens, float 16.0, float 2.0, float 35.0, ptr null)
   %rejected = icmp slt i32 %id, 0
   call void @p7_chk(i1 %rejected)

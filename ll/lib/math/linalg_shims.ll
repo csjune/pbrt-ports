@@ -1747,6 +1747,14 @@ define dso_local %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf, %struct.Vec3f %
 ; generic compensated LookAt still permits contraction in those reductions.
 define dso_local void @pbrt_xform_look_at(%struct.Vec3f %pos, %struct.Vec3f %look, %struct.Vec3f %up, ptr %out) nounwind alwaysinline {
 entry:
+  %ok = call i1 @pbrt_try_xform_look_at(%struct.Vec3f %pos, %struct.Vec3f %look, %struct.Vec3f %up, ptr %out)
+  ret void
+}
+
+; Keep the identity fallback for geometry. The parser also needs to know
+; whether it came from a degenerate view direction or up vector.
+define dso_local i1 @pbrt_try_xform_look_at(%struct.Vec3f %pos, %struct.Vec3f %look, %struct.Vec3f %up, ptr %out) nounwind alwaysinline {
+entry:
   %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %look, %struct.Vec3f %pos)
   %dir = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %delta)
   %upn = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %up)
@@ -1791,9 +1799,9 @@ entry:
   br i1 %singular, label %fallback, label %done
 fallback:
   call void @pbrt_xform_identity(ptr %out)
-  br label %done
+  ret i1 false
 done:
-  ret void
+  ret i1 true
 }
 
 define dso_local void @pbrt_xform_perspective_fov_deg(float %fov_deg, float %n, float %f, ptr %out) nounwind alwaysinline {

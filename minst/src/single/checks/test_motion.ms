@@ -433,6 +433,82 @@ fn camera_validation() -> bool {
     return camera_rejected(unknown) && camera_rejected(mapping) && camera_rejected(multiple) && camera_rejected(zero) && projection_window(replaced, 0, 2.0, 3.0)
 }
 
+// The parser must retain failed constructors through concatenation and
+// named transforms, but a later Camera can replace both motion and errors.
+fn camera_transforms() -> bool {
+    if !camera_rejected(mem.literal("ActiveTransform EndTime Transform [1 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("Scale 1 0 1\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1]\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("ActiveTransform StartTime Scale 0 1 1 ActiveTransform All\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("ActiveTransform EndTime Scale 0 1 1 ActiveTransform All\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("Rotate 17 1 2 3 Scale 0 1 1 Rotate 43 2 3 4\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("ConcatTransform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1] CoordinateSystem \"bad\" Identity CoordSysTransform \"bad\"\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("Rotate 32 0 0 0\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("LookAt 2 3 4 2 3 4 0 1 0\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("LookAt 0 0 0 0 0 1 0 0 0\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("LookAt 0 0 0 0 0 1 0 0 -2\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("LookAt 0 0 0 1 2 3 3 6 9\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("LookAt 0 0 0 1 2 3 -7 -14 -21\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    // Keep near-parallel and differently scaled inputs with a real cross product.
+    if camera_rejected(mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nLookAt 0 0 0 1 2 3 1 2 3.0000002384185791015625\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if camera_rejected(mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nLookAt 0 0 0 1e-18 0 0 1e-18 1e-28 0\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if camera_rejected(mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nLookAt 0 0 0 1e18 0 0 1e18 1e17 0\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1 Scale 1e32 1 1\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    if !camera_rejected(mem.literal("Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1 Scale 1e-32 1 1\nCamera \"perspective\"\nWorldBegin\n")) {
+        return false
+    }
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    let replaced = read_scene(sc, mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nActiveTransform EndTime Translate 1 0 0 ActiveTransform All\nCamera \"perspective\"\nIdentity\nActiveTransform StartTime Transform [1 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All\nCamera \"realistic\"\nIdentity\nCamera \"perspective\"\nWorldBegin\nScale 1 0 1\n"))
+    let identity = mem.stack(layout.TRANSFORM_SIZE, 16)
+    mat.xform_identity(identity)
+    let cam = sc + layout.PBRT_SCENE_CAMERA
+    let scratch = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let stationary = replaced && !animated.moving(cam) && same_transform(animated.transform_at(cam, 0.0, scratch), identity)
+    scene.scene_free(sc)
+    let static_only = mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nTransform [1 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]\nCamera \"perspective\"\nWorldBegin\n")
+    let projective = mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nTransform [1 0 0 0.5  0 1 0 0  0 0 1 0  0 0 0 1]\nCamera \"perspective\"\nWorldBegin\n")
+    let extreme = mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nScale 1e-30 1e30 -1\nCamera \"perspective\"\nWorldBegin\n")
+    return stationary && !camera_rejected(static_only) && !camera_rejected(projective) && !camera_rejected(extreme)
+}
+
 fn lens_file_validation() -> bool {
     let missing = mem.literal("Camera \"realistic\"\nWorldBegin\n")
     let empty = mem.literal("Camera \"realistic\" \"string lensfile\" \"\"\nWorldBegin\n")
@@ -648,6 +724,7 @@ pub fn test_motion_all() {
     ffi.lml_test_record(mem.literal("motion/realistic_motion"), realistic_motion() as i32)
     ffi.lml_test_record(mem.literal("motion/camera_windows"), camera_windows() as i32)
     ffi.lml_test_record(mem.literal("motion/camera_validation"), camera_validation() as i32)
+    ffi.lml_test_record(mem.literal("motion/camera_transforms"), camera_transforms() as i32)
     ffi.lml_test_record(mem.literal("motion/lens_file_validation"), lens_file_validation() as i32)
     ffi.lml_test_record(mem.literal("motion/explicit_window_resize"), explicit_window_resize() as i32)
     ffi.lml_test_record(mem.literal("motion/camera_kinds"), camera_kinds() as i32)

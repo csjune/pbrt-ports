@@ -1130,6 +1130,12 @@ pub fn xform_apply_normal(xf: usize, n: rec.Vec3f) -> rec.Vec3f {
 // round each product in the three normalization lengths separately. The
 // generic compensated LookAt still permits contraction in those reductions.
 pub fn xform_look_at(pos: rec.Vec3f, look: rec.Vec3f, up: rec.Vec3f, out: usize) {
+    try_xform_look_at(pos, look, up, out)
+}
+
+// Keep the identity fallback for geometry. The parser also needs to know
+// whether it came from a degenerate view direction or up vector.
+pub fn try_xform_look_at(pos: rec.Vec3f, look: rec.Vec3f, up: rec.Vec3f, out: usize) -> bool {
     let delta: rec.Vec3f = vec3_sub(look, pos)
     let dir: rec.Vec3f = shading_normalize(delta)
     let upn: rec.Vec3f = shading_normalize(up)
@@ -1156,11 +1162,11 @@ pub fn xform_look_at(pos: rec.Vec3f, look: rec.Vec3f, up: rec.Vec3f, out: usize)
     let r23: rec.F32x4 = vec.with_f32x4_3(r22, pos2)
     codec.write_f32x4(world + 32, r23)
     codec.write_f32x4(world + 48, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 1.0 as f32 })
-    let ok_value = mat4_invert(world, out)
-    if ok_value != 0 {
-        return
+    if mat4_invert(world, out) != 0 {
+        return true
     }
     xform_identity(out)
+    return false
 }
 
 fn xform_perspective_fov_deg(fov_deg: f32, n: f32, f: f32, out: usize) {

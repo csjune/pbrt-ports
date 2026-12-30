@@ -956,11 +956,11 @@ fn parseSpdFile(allocator: std.mem.Allocator, resolved_path: []const u8) !?[]Flo
 
 /// Invert the matrix as supplied, then transpose both halves of the
 /// transform. Reversing the order rounds camera origins differently.
-fn xfFromPbrtM16(tr: *const [16]Float) Transform {
+fn xfFromPbrtM16(tr: *const [16]Float, in_world: bool) Transform {
     var raw: Mat4 = undefined;
     for (0..4) |i| raw.m[i] = tr[4 * i ..][0..4].*;
-    const t = Transform.fromMat4(raw);
-    return Transform.fromPair(t.m.transpose(), t.m_inv.transpose());
+    const inv = raw.inverse() orelse if (in_world) Mat4.identity() else return std.mem.zeroes(Transform);
+    return Transform.fromPair(raw.transpose(), inv.transpose());
 }
 
 test "Camera matrix inverts before transposing as in v4" {
@@ -969,7 +969,7 @@ test "Camera matrix inverts before transposing as in v4" {
         0,         0.965755,   -0.259457, 0,
         0.0150413, 0.259428,   0.965645,  0,
         0.146624,  -9.36998,   28.765,    1,
-    });
+    }, false);
     const x = -xf.m_inv.m[0][3];
     if (types.float_as_double) {
         try std.testing.expectApproxEqAbs(@as(Float, 0x1.e09bb55673a7fp-3), x, 1e-14);
@@ -983,7 +983,7 @@ const sceneCompose = xform.sceneCompose;
 
 test "Concatenating a shear accumulates camera translations in v4 order" {
     const shift = Transform.translate(Vec3.init(-0.2, -0.5, 0.6));
-    const shear = xfFromPbrtM16(&.{ 1, 0, 0, 0, -1, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1 });
+    const shear = xfFromPbrtM16(&.{ 1, 0, 0, 0, -1, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1 }, false);
     const camera = sceneCompose(shift, shear);
     const expected: Float = if (types.float_as_double) 0x1.9999999999998p-4 else 0x1.99999p-4;
     try std.testing.expectEqual(expected, camera.m_inv.m[0][3]);
@@ -1297,7 +1297,8 @@ const SceneBuilder = struct {
     cam_t1: Float = 1.0,
     cam_medium_name: ?[]const u8 = null,
     cam_loc: FileLoc = .{},
-    camera_transform_failed: bool = false,
+    camera_transform_error: ?[]const u8 = null,
+    in_world: bool = false,
     sampler_name: []const u8 = "zsobol",
     sampler_params: ParamList = .{},
     integrator_name: []const u8 = "volpath",
@@ -1748,26 +1749,44 @@ const SceneBuilder = struct {
         }
     }
 
+    fn cameraEndpointValid(wfc: *const Transform) bool {
+        for (0..4) |i| for (0..4) |j| {
+            if (!std.math.isFinite(wfc.m.m[i][j]) or !std.math.isFinite(wfc.m_inv.m[i][j]))
+                return false;
+        };
+
+        // Check the original camera-from-world matrix. Re-inverting its
+        // rounded reciprocal may overflow for valid large scales.
+        if (wfc.m_inv.inverse() == null) return false;
+        const w = wfc.m.m[3][3];
+        if (w == 0) return false;
+        for (0..3) |i| {
+            if (!std.math.isFinite(wfc.m.m[i][3] / w)) return false;
+        }
+        return true;
+    }
+
     fn computeRenderXform(self: *SceneBuilder) void {
+        // A later Camera may replace this declaration before finalization.
+        self.world_from_render = Transform.identity();
+        self.render_from_world = Transform.identity();
+        if (!cameraEndpointValid(&self.cam_world_from_cam[0]) or
+            !cameraEndpointValid(&self.cam_world_from_cam[1]))
+        {
+            self.camera_transform_error = "Camera transform must be finite and invertible with a finite camera origin.";
+            return;
+        }
         const wfc = AnimatedTransform.make(
             self.cam_world_from_cam[0],
             self.cam_t0,
             self.cam_world_from_cam[1],
             self.cam_t1,
         );
-        // A later Camera may replace this declaration before finalization.
-        self.camera_transform_failed = wfc.decomposition_failed;
-        // Singular input matrices can have an identity inverse. Check
-        // the original camera-from-world endpoints before accepting motion.
-        const a = self.cam_world_from_cam[0].m_inv;
-        const z = self.cam_world_from_cam[1].m_inv;
-        if (!std.meta.eql(a, z) and (a.inverse() == null or z.inverse() == null))
-            self.camera_transform_failed = true;
-        if (self.camera_transform_failed) {
-            self.world_from_render = Transform.identity();
-            self.render_from_world = Transform.identity();
+        if (wfc.decomposition_failed) {
+            self.camera_transform_error = "Animated camera transform cannot be decomposed.";
             return;
         }
+        self.camera_transform_error = null;
         const cam_xf = fc.CameraTransform.init(wfc, self.render_cs.toFilmSpace());
         self.world_from_render = cam_xf.world_from_render;
         self.render_from_world = cam_xf.render_from_world;
@@ -2234,6 +2253,7 @@ fn cbCamera(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: 
 
 fn cbWorldBegin(user: ?*anyopaque, loc: FileLoc) void {
     const b = getBuilder(user);
+    b.in_world = true;
     b.gs.ctm = .{ Transform.identity(), Transform.identity() };
     b.gs.active_xform_bits = 3;
     b.saveCoordSys("world", b.gs.ctm) catch |err| {
@@ -2253,12 +2273,22 @@ fn cbTranslate(user: ?*anyopaque, dx: Float, dy: Float, dz: Float, loc: FileLoc)
 
 fn cbScale(user: ?*anyopaque, sx: Float, sy: Float, sz: Float, loc: FileLoc) void {
     _ = loc;
-    getBuilder(user).gsApplyXform(Transform.scale(sx, sy, sz), false);
+    const b = getBuilder(user);
+    // Preserve singular inputs through further products; rounding a
+    // rotated zero scale can otherwise give it a nonzero determinant.
+    const t = if (!b.in_world and (sx == 0 or sy == 0 or sz == 0))
+        std.mem.zeroes(Transform)
+    else
+        Transform.scale(sx, sy, sz);
+    b.gsApplyXform(t, false);
 }
 
 fn cbRotate(user: ?*anyopaque, angle: Float, ax: Float, ay: Float, az: Float, loc: FileLoc) void {
     _ = loc;
-    getBuilder(user).gsApplyXform(Transform.rotate(angle, Vec3.init(ax, ay, az)), false);
+    const b = getBuilder(user);
+    const axis = Vec3.init(ax, ay, az);
+    const t = if (!b.in_world and axis.lenSq() == 0) std.mem.zeroes(Transform) else Transform.rotate(angle, axis);
+    b.gsApplyXform(t, false);
 }
 
 fn cbLookAt(
@@ -2275,18 +2305,28 @@ fn cbLookAt(
     loc: FileLoc,
 ) void {
     _ = loc;
-    const t = Transform.lookAt(Vec3.init(ex, ey, ez), Vec3.init(lx, ly, lz), Vec3.init(ux, uy, uz));
-    getBuilder(user).gsApplyXform(t, false);
+    const b = getBuilder(user);
+    const eye = Vec3.init(ex, ey, ez);
+    const target = Vec3.init(lx, ly, lz);
+    const up = Vec3.init(ux, uy, uz);
+    var t = Transform.lookAt(eye, target, up);
+    // Normalization can round parallel vectors apart, and LookAt can
+    // substitute identity when the viewing frame is singular.
+    if (!b.in_world and (up.directionCross(target.sub(eye)).lenSq() == 0 or t.m_inv.inverse() == null))
+        t = std.mem.zeroes(Transform);
+    b.gsApplyXform(t, false);
 }
 
 fn cbTransform(user: ?*anyopaque, m16: *const [16]Float, loc: FileLoc) void {
     _ = loc;
-    getBuilder(user).gsApplyXform(xfFromPbrtM16(m16), true);
+    const b = getBuilder(user);
+    b.gsApplyXform(xfFromPbrtM16(m16, b.in_world), true);
 }
 
 fn cbConcatTransform(user: ?*anyopaque, m16: *const [16]Float, loc: FileLoc) void {
     _ = loc;
-    getBuilder(user).gsApplyXform(xfFromPbrtM16(m16), false);
+    const b = getBuilder(user);
+    b.gsApplyXform(xfFromPbrtM16(m16, b.in_world), false);
 }
 
 fn cbCoordinateSystem(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
@@ -4205,8 +4245,8 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
         b.setError(b.cam_loc, "Camera shutterclose must exceed shutteropen.", .{});
         return error.InvalidScene;
     }
-    if (b.camera_transform_failed) {
-        b.setError(b.cam_loc, "Animated camera transform cannot be decomposed.", .{});
+    if (b.camera_transform_error) |message| {
+        b.setError(b.cam_loc, "{s}", .{message});
         return error.InvalidScene;
     }
 
@@ -6903,6 +6943,26 @@ test "final camera validates shutter, animated transform and lens at its own sou
         .{ "", "\"realistic\" \"string lensfile\" \"\"", "lensfile" },
         .{ "", "\"realistic\" \"string lensfile\" \"missing-lens.dat\"", "missing-lens.dat" },
         .{ "", "\"realistic\" \"string lensfile\" \"broken-lens.dat\"", "broken-lens.dat" },
+        .{ "Rotate 32 0 0 0", "\"perspective\"", "transform" },
+        .{ "ActiveTransform StartTime LookAt 0 0 0 0 0 1 0 0 1 ActiveTransform All", "\"perspective\"", "transform" },
+        .{ "ConcatTransform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1]", "\"perspective\"", "transform" },
+        .{ "Rotate 35 2 4 5 Scale 0 1 1 Rotate 32 3 4 1", "\"perspective\"", "transform" },
+        .{ "Scale 1 0 1", "\"perspective\"", "transform" },
+        .{ "Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1]", "\"spherical\"", "transform" },
+        .{ "Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]", "\"orthographic\"", "transform" },
+        .{ "ActiveTransform StartTime Scale 0 1 1 ActiveTransform All", "\"perspective\"", "transform" },
+        .{ "ActiveTransform EndTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All", "\"orthographic\"", "transform" },
+        .{ "LookAt 0 0 0 0 0 0 0 1 0", "\"perspective\"", "transform" },
+        .{ "LookAt 0 0 0 0 0 1 0 0 0", "\"perspective\"", "transform" },
+        .{ "LookAt 0 0 0 0 0 1 0 0 1", "\"perspective\"", "transform" },
+        .{ "LookAt 0 0 0 1 2 3 3 6 9", "\"perspective\"", "transform" },
+        .{ "Scale 1 0 1", "\"realistic\"", "transform" },
+        .{ "Scale 1 0 1", "\"realistic\" \"float shutterclose\" 0", "shutterclose" },
+        // Finite inputs can overflow the matrix, its inverse, or the camera position.
+        .{ if (Float == f32) "Transform [1e20 0 0 0  0 1e20 0 0  0 0 1e20 0  1 0 0 1]" else "Transform [1e200 0 0 0  0 1e200 0 0  0 0 1e200 0  1 0 0 1]", "\"perspective\"", "transform" },
+        .{ if (Float == f32) "Scale 1e20 1 1 Scale 1e20 1 1" else "Scale 1e200 1 1 Scale 1e200 1 1", "\"perspective\"", "transform" },
+        .{ if (Float == f32) "Scale 1e-20 1 1 Scale 1e-20 1 1" else "Scale 1e-200 1 1 Scale 1e-200 1 1", "\"perspective\"", "transform" },
+        .{ if (Float == f32) "Transform [1e-20 0 0 0  0 1 0 0  0 0 1 0  -1e19 0 0 2e19]" else "Transform [1e-200 0 0 0  0 1 0 0  0 0 1 0  -1e199 0 0 2e199]", "\"perspective\"", "transform" },
         .{ "ActiveTransform EndTime Scale 1 0 1 ActiveTransform All", "\"perspective\"", "transform" },
         .{ "ActiveTransform EndTime Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1] ActiveTransform All", "\"perspective\"", "transform" },
         .{ "ActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All", "\"orthographic\"", "transform" },
@@ -6919,10 +6979,32 @@ test "final camera validates shutter, animated transform and lens at its own sou
         try t.expectEqual(3, perr.column);
         try t.expect(std.mem.indexOf(u8, perr.message(), c[2]) != null);
     }
+    for ([_][]const u8{
+        if (Float == f32) "Scale 3.4028234663852886e38 1 1" else "Scale 1.7976931348623157e308 1 1",
+        "Scale 1 -1 1",
+        "ActiveTransform EndTime Scale 1 2 3 ActiveTransform All",
+        "Transform [1 0 0 0.25  0 1 0 0  0 0 1 0  0 0 0 1]",
+        "LookAt 0 0 -1 0 0 1 0 1 0",
+    }) |xf| {
+        var buf_ok: [512]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf_ok, "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n" ++
+            "{s}\nCamera \"perspective\"\nWorldBegin\nScale 0 1 1\n", .{xf});
+        var valid_scene = try loadSceneString(t.allocator, src, name, .{ .quiet = true }, null);
+        valid_scene.deinit();
+    }
     const valid =
         \\Film "rgb" "integer xresolution" 2 "integer yresolution" 2
         \\Camera "realistic" "string lensfile" "missing-lens.dat"
         \\Camera "spherical" "float shutterclose" 0
+        \\Rotate 32 0 0 0
+        \\Camera "perspective"
+        \\Identity
+        \\LookAt 0 0 0 0 0 1 0 0 1
+        \\Camera "perspective"
+        \\Identity
+        \\Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]
+        \\Camera "perspective"
+        \\Identity
         \\ActiveTransform EndTime Scale 1 0 1 ActiveTransform All
         \\Camera "perspective"
         \\Identity
@@ -6932,6 +7014,9 @@ test "final camera validates shutter, animated transform and lens at its own sou
     var scene = try loadSceneString(t.allocator, valid, name, .{ .quiet = true }, null);
     defer scene.deinit();
     try t.expect(scene.camera.kind == .orthographic);
+    try t.expect(scene.render_from_world.isIdentity());
+    try t.expect(scene.camera.render_from_camera.start_xf.isIdentity());
+    try t.expect(scene.camera.render_from_camera.end_xf.isIdentity());
     for ([_][]const u8{ "50 5 junk 1.5 30", "50 5 1.5 30x", "50 5 nan 30", "50 5 1.5 30 0" }) |bad| {
         try t.expectError(error.InvalidLensData, fc.parseLensDat(t.allocator, bad));
     }

@@ -425,11 +425,15 @@ static bool parse_spd_file(const char *resolved_path, Float **out_pairs, i32 *ou
 
 /* v4 constructs the Transform before transposing the input. Inverting
  * the transposed matrix instead rounds camera origins differently. */
-static Transform xf_from_pbrt_m16(const Float tr[16]) {
+static Transform xf_from_pbrt_m16(const Float tr[16], bool in_world) {
     Mat4 raw;
     memcpy(raw.m, tr, sizeof(raw.m));
-    Transform t = xf_from_mat4(raw);
-    return xf_from_pair(mat4_transpose(t.m), mat4_transpose(t.m_inv));
+    Mat4 inv;
+    if (!mat4_inverse(raw, &inv)) {
+        if (!in_world) return (Transform){};
+        inv = mat4_identity();
+    }
+    return xf_from_pair(mat4_transpose(raw), mat4_transpose(inv));
 }
 
 static bool xf_equal(const Transform *a, const Transform *b) {
@@ -694,7 +698,8 @@ typedef struct SceneBuilder {
     Float                  cam_t0, cam_t1;
     const char          *cam_medium_name;
     PbrtFileLoc          cam_loc;
-    bool                 camera_transform_failed;
+    const char          *camera_transform_error;
+    bool                 in_world;
     PbrtAccelOptions     accelerator;
     const char          *sampler_name;
     PbrtParamList        sampler_params;
@@ -1047,24 +1052,38 @@ static void builder_pop_state(SceneBuilder *b, char expected_kind, PbrtFileLoc l
     }
 }
 
+static bool camera_endpoint_valid(const Transform *wfc) {
+    for (i32 i = 0; i < 4; ++i)
+        for (i32 j = 0; j < 4; ++j)
+            if (!cf_isfinite(wfc->m.m[i][j]) || !cf_isfinite(wfc->m_inv.m[i][j]))
+                return false;
+
+    /* Check the original camera-from-world matrix. Re-inverting its
+       rounded reciprocal may overflow for valid large scales. */
+    Mat4 inverse;
+    if (!mat4_inverse(wfc->m_inv, &inverse)) return false;
+    Float w = wfc->m.m[3][3];
+    if (w == 0) return false;
+    for (i32 i = 0; i < 3; ++i)
+        if (!cf_isfinite(wfc->m.m[i][3] / w)) return false;
+    return true;
+}
+
 static void builder_compute_render_xform(SceneBuilder *b) {
-    PbrtAnimatedTransform wfc = pbrt_anim_xf_make(
-        b->cam_world_from_cam[0], b->cam_t0, b->cam_world_from_cam[1], b->cam_t1);
-    // Keep validation with the declaration. A later Camera can replace
-    // this transform before the final film and camera are constructed.
-    b->camera_transform_failed = wfc.decomposition_failed;
-    // Transform may have retained an identity inverse for a singular
-    // input matrix. Check the original camera-from-world endpoints too.
-    const Mat4 *a = &b->cam_world_from_cam[0].m_inv, *z = &b->cam_world_from_cam[1].m_inv;
-    if (memcmp(a, z, sizeof(*a)) != 0) {
-        Mat4 inv;
-        if (!mat4_inverse(*a, &inv) || !mat4_inverse(*z, &inv))
-            b->camera_transform_failed = true;
-    }
-    if (b->camera_transform_failed) {
-        b->world_from_render = b->render_from_world = xf_identity();
+    /* A later Camera can replace this declaration before finalization. */
+    b->world_from_render = b->render_from_world = xf_identity();
+    if (!camera_endpoint_valid(&b->cam_world_from_cam[0]) ||
+        !camera_endpoint_valid(&b->cam_world_from_cam[1])) {
+        b->camera_transform_error = "Camera transform must be finite and invertible with a finite camera origin.";
         return;
     }
+    PbrtAnimatedTransform wfc = pbrt_anim_xf_make(
+        b->cam_world_from_cam[0], b->cam_t0, b->cam_world_from_cam[1], b->cam_t1);
+    if (wfc.decomposition_failed) {
+        b->camera_transform_error = "Animated camera transform cannot be decomposed.";
+        return;
+    }
+    b->camera_transform_error = nullptr;
     Float t_mid = PBRT_F(0.5) * (b->cam_t0 + b->cam_t1);
 
     switch (b->render_cs) {
@@ -1213,6 +1232,7 @@ static void cb_camera(void *user, const char *name, const PbrtParamList *params,
 static void cb_world_begin(void *user, PbrtFileLoc loc) {
     SceneBuilder *b = (SceneBuilder *)user;
     (void)loc;
+    b->in_world = true;
     b->gs.ctm[0] = xf_identity();
     b->gs.ctm[1] = xf_identity();
     b->gs.active_xform_bits = 3u;
@@ -1231,29 +1251,47 @@ static void cb_translate(void *user, Float dx, Float dy, Float dz, PbrtFileLoc l
 
 static void cb_scale(void *user, Float sx, Float sy, Float sz, PbrtFileLoc loc) {
     (void)loc;
-    gs_apply_xform(&((SceneBuilder *)user)->gs, xf_scale(sx, sy, sz), false);
+    SceneBuilder *b = (SceneBuilder *)user;
+    /* Preserve singular inputs through further products; rounding a
+       rotated zero scale can otherwise give it a nonzero determinant. */
+    Transform t = !b->in_world && (sx == 0 || sy == 0 || sz == 0)
+                      ? (Transform){} : xf_scale(sx, sy, sz);
+    gs_apply_xform(&b->gs, t, false);
 }
 
 static void cb_rotate(void *user, Float angle, Float ax, Float ay, Float az, PbrtFileLoc loc) {
     (void)loc;
-    gs_apply_xform(&((SceneBuilder *)user)->gs, xf_rotate(angle, vec3(ax, ay, az)), false);
+    SceneBuilder *b = (SceneBuilder *)user;
+    Vec3f axis = vec3(ax, ay, az);
+    Transform t = !b->in_world && v3_len_sq(axis) == 0 ? (Transform){} : xf_rotate(angle, axis);
+    gs_apply_xform(&b->gs, t, false);
 }
 
 static void cb_look_at(void *user, Float ex, Float ey, Float ez, Float lx, Float ly, Float lz,
                        Float ux, Float uy, Float uz, PbrtFileLoc loc) {
     (void)loc;
-    Transform t = xf_look_at(vec3(ex, ey, ez), vec3(lx, ly, lz), vec3(ux, uy, uz));
-    gs_apply_xform(&((SceneBuilder *)user)->gs, t, false);
+    SceneBuilder *b = (SceneBuilder *)user;
+    Vec3f eye = vec3(ex, ey, ez), target = vec3(lx, ly, lz), up = vec3(ux, uy, uz);
+    Transform t = xf_look_at(eye, target, up);
+    /* Normalization can round parallel vectors apart, and LookAt can
+       substitute identity when the viewing frame is singular. */
+    Mat4 inv;
+    if (!b->in_world && (v3_len_sq(v3_direction_cross(up, v3_sub(target, eye))) == 0 ||
+                         !mat4_inverse(t.m_inv, &inv)))
+        t = (Transform){};
+    gs_apply_xform(&b->gs, t, false);
 }
 
 static void cb_transform(void *user, const Float m[16], PbrtFileLoc loc) {
     (void)loc;
-    gs_apply_xform(&((SceneBuilder *)user)->gs, xf_from_pbrt_m16(m), true);
+    SceneBuilder *b = (SceneBuilder *)user;
+    gs_apply_xform(&b->gs, xf_from_pbrt_m16(m, b->in_world), true);
 }
 
 static void cb_concat_transform(void *user, const Float m[16], PbrtFileLoc loc) {
     (void)loc;
-    gs_apply_xform(&((SceneBuilder *)user)->gs, xf_from_pbrt_m16(m), false);
+    SceneBuilder *b = (SceneBuilder *)user;
+    gs_apply_xform(&b->gs, xf_from_pbrt_m16(m, b->in_world), false);
 }
 
 static void cb_coordinate_system(void *user, const char *name, PbrtFileLoc loc) {
@@ -3382,8 +3420,8 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
         builder_set_err(b, b->cam_loc, "Camera shutterclose must exceed shutteropen.");
         return false;
     }
-    if (b->camera_transform_failed) {
-        builder_set_err(b, b->cam_loc, "Animated camera transform cannot be decomposed.");
+    if (b->camera_transform_error) {
+        builder_set_err(b, b->cam_loc, "%s", b->camera_transform_error);
         return false;
     }
 

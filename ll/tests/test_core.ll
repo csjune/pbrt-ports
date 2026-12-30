@@ -2365,6 +2365,57 @@ done:
   ret void
 }
 
+declare float @pbrt_pc2d_pdf(ptr, %struct.Vec2f)
+
+; The two 2^-53 texels each round away in a left-to-right double sum.
+; Grouping the last row first changes the compensated PDF in both precisions.
+define internal void @check_infinite_average() nounwind {
+entry:
+  %light = alloca %struct.PbrtLight, align 32
+  %img = alloca %struct.PbrtImage, align 8
+  %rc = call i32 @lml_img_init(ptr %img, i32 2, i32 2, i32 3, i32 2, i32 0)
+  %ok = icmp ne i32 %rc, 0
+  call void @c_check(i1 %ok)
+  br i1 %ok, label %init, label %end
+init:
+  %ulp = fdiv float 1.0, 16777216.0
+  %bright = fadd float 0.5, %ulp
+  %tiny = fdiv float 1.0, 9007199254740992.0
+  br label %fill
+fill:
+  %ch = phi i32 [ 0, %init ], [ %next, %fill ]
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 0, i32 %ch, float 1.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 0, i32 %ch, float %bright)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 1, i32 %ch, float %tiny)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 1, i32 %ch, float %tiny)
+  %next = add i32 %ch, 1
+  %more = icmp ult i32 %next, 3
+  br i1 %more, label %fill, label %prepare
+prepare:
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 32
+  store i32 5, ptr %light
+  %aux = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 11
+  store ptr %img, ptr %aux
+  call void @pbrt_light_preprocess(ptr %light, ptr null, %struct.Bounds3f zeroinitializer)
+  %cp = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %comp = load ptr, ptr %cp
+  %pdf = call float @pbrt_pc2d_pdf(ptr %comp, %struct.Vec2f { float 0.75, float 0.25 })
+  %sum = fadd float 1.0, %bright
+  %avg = fmul float 0.25, %sum
+  %left = fsub float 1.0, %avg
+  %right = fsub float %bright, %avg
+  %both = fadd float %left, %right
+  %integral = fmul float 0.25, %both
+  %want = fdiv float %right, %integral
+  %eq = fcmp oeq float %pdf, %want
+  call void @c_check(i1 %eq)
+  call void @pbrt_light_free(ptr %light)
+  call void @lml_img_free(ptr %img)
+  br label %end
+end:
+  ret void
+}
+
 define internal void @test_light_tree_probes() nounwind {
 entry:
   ; Skip the cheaper X bucket 0; scan from both ends when partitioning.
@@ -2376,6 +2427,7 @@ entry:
   ; Collinear points force equal splitting; far lights set the 16-bit grid.
   call void @c_begin(ptr @n_sky_pdf)
   call void @check_infinite_pdf()
+  call void @check_infinite_average()
   call void @c_end()
   call void @c_begin(ptr @n_tree_quant)
   call void @check_directional_pmf()

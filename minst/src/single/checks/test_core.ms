@@ -1594,6 +1594,38 @@ fn check_infinite_pdf() {
     lights.pc2d_free(dist)
 }
 
+// Adding the two 2^-53 texels one by one rounds each away in double.
+// A separate sum of the second row changes both compensated PDFs.
+fn check_infinite_average() {
+    let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let light = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    let ready = ffi.lml_img_init(img, 2, 2, 3, 2, 0) != 0
+    c_check(ready)
+    if !ready { return }
+    let bright = 0.5 as f32 + 1.0 as f32 / 16777216.0 as f32
+    let tiny = 1.0 as f32 / 9007199254740992.0 as f32
+    var ch: i32 = 0
+    while ch < 3 {
+        ffi.lml_img_set_channel(img, 0, 0, ch, 1.0)
+        ffi.lml_img_set_channel(img, 1, 0, ch, bright)
+        ffi.lml_img_set_channel(img, 0, 1, ch, tiny)
+        ffi.lml_img_set_channel(img, 1, 1, ch, tiny)
+        ch = ch + 1
+    }
+    mem.fill(light, 0, layout.PBRT_LIGHT_SIZE)
+    mem.store_i32(light + layout.PBRT_LIGHT_KIND, 5)
+    mem.store_usize(light + layout.PBRT_LIGHT_AUX, img)
+    light_setup.light_preprocess(light, 0, rec.zero_bounds3f())
+    let comp = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
+    let pdf = lights.pc2d_pdf(comp, rec.Vec2f { x: 0.75, y: 0.25 })
+    let right = bright
+    let avg = (1.0 as f32 + right) * 0.25 as f32
+    let integral = ((1.0 as f32 - avg) + (right - avg)) * 0.25 as f32
+    c_check(pdf == (right - avg) / integral)
+    lights.light_free(light)
+    ffi.lml_img_free(img)
+}
+
 fn test_light_tree_probes() {
     c_begin(mem.literal("core/light_tree_ordering"))
     let p: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 2.0 as f32)
@@ -1602,6 +1634,7 @@ fn test_light_tree_probes() {
     c_end()
     c_begin(mem.literal("core/infinite_pdf"))
     check_infinite_pdf()
+    check_infinite_average()
     c_end()
     c_begin(mem.literal("core/light_tree_quantized"))
     check_directional_pmf()

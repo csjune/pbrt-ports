@@ -583,17 +583,10 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
                 return
             }
             let darr: usize = ffi.lml_alloc(npix * 8 as i64)
-            let rs_b: i64 = h64 << 3
-            let rm_b: i64 = h64 * 8 as i64
-            let row_sums: usize = ffi.lml_alloc(rs_b)
-            let row_maxs: usize = ffi.lml_alloc(rm_b)
-            let da_null: bool = darr == 0
-            let rs_null: bool = row_sums == 0
-            let rm_null: bool = row_maxs == 0
-            if (da_null || rs_null) || rm_null {
+            let row_any = ffi.lml_alloc(h64 * 4 as i64)
+            if darr == 0 || row_any == 0 {
                 ffi.lml_free(darr)
-                ffi.lml_free(row_sums)
-                ffi.lml_free(row_maxs)
+                ffi.lml_free(row_any)
                 return
             }
             let ipix_p: usize = img + layout.PBRT_IMAGE_PIXELS
@@ -612,49 +605,31 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
             let ep1: bool = h > 1
             let ep2: bool = ethr > 1
             let epar: bool = (ep0 && ep1) && ep2
-            var ry: i64 = 0
-            var dsum_d0: f64 = 0.0
-            var mrgb0: f64 = 0.0
             if epar {
                 mem.store_usize(ep_ctx + layout.ENV_PREP_CTX_DISTRIBUTION, darr)
                 mem.store_usize(ep_ctx + layout.ENV_PREP_CTX_PIXELS, ipix)
                 mem.store_usize(ep_ctx + layout.ENV_PREP_CTX_IMAGE, img)
-                mem.store_usize(ep_ctx + layout.ENV_PREP_CTX_ROW_SUMS, row_sums)
-                mem.store_usize(ep_ctx + layout.ENV_PREP_CTX_ROW_MAXIMA, row_maxs)
                 mem.store_i64(ep_ctx + layout.ENV_PREP_CTX_WIDTH, w64)
                 mem.store_i64(ep_ctx + layout.ENV_PREP_CTX_CHANNELS, ich64)
                 mem.store_i32(ep_ctx + layout.ENV_PREP_CTX_MODE, emode)
                 let ech0: i64 = h64 / (ethr as i64 << 2)
                 let echunk: i64 = if ech0 < 1 { 1 } else { ech0 }
                 ffi.lml_parallel_for(0, h64, echunk, mem.function(env_map.env_prep_worker), ep_ctx)
-                ry = 0
-                dsum_d0 = 0.0
-                mrgb0 = 0.0
             } else {
-                env_map.env_prep_rows(darr, ipix, img, row_sums, row_maxs, w64, ich64, emode, 0, h64)
-                ry = 0
-                dsum_d0 = 0.0
-                mrgb0 = 0.0
+                env_map.env_prep_rows(darr, ipix, img, w64, ich64, emode, 0, h64)
             }
+            // ImageInfiniteLight accumulates all texels in sequence in double.
+            // Row sums can change the samples and the layered BSDF seeds.
             var dsum_d: f64 = 0.0
-            loop {
-                let rsv: f64 = mem.load_f64(row_sums + ry as usize * 8)
-                let rmv: f64 = mem.load_f64(row_maxs + ry as usize * 8)
-                dsum_d = dsum_d0 + rsv
-                let mrgb: f64 = env_map.fmax_z(mrgb0, rmv)
-                let ry_n: i64 = ry + 1
-                if !(ry_n < h64) {
-                    break
-                }
-                ry = ry_n
-                dsum_d0 = dsum_d
-                mrgb0 = mrgb
+            var texel: i64 = 0
+            while texel < npix {
+                dsum_d = dsum_d + mem.load_f64(darr + texel as usize * 8)
+                texel = texel + 1
             }
-            ffi.lml_free(row_sums)
             let pc2_sz: i64 = layout.PIECEWISE_CONSTANT2D_SIZE as i64
             let pc2_full: usize = ffi.lml_alloc_zero_with_hugepage_hint(pc2_sz)
             if pc2_full == 0 {
-                ffi.lml_free(row_maxs)
+                ffi.lml_free(row_any)
                 ffi.lml_free(darr)
                 mem.store_usize(f12, 0)
                 mem.store_usize(f13, 0)
@@ -662,7 +637,7 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
             }
             let ok_f: i32 = pc2d_init(pc2_full, darr, w, h)
             if ok_f == 0 {
-                ffi.lml_free(row_maxs)
+                ffi.lml_free(row_any)
                 ffi.lml_free(pc2_full)
                 ffi.lml_free(darr)
                 mem.store_usize(f12, 0)
@@ -676,7 +651,7 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
             var any_pos0: i32 = 0
             if epar {
                 mem.store_usize(ec_ctx + layout.ENV_COMP_CTX_DISTRIBUTION, darr)
-                mem.store_usize(ec_ctx + layout.ENV_COMP_CTX_ROW_ACTIVE, row_maxs)
+                mem.store_usize(ec_ctx + layout.ENV_COMP_CTX_ROW_ACTIVE, row_any)
                 mem.store_i64(ec_ctx + layout.ENV_COMP_CTX_WIDTH, w64)
                 mem.store_f64(ec_ctx + layout.ENV_COMP_CTX_AVERAGE, avg)
                 let cch0_c: i64 = h64 / (ethr as i64 << 2)
@@ -685,13 +660,13 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
                 cy = 0
                 any_pos0 = 0
             } else {
-                env_map.env_comp_rows(darr, row_maxs, w64, avg, 0, h64)
+                env_map.env_comp_rows(darr, row_any, w64, avg, 0, h64)
                 cy = 0
                 any_pos0 = 0
             }
             var any_pos: i32 = 0
             loop {
-                let cav_i: i32 = mem.load_i32(row_maxs + cy as usize * 4)
+                let cav_i: i32 = mem.load_i32(row_any + cy as usize * 4)
                 any_pos = any_pos0 | cav_i
                 let cy_n: i64 = cy + 1
                 if !(cy_n < h64) {
@@ -700,7 +675,7 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
                 cy = cy_n
                 any_pos0 = any_pos
             }
-            ffi.lml_free(row_maxs)
+            ffi.lml_free(row_any)
             if any_pos == 0 {
                 var oi: i64 = 0
                 loop {

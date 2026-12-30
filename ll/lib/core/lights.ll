@@ -96,7 +96,7 @@ declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct
 
 %struct.Pc2dPackCtx = type { ptr, ptr, ptr, ptr, i64, i64, i32 }
 %struct.Pc2dCdfRowCtx = type { ptr, ptr, ptr, ptr, ptr, i32, i32, float }
-%struct.EnvPrepCtx = type { ptr, ptr, ptr, ptr, ptr, i64, i64, i32 }
+%struct.EnvPrepCtx = type { ptr, ptr, ptr, i64, i64, i32 }
 %struct.EnvCompCtx = type { ptr, ptr, i64, float }
 
 declare ptr @lml_alloc(i64)
@@ -1231,7 +1231,7 @@ entry:
   ret float %lum
 }
 
-define internal void @env_prep_rows(ptr noalias captures(none) %darr, ptr noalias captures(none) %ipix, ptr captures(none) %img, ptr noalias captures(none) %row_sums, ptr noalias captures(none) %row_maxs, i64 %w64, i64 %ich64, i32 %mode, i64 %y0, i64 %y1) nounwind {
+define internal void @env_prep_rows(ptr noalias captures(none) %darr, ptr noalias captures(none) %ipix, ptr captures(none) %img, i64 %w64, i64 %ich64, i32 %mode, i64 %y0, i64 %y1) nounwind {
 entry:
   %empty = icmp sge i64 %y0, %y1
   br i1 %empty, label %done, label %disp
@@ -1247,8 +1247,6 @@ f32_y:
   br label %f32_x
 f32_x:
   %ix32 = phi i64 [ 0, %f32_y ], [ %ix32_n, %f32_x ]
-  %rs32 = phi double [ 0.0, %f32_y ], [ %rs32_n, %f32_x ]
-  %rm32 = phi float [ 0.0, %f32_y ], [ %rm32_n, %f32_x ]
   %idx32 = add nuw nsw i64 %ro32, %ix32
   %off32 = mul nuw nsw i64 %idx32, %ich64
   %ifp0 = getelementptr inbounds float, ptr %ipix, i64 %off32
@@ -1260,24 +1258,15 @@ f32_x:
   %crp32 = call float @fmax_z(float %cr32, float 0.0)
   %cgp32 = call float @fmax_z(float %cg32, float 0.0)
   %cbp32 = call float @fmax_z(float %cb32, float 0.0)
-  %m0_32 = call float @fmax_z(float %crp32, float %cgp32)
-  %m1_32 = call float @fmax_z(float %m0_32, float %cbp32)
-  %rm32_n = call float @fmax_z(float %rm32, float %m1_32)
   %srg32 = fadd float %crp32, %cgp32
   %srgb32 = fadd float %srg32, %cbp32
   %val32 = fdiv float %srgb32, 3.0
   %dp32 = getelementptr inbounds float, ptr %darr, i64 %idx32
   store float %val32, ptr %dp32, align 4
-  %vd32 = fpext float %val32 to double
-  %rs32_n = fadd double %rs32, %vd32
   %ix32_n = add nuw nsw i64 %ix32, 1
   %x32_m = icmp slt i64 %ix32_n, %w64
   br i1 %x32_m, label %f32_x, label %f32_ynext
 f32_ynext:
-  %rsp32 = getelementptr inbounds double, ptr %row_sums, i64 %iy32
-  %rmp32 = getelementptr inbounds float, ptr %row_maxs, i64 %iy32
-  store double %rs32_n, ptr %rsp32, align 8
-  store float %rm32_n, ptr %rmp32, align 4
   %iy32_n = add nuw nsw i64 %iy32, 1
   %y32_m = icmp slt i64 %iy32_n, %y1
   br i1 %y32_m, label %f32_y, label %done
@@ -1288,8 +1277,6 @@ f16_y:
   br label %f16_x
 f16_x:
   %ix16 = phi i64 [ 0, %f16_y ], [ %ix16_n, %f16_x ]
-  %rs16 = phi double [ 0.0, %f16_y ], [ %rs16_n, %f16_x ]
-  %rm16 = phi float [ 0.0, %f16_y ], [ %rm16_n, %f16_x ]
   %idx16 = add nuw nsw i64 %ro16, %ix16
   %off16 = mul nuw nsw i64 %idx16, %ich64
   %ihp0 = getelementptr inbounds half, ptr %ipix, i64 %off16
@@ -1304,24 +1291,15 @@ f16_x:
   %crp16 = call float @fmax_z(float %cr16, float 0.0)
   %cgp16 = call float @fmax_z(float %cg16, float 0.0)
   %cbp16 = call float @fmax_z(float %cb16, float 0.0)
-  %m0_16 = call float @fmax_z(float %crp16, float %cgp16)
-  %m1_16 = call float @fmax_z(float %m0_16, float %cbp16)
-  %rm16_n = call float @fmax_z(float %rm16, float %m1_16)
   %srg16 = fadd float %crp16, %cgp16
   %srgb16 = fadd float %srg16, %cbp16
   %val16 = fdiv float %srgb16, 3.0
   %dp16 = getelementptr inbounds float, ptr %darr, i64 %idx16
   store float %val16, ptr %dp16, align 4
-  %vd16 = fpext float %val16 to double
-  %rs16_n = fadd double %rs16, %vd16
   %ix16_n = add nuw nsw i64 %ix16, 1
   %x16_m = icmp slt i64 %ix16_n, %w64
   br i1 %x16_m, label %f16_x, label %f16_ynext
 f16_ynext:
-  %rsp16 = getelementptr inbounds double, ptr %row_sums, i64 %iy16
-  %rmp16 = getelementptr inbounds float, ptr %row_maxs, i64 %iy16
-  store double %rs16_n, ptr %rsp16, align 8
-  store float %rm16_n, ptr %rmp16, align 4
   %iy16_n = add nuw nsw i64 %iy16, 1
   %y16_m = icmp slt i64 %iy16_n, %y1
   br i1 %y16_m, label %f16_y, label %done
@@ -1333,8 +1311,6 @@ slow_y:
   br label %slow_x
 slow_x:
   %ixs = phi i64 [ 0, %slow_y ], [ %ixs_n, %slow_x ]
-  %rss = phi double [ 0.0, %slow_y ], [ %rss_n, %slow_x ]
-  %rms = phi float [ 0.0, %slow_y ], [ %rms_n, %slow_x ]
   %idxs = add nuw nsw i64 %ros, %ixs
   %ixs32 = trunc i64 %ixs to i32
   %crs = call float @pbrt_image_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 0, i32 3)
@@ -1343,24 +1319,15 @@ slow_x:
   %crps = call float @fmax_z(float %crs, float 0.0)
   %cgps = call float @fmax_z(float %cgs, float 0.0)
   %cbps = call float @fmax_z(float %cbs, float 0.0)
-  %m0_s = call float @fmax_z(float %crps, float %cgps)
-  %m1_s = call float @fmax_z(float %m0_s, float %cbps)
-  %rms_n = call float @fmax_z(float %rms, float %m1_s)
   %srgs = fadd float %crps, %cgps
   %srgbs = fadd float %srgs, %cbps
   %vals = fdiv float %srgbs, 3.0
   %dps = getelementptr inbounds float, ptr %darr, i64 %idxs
   store float %vals, ptr %dps, align 4
-  %vds = fpext float %vals to double
-  %rss_n = fadd double %rss, %vds
   %ixs_n = add nuw nsw i64 %ixs, 1
   %xs_m = icmp slt i64 %ixs_n, %w64
   br i1 %xs_m, label %slow_x, label %slow_ynext
 slow_ynext:
-  %rsps = getelementptr inbounds double, ptr %row_sums, i64 %iys
-  %rmps = getelementptr inbounds float, ptr %row_maxs, i64 %iys
-  store double %rss_n, ptr %rsps, align 8
-  store float %rms_n, ptr %rmps, align 4
   %iys_n = add nuw nsw i64 %iys, 1
   %ys_m = icmp slt i64 %iys_n, %y1
   br i1 %ys_m, label %slow_y, label %done
@@ -1377,17 +1344,13 @@ entry:
   %c3 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ctx, i64 0, i32 3
   %c4 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ctx, i64 0, i32 4
   %c5 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ctx, i64 0, i32 5
-  %c6 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ctx, i64 0, i32 6
-  %c7 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ctx, i64 0, i32 7
   %darr = load ptr, ptr %c0, align 8
   %ipix = load ptr, ptr %c1, align 8
   %img = load ptr, ptr %c2, align 8
-  %row_sums = load ptr, ptr %c3, align 8
-  %row_maxs = load ptr, ptr %c4, align 8
-  %w64 = load i64, ptr %c5, align 8
-  %ich64 = load i64, ptr %c6, align 8
-  %mode = load i32, ptr %c7, align 4
-  call void @env_prep_rows(ptr %darr, ptr %ipix, ptr %img, ptr %row_sums, ptr %row_maxs, i64 %w64, i64 %ich64, i32 %mode, i64 %y0, i64 %y1)
+  %w64 = load i64, ptr %c3, align 8
+  %ich64 = load i64, ptr %c4, align 8
+  %mode = load i32, ptr %c5, align 4
+  call void @env_prep_rows(ptr %darr, ptr %ipix, ptr %img, i64 %w64, i64 %ich64, i32 %mode, i64 %y0, i64 %y1)
   ret void
 }
 
@@ -1956,20 +1919,15 @@ img_alloc:
 img_alloc_go:
   %db = mul i64 %npix, ptrtoint (ptr getelementptr (float, ptr null, i32 1) to i64)
   %darr = call ptr @lml_alloc(i64 %db)
-  %rs_b = shl i64 %h64, 3
-  %rm_b = mul i64 %h64, ptrtoint (ptr getelementptr (float, ptr null, i32 1) to i64)
-  %row_sums = call ptr @lml_alloc(i64 %rs_b)
-  %row_maxs = call ptr @lml_alloc(i64 %rm_b)
+  %row_bytes = shl i64 %h64, 2
+  %row_any = call ptr @lml_alloc(i64 %row_bytes)
   %da_null = icmp eq ptr %darr, null
-  %rs_null = icmp eq ptr %row_sums, null
-  %rm_null = icmp eq ptr %row_maxs, null
-  %a01 = or i1 %da_null, %rs_null
-  %any_oom = or i1 %a01, %rm_null
+  %rows_null = icmp eq ptr %row_any, null
+  %any_oom = or i1 %da_null, %rows_null
   br i1 %any_oom, label %img_oom_pre, label %img_meta_ld
 img_oom_pre:
   call void @lml_free(ptr %darr)
-  call void @lml_free(ptr %row_sums)
-  call void @lml_free(ptr %row_maxs)
+  call void @lml_free(ptr %row_any)
   br label %done
 img_meta_ld:
   %ich_p = getelementptr inbounds %struct.PbrtImage, ptr %img, i64 0, i32 2
@@ -2002,16 +1960,12 @@ img_prep_par:
   %ek3 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ep_ctx, i64 0, i32 3
   %ek4 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ep_ctx, i64 0, i32 4
   %ek5 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ep_ctx, i64 0, i32 5
-  %ek6 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ep_ctx, i64 0, i32 6
-  %ek7 = getelementptr inbounds %struct.EnvPrepCtx, ptr %ep_ctx, i64 0, i32 7
   store ptr %darr, ptr %ek0, align 8
   store ptr %ipix, ptr %ek1, align 8
   store ptr %img, ptr %ek2, align 8
-  store ptr %row_sums, ptr %ek3, align 8
-  store ptr %row_maxs, ptr %ek4, align 8
-  store i64 %w64, ptr %ek5, align 8
-  store i64 %ich64, ptr %ek6, align 8
-  store i32 %emode, ptr %ek7, align 4
+  store i64 %w64, ptr %ek3, align 8
+  store i64 %ich64, ptr %ek4, align 8
+  store i32 %emode, ptr %ek5, align 4
   %ethr64 = sext i32 %ethr to i64
   %et4 = shl nuw nsw i64 %ethr64, 2
   %ech0 = sdiv i64 %h64, %et4
@@ -2020,30 +1974,28 @@ img_prep_par:
   call void @lml_parallel_for(i64 0, i64 %h64, i64 %echunk, ptr @env_prep_worker, ptr %ep_ctx)
   br label %iy_reduce
 img_prep_ser:
-  call void @env_prep_rows(ptr %darr, ptr %ipix, ptr %img, ptr %row_sums, ptr %row_maxs, i64 %w64, i64 %ich64, i32 %emode, i64 0, i64 %h64)
+  call void @env_prep_rows(ptr %darr, ptr %ipix, ptr %img, i64 %w64, i64 %ich64, i32 %emode, i64 0, i64 %h64)
   br label %iy_reduce
 iy_reduce:
-  %ry = phi i64 [ 0, %img_prep_par ], [ 0, %img_prep_ser ], [ %ry_n, %iy_reduce ]
+  ; ImageInfiniteLight uses std::accumulate with a double initial value.
+  ; Row sums change the compensated PDF and can change layered BSDF seeds.
+  %texel = phi i64 [ 0, %img_prep_par ], [ 0, %img_prep_ser ], [ %next_texel, %iy_reduce ]
   %dsum_d0 = phi double [ 0.0, %img_prep_par ], [ 0.0, %img_prep_ser ], [ %dsum_d, %iy_reduce ]
-  %mrgb0 = phi float [ 0.0, %img_prep_par ], [ 0.0, %img_prep_ser ], [ %mrgb, %iy_reduce ]
-  %rsp_r = getelementptr inbounds double, ptr %row_sums, i64 %ry
-  %rmp_r = getelementptr inbounds float, ptr %row_maxs, i64 %ry
-  %rsv = load double, ptr %rsp_r, align 8
-  %rmv = load float, ptr %rmp_r, align 4
-  %dsum_d = fadd double %dsum_d0, %rsv
-  %mrgb = call float @fmax_z(float %mrgb0, float %rmv)
-  %ry_n = add nuw nsw i64 %ry, 1
-  %ry_m = icmp slt i64 %ry_n, %h64
-  br i1 %ry_m, label %iy_reduce, label %iy_done
+  %weight_p = getelementptr inbounds float, ptr %darr, i64 %texel
+  %weight = load float, ptr %weight_p, align 4
+  %weight_d = fpext float %weight to double
+  %dsum_d = fadd double %dsum_d0, %weight_d
+  %next_texel = add nuw nsw i64 %texel, 1
+  %more_texels = icmp ult i64 %next_texel, %npix
+  br i1 %more_texels, label %iy_reduce, label %iy_done
 iy_done:
-  call void @lml_free(ptr %row_sums)
   %pc2_sz_p = getelementptr %struct.PiecewiseConstant2D, ptr null, i64 1
   %pc2_sz = ptrtoint ptr %pc2_sz_p to i64
   %pc2_full = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pc2_sz)
   %pf_null = icmp eq ptr %pc2_full, null
   br i1 %pf_null, label %img_fail_full, label %img_init_full
 img_fail_full:
-  call void @lml_free(ptr %row_maxs)
+  call void @lml_free(ptr %row_any)
   call void @lml_free(ptr %darr)
   store ptr null, ptr %f12, align 8
   store ptr null, ptr %f13, align 8
@@ -2053,7 +2005,7 @@ img_init_full:
   %ok_f_bad = icmp eq i32 %ok_f, 0
   br i1 %ok_f_bad, label %img_fail_finit, label %img_full_ok
 img_fail_finit:
-  call void @lml_free(ptr %row_maxs)
+  call void @lml_free(ptr %row_any)
   call void @lml_free(ptr %pc2_full)
   call void @lml_free(ptr %darr)
   store ptr null, ptr %f12, align 8
@@ -2062,7 +2014,7 @@ img_fail_finit:
 img_full_ok:
   call void @pc2d_attach_rgb_pack(ptr %pc2_full, ptr %img)
   store ptr %pc2_full, ptr %f12, align 8
-  ; Compensated distribution: max(v - avg, 0) (parallelized by rows, reusing row_maxs as i32 row_any)
+  ; Compensated distribution: max(v - avg, 0) (parallelized by rows)
   %npix_d = sitofp i64 %npix to double
   %avg_d = fdiv double %dsum_d, %npix_d
   %avg = fptrunc double %avg_d to float
@@ -2073,7 +2025,7 @@ comp_par:
   %ck2 = getelementptr inbounds %struct.EnvCompCtx, ptr %ec_ctx, i64 0, i32 2
   %ck3 = getelementptr inbounds %struct.EnvCompCtx, ptr %ec_ctx, i64 0, i32 3
   store ptr %darr, ptr %ck0, align 8
-  store ptr %row_maxs, ptr %ck1, align 8
+  store ptr %row_any, ptr %ck1, align 8
   store i64 %w64, ptr %ck2, align 8
   store float %avg, ptr %ck3, align 4
   %cthr64_c = sext i32 %ethr to i64
@@ -2084,19 +2036,19 @@ comp_par:
   call void @lml_parallel_for(i64 0, i64 %h64, i64 %cchunk_c, ptr @env_comp_worker, ptr %ec_ctx)
   br label %comp_red
 comp_ser:
-  call void @env_comp_rows(ptr %darr, ptr %row_maxs, i64 %w64, float %avg, i64 0, i64 %h64)
+  call void @env_comp_rows(ptr %darr, ptr %row_any, i64 %w64, float %avg, i64 0, i64 %h64)
   br label %comp_red
 comp_red:
   %cy = phi i64 [ 0, %comp_par ], [ 0, %comp_ser ], [ %cy_n, %comp_red ]
   %any_pos0 = phi i32 [ 0, %comp_par ], [ 0, %comp_ser ], [ %any_pos, %comp_red ]
-  %cap = getelementptr inbounds i32, ptr %row_maxs, i64 %cy
+  %cap = getelementptr inbounds i32, ptr %row_any, i64 %cy
   %cav_i = load i32, ptr %cap, align 4
   %any_pos = or i32 %any_pos0, %cav_i
   %cy_n = add nuw nsw i64 %cy, 1
   %cy_m = icmp slt i64 %cy_n, %h64
   br i1 %cy_m, label %comp_red, label %comp_chk
 comp_chk:
-  call void @lml_free(ptr %row_maxs)
+  call void @lml_free(ptr %row_any)
   %all_z = icmp eq i32 %any_pos, 0
   br i1 %all_z, label %fill_ones, label %build_comp
 fill_ones:

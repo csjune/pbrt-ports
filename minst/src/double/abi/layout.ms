@@ -268,12 +268,10 @@ pub const ENV_COMP_CTX_SIZE: usize = 32
 pub const ENV_PREP_CTX_DISTRIBUTION: usize = 0
 pub const ENV_PREP_CTX_PIXELS: usize = 8
 pub const ENV_PREP_CTX_IMAGE: usize = 16
-pub const ENV_PREP_CTX_ROW_SUMS: usize = 24
-pub const ENV_PREP_CTX_ROW_MAXIMA: usize = 32
-pub const ENV_PREP_CTX_WIDTH: usize = 40
-pub const ENV_PREP_CTX_CHANNELS: usize = 48
-pub const ENV_PREP_CTX_MODE: usize = 56
-pub const ENV_PREP_CTX_SIZE: usize = 64
+pub const ENV_PREP_CTX_WIDTH: usize = 24
+pub const ENV_PREP_CTX_CHANNELS: usize = 32
+pub const ENV_PREP_CTX_MODE: usize = 40
+pub const ENV_PREP_CTX_SIZE: usize = 48
 
 pub const EXR_AUX_CTX_AUX: usize = 0
 pub const EXR_AUX_CTX_RGBW: usize = 8

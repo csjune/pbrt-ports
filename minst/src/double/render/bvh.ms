@@ -2673,7 +2673,7 @@ fn leaf_range(pack: usize, index: i32, tag: i32, ro: rec.Vec3f, rd: rec.Vec3f, l
     let first: i32 = mem.load_i32(node + layout.LINEAR_BVH_NODE_OFFSET)
     let initial: bool = state == 0 || mem.load_i32(state + layout.MBVH8_HIT_STATE_HIT) == 0
     let accept: bool = intersection.leaf_hit(codec.read_bounds3f(node), ro, rd, limit, initial)
-    return LeafRange { first: first, count: if accept { leaf_count(node + layout.LINEAR_BVH_NODE_COUNT) } else { 0 } }
+    return LeafRange { first, count: if accept { leaf_count(node + layout.LINEAR_BVH_NODE_COUNT) } else { 0 } }
 }
 
 fn mbvh8_collapse_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, prims: usize, meshes: usize, curves_2: usize, shapes_2: usize, has_tex: i32, mbvh_nodes: usize, mbvh_cnt_p: usize, tri8_verts: usize, tri8_base: usize, tri8_prims: usize, tri8_cnt_p: usize, tri8_tri_cnt_p: usize, alpha_verts: usize, alpha_base: usize, alpha_lanes: usize, alpha_cnt_p: usize, alpha_tri_cnt_p: usize, hot_curves: usize, hc_cnt_p: usize, hot_blps: usize, blp_cnt_p: usize) -> i32 {
@@ -4415,7 +4415,7 @@ fn tri8_query(blk: usize, bi: i32, alpha: bool, mask: u8, pack: usize, bvh: usiz
             if state == 0 { return 1 }
             mem.store_i32(state + layout.MBVH8_HIT_STATE_WIN_KIND, 1)
             mem.store_i32(state + layout.MBVH8_HIT_STATE_HIT, 1)
-            mem.store_i32(state + layout.MBVH8_HIT_STATE_WINNING, if alpha { bi ^ -1 } else { bi })
+            mem.store_i32(state + layout.MBVH8_HIT_STATE_WINNING, if alpha { bi ^ - 1 } else { bi })
             mem.store_i32(state + layout.MBVH8_HIT_STATE_LANE, lane as i32)
             mem.store_i32(state + layout.MBVH8_HIT_STATE_WIN_MID, mid)
             mem.store_i32(state + layout.MBVH8_HIT_STATE_WIN_TID, tid)

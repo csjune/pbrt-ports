@@ -1756,6 +1756,13 @@ fn camera_ray_at_offset(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_time
     return r
 }
 
+// Inverse screen and raster scales round independently. Use the same
+// matrix columns for the origin and the orthographic camera footprint.
+fn ortho_raster_step(low: f32, high: f32, resolution: f32, sign: f32) -> f32 {
+    let screen = 1.0 as f32 / (1.0 as f32 / (high - low))
+    return screen * (sign / resolution)
+}
+
 fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_time: f32, axis: i32, out_weight: usize, out_pdf_dir: usize) -> rec.Ray {
     let ro_out: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let rd_out: usize = mem.stack(layout.VEC3F_SIZE, 16)
@@ -1796,11 +1803,8 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     var dc: rec.Vec3f = rec.zero_vec3f()
     match kind {
         1 => {
-            // Reproduce screenFromRaster's matrix composition and rounding.
-            let dx = 1.0 as f32 / (1.0 as f32 / (sx1 - sx0))
-            let dy = 1.0 as f32 / (1.0 as f32 / (sy1 - sy0))
-            let osx = (dx * (1.0 as f32 / rxf)) * px + sx0
-            let osy = (dy * (-1.0 as f32 / ryf)) * py + sy1
+            let osx = ortho_raster_step(sx0, sx1, rxf, 1.0) * px + sx0
+            let osy = ortho_raster_step(sy0, sy1, ryf, -1.0) * py + sy1
             let oo = linalg_shims.vec3_make(osx, osy, 0.0)
             let od: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
             ro_c = oo
@@ -2614,9 +2618,6 @@ pub fn camera_diff_scale(spp: i32) -> f32 {
 
 // Precompute camera minimum position/direction differentials matching pbrt-v4 CameraBase::FindMinimumDifferentials
 pub fn camera_find_min_diffs(cam: usize, out_md: usize) {
-    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
-    let mid = camera_sample_time(cam, 0.5)
-    let f1_mi = animated.transform_at(cam, mid, frame) + layout.TRANSFORM_INVERSE
     let rx_i: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X)
     let ry_i: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y)
     let rx_ok: bool = rx_i > 0
@@ -2625,6 +2626,26 @@ pub fn camera_find_min_diffs(cam: usize, out_md: usize) {
     let ryc: i32 = if ry_ok { ry_i } else { 1 }
     let rxf: f32 = rxc as f32
     let ryf: f32 = ryc as f32
+    // A zero-aperture orthographic camera has constant camera-space
+    // steps. The minimum of 512 rounded subtractions would shrink them.
+    let kind = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
+    let lens = mem.load_f32(cam + layout.PBRT_CAMERA_LENS_RADIUS)
+    if kind == 1 && lens <= 0.0 {
+        let x0 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X0)
+        let x1 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X1)
+        let y0 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y0)
+        let y1 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y1)
+        let ox = ortho_raster_step(x0, x1, rxf, 1.0)
+        let oy = ortho_raster_step(y0, y1, ryf, -1.0)
+        codec.write_vec3f(out_md + layout.PBRT_CAM_MIN_DIFF_DX_POSITION, rec.Vec3f { x: ox, y: 0.0, z: 0.0 })
+        codec.write_vec3f(out_md + layout.PBRT_CAM_MIN_DIFF_DY_POSITION, rec.Vec3f { x: 0.0, y: oy, z: 0.0 })
+        codec.write_vec3f(out_md + layout.PBRT_CAM_MIN_DIFF_DX_DIRECTION, rec.zero_vec3f())
+        codec.write_vec3f(out_md + layout.PBRT_CAM_MIN_DIFF_DY_DIRECTION, rec.zero_vec3f())
+        return
+    }
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let mid = camera_sample_time(cam, 0.5)
+    let f1_mi = animated.transform_at(cam, mid, frame) + layout.TRANSFORM_INVERSE
     let ul0: rec.Vec2f = rec.Vec2f { x: 0.5 as f32, y: 0.0 }
     let ulens: rec.Vec2f = vec.with_vec2f_1(ul0, 0.5 as f32)
     var i: i32 = 0

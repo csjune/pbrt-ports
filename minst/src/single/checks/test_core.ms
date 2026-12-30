@@ -6,6 +6,7 @@ use checks.scene_files
 use formats.image_io
 use integrators.bdpt
 use integrators.path
+use integrators.wavefront
 use integrators.sppm
 use integrators.volpath
 use numeric.lanes as vec
@@ -2515,6 +2516,75 @@ fn test_specular_differentials() {
 
 // CPU v4 picks the first child at a point and the second with the
 // projected checkerboard footprint, in both precisions.
+// Same orthographic footprint as v4. Filtering a nested checker over a
+// full period chooses the solid child; point sampling chooses the interface.
+fn test_wavefront_mix_footprint() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 4)
+    let md = mem.stack(layout.PBRT_CAM_MIN_DIFF_SIZE, 4)
+    c_begin(mem.literal("core/wavefront_mix_footprint"))
+    scene.scene_init(sc)
+    let rc = parser.parse_scene_file(mem.literal("tests/data/wavefront-mix.pbrt"), sc)
+    let n = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    let ready = rc != 0 && n == 5
+    c_check(ready)
+    if ready {
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        let tex = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        let cam = sc + layout.PBRT_SCENE_CAMERA
+        film_camera.camera_find_min_diffs(cam, md)
+        let z = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        codec.write_surface_interaction(si, rec.zero_surface_interaction())
+        codec.write_vec3f(si, rec.Vec3f { x: 0.0, y: 0.0, z: 2.0 })
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_WO, rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 })
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_NORMAL, z)
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 })
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_DPDU, rec.Vec3f { x: 0.0625, y: 0.0, z: 0.0 })
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_DPDV, rec.Vec3f { x: 0.0, y: 0.0625, z: 0.0 })
+        codec.write_vec2f(si + layout.SURFACE_INTERACTION_UV, rec.Vec2f { x: 0.25, y: 0.25 })
+        let mid = si + layout.SURFACE_INTERACTION_MATERIAL
+        mem.store_i32(mid, 4)
+        let scale = wavefront.texture_diff_scale(sc)
+        let filtered = wavefront.prepare_hit(mats, n, tex, si, cam, md, scale, 0.25, z, -1)
+        c_check(mem.load_i32(mid) == 2)
+        c_check(filtered.flag)
+        c_check(filtered.value.uv.x == 2.0 && filtered.value.uv.w == -2.0)
+        c_check(filtered.value.dpdx.x == 0.125)
+        mem.store_i32(mid, 4)
+        wavefront.prepare_hit(mats, n, tex, si, cam, md, scale, 0.25, z, 0)
+        c_check(mem.load_i32(mid) == 2)
+        mem.store_i32(sc + layout.PBRT_SCENE_DISABLED_JITTER_MASK, 5)
+        mem.store_i32(mid, 4)
+        let off = wavefront.texture_diff_scale(sc)
+        let point = wavefront.prepare_hit(mats, n, tex, si, cam, md, off, 0.25, z, 0)
+        c_check(mem.load_i32(mid) == 1)
+        c_check(point.value.dpdx.x == 0.0)
+        c_check(point.value.geometric_normal.z == 1.0)
+
+        // The no-aperture footprint is in camera space even with a rotated,
+        // nonuniformly scaled view. A finite lens changes directions instead.
+        let rot = mem.stack(layout.TRANSFORM_SIZE, 32)
+        let stretch = mem.stack(layout.TRANSFORM_SIZE, 32)
+        let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+        let ortho = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+        linalg_shims.xform_rotate_deg(23.0, rec.Vec3f { x: 0.0, y: 1.0, z: 0.0 }, rot)
+        linalg_shims.xform_scale(2.0, 3.0, 4.0, stretch)
+        linalg_shims.xform_mul(rot, stretch, xf)
+        film_camera.camera_init(ortho, 1, xf, 90.0, 12, 8, -0.125, 4.0, 0.0, 1.0, -1, 1, -2.0, 4.0, -3.0, 1.0)
+        film_camera.camera_find_min_diffs(ortho, md)
+        c_check(codec.read_vec3f(md + layout.PBRT_CAM_MIN_DIFF_DX_POSITION).x == 0.5)
+        c_check(codec.read_vec3f(md + layout.PBRT_CAM_MIN_DIFF_DY_POSITION).y == -0.5)
+        c_check(codec.read_vec3f(md + layout.PBRT_CAM_MIN_DIFF_DX_DIRECTION).x == 0.0)
+        film_camera.camera_init(ortho, 1, xf, 90.0, 12, 8, 0.125, 4.0, 0.0, 1.0, -1, 1, -2.0, 4.0, -3.0, 1.0)
+        film_camera.camera_find_min_diffs(ortho, md)
+        c_check(codec.read_vec3f(md + layout.PBRT_CAM_MIN_DIFF_DX_POSITION).x == 0.0)
+        c_check(codec.read_vec3f(md + layout.PBRT_CAM_MIN_DIFF_DY_POSITION).y == 0.0)
+        c_check(codec.read_vec3f(md + layout.PBRT_CAM_MIN_DIFF_DX_DIRECTION).x > 0.0)
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 fn test_path_mix_differentials() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 4)
@@ -4744,6 +4814,7 @@ pub fn test_core_all() {
     test_reg_stratified_2d()
     test_reg_accuracy_parity()
     test_path_mix_differentials()
+    test_wavefront_mix_footprint()
     test_specular_differentials()
     test_reg_parser_556_robust()
     test_filter_table()

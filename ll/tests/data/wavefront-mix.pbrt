@@ -1,0 +1,10 @@
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8 "float cropwindow" [.25 .75 .25 .75]
+Sampler "independent" "integer pixelsamples" 4
+Camera "orthographic"
+WorldBegin
+Texture "mask" "float" "checkerboard" "float tex1" 0 "float tex2" 4
+MakeNamedMaterial "empty" "string type" "interface"
+MakeNamedMaterial "solid" "string type" "diffuse"
+MakeNamedMaterial "inner" "string type" "mix" "string materials" ["empty" "solid"] "texture amount" "mask"
+Material "mix" "string materials" ["empty" "inner"] "float amount" 1
+Shape "disk"

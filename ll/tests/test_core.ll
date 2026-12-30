@@ -3841,6 +3841,127 @@ entry:
 }
 
 declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
+@k_wave_mix = private unnamed_addr constant [29 x i8] c"core/wavefront_mix_footprint\00", align 1
+@k_wave_mask = private unnamed_addr constant [30 x i8] c"tests/data/wavefront-mix.pbrt\00", align 1
+declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
+declare void @pbrt_xform_mul(ptr, ptr, ptr)
+declare float @pbrt_wavefront_diff_scale(ptr) memory(argmem: read)
+declare { %struct.TextureDiffs, i1 } @pbrt_wavefront_prepare_hit(ptr, i32, ptr, ptr, ptr, ptr, float, float, %struct.Vec3f, i32)
+
+; An outer constant leads to a nested checker. At four spp its true
+; footprint covers a full period, but point sampling selects the interface.
+define internal void @test_wavefront_mix_footprint() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %si = alloca %struct.SurfaceInteraction, align 4
+  %md = alloca %struct.PbrtCamMinDiff, align 4
+  %rot = alloca %struct.Transform, align 32
+  %stretch = alloca %struct.Transform, align 32
+  %xf = alloca %struct.Transform, align 32
+  %ortho = alloca %struct.PbrtCamera, align 32
+  call void @c_begin(ptr @k_wave_mix)
+  call void @pbrt_scene_init(ptr %sc)
+  %rc = call i32 @pbrt_parse_scene_file(ptr @k_wave_mask, ptr %sc)
+  %parsed = icmp ne i32 %rc, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %n = load i32, ptr %np, align 4
+  %five = icmp eq i32 %n, 5
+  %ready = and i1 %parsed, %five
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %probe, label %done
+probe:
+  %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %flags = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 48
+  %mats = load ptr, ptr %mp, align 8
+  %tex = load ptr, ptr %tp, align 8
+  call void @pbrt_camera_find_min_diffs(ptr %cam, ptr %md)
+  %z = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %s0 = insertvalue %struct.SurfaceInteraction zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 2.0 }, 0
+  %s1 = insertvalue %struct.SurfaceInteraction %s0, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, 2
+  %s2 = insertvalue %struct.SurfaceInteraction %s1, %struct.Vec3f %z, 3
+  %s3 = insertvalue %struct.SurfaceInteraction %s2, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, 4
+  %s4 = insertvalue %struct.SurfaceInteraction %s3, %struct.Vec3f { float 0.0625, float 0.0, float 0.0 }, 5
+  %s5 = insertvalue %struct.SurfaceInteraction %s4, %struct.Vec3f { float 0.0, float 0.0625, float 0.0 }, 6
+  %s6 = insertvalue %struct.SurfaceInteraction %s5, %struct.Vec2f { float 0.25, float 0.25 }, 7
+  %surface = insertvalue %struct.SurfaceInteraction %s6, i32 4, 9
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  %mid = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %scale = call float @pbrt_wavefront_diff_scale(ptr %sc)
+  %filtered = call { %struct.TextureDiffs, i1 } @pbrt_wavefront_prepare_hit(ptr %mats, i32 %n, ptr %tex, ptr %si, ptr %cam, ptr %md, float %scale, float 0.25, %struct.Vec3f %z, i32 -1)
+  %id = load i32, ptr %mid, align 4
+  %solid = icmp eq i32 %id, 2
+  call void @c_check(i1 %solid)
+  %valid = extractvalue { %struct.TextureDiffs, i1 } %filtered, 1
+  call void @c_check(i1 %valid)
+  %uv = extractvalue { %struct.TextureDiffs, i1 } %filtered, 0, 0
+  %du = extractelement <4 x float> %uv, i32 0
+  %dv = extractelement <4 x float> %uv, i32 3
+  %dx = extractvalue { %struct.TextureDiffs, i1 } %filtered, 0, 1, 0
+  %du_ok = fcmp oeq float %du, 2.0
+  %dv_ok = fcmp oeq float %dv, -2.0
+  %dx_ok = fcmp oeq float %dx, 0.125
+  call void @c_check(i1 %du_ok)
+  call void @c_check(i1 %dv_ok)
+  call void @c_check(i1 %dx_ok)
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  %tracked = call { %struct.TextureDiffs, i1 } @pbrt_wavefront_prepare_hit(ptr %mats, i32 %n, ptr %tex, ptr %si, ptr %cam, ptr %md, float %scale, float 0.25, %struct.Vec3f %z, i32 0)
+  %through = load i32, ptr %mid, align 4
+  %same = icmp eq i32 %through, 2
+  call void @c_check(i1 %same)
+  store i32 5, ptr %flags, align 4
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  %off = call float @pbrt_wavefront_diff_scale(ptr %sc)
+  %unfiltered = call { %struct.TextureDiffs, i1 } @pbrt_wavefront_prepare_hit(ptr %mats, i32 %n, ptr %tex, ptr %si, ptr %cam, ptr %md, float %off, float 0.25, %struct.Vec3f %z, i32 0)
+  %raw = load i32, ptr %mid, align 4
+  %iface = icmp eq i32 %raw, 1
+  %zero = extractvalue { %struct.TextureDiffs, i1 } %unfiltered, 0, 1, 0
+  %point = fcmp oeq float %zero, 0.0
+  %ng = extractvalue { %struct.TextureDiffs, i1 } %unfiltered, 0, 3, 2
+  %normal = fcmp oeq float %ng, 1.0
+  call void @c_check(i1 %iface)
+  call void @c_check(i1 %point)
+  call void @c_check(i1 %normal)
+
+  ; Negative lens radii also use camera-space raster vectors. Rotation
+  ; and anisotropic scale are applied later, during footprint projection.
+  call void @pbrt_xform_rotate_deg(float 23.0, %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %rot)
+  call void @pbrt_xform_scale(float 2.0, float 3.0, float 4.0, ptr %stretch)
+  call void @pbrt_xform_mul(ptr %rot, ptr %stretch, ptr %xf)
+  call void @pbrt_camera_init(ptr %ortho, i32 1, ptr %xf, float 90.0, i32 12, i32 8, float -0.125, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -2.0, float 4.0, float -3.0, float 1.0)
+  call void @pbrt_camera_find_min_diffs(ptr %ortho, ptr %md)
+  %parallel = load %struct.PbrtCamMinDiff, ptr %md, align 4
+  %step_x = extractvalue %struct.PbrtCamMinDiff %parallel, 0, 0
+  %step_y = extractvalue %struct.PbrtCamMinDiff %parallel, 1, 1
+  %turn_x = extractvalue %struct.PbrtCamMinDiff %parallel, 2, 0
+  %step_x_ok = fcmp oeq float %step_x, 0.5
+  %step_y_ok = fcmp oeq float %step_y, -0.5
+  %parallel_ok = fcmp oeq float %turn_x, 0.0
+  call void @c_check(i1 %step_x_ok)
+  call void @c_check(i1 %step_y_ok)
+  call void @c_check(i1 %parallel_ok)
+
+  ; A finite lens shares the origin and changes the direction instead.
+  call void @pbrt_camera_init(ptr %ortho, i32 1, ptr %xf, float 90.0, i32 12, i32 8, float 0.125, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -2.0, float 4.0, float -3.0, float 1.0)
+  call void @pbrt_camera_find_min_diffs(ptr %ortho, ptr %md)
+  %focused = load %struct.PbrtCamMinDiff, ptr %md, align 4
+  %lens_x = extractvalue %struct.PbrtCamMinDiff %focused, 0, 0
+  %lens_y = extractvalue %struct.PbrtCamMinDiff %focused, 1, 1
+  %angle = extractvalue %struct.PbrtCamMinDiff %focused, 2, 0
+  %shared_x = fcmp oeq float %lens_x, 0.0
+  %shared_y = fcmp oeq float %lens_y, 0.0
+  %angular = fcmp ogt float %angle, 0.0
+  call void @c_check(i1 %shared_x)
+  call void @c_check(i1 %shared_y)
+  call void @c_check(i1 %angular)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
 @k_path_mix = private unnamed_addr constant [28 x i8] c"core/path_mix_differentials\00", align 1
 @k_mix_mask = private unnamed_addr constant [30 x i8] c"tests/data/mix-footprint.pbrt\00", align 1
 declare { %struct.TextureDiffs, i32 } @pbrt_simple_surface(ptr, i32, ptr, ptr, ptr, ptr, ptr, float, float)
@@ -7478,6 +7599,7 @@ entry:
   call void @test_reg_stratified_2d()
   call void @test_reg_accuracy_parity()
   call void @test_path_mix_differentials()
+  call void @test_wavefront_mix_footprint()
   call void @test_specular_differentials()
   call void @test_reg_parser_556_robust()
   call void @test_filter_table()

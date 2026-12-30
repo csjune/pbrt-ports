@@ -2886,6 +2886,18 @@ entry:
   ret %struct.Ray %r
 }
 
+; Inverse screen and raster scales round independently. Use the same
+; matrix columns for the origin and the orthographic camera footprint.
+define internal float @ortho_raster_step(float %low, float %high, float %resolution, float %sign) nounwind memory(none) alwaysinline {
+entry:
+  %span = fsub float %high, %low
+  %ndc = fdiv float 1.0, %span
+  %screen = fdiv float 1.0, %ndc
+  %raster = fdiv float %sign, %resolution
+  %step = fmul float %screen, %raster
+  ret float %step
+}
+
 define internal %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 %axis, ptr %out_weight, ptr %out_pdf_dir) nounwind {
 entry:
   %ro_out = alloca %struct.Vec3f, align 16
@@ -2954,17 +2966,8 @@ k_persp:
   br label %chk_dof
 
 k_ortho:
-  %odx = fsub float %sx1, %sx0
-  %ody = fsub float %sy1, %sy0
-  ; screenFromRaster has two independently rounded inverse scales.
-  %oinvx = fdiv float 1.0, %odx
-  %oinvy = fdiv float 1.0, %ody
-  %ocx = fdiv float 1.0, %oinvx
-  %ocy = fdiv float 1.0, %oinvy
-  %orx = fdiv float 1.0, %rxf
-  %ory = fdiv float -1.0, %ryf
-  %omx = fmul float %ocx, %orx
-  %omy = fmul float %ocy, %ory
+  %omx = call float @ortho_raster_step(float %sx0, float %sx1, float %rxf, float 1.0)
+  %omy = call float @ortho_raster_step(float %sy0, float %sy1, float %ryf, float -1.0)
   %osx.mul = fmul float %px, %omx
   %osy.mul = fmul float %py, %omy
   %osx = fadd float %sx0, %osx.mul
@@ -4201,9 +4204,6 @@ entry:
 define dso_local void @pbrt_camera_find_min_diffs(ptr captures(none) %cam, ptr captures(none) %out_md) nounwind memory(read, argmem: readwrite) {
 entry:
   %scratch = alloca %struct.Transform, align 32
-  %mid = call float @pbrt_camera_sample_time(ptr %cam, float 0.5)
-  %frame = call ptr @pbrt_camera_transform_at(ptr %cam, float %mid, ptr %scratch)
-  %f1_mi = getelementptr %struct.Transform, ptr %frame, i64 0, i32 1
   %f12 = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 12
   %f13 = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 13
   %rx_i = load i32, ptr %f12, align 4
@@ -4214,20 +4214,49 @@ entry:
   %ryc = select i1 %ry_ok, i32 %ry_i, i32 1
   %rxf = sitofp i32 %rxc to float
   %ryf = sitofp i32 %ryc to float
+  ; A zero-aperture orthographic camera is affine in camera space.
+  ; Taking the minimum of 512 rounded subtractions shrinks its footprint.
+  %kind = load i32, ptr %cam, align 4
+  %ortho = icmp eq i32 %kind, 1
+  %lens_p = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 8
+  %lens = load float, ptr %lens_p, align 4
+  %pinhole = fcmp ole float %lens, 0.0
+  %parallel = and i1 %ortho, %pinhole
+  br i1 %parallel, label %constant, label %sample
+constant:
+  %x0p = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 4
+  %x1p = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 5
+  %y0p = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 6
+  %y1p = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 7
+  %x0 = load float, ptr %x0p, align 4
+  %x1 = load float, ptr %x1p, align 4
+  %y0 = load float, ptr %y0p, align 4
+  %y1 = load float, ptr %y1p, align 4
+  %ox = call float @ortho_raster_step(float %x0, float %x1, float %rxf, float 1.0)
+  %oy = call float @ortho_raster_step(float %y0, float %y1, float %ryf, float -1.0)
+  %ax = insertvalue %struct.PbrtCamMinDiff zeroinitializer, float %ox, 0, 0
+  %ay = insertvalue %struct.PbrtCamMinDiff %ax, float %oy, 1, 1
+  store %struct.PbrtCamMinDiff %ay, ptr %out_md, align 4
+  ret void
+
+sample:
+  %mid = call float @pbrt_camera_sample_time(ptr %cam, float 0.5)
+  %frame = call ptr @pbrt_camera_transform_at(ptr %cam, float %mid, ptr %scratch)
+  %f1_mi = getelementptr %struct.Transform, ptr %frame, i64 0, i32 1
   %ul0 = insertvalue %struct.Vec2f poison, float 0.5, 0
   %ulens = insertvalue %struct.Vec2f %ul0, float 0.5, 1
   br label %loop
 
 loop:
-  %i = phi i32 [ 0, %entry ], [ %i1, %next ]
-  %bpx = phi %struct.Vec3f [ zeroinitializer, %entry ], [ %bpx_n, %next ]
-  %bpy = phi %struct.Vec3f [ zeroinitializer, %entry ], [ %bpy_n, %next ]
-  %bdx = phi %struct.Vec3f [ zeroinitializer, %entry ], [ %bdx_n, %next ]
-  %bdy = phi %struct.Vec3f [ zeroinitializer, %entry ], [ %bdy_n, %next ]
-  %lpx = phi float [ f0x7F800000, %entry ], [ %lpx_n, %next ]
-  %lpy = phi float [ f0x7F800000, %entry ], [ %lpy_n, %next ]
-  %ldx = phi float [ f0x7F800000, %entry ], [ %ldx_n, %next ]
-  %ldy = phi float [ f0x7F800000, %entry ], [ %ldy_n, %next ]
+  %i = phi i32 [ 0, %sample ], [ %i1, %next ]
+  %bpx = phi %struct.Vec3f [ zeroinitializer, %sample ], [ %bpx_n, %next ]
+  %bpy = phi %struct.Vec3f [ zeroinitializer, %sample ], [ %bpy_n, %next ]
+  %bdx = phi %struct.Vec3f [ zeroinitializer, %sample ], [ %bdx_n, %next ]
+  %bdy = phi %struct.Vec3f [ zeroinitializer, %sample ], [ %bdy_n, %next ]
+  %lpx = phi float [ f0x7F800000, %sample ], [ %lpx_n, %next ]
+  %lpy = phi float [ f0x7F800000, %sample ], [ %lpy_n, %next ]
+  %ldx = phi float [ f0x7F800000, %sample ], [ %ldx_n, %next ]
+  %ldy = phi float [ f0x7F800000, %sample ], [ %ldy_n, %next ]
   %done = icmp sge i32 %i, 512
   br i1 %done, label %store_out, label %step
 

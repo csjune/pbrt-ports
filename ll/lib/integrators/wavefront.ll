@@ -217,7 +217,7 @@ declare %struct.Ray @pbrt_spawn_ray_to_point(ptr, %struct.Vec3f)
 
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
-declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
+declare { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, float, float)
 declare %struct.Vec3f @pbrt_direct_light_origin(ptr captures(none), ptr captures(none), i32) nounwind memory(argmem: read)
 declare i32 @pbrt_bsdf_prepare(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>, i32, ptr)
 declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
@@ -366,6 +366,46 @@ restore:
   br label %done
 done:
   ret void
+}
+
+; Texture filtering can be disabled independently of pixel jitter.
+define dso_local float @pbrt_wavefront_diff_scale(ptr captures(none) %sc) nounwind memory(argmem: read) {
+entry:
+  %spp_wfp = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %spp_wfr = load i32, ptr %spp_wfp, align 4
+  %ds_sampled = call float @pbrt_camera_diff_scale(i32 %spp_wfr)
+  %fixed_pixel = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 1)
+  %ds_wfr = select i1 %fixed_pixel, float 1.0, float %ds_sampled
+  %disabled = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 4)
+  %scale = select i1 %disabled, float 0.0, float %ds_wfr
+  ret float %scale
+}
+
+; Resolve nested amounts with the geometric frame and the original hit wo.
+; Wavefront carries no auxiliary rays: use Path's camera fallback and reuse
+; that footprint for the child. Only then restore the medium's ray direction.
+define dso_local { %struct.TextureDiffs, i1 } @pbrt_wavefront_prepare_hit(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, ptr %cam, ptr %md, float %scale, float %time, %struct.Vec3f %rd, i32 %medium) nounwind alwaysinline {
+entry:
+  %idp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %id = load i32, ptr %idp, align 4
+  %exists = icmp ne ptr %mats, null
+  %in_range = icmp ult i32 %id, %n_mats
+  %valid = and i1 %exists, %in_range
+  br i1 %valid, label %inspect, label %done
+inspect:
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %id
+  %kind = load i32, ptr %mat, align 4
+  %mixed = icmp eq i32 %kind, 9
+  %unlikely = call i1 @llvm.expect.i1(i1 %mixed, i1 false)
+  br i1 %unlikely, label %resolve, label %done
+resolve:
+  %result = call { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr %mats, i32 %n_mats, i32 %id, ptr %textures, ptr %si, ptr null, ptr %cam, ptr %md, float %scale, float %time)
+  %projected = insertvalue { %struct.TextureDiffs, i1 } %result, i1 true, 1
+  br label %done
+done:
+  %hit = phi { %struct.TextureDiffs, i1 } [ zeroinitializer, %entry ], [ zeroinitializer, %inspect ], [ %projected, %resolve ]
+  call void @pbrt_wavefront_prepare_surface(ptr %si, %struct.Vec3f %rd, i32 %medium)
+  ret { %struct.TextureDiffs, i1 } %hit
 }
 
 ; Preserve the direction to the clipped point even when the origin moves past it.
@@ -1697,12 +1737,11 @@ step_go:
   %rd = load %struct.Vec3f, ptr %h2, align 4
   %hit_med = load i32, ptr %h3, align 4
 
-  call void @pbrt_wavefront_prepare_surface(ptr %si, %struct.Vec3f %rd, i32 %hit_med)
-  br label %hit_med_ready
-hit_med_ready:
-
   %pid64 = sext i32 %pid to i64
   %st = getelementptr %struct.WfPathState, ptr %states, i64 %pid64
+  %time_slot = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 19
+  %diff_time = load float, ptr %time_slot, align 4
+  %mix = call { %struct.TextureDiffs, i1 } @pbrt_wavefront_prepare_hit(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, ptr %cam_wf, ptr %cam_md, float %diff_scale, float %diff_time, %struct.Vec3f %rd, i32 %hit_med)
   %swl_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 3
   %L_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 4
   %b_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 5
@@ -1742,7 +1781,7 @@ hit_med_ready:
   %si_wo = load %struct.Vec3f, ptr %siwo_p, align 4
   %si_n = load %struct.Vec3f, ptr %sin_p, align 4
   %si_uv = load %struct.Vec2f, ptr %siuv_p, align 4
-  %mat_id0 = load i32, ptr %simat_p, align 4
+  %mat_id = load i32, ptr %simat_p, align 4
   %al_id = load i32, ptr %sial_p, align 4
   %si_tri = load i32, ptr %sitri_p, align 4
 
@@ -1798,33 +1837,14 @@ al_acc:
 after_al:
   ; Interface material pass-through (kind == 6 or out-of-range mat_id)
   %mok0 = icmp ne ptr %mats, null
-  %mok1 = icmp sge i32 %mat_id0, 0
-  %mok2 = icmp slt i32 %mat_id0, %n_mats
+  %mok1 = icmp sge i32 %mat_id, 0
+  %mok2 = icmp slt i32 %mat_id, %n_mats
   %mok01 = and i1 %mok0, %mok1
   %mok = and i1 %mok01, %mok2
   br i1 %mok, label %chk_mk, label %iface_push
 chk_mk:
-  %m64_0 = sext i32 %mat_id0 to i64
-  %mp0 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_0
-  %mk0 = load i32, ptr %mp0, align 4
-  %is_mix = icmp eq i32 %mk0, 9
-  %is_mix_e = call i1 @llvm.expect.i1(i1 %is_mix, i1 false)
-  br i1 %is_mix_e, label %resolve_mix, label %after_mix
-resolve_mix:
-  %mat_id_rm = call i32 @pbrt_resolve_mix_material(ptr %mats, i32 %n_mats, i32 %mat_id0, ptr %textures, ptr %si)
-  %rm_ok0 = icmp sge i32 %mat_id_rm, 0
-  %rm_ok1 = icmp slt i32 %mat_id_rm, %n_mats
-  %rm_ok = and i1 %rm_ok0, %rm_ok1
-  br i1 %rm_ok, label %resolve_mix_ok, label %iface_push
-resolve_mix_ok:
-  %m64_rm = sext i32 %mat_id_rm to i64
-  %mp_rm = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_rm
-  %mk_rm = load i32, ptr %mp_rm, align 4
-  br label %after_mix
-after_mix:
-  %mat_id = phi i32 [ %mat_id0, %chk_mk ], [ %mat_id_rm, %resolve_mix_ok ]
-  %mp = phi ptr [ %mp0, %chk_mk ], [ %mp_rm, %resolve_mix_ok ]
-  %mk = phi i32 [ %mk0, %chk_mk ], [ %mk_rm, %resolve_mix_ok ]
+  %mp = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %mat_id
+  %mk = load i32, ptr %mp, align 4
   %is_if = icmp eq i32 %mk, 6
   br i1 %is_if, label %iface_push, label %chk_depth
 iface_push:
@@ -1887,8 +1907,10 @@ wf_after_term_sec:
   %ht_layer = icmp ne i32 %layer_flags, 0
   %ht_all = or i1 %ht012, %ht_layer
   %has_tex = or i1 %ht_all, %has_bmp0
-  %time_slot = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 19
-  %diff_time = load float, ptr %time_slot, align 4
+  %mixed = extractvalue { %struct.TextureDiffs, i1 } %mix, 1
+  %mixed_uv = extractvalue { %struct.TextureDiffs, i1 } %mix, 0
+  br i1 %mixed, label %wf_after_uvd, label %wf_need_uvd
+wf_need_uvd:
   %want_uvd = and i1 %has_tex, %has_wf_diffs
   %no_filter = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %si_n, 3
   br i1 %want_uvd, label %wf_calc_uvd, label %wf_after_uvd
@@ -1896,7 +1918,7 @@ wf_calc_uvd:
   %uvd_w = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_wf, ptr %cam_md, float %diff_scale, ptr %si, float %diff_time)
   br label %wf_after_uvd
 wf_after_uvd:
-  %uv_diffs = phi %struct.TextureDiffs [ %no_filter, %wf_after_term_sec ], [ %uvd_w, %wf_calc_uvd ]
+  %uv_diffs = phi %struct.TextureDiffs [ %mixed_uv, %wf_after_term_sec ], [ %no_filter, %wf_need_uvd ], [ %uvd_w, %wf_calc_uvd ]
   %has_bmp = call i1 @llvm.expect.i1(i1 %has_bmp0, i1 false)
   br i1 %has_bmp, label %do_bump, label %after_bump
 do_bump:
@@ -2895,11 +2917,7 @@ launch:
   store i32 %total_tiles, ptr %c8, align 4
   store ptr %next_tile, ptr %c9, align 8
   %cam_wfr = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 0
-  %spp_wfp = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 3
-  %spp_wfr = load i32, ptr %spp_wfp, align 4
-  %ds_sampled = call float @pbrt_camera_diff_scale(i32 %spp_wfr)
-  %fixed_pixel = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 1)
-  %ds_wfr = select i1 %fixed_pixel, float 1.0, float %ds_sampled
+  %ds_wfr = call float @pbrt_wavefront_diff_scale(ptr %sc)
   %c10 = getelementptr %struct.WfPoolCtx, ptr %ctx, i64 0, i32 10
   %c11 = getelementptr %struct.WfPoolCtx, ptr %ctx, i64 0, i32 11
   store float %ds_wfr, ptr %c10, align 4

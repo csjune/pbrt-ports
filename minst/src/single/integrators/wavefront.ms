@@ -4,6 +4,7 @@ use abi.layout
 use abi.records as rec
 use formats.image
 use integrators.bdpt
+use integrators.path
 use integrators.volpath
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -82,6 +83,34 @@ pub fn prepare_surface(si: usize, rd: rec.Vec3f, medium: i32) {
     if medium >= 0 {
         codec.write_vec3f(si + layout.SURFACE_INTERACTION_WO, linalg_shims.vec3_neg(rd))
     }
+}
+
+// Texture filtering can be disabled independently of pixel jitter.
+pub fn texture_diff_scale(sc: usize) -> f32 {
+    if scene.scene_jitter_disabled(sc, 4) {
+        return 0.0
+    }
+    let spp_wfr: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
+    let ds_sampled: f32 = film_camera.camera_diff_scale(spp_wfr)
+    let fixed_pixel: bool = scene.scene_jitter_disabled(sc, 1)
+    return if fixed_pixel { 1.0 as f32 } else { ds_sampled }
+}
+
+// Resolve nested amounts with the geometric frame and the original hit wo.
+// Wavefront has no auxiliary rays, so use Path's camera fallback. The child
+// reuses this footprint after the medium direction has been restored.
+pub fn prepare_hit(mats: usize, n_mats: i32, textures: usize, si: usize, cam: usize, md: usize, scale: f32, time: f32, rd: rec.Vec3f, medium: i32) -> rec.TextureDiffsFlagResult {
+    let id = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
+    var result = rec.zero_texture_diffs_flag_result()
+    if mats != 0 && id >= 0 && id < n_mats {
+        let mat = mats + id as usize * layout.PBRT_MATERIAL_SIZE
+        if mem.load_i32(mat) == 9 {
+            let resolved = path.resolve_path_mix(mats, n_mats, id, textures, si, 0, cam, md, scale, time)
+            result = rec.TextureDiffsFlagResult { value: resolved.value, flag: true }
+        }
+    }
+    prepare_surface(si, rd, medium)
+    return result
 }
 
 // Preserve the direction to the clipped point even when the origin moves past it.
@@ -974,9 +1003,9 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
         let pid: i32 = mem.load_i32(hq + layout.WF_HIT_ITEM_PATH_ID)
         let rd: rec.Vec3f = codec.read_vec3f(hq + layout.WF_HIT_ITEM_DIRECTION)
         let hit_med: i32 = mem.load_i32(hq + layout.WF_HIT_ITEM_MEDIUM)
-        prepare_surface(si, rd, hit_med)
         let st: usize = states + pid as i64 as usize * layout.WF_PATH_STATE_SIZE
         let path_time = mem.load_f32(st + layout.WF_PATH_STATE_TIME)
+        let mixed = prepare_hit(mats, n_mats, textures, si, cam_wf, cam_md, diff_scale, path_time, rd, hit_med)
         let swl_p: usize = st + layout.WF_PATH_STATE_WAVELENGTHS
         let L_p: usize = st + layout.WF_PATH_STATE_RADIANCE
         let b_p: usize = st + layout.WF_PATH_STATE_BETA
@@ -1004,7 +1033,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
-        let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
+        let mat_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
         let al_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
         let has_al0: bool = al_id >= 0
@@ -1037,37 +1066,10 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
             }
         }
         var visit_iface_push: bool = false
-        let mok0: bool = mats != 0
-        let mok1: bool = mat_id0 >= 0
-        let mok2: bool = mat_id0 < n_mats
-        if (mok0 && mok1) && mok2 {
-            var visit_after_mix: bool = false
-            let mp0: usize = mats + mat_id0 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-            let mk0: i32 = mem.load_i32(mp0)
-            let is_mix_e: bool = mk0 == 9
-            var mat_id: i32 = 0
-            var mp: usize = 0
-            var mk: i32 = 0
-            if is_mix_e {
-                let mat_id_rm: i32 = bxdf.resolve_mix_material(mats, n_mats, mat_id0, textures, si)
-                let rm_ok0: bool = mat_id_rm >= 0
-                if rm_ok0 && (mat_id_rm < n_mats) {
-                    let mp_rm: usize = mats + mat_id_rm as i64 as usize * layout.PBRT_MATERIAL_SIZE
-                    let mk_rm: i32 = mem.load_i32(mp_rm)
-                    mat_id = mat_id_rm
-                    mp = mp_rm
-                    mk = mk_rm
-                    visit_after_mix = true
-                } else {
-                    visit_iface_push = true
-                }
-            } else {
-                mat_id = mat_id0
-                mp = mp0
-                mk = mk0
-                visit_after_mix = true
-            }
-            if visit_after_mix {
+        if mats != 0 {
+            if mat_id >= 0 && mat_id < n_mats {
+                let mp = mats + mat_id as usize * layout.PBRT_MATERIAL_SIZE
+                let mk = mem.load_i32(mp)
                 if mk == 6 {
                     visit_iface_push = true
                 } else {
@@ -1089,12 +1091,12 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                         let ht2: bool = is_cd_t && (t2_v >= 0)
                         let ht012: bool = (ht0 || ht1) || ht2
                         let layer_flags: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_LAYER_FLAGS)
-                        var uv_diffs: rec.TextureDiffs = rec.zero_texture_diffs()
-                        if ((ht012 || (layer_flags != 0)) || has_bmp0) && has_wf_diffs {
-                            let uvd_w: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_wf, path_time, cam_md, diff_scale, si)
-                            uv_diffs = uvd_w
+                        let uv_diffs = if mixed.flag {
+                            mixed.value
+                        } else if ((ht012 || (layer_flags != 0)) || has_bmp0) && has_wf_diffs {
+                            film_camera.si_texture_diffs_approx(cam_wf, path_time, cam_md, diff_scale, si)
                         } else {
-                            uv_diffs = film_camera.unfiltered_texture_diffs(si)
+                            film_camera.unfiltered_texture_diffs(si)
                         }
                         let has_bmp: bool = has_bmp0
                         if has_bmp {
@@ -1223,6 +1225,8 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                         }
                     }
                 }
+            } else {
+                visit_iface_push = true
             }
         } else {
             visit_iface_push = true
@@ -1774,10 +1778,7 @@ pub fn render_wavefront_film(sc: usize) {
     mem.store_i32(ctx + layout.WF_POOL_CTX_HORIZONTAL_TILES, ntx)
     mem.store_i32(ctx + layout.WF_POOL_CTX_TOTAL_TILES, total_tiles)
     mem.store_usize(ctx + layout.WF_POOL_CTX_NEXT_TILE, next_tile)
-    let spp_wfr: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
-    let ds_sampled: f32 = film_camera.camera_diff_scale(spp_wfr)
-    let fixed_pixel: bool = scene.scene_jitter_disabled(sc, 1)
-    let ds_wfr: f32 = if fixed_pixel { 1.0 as f32 } else { ds_sampled }
+    let ds_wfr = texture_diff_scale(sc)
     mem.store_f32(ctx + layout.WF_POOL_CTX_DIFFERENTIAL_SCALE, ds_wfr)
     film_camera.camera_find_min_diffs(sc + layout.PBRT_SCENE_CAMERA, ctx + layout.WF_POOL_CTX_CAMERA_DIFFERENTIALS)
     let nt_pool: i32 = ffi.lml_parallel_num_threads()

@@ -2712,7 +2712,9 @@ internal sealed unsafe partial class MBVH8Tree : IDisposable
         float cMin = centBounds.Min.GetElement(dim);
         float cMax = centBounds.Max.GetElement(dim);
         int mid = start + (n >> 1);
-        if (cMax > cMin && n > 2)
+        // Even two treelets need partitioning: their Morton order can be
+        // opposite to the upper split axis, changing which equal hit wins.
+        if (cMax > cMin)
         {
             int* bCounts = stackalloc int[NBuckets];
             SimdBounds* bBounds = stackalloc SimdBounds[NBuckets];
@@ -2734,11 +2736,14 @@ internal sealed unsafe partial class MBVH8Tree : IDisposable
                 cb += bCounts[i]; if (bCounts[i] > 0) bb.UnionWith(in bBounds[i]);
                 costs[i] = cb > 0 ? cb * bb.SurfaceArea() : 0f;
             }
+            float parentArea = bounds.SurfaceArea();
             int ca = 0; SimdBounds ba = SimdBounds.Empty;
             for (int i = NSplits - 1; i >= 0; --i)
             {
                 ca += bCounts[i + 1]; if (bCounts[i + 1] > 0) ba.UnionWith(in bBounds[i + 1]);
                 costs[i] += ca > 0 ? ca * ba.SurfaceArea() : 0f;
+                // Match v4's rounding before comparing nearly equal splits.
+                costs[i] = .125f + costs[i] / parentArea;
             }
             int bestBucket = 0; float minC = costs[0];
             for (int i = 1; i < NSplits; ++i)

@@ -388,6 +388,51 @@ public class AggregatesTests
         }
     }
 
+    private static Primitive HLBVHFace(int index, Point3f[] positions)
+    {
+        TriangleMesh mesh = new(new Transform(), false, [0, 1, 2], positions, null, null, null, [index]);
+        return new SimplePrimitive(Triangle.CreateTriangles(mesh)[0], null);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(255)]
+    public void HLBVHUpperSplitOrdersTwoTreelets(int maxPrimsInNode)
+    {
+        // The highest differing Morton bit orders these faces by y. The
+        // treelet centroids span more in x, so the upper SAH orders by x.
+        Primitive left = HLBVHFace(31, [new(-2, -1, 4), new(1, -1, 4), new(-.5f, 1.5f, 4)]);
+        Primitive right = HLBVHFace(41, [new(-1, -1.5f, 4), new(2, -1.5f, 4), new(.5f, 1, 4)]);
+        foreach (bool reversed in new[] { false, true })
+        {
+            BVHAggregate tree = new(reversed ? [right, left] : [left, right], maxPrimsInNode,
+                                    BVHAggregate.SplitMethod.HLBVH);
+            foreach (int dx in new[] { 0, 1, -1 })
+            {
+                Ray ray = new(new Point3f(-dx, 0, 0), new Vector3f(.25f * dx, 0, 1));
+                Assert.True(tree.TryIntersect(ray, Infinity, out var hit));
+                Assert.Equal(4, hit.tHit);
+                Assert.Equal(dx < 0 ? 41 : 31, hit.intr.faceIndex);
+                Assert.False(tree.IntersectP(ray, NextFloatDown((Float)4)));
+            }
+        }
+    }
+
+    [Fact]
+    public void HLBVHUpperSplitComparesNormalizedCosts()
+    {
+        // The raw costs differ by one FP32 ULP. After normalization they
+        // tie in FP32 (first split wins), but remain distinct in FP64.
+        Primitive a = HLBVHFace(31, [new(-2.375f, -2, 4), new(1.625f, -2, 4), new(-.375f, 2, 4)]);
+        Primitive b = HLBVHFace(41, [new(-2, -2.625f, 4), new(2, -2.625f, 4), new(0, 1.375f, 4)]);
+        Primitive c = HLBVHFace(51, [new(-1.625f, -2, 4), new(2.3750005f, -2, 4), new(.375f, 2, 4)]);
+        BVHAggregate tree = new([a, b, c], 1, BVHAggregate.SplitMethod.HLBVH);
+        Ray ray = new(new Point3f(0, 0, 0), new Vector3f(0, 0, 1));
+        Assert.True(tree.TryIntersect(ray, Infinity, out var hit));
+        Assert.Equal(4, hit.tHit);
+        Assert.Equal(sizeof(Float) == 4 ? 31 : 41, hit.intr.faceIndex);
+    }
+
     [Fact]
     public void InstanceParentParameter()
     {

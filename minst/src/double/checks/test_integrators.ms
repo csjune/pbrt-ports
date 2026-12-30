@@ -612,7 +612,7 @@ fn diffuse_lightpath() -> bool {
 
 fn diffuse_ambientocclusion() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"ambientocclusion\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.3170420439629298, true)
+    return reference_case(text, 0.31826221209485084, true)
 }
 
 fn diffuse_bdpt() -> bool {

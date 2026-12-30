@@ -213,17 +213,14 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             check(f'{label} replay (4 threads)', image, saved)
                         else:
                             check(stage, image, frame(exe, 4))
-                if case.name.startswith('integrator/ao/') and '--force-diffuse' in case.flags:
+                if (case.name.startswith(('integrator/ao/', 'integrator/sppm/')) and
+                        '--force-diffuse' in case.flags):
                     other_flags = tuple(f for f in case.flags if f != '--force-diffuse')
+                    effect = 'AO sampler sequence' if case.name.startswith('integrator/ao/') else 'photon response'
                     for exe, image, label in results:
-                        stage = f'{label} AO material independence'
-                        check(stage, image, frame(exe, flags=other_flags))
-                if case.name.startswith('integrator/sppm/') and '--force-diffuse' in case.flags:
-                    other_flags = tuple(f for f in case.flags if f != '--force-diffuse')
-                    for exe, image, label in results:
-                        stage = f'{label} photon material control'
+                        stage = f'{label} {effect} control'
                         if image == frame(exe, flags=other_flags):
-                            raise ValueError('--force-diffuse did not change the material response')
+                            raise ValueError(f'--force-diffuse did not change the {effect}')
                 if case.control:
                     group = case.name.partition('/')[0]
                     for exe, image, label in results:
@@ -263,6 +260,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                                              'spectrum': ('spectrum', 'Spectrum'),
                                              'conductor': ('reflectance', 'Reflectance'),
                                              'terminal': ('final surface', 'Dispersion'),
+                                             'integrator': ('AO mixture', 'Dispersion'),
                                              'invert': ('inversion', 'Inversion')}.get(group, ('texel', 'Texture'))
                             stage = f'{label} {subject} control'
                             check(stage, frame(exe, scene=case.control), image)

@@ -92,29 +92,26 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, il: usize, scale: 
         let mok2: bool = mat_id < n_mats
         if (mok0 && mok1) && mok2 {
             let mk: i32 = mem.load_i32(mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE)
-            // Ordinary surfaces never call GetBSDF, even with --force-diffuse.
+            var id = mat_id
             if mk == 9 {
                 let textures = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
                 let uv = if textures != 0 { ao_mix_diffs(sc, si, ray0, pf, cs) } else { rec.zero_texture_diffs() }
-                let id = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id, textures, si, uv)
-                if id >= 0 && id < n_mats {
-                    let mp = mats + id as usize * layout.PBRT_MATERIAL_SIZE
-                    if mem.load_i32(mp) != 6 {
-                        // Only the sampler and wavelength changes affect AO.
-                        if (mem.load_i32(mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS) & 65280) != 0 {
-                            spectrum.swl_terminate_secondary_ptr(swl_p)
-                        }
-                        if diffuse.enabled(sc) {
-                            film_camera.sampler_get_1d(samp)
-                            film_camera.sampler_get_2d(samp)
-                        }
-                        exit_retry = 1
-                        break
+                id = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id, textures, si, uv)
+            }
+            if id >= 0 && id < n_mats {
+                let mp = mats + id as usize * layout.PBRT_MATERIAL_SIZE
+                if mem.load_i32(mp) != 6 {
+                    // Preserve the sampler and wavelength changes from GetBSDF.
+                    if (mem.load_i32(mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS) & 65280) != 0 {
+                        spectrum.swl_terminate_secondary_ptr(swl_p)
                     }
+                    if diffuse.enabled(sc) {
+                        film_camera.sampler_get_1d(samp)
+                        film_camera.sampler_get_2d(samp)
+                    }
+                    exit_retry = 1
+                    break
                 }
-            } else if mk != 6 {
-                exit_retry = 1
-                break
             }
         }
         let iray: rec.Ray = ray_interaction.spawn_ray(si, rd0)

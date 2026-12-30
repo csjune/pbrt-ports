@@ -1963,18 +1963,12 @@ fn aoLi(
             return spec.specZero();
 
         var si = hit.si;
-        // Only mix resolution calls GetBSDF in AO. Ordinary surfaces leave
-        // the sampler and active wavelengths unchanged, even with --force-diffuse.
-        if (scene.materials.isInterface(si.material_id)) {
+        // As in v4, GetBSDF can update wavelengths and consume rho samples
+        // before drawing the hemisphere direction.
+        maybeComputeSiDiffs(scene, rctx, &si, &rd, 0, null);
+        if (scene.sampledBsdf(&si, swl, sampler, .radiance) == null) {
             siSkipIntersection(&si, &rd, hit.t_hit);
             continue;
-        }
-        if (scene.materials.isMix(si.material_id)) {
-            maybeComputeSiDiffs(scene, rctx, &si, &rd, 0, null);
-            if (scene.sampledBsdf(&si, swl, sampler, .radiance) == null) {
-                siSkipIntersection(&si, &rd, hit.t_hit);
-                continue;
-            }
         }
 
         // True geometric normal (not shading normal), matching pbrt-v4 AOIntegrator

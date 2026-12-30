@@ -2133,16 +2133,12 @@ retry:
     si = Intersect(ray);
     if (si) {
         SurfaceInteraction &isect = si->intr;
-        if (!isect.material) {
+        // BSDF construction can narrow the sampled wavelengths and consumes
+        // the forced-diffuse rho samples before we draw the AO direction.
+        BSDF bsdf = isect.GetBSDF(ray, lambda, camera, scratchBuffer, sampler, false);
+        if (!bsdf) {
             isect.SkipIntersection(&ray, si->tHit);
             goto retry;
-        }
-        if (isect.material.Is<MixMaterial>()) {
-            BSDF bsdf = isect.GetBSDF(ray, lambda, camera, scratchBuffer, sampler, false);
-            if (!bsdf) {
-                isect.SkipIntersection(&ray, si->tHit);
-                goto retry;
-            }
         }
 
         // Compute coordinate frame based on true geometry, not shading

@@ -26,7 +26,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 114, 'nanovdb': 2, 'cloud': 15, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
+                'media': 114, 'nanovdb': 2, 'cloud': 15, 'integrator': 46, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'mlt-chain': 2, 'lanczos': 4, 'light': 42, 'image-light': 72,
                 'texture': 147, 'filtering': 7, 'spectrum': 22, 'invert': 8, 'conductor': 8, 'terminal': 4,
                 'outer-scale': 10,
@@ -184,6 +184,10 @@ class CaseTests(unittest.TestCase):
                     self.assertIn(f'Scale {scale} {scale} 1', c.text)
                     self.assertIn(f'"float edgelength" {scale}', c.text)
                     self.assertEqual(c.contrast, c.control.replace('"float edgelength" 1', '"float edgelength" 2'))
+                elif c.name == 'integrator/ao/dispersion':
+                    self.assertEqual(len({c.text, c.control, c.contrast}), 3)
+                    self.assertIn('"spectrum eta" [400 1.6 700 1.4]', c.control)
+                    self.assertNotIn('"spectrum eta"', c.contrast)
                 elif c.name.startswith('terminal/'):
                     self.assertIn('"integer maxdepth" 0', c.text)
                     self.assertIn('AreaLightSource "diffuse"', c.text)
@@ -335,6 +339,11 @@ class CaseTests(unittest.TestCase):
 
     def test_ao_uses_the_film_illuminant(self):
         bank = {c.name: c for c in cases() if c.name.startswith('integrator/ao/')}
+        glass = bank['integrator/ao/dispersion']
+        self.assertIn('"spectrum eta"', glass.text)
+        self.assertIn('"float amount" 0', glass.control)
+        self.assertIn('"float eta" 1.5', glass.contrast)
+        self.assertTrue(glass.replay)
         for cosine in ('true', 'false'):
             for distance in ('0.25', '8'):
                 name = f'integrator/ao/{cosine}/{distance}'
@@ -584,17 +593,18 @@ class OutputTests(unittest.TestCase):
         self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
 
     @patch('check_render_parity.render')
-    def test_photon_control_detects_ignored_flag(self, run):
-        case = Case('integrator/sppm/forced-test', 'test', size=(1, 1),
-                    flags=('--force-diffuse', '--disable-pixel-jitter'))
+    def test_force_diffuse_control_detects_ignored_flag(self, run):
         a, b = pixel(1), pixel(2)
-        for responses, label in (([a, a, a], 'reference'), ([a, a, b, a], 'candidate')):
-            run.side_effect = responses
-            failure, = compare(case, Path('v4'), Path('port'), 1)
-            self.assertIn(f'{label} photon material control', failure)
-        run.side_effect = [a, a, b, b]
-        self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
-        self.assertEqual(run.call_args.kwargs['flags'], ('--quiet', '--disable-pixel-jitter'))
+        for mode, effect in (('sppm', 'photon response'), ('ao', 'AO sampler sequence')):
+            case = Case(f'integrator/{mode}/forced-test', 'test', size=(1, 1),
+                        flags=('--force-diffuse', '--disable-pixel-jitter'))
+            for responses, label in (([a, a, a], 'reference'), ([a, a, b, a], 'candidate')):
+                run.side_effect = responses
+                failure, = compare(case, Path('v4'), Path('port'), 1)
+                self.assertIn(f'{label} {effect} control', failure)
+            run.side_effect = [a, a, b, b]
+            self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+            self.assertEqual(run.call_args.kwargs['flags'], ('--quiet', '--disable-pixel-jitter'))
 
     @patch('check_render_parity.render')
     def test_replay_identifies_failing_process(self, run):

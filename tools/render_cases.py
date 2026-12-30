@@ -969,14 +969,26 @@ AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
             options = f'"bool cossample" {cosine} "float maxdistance" {distance}'
             scene = room(integrator='ambientocclusion').replace('"integer maxdepth" 6', options)
             yield Case(f'integrator/ao/{cosine}/{distance}', scene, (4, 37), replay=True)
-            # Ordinary surfaces need no BSDF construction for occlusion.
-            # A force-diffuse rho sample would shift the hemisphere draw.
+            # v4 consumes the forced-diffuse rho samples before the AO draw.
             yield Case(f'integrator/ao/{cosine}/{distance}/diffuse', scene, (4, 37),
                        ('--force-diffuse',), replay=True)
             # ACES uses D60. Its normalization includes the rounding of the
             # sampled illuminant's photometric integral.
             aces = 'ColorSpace "aces2065-1"\n' + scene
             yield Case(f'integrator/ao/{cosine}/{distance}/aces', aces, (4,), replay=True)
+    # A dispersive BSDF terminates secondary wavelengths even though AO
+    # only uses the geometric normal. Check both direct and mixed materials.
+    eta = '"spectrum eta" [400 1.6 700 1.4]'
+
+    def ao(material):
+        return room(material=material, integrator='ambientocclusion').replace('"integer maxdepth" 6', '')
+
+    glass = ao('Material "dielectric" ' + eta)
+    mixed = ao(f'''MakeNamedMaterial "glass" "string type" "dielectric" {eta}
+MakeNamedMaterial "white" "string type" "diffuse"
+Material "mix" "string materials" ["glass" "white"] "float amount" 0''')
+    yield Case('integrator/ao/dispersion', glass, (4, 37), replay=True, control=mixed,
+               contrast=glass.replace(eta, '"float eta" 1.5'))
     for light in ('true', 'false'):
         for bsdf in ('true', 'false'):
             settings = f'"bool samplelights" {light} "bool samplebsdf" {bsdf}'

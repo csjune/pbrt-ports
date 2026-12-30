@@ -290,9 +290,8 @@ chk_mk:
   %is_iface = icmp eq i32 %mk, 6
   br i1 %is_iface, label %iface_pass, label %check_mix
 check_mix:
-  ; AO skips GetBSDF for ordinary materials, even with --force-diffuse.
   %mix = icmp eq i32 %mk, 9
-  br i1 %mix, label %mix_setup, label %sample_direction
+  br i1 %mix, label %mix_setup, label %ao_bsdf
 mix_setup:
   %tex_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
   %textures = load ptr, ptr %tex_p, align 8
@@ -308,12 +307,13 @@ resolve:
   br i1 %valid, label %resolved_mix, label %iface_pass
 resolved_mix:
   %idx = zext i32 %resolved to i64
-  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %idx
-  %kind = load i32, ptr %mat, align 4
+  %resolved_mat = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %idx
+  %kind = load i32, ptr %resolved_mat, align 4
   %empty = icmp eq i32 %kind, 6
-  br i1 %empty, label %iface_pass, label %mix_bsdf
-mix_bsdf:
-  ; Only the wavelength and sampler changes from GetBSDF affect AO.
+  br i1 %empty, label %iface_pass, label %ao_bsdf
+ao_bsdf:
+  ; GetBSDF can change wavelengths and consume rho samples on any surface.
+  %mat = phi ptr [ %mp, %check_mix ], [ %resolved_mat, %resolved_mix ]
   %flags_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
   %flags = load i32, ptr %flags_p, align 4
   %eta = and i32 %flags, 65280

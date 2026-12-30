@@ -1794,20 +1794,13 @@ static SampledSpectrum ao_li(const PbrtScene *scene,
         if (!pbrt_scene_intersect(scene, rd.ray, PBRT_INF, PBRT_ALPHA_U_HASH, &si, &t_hit))
             return spec_zero();
 
-        /* AO only calls GetBSDF to resolve a mix. Ordinary surfaces must not
-           consume --force-diffuse samples or terminate secondary wavelengths. */
-        const PbrtMaterial *mat = pbrt_mat_store_get(&scene->materials, si.material_id);
-        if (!mat || mat->kind == PBRT_MAT_NONE) {
+        /* As in v4, GetBSDF can update wavelengths and consume rho samples
+           before drawing the hemisphere direction. */
+        maybe_compute_si_diffs(scene, rctx, &si, &rd, 0, nullptr);
+        PbrtBSDF bsdf;
+        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
             si_skip_intersection(&si, &rd, t_hit);
             continue;
-        }
-        if (mat->kind == PBRT_MAT_MIX) {
-            maybe_compute_si_diffs(scene, rctx, &si, &rd, 0, nullptr);
-            PbrtBSDF bsdf;
-            if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
-                si_skip_intersection(&si, &rd, t_hit);
-                continue;
-            }
         }
 
         /* True geometric normal (not shading normal), matching pbrt-v4 AOIntegrator */

@@ -400,7 +400,8 @@ PBRT_INLINE bool pbrt_hot_curve_has_alpha(const PbrtHotCurve *hc) {
 }
 
 typedef struct PbrtCurveHit {
-    Float   t;
+    Float   t;         /* Caller ray, used to order hits */
+    Float   local_t;   /* Shifted, rescaled ray, used to evaluate the hit */
     Float   u;         /* Parent curve parameter */
     Float   v;         /* Transverse parameter in [0, 1] */
     Float   hit_width;

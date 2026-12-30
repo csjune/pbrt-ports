@@ -3363,11 +3363,8 @@ PBRT_INLINE Ray transform_hot_instance_ray(const PbrtBVH *bvh, const PbrtHotInst
         ? (xf_local = pbrt_anim_xf_interpolate(&bvh->anim_xforms[inst->anim_idx], r.time), &xf_local)
         : &inst->render_from_obj;
     if (out_xf) *out_xf = *xf;
-    Float tmax_tmp = cur_tmax;
-    Ray obj_ray = xf_inv_ray_tmax(xf, r, &tmax_tmp);
-    *out_tmax_obj = tmax_tmp;
-    *out_dt = PBRT_F(0.0);
-    return obj_ray;
+    *out_tmax_obj = cur_tmax;
+    return mat4_apply_ray_offset(&xf->m_inv, r, out_tmax_obj, out_dt);
 }
 
 PBRT_INLINE void apply_group_meta(SurfaceInteraction *si, const PbrtShapeGroup *g, u32 local_prim) {
@@ -3488,7 +3485,7 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
         if (!pbrt_bvh_intersect(inst->blas, obj_ray, tmax_obj, alpha_fn, alpha_ctx, alpha_u,
                                 &inst_si, &t_obj))
             return false;
-        Float t_world = t_obj + dt;
+        Float t_world = pbrt_restore_ray_parameter(t_obj, dt);
         if (!(t_world <= *cur_tmax)) return false;
         *cur_tmax = t_world;
         *out_si = xf_surface_interaction(&inst_xf, &inst_si);
@@ -3663,7 +3660,7 @@ PBRT_NOINLINE static void bvh_leaf_ext_closest(
             if (pbrt_bvh_intersect(inst->blas, obj_ray, tmax_obj,
                                    alpha_fn, alpha_ctx, alpha_u,
                                    out_si ? &inst_si : nullptr, &t_obj)) {
-                Float t_world = t_obj + dt;
+                Float t_world = pbrt_restore_ray_parameter(t_obj, dt);
                 if (t_world <= *cur_tmax) {
                     *cur_tmax = t_world;
                     hit->kind = BVH_HIT_MATERIALIZED;

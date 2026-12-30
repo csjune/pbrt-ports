@@ -2537,7 +2537,8 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
                                   i32 alpha_tex_id, const Transform *xf, Float t_max,
                                   PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                                   Ray orig_ray, Float alpha_u, PbrtCurveHit *out_hit) {
-    Ray ray = xf_inv_ray(xf, orig_ray);
+    Float dt;
+    Ray ray = mat4_apply_ray_offset(&xf->m_inv, orig_ray, &t_max, &dt);
     Float scale = curve_scale_ray(&ray);
     if (scale == 0) return false;
     Float len = v3_len(ray.d), width = cf_max(hc->width[0], hc->width[1]);
@@ -2599,14 +2600,15 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
         Float plane_width = hit_w / plane_scale;
         if (!(plane_width > 0) || d2 > plane_width * plane_width * PBRT_F(0.25) ||
             pc.z < 0 || pc.z > max_z) continue;
-        Float t = (pc.z / len) / scale;
-        if (found && t > out_hit->t) continue;
+        Float local_t = pc.z / len;
+        if (found && local_t > out_hit->local_t) continue;
+        Float t = pbrt_restore_ray_parameter(local_t / scale, dt);
         Float dv = cf_sqrt(d2) / plane_width;
         Float v = PBRT_F(0.5) + ((dp.x * -pc.y + pc.x * dp.y > 0) ? dv : -dv);
         if (alpha_tex_id >= 0 && alpha_fn &&
             !pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, vec2(u, v), 0, orig_ray, t, alpha_u)) continue;
         if (!out_hit) return true;
-        *out_hit = (PbrtCurveHit){t, u, v, hit_w, normal};
+        *out_hit = (PbrtCurveHit){t, local_t, u, v, hit_w, normal};
         found = true;
     }
     return found;
@@ -2636,7 +2638,7 @@ void pbrt_hot_curve_fill_si(const PbrtHotCurve *hc, const PbrtCurveHit *hit,
     bool flip = (hc->group_flags & PBRT_HC_FLAG_FLIP_NORMAL) != 0;
     // Curve::Intersect constructs a Point3fi in object space, then another
     // when transforming the hit. Both affect the next ray's offset.
-    Vec3f p = ray_at(ray, hit->t * scale), error = vec3_splat(hit->hit_width);
+    Vec3f p = ray_at(ray, hit->local_t), error = vec3_splat(hit->hit_width);
     pbrt_round_hit_bounds(&p, &error);
     pbrt_si_init_geom(out_si, p, error, vec2(hit->u, hit->v),
                       v3_neg(ray.d), dpdu, dpdv, vec3_splat(0), vec3_splat(0), ray.time, flip, 0);

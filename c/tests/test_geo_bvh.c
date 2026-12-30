@@ -1738,6 +1738,67 @@ static void test_cwbvh8_vs_bruteforce(void) {
  * 6. 2-Level TLAS / BLAS Instancing Test (including negative-det handedness swap)
  * ============================================================================ */
 
+static void test_instance_parent_parameter(void) {
+    // The far instance is hit locally at t=2 but belongs behind the t=4 face.
+    const Float z = cf_ldexp(1, sizeof(Float) == 4 ? 23 : 52);
+    Vec3f far_p[] = {{-2,-2,z}, {2,-2,z}, {0,2,z}};
+    Vec3f near_p[] = {{-2,-2,1}, {2,-2,1}, {0,2,1}};
+    i32 idx[] = {0,1,2};
+    PbrtTriangleMesh face = { .p = far_p, .indices = idx, .n_verts = 3, .n_tris = 1 };
+    PbrtTriangleMesh front = { .p = near_p, .indices = idx, .n_verts = 3, .n_tris = 1 };
+    PbrtBVHBuilder bb;
+    pbrt_bvh_builder_init(&bb);
+    pbrt_bvh_builder_add_trimesh(&bb, &face, 17, -1, -1, -1, -1);
+    PbrtBVH blas = {};
+    EXPECT_TRUE(pbrt_bvh_build(&bb, &blas));
+    pbrt_bvh_builder_destroy(&bb);
+    PbrtBVHInstance inst = {
+        .blas = &blas, .render_from_obj = xf_translate(vec3(0,0,-z)),
+        .anim_render_from_obj = pbrt_anim_xf_make(xf_translate(vec3(-1,0,-z)), 0,
+                                                   xf_translate(vec3(1,0,-z)), 1),
+        .material_override = -1, .area_light_override = -1,
+    };
+    for (int i = 0; i < 4; ++i) {
+        inst.is_animated = (i & 1) != 0;
+        pbrt_bvh_builder_init(&bb);
+        pbrt_bvh_builder_add_instance(&bb, &inst);
+        if (i >= 2) pbrt_bvh_builder_add_trimesh(&bb, &front, 31, -1, -1, -1, -1);
+        PbrtBVH tlas = {};
+        EXPECT_TRUE(pbrt_bvh_build(&bb, &tlas));
+        pbrt_bvh_builder_destroy(&bb);
+        for (int j = 0; j <= 2; ++j) {
+            // At the shutter endpoints the ray touches a triangle edge.
+            Ray r = ray_make(vec3(0,0,5), vec3(0,0,-1), j * PBRT_F(0.5), -1);
+            SurfaceInteraction si = {};
+            Float t = 0;
+            EXPECT_TRUE(pbrt_bvh_intersect(&tlas, r, PBRT_INF, nullptr, nullptr, 0, &si, &t));
+            EXPECT_TRUE(t == (i >= 2 ? 4 : 5));
+            EXPECT_TRUE(si.material_id == (i >= 2 ? 31 : 17));
+            EXPECT_TRUE(si.p.z == (i >= 2 ? 1 : 0));
+            Float before = pbrt_next_float_down(t);
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, r, t, nullptr, nullptr, 0));
+            EXPECT_TRUE(pbrt_bvh_intersect(&tlas, r, t, nullptr, nullptr, 0, &si, &t));
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&tlas, r, before, nullptr, nullptr, 0));
+            EXPECT_TRUE(!pbrt_bvh_intersect(&tlas, r, before, nullptr, nullptr, 0, &si, &t));
+        }
+        pbrt_bvh_destroy(&tlas);
+    }
+    pbrt_bvh_destroy(&blas);
+}
+
+static void test_curve_parent_parameter(void) {
+    Vec3f cp[4] = {{-3,0,1}, {-1,0,1}, {1,0,1}, {3,0,1}};
+    PbrtCurve curve = pbrt_curve_make(cp, PBRT_F(0.25), PBRT_F(0.25), PBRT_CURVE_FLAT,
+                                      nullptr, 0, 1, 0, false, false);
+    Ray r = ray_make(vec3(0,0,2), vec3(0,0,-1), 0, -1);
+    SurfaceInteraction si = {};
+    Float t = 0;
+    EXPECT_TRUE(pbrt_curve_intersect(&curve, r, PBRT_INF, nullptr, nullptr, -1, 0, &si, &t));
+    EXPECT_TRUE(t == 1 && si.p.z == 1);
+    EXPECT_TRUE(pbrt_curve_intersect_p(&curve, r, t, nullptr, nullptr, -1, 0));
+    EXPECT_TRUE(!pbrt_curve_intersect_p(&curve, r, pbrt_next_float_down(t), nullptr, nullptr, -1, 0));
+}
+
 static void test_instance_point_bounds(void) {
     Vec3f p[] = {vec3(0,0,1), vec3(1,0,1), vec3(0,1,1), vec3(1,1,1)};
     i32 idx[] = {0,1,2, 1,3,2};
@@ -1766,10 +1827,25 @@ static void test_instance_point_bounds(void) {
         SurfaceInteraction si = {};
         Float t = 0;
         EXPECT_TRUE(pbrt_bvh_intersect(&tlas, r, 8, nullptr, nullptr, 0, &si, &t));
-        EXPECT_TRUE(t == 1 - (i ? 1.5f : 1.f) * unit);
+        EXPECT_TRUE(t == 1);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, r, t, nullptr, nullptr, 0));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&tlas, r, pbrt_next_float_down(t), nullptr, nullptr, 0));
         EXPECT_TRUE(si.p_err.z == (i ? 2.375f : 1.6875f) * unit);
         EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, r, 8, nullptr, nullptr, 0));
         EXPECT_TRUE(!pbrt_bvh_intersect_p(&tlas, r, .5f, nullptr, nullptr, 0));
+        // A second level must restore both offsets exactly once.
+        inst.blas = &tlas;
+        inst.render_from_obj = xf_identity();
+        pbrt_bvh_builder_init(&bb);
+        pbrt_bvh_builder_add_instance(&bb, &inst);
+        PbrtBVH nested = {};
+        EXPECT_TRUE(pbrt_bvh_build(&bb, &nested));
+        pbrt_bvh_builder_destroy(&bb);
+        EXPECT_TRUE(pbrt_bvh_intersect(&nested, r, 8, nullptr, nullptr, 0, &si, &t));
+        EXPECT_TRUE(t == 1);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&nested, r, t, nullptr, nullptr, 0));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&nested, r, pbrt_next_float_down(t), nullptr, nullptr, 0));
+        pbrt_bvh_destroy(&nested);
         pbrt_bvh_destroy(&tlas);
     }
     pbrt_bvh_destroy(&blas);
@@ -2457,6 +2533,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(cwbvh8_vs_bruteforce);
     TEST_RUN(cwbvh8_subnormal_slabs);
     TEST_RUN(cwbvh8_slab_cancellation);
+    TEST_RUN(instance_parent_parameter);
+    TEST_RUN(curve_parent_parameter);
     TEST_RUN(instance_point_bounds);
     TEST_RUN(tlas_blas_instancing);
     TEST_RUN(bvh_probe_bssrdf);

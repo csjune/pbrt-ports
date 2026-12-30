@@ -242,8 +242,29 @@ PBRT_INLINE Vec3f xf_point_err(const Transform *t, Vec3f p, Vec3f p_err, Vec3f *
     return (Vec3f){ xp * inv, yp * inv, zp * inv };
 }
 
+PBRT_INLINE Float pbrt_project_ray_offset(Vec3f d, Vec3f delta) {
+    Float l2 = v3_len_sq(d), projection = v3_dot(d, delta);
+    if (l2 >= PBRT_MIN_NORMAL && !cf_isinf(l2) && !cf_isinf(projection))
+        return projection / l2;
+    // Keep the parameter even if squaring the transformed direction overflows.
+    Float scale = v3_max_comp(v3_abs(d));
+    if (scale == 0) return 0;
+    Vec3f q = v3_div(d, scale);
+    return (v3_dot(q, delta) / v3_len_sq(q)) / scale;
+}
+
+// Invert the rounded subtraction. Choose the first representable parent
+// limit that still admits this local hit after the origin shift.
+PBRT_INLINE Float pbrt_restore_ray_parameter(Float t, Float dt) {
+    if (dt == 0) return t;
+    Float parent = t + dt;
+    if (parent - dt < t) return pbrt_next_float_up(parent);
+    Float prev = pbrt_next_float_down(parent);
+    return prev - dt >= t ? prev : parent;
+}
+
 /* Transform::operator() and ApplyInverse both offset a Point3fi origin. */
-PBRT_INLINE Ray mat4_apply_ray_tmax(const Mat4 *m, Ray r, Float *t_max) {
+PBRT_INLINE Ray mat4_apply_ray_offset(const Mat4 *m, Ray r, Float *t_max, Float *offset) {
     Float x = r.o.x, y = r.o.y, z = r.o.z;
     Float xp, yp, zp, wp, ex, ey, ez;
     {
@@ -280,34 +301,34 @@ PBRT_INLINE Ray mat4_apply_ray_tmax(const Mat4 *m, Ray r, Float *t_max) {
         hz = pbrt_next_float_up(c0 > c1 ? c0 : c1);
     }
     Vec3f d = mat4_apply_vec(m, r.d);
-    Float l2 = v3_len_sq(d);
+    Vec3f o = vec3((lx + hx) * PBRT_F(0.5), (ly + hy) * PBRT_F(0.5), (lz + hz) * PBRT_F(0.5));
+    Float dt = 0;
     if (d.x != 0 || d.y != 0 || d.z != 0) {
-        Float ox_e = (hx - lx) * PBRT_F(0.5);
-        Float oy_e = (hy - ly) * PBRT_F(0.5);
-        Float oz_e = (hz - lz) * PBRT_F(0.5);
-        Vec3f err = vec3(ox_e, oy_e, oz_e);
-        Float projection = v3_dot(v3_abs(d), err);
-        Float dt;
-        if (l2 >= PBRT_MIN_NORMAL && !cf_isinf(l2) && !cf_isinf(projection)) {
-            dt = projection / l2;
-        } else {
-            // Squaring a finite direction may overflow or underflow. Keep t in
-            // the original ray parameterization after scaling the projection.
-            Float scale = v3_max_comp(v3_abs(d));
-            Vec3f q = v3_div(d, scale);
-            dt = (v3_dot(v3_abs(q), err) / v3_len_sq(q)) / scale;
+        Vec3f err = v3_scale(vec3(hx - lx, hy - ly, hz - lz), PBRT_F(0.5));
+        Vec3f shift = v3_scale(d, pbrt_project_ray_offset(v3_abs(d), err));
+        Vec3f original = o;
+        // Adding an exact zero can round a parallel ray off a shared edge.
+        if (shift.x != 0)
+            o.x = (pbrt_next_float_down(lx + shift.x) +
+                   pbrt_next_float_up(hx + shift.x)) * PBRT_F(0.5);
+        if (shift.y != 0)
+            o.y = (pbrt_next_float_down(ly + shift.y) +
+                   pbrt_next_float_up(hy + shift.y)) * PBRT_F(0.5);
+        if (shift.z != 0)
+            o.z = (pbrt_next_float_down(lz + shift.z) +
+                   pbrt_next_float_up(hz + shift.z)) * PBRT_F(0.5);
+        if (t_max || offset) {
+            // Project the actual displacement after interval rounding.
+            dt = cf_max(0, pbrt_project_ray_offset(d, v3_sub(o, original)));
+            if (t_max) *t_max -= dt;
         }
-        Float ddx = d.x * dt, ddy = d.y * dt, ddz = d.z * dt;
-        lx = pbrt_next_float_down(lx + ddx);
-        hx = pbrt_next_float_up(hx + ddx);
-        ly = pbrt_next_float_down(ly + ddy);
-        hy = pbrt_next_float_up(hy + ddy);
-        lz = pbrt_next_float_down(lz + ddz);
-        hz = pbrt_next_float_up(hz + ddz);
-        if (t_max) *t_max -= dt;
     }
-    Vec3f o = { (lx + hx) * PBRT_F(0.5), (ly + hy) * PBRT_F(0.5), (lz + hz) * PBRT_F(0.5) };
+    if (offset) *offset = dt;
     return (Ray){ o, d, r.time, r.medium_id };
+}
+
+PBRT_INLINE Ray mat4_apply_ray_tmax(const Mat4 *m, Ray r, Float *t_max) {
+    return mat4_apply_ray_offset(m, r, t_max, nullptr);
 }
 
 PBRT_INLINE Ray xf_ray(const Transform *t, Ray r) {

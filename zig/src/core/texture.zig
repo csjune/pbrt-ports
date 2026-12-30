@@ -698,7 +698,7 @@ pub fn turbulence(p: Vec3, dpdx: Vec3, dpdy: Vec3, omega: Float, max_octaves: i3
         o *= omega;
     }
     const n_partial = n - @as(Float, @floatFromInt(n_int));
-    sum += o * types.flerp(smoothStep(n_partial, @as(f32, 0.3), @as(f32, 0.7)), @as(f32, 0.2), m.cfFabs(noise3(p.scale(lambda))));
+    sum += o * types.flerp(smoothStep(n_partial, @as(f32, 0.3), @as(f32, 0.7)), 0.2, m.cfFabs(noise3(p.scale(lambda))));
     var rem: i32 = n_int;
     while (rem < max_octaves) : (rem += 1) {
         sum += o * @as(f32, 0.2);
@@ -2744,7 +2744,7 @@ pub const TextureStore = struct {
                 return (1.0 - amt) * v1 + amt * v2;
             },
             .direction_mix => |dm| {
-                const amt = Vec3.absDot(ctx.n, dm.dir);
+                const amt = Vec3.absDotNormal(dm.dir, ctx.n);
                 const v1 = if (amt != 0.0) self.evalFloat(dm.tex1, ctx) else 0.0;
                 const v2 = if (amt != 1.0) self.evalFloat(dm.tex2, ctx) else 0.0;
                 return amt * v1 + (1.0 - amt) * v2;
@@ -2833,7 +2833,7 @@ pub const TextureStore = struct {
                 return s1 * spec.specSplat(1.0 - amt) + s2 * spec.specSplat(amt);
             },
             .direction_mix => |dm| {
-                const amt = Vec3.absDot(ctx.n, dm.dir);
+                const amt = Vec3.absDotNormal(dm.dir, ctx.n);
                 const s1 = if (amt != 0.0) self.evalSpectrum(dm.tex1, ctx, swl) else spec.specZero();
                 const s2 = if (amt != 1.0) self.evalSpectrum(dm.tex2, ctx, swl) else spec.specZero();
                 return s1 * spec.specSplat(amt) + s2 * spec.specSplat(1.0 - amt);

@@ -438,7 +438,7 @@ Float pbrt_turbulence(Vec3f p, Vec3f dpdx, Vec3f dpdy, Float omega, i32 max_octa
         o *= omega;
     }
     Float n_partial = n - (Float)n_int;
-    sum += o * cf_lerp(smooth_step(n_partial, 0.3f, 0.7f), 0.2f,
+    sum += o * cf_lerp(smooth_step(n_partial, 0.3f, 0.7f), PBRT_F(0.2),
                         cf_fabs(pbrt_noise3(v3_scale(p, lambda))));
     for (i32 i = n_int; i < max_octaves; ++i) {
         sum += o * 0.2f;
@@ -2150,7 +2150,7 @@ Float pbrt_tex_eval_float(const PbrtTextureStore *store, i32 tex_id, const PbrtT
         return (PBRT_F(1.0) - amt) * v1 + amt * v2;
     }
     case PBRT_TEX_DIRECTION_MIX: {
-        Float amt = v3_abs_dot(ctx->n, t->dir_mix.dir);
+        Float amt = v3_abs_dot_normal(t->dir_mix.dir, ctx->n);
         Float v1 = (amt != PBRT_F(0.0)) ? pbrt_tex_eval_float(store, t->dir_mix.tex1, ctx) : PBRT_F(0.0);
         Float v2 = (amt != PBRT_F(1.0)) ? pbrt_tex_eval_float(store, t->dir_mix.tex2, ctx) : PBRT_F(0.0);
         return amt * v1 + (PBRT_F(1.0) - amt) * v2;
@@ -2250,7 +2250,7 @@ SampledSpectrum pbrt_tex_eval_spectrum(const PbrtTextureStore *store, i32 tex_id
         return s1 * (PBRT_F(1.0) - amt) + s2 * amt;
     }
     case PBRT_TEX_DIRECTION_MIX: {
-        Float amt = v3_abs_dot(ctx->n, t->dir_mix.dir);
+        Float amt = v3_abs_dot_normal(t->dir_mix.dir, ctx->n);
         SampledSpectrum s1 = (amt != PBRT_F(0.0))
                                  ? pbrt_tex_eval_spectrum(store, t->dir_mix.tex1, ctx, swl)
                                  : spec_zero();

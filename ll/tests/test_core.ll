@@ -2103,8 +2103,22 @@ done:
 
 @n_tree_order = private constant [25 x i8] c"core/light_tree_ordering\00"
 @n_tree_quant = private constant [26 x i8] c"core/light_tree_quantized\00"
-; Three equally bright point lights, a quantized coordinate and an oblique
-; receiver normal. Sample and PMF both use the CPU v4 light-tree probability.
+define internal void @check_receiver_pmf(ptr captures(none) %ls, %struct.Vec3f %p, %struct.Vec3f %n, i32 %expected_id, float %expected) nounwind {
+entry:
+  %pmf = alloca float, align 4
+  %id = call i32 @pbrt_light_sampler_sample(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, float 0.5, ptr %pmf)
+  %sampled = load float, ptr %pmf, align 4
+  %evaluated = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, i32 %expected_id)
+  %selected = icmp eq i32 %id, %expected_id
+  %reference = fcmp oeq float %sampled, %expected
+  %matching = fcmp oeq float %evaluated, %sampled
+  call void @c_check(i1 %selected)
+  call void @c_check(i1 %reference)
+  call void @c_check(i1 %matching)
+  ret void
+}
+
+; Three equally bright point lights and CPU v4 light-tree probabilities.
 define internal void @check_directional_pmf() nounwind {
 entry:
   %lights = alloca [3 x %struct.PbrtLight], align 32
@@ -2141,15 +2155,13 @@ sample:
   %p = call %struct.Vec3f @pbrt_vec3_make(float -0.875, float -0.75, float 1.125)
   %v = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float -4.0, float 12.0)
   %n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %v)
-  %id = call i32 @pbrt_light_sampler_sample(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, float 0.5, ptr %pmf)
-  %sampled = load float, ptr %pmf, align 4
-  %evaluated = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, i32 1)
-  %selected = icmp eq i32 %id, 1
-  %reference = fcmp oeq float %sampled, f0x3E6AA2C8
-  %matching = fcmp oeq float %evaluated, %sampled
-  call void @c_check(i1 %selected)
-  call void @c_check(i1 %reference)
-  call void @c_check(i1 %matching)
+  ; Preserve the normal even when its squared length rounds to zero.
+  %raw = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float -0.75, float 0.5)
+  %tiny = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float f0x17800000, float 0.0)
+  call void @check_receiver_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, i32 1, float f0x3E6AA2C8)
+  call void @check_receiver_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %raw, i32 1, float f0x3E3E86DD)
+  call void @check_receiver_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f zeroinitializer, i32 0, float f0x3F07EBA1)
+  call void @check_receiver_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %tiny, i32 2, float f0x3F240646)
   call void @pbrt_light_sampler_free(ptr %ls)
 
   ; UniformLightSampler computes 1.f / count before promotion.

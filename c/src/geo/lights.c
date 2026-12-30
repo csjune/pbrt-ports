@@ -1425,6 +1425,11 @@ PBRT_INLINE Float sin_sub_clamped(Float sin_a, Float cos_a, Float sin_b, Float c
     return sin_a * cos_b - cos_a * sin_b;
 }
 
+/* A medium has no normal. Squaring a small nonzero normal can underflow. */
+PBRT_INLINE bool light_has_receiver_normal(Vec3f n) {
+    return n.x != 0 || n.y != 0 || n.z != 0;
+}
+
 static Float eval_light_bounds_importance(Bounds3f bounds, Vec3f w, Float phi,
                                         Float cos_theta_o, Float cos_theta_e, bool two_sided,
                                         Vec3f p, Vec3f n) {
@@ -1451,7 +1456,7 @@ static Float eval_light_bounds_importance(Bounds3f bounds, Vec3f w, Float phi,
         return PBRT_F(0.0);
 
     Float importance = cf_min(phi * cos_thetap / d2, PBRT_FLOAT_MAX);
-    if (v3_len_sq(n) > PBRT_F(0.0)) {
+    if (light_has_receiver_normal(n)) {
         Float cos_theta_i = v3_abs_dot_normal(wi, n);
         Float sin_theta_i = cf_safe_sqrt(PBRT_F(1.0) - cos_theta_i * cos_theta_i);
         Float cos_thetap_i = cos_sub_clamped(sin_theta_i, cos_theta_i, sin_theta_b, cos_theta_b);
@@ -3151,7 +3156,7 @@ bool pbrt_light_sampler_sample(const PbrtLightSampler *ls, PbrtLightSampleCtx ct
     i32 node_idx = 0;
     Float pmf = PBRT_F(1.0) - p_inf;
 
-    bool has_normal = (v3_len_sq(ctx.ns) > PBRT_F(0.0));
+    bool has_normal = light_has_receiver_normal(ctx.ns);
 
     for (;;) {
         const PbrtLightBVHNode *node = &ls->nodes[node_idx];
@@ -3221,7 +3226,7 @@ Float pbrt_light_sampler_pmf(const PbrtLightSampler *ls, PbrtLightSampleCtx ctx,
     Float pmf = PBRT_F(1.0) - p_inf;
     i32 node_idx = 0;
 
-    bool has_normal = (v3_len_sq(ctx.ns) > PBRT_F(0.0));
+    bool has_normal = light_has_receiver_normal(ctx.ns);
 
     for (;;) {
         const PbrtLightBVHNode *node = &ls->nodes[node_idx];

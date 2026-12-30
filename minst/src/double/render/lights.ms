@@ -2105,12 +2105,18 @@ pub fn lbvh_build_rec(prims: usize, s: i32, e: i32, pairs: usize, pcnt: usize, t
     return my
 }
 
+// A zero normal denotes a medium. Use the supplied surface normal directly,
+// as a second normalization changes the light distribution at grazing angles.
+fn light_has_receiver_normal(n: rec.Vec3f) -> bool {
+    return n.x != 0.0 as f64 || n.y != 0.0 as f64 || n.z != 0.0 as f64
+}
+
 // 2-wide SIMD exact upstream pbrt-v4 LightBounds::Importance evaluated simultaneously for both siblings.
 // Shared identically by pbrt_light_sampler_sample and pbrt_light_sampler_pmf.
 // Computes: bounds distance clamp max(d^2, half_diag), BoundSubtendedDirections (with inside-sphere fallback),
 // directional emission cone cos(max(0, theta_w - theta_o - theta_b)) tested against cosTheta_e,
 // twoSided handling, and receiving surface normal cos(max(0, theta_i - theta_b)) when |n| > 0.
-fn lbvh_pair_imp2(pair: usize, px2: rec.F64x2, py2: rec.F64x2, pz2: rec.F64x2, nx2: rec.F64x2, ny2: rec.F64x2, nz2: rec.F64x2, has_n: bool) -> rec.F64x2 {
+fn lbvh_pair_imp2(pair: usize, px2: rec.F64x2, py2: rec.F64x2, pz2: rec.F64x2, normal: rec.Vec3f, has_n: bool) -> rec.F64x2 {
     let cx: rec.F64x2 = codec.read_f64x2(pair + layout.LIGHT_SIBLING_PAIR_CX)
     let cy: rec.F64x2 = codec.read_f64x2(pair + layout.LIGHT_SIBLING_PAIR_CY)
     let cz: rec.F64x2 = codec.read_f64x2(pair + layout.LIGHT_SIBLING_PAIR_CZ)
@@ -2139,9 +2145,7 @@ fn lbvh_pair_imp2(pair: usize, px2: rec.F64x2, py2: rec.F64x2, pz2: rec.F64x2, n
     let cw1: rec.F64x2 = vec.fadd_f64x2(cw0, vec.fmul_f64x2(wy, wiy))
     let cw_raw: rec.F64x2 = vec.fadd_f64x2(cw1, vec.fmul_f64x2(wz, wiz))
     let acw: rec.F64x2 = ffi.fabs_v2f64(cw_raw)
-    let cw_ts: rec.F64x2 = vec.select_f64x2(vec.ogt_f64x2_to_flagx2(two_s, rec.F64x2 { x: 0.0, y: 0.0 }), acw, cw_raw)
-    let cw_c0: rec.F64x2 = ffi.maxnum_v2f64(cw_ts, rec.F64x2 { x: -1.0, y: -1.0 })
-    let cw: rec.F64x2 = ffi.minnum_v2f64(cw_c0, rec.F64x2 { x: 1.0, y: 1.0 })
+    let cw = vec.select_f64x2(vec.ogt_f64x2_to_flagx2(two_s, rec.F64x2 { x: 0.0, y: 0.0 }), acw, cw_raw)
     let cb2: rec.F64x2 = vec.fsub_f64x2(rec.F64x2 { x: 1.0, y: 1.0 }, vec.fdiv_f64x2(rad2, d2_safe))
     let sq4_0: rec.F64x4 = vec.swizzle_f64x2_0_1_2_3(vec.fsub_f64x2(rec.F64x2 { x: 1.0, y: 1.0 }, vec.fmul_f64x2(cw, cw)), cb2)
     let sq4_p: rec.F64x4 = ffi.maxnum_v4f64(sq4_0, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
@@ -2163,14 +2167,12 @@ fn lbvh_pair_imp2(pair: usize, px2: rec.F64x2, py2: rec.F64x2, pz2: rec.F64x2, n
     var cpi: rec.F64x2 = rec.zero_f64x2()
     if has_n {
         // The receiver normal is shared by both children.
-        let normal = linalg_shims.vec3_make(nx2.x, ny2.x, nz2.x)
         let first = linalg_shims.vec3_make(wix.x, wiy.x, wiz.x)
         let second = linalg_shims.vec3_make(wix.y, wiy.y, wiz.y)
-        let ci_abs = rec.F64x2 {
+        let ci = rec.F64x2 {
             x: linalg_shims.abs_dot_normal(first, normal),
             y: linalg_shims.abs_dot_normal(second, normal)
         }
-        let ci: rec.F64x2 = ffi.minnum_v2f64(ci_abs, rec.F64x2 { x: 1.0, y: 1.0 })
         let si2_p: rec.F64x2 = ffi.maxnum_v2f64(vec.fsub_f64x2(rec.F64x2 { x: 1.0, y: 1.0 }, vec.fmul_f64x2(ci, ci)), rec.F64x2 { x: 0.0, y: 0.0 })
         let si: rec.F64x2 = ffi.sqrt_v2f64(si2_p)
         let gt_i: rec.Flagx2 = vec.ogt_f64x2_to_flagx2(ci, cb)
@@ -2206,20 +2208,13 @@ pub fn light_context_normal(ls: usize, ng: rec.Vec3f, ns: rec.Vec3f) -> rec.Vec3
 fn exhaustive_bounded(prims: usize, count: i32, p: rec.Vec3f, n: rec.Vec3f, rng: usize, query: i32) -> rec.I32F64Result {
     let pair: usize = mem.stack(layout.LIGHT_SIBLING_PAIR_SIZE, 64)
     let sample: bool = rng != 0
-    let n2: f64 = linalg_shims.vec3_len_sq(n)
-    let has_n: bool = n2 > 0.0
+    let has_n = light_has_receiver_normal(n)
     let px_i: rec.F64x2 = rec.F64x2 { x: p.x, y: 0.0 }
     let px2: rec.F64x2 = vec.swizzle_f64x2_0_0(px_i, rec.zero_f64x2())
     let py_i: rec.F64x2 = rec.F64x2 { x: p.y, y: 0.0 }
     let py2: rec.F64x2 = vec.swizzle_f64x2_0_0(py_i, rec.zero_f64x2())
     let pz_i: rec.F64x2 = rec.F64x2 { x: p.z, y: 0.0 }
     let pz2: rec.F64x2 = vec.swizzle_f64x2_0_0(pz_i, rec.zero_f64x2())
-    let nx_i: rec.F64x2 = rec.F64x2 { x: n.x, y: 0.0 }
-    let nx2: rec.F64x2 = vec.swizzle_f64x2_0_0(nx_i, rec.zero_f64x2())
-    let ny_i: rec.F64x2 = rec.F64x2 { x: n.y, y: 0.0 }
-    let ny2: rec.F64x2 = vec.swizzle_f64x2_0_0(ny_i, rec.zero_f64x2())
-    let nz_i: rec.F64x2 = rec.F64x2 { x: n.z, y: 0.0 }
-    let nz2: rec.F64x2 = vec.swizzle_f64x2_0_0(nz_i, rec.zero_f64x2())
     var i: i32 = 0
     var sum: f64 = 0.0
     var id: i32 = -1
@@ -2232,7 +2227,7 @@ fn exhaustive_bounded(prims: usize, count: i32, p: rec.Vec3f, n: rec.Vec3f, rng:
         let light: i32 = mem.load_i32(prim)
         let lb: rec.LightBounds = codec.read_light_bounds(prim + layout.LB_PRIM_BOUNDS)
         lb_fill_sibling_pair(pair, lb, rec.zero_light_bounds(), 0, 0)
-        let imp: rec.F64x2 = lbvh_pair_imp2(pair, px2, py2, pz2, nx2, ny2, nz2, has_n)
+        let imp: rec.F64x2 = lbvh_pair_imp2(pair, px2, py2, pz2, n, has_n)
         let weight: f64 = imp.x
         sum1 = sum + weight
         let hit: bool = light == query
@@ -2498,19 +2493,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
         var py2: rec.F64x2 = rec.zero_f64x2()
         var pz_i: rec.F64x2 = rec.zero_f64x2()
         var pz2: rec.F64x2 = rec.zero_f64x2()
-        var nl2: f64 = 0.0
-        var has_n: bool = false
-        var nlen: f64 = 0.0
-        var nn: rec.Vec3f = rec.zero_vec3f()
-        var nx_i: rec.F64x2 = rec.zero_f64x2()
-        var nx2_v: rec.F64x2 = rec.zero_f64x2()
-        var ny_i: rec.F64x2 = rec.zero_f64x2()
-        var ny2_v: rec.F64x2 = rec.zero_f64x2()
-        var nz_i: rec.F64x2 = rec.zero_f64x2()
-        var nz2_v: rec.F64x2 = rec.zero_f64x2()
-        var nx2: rec.F64x2 = rec.zero_f64x2()
-        var ny2: rec.F64x2 = rec.zero_f64x2()
-        var nz2: rec.F64x2 = rec.zero_f64x2()
+        let has_n = light_has_receiver_normal(n)
         var vimp_s: rec.F64x2 = rec.zero_f64x2()
         var cur: i32 = 0
         var u_cur: f64 = 0.0
@@ -2610,27 +2593,8 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                                 py2 = vec.swizzle_f64x2_0_0(py_i, rec.zero_f64x2())
                                 pz_i = rec.F64x2 { x: p.z, y: 0.0 }
                                 pz2 = vec.swizzle_f64x2_0_0(pz_i, rec.zero_f64x2())
-                                nl2 = linalg_shims.vec3_len_sq(n)
-                                has_n = nl2 > 0.0
-                                if has_n {
-                                    nlen = ffi.sqrt_f64(nl2)
-                                    nn = linalg_shims.vec3_scale(n, 1.0 / nlen)
-                                    nx_i = rec.F64x2 { x: nn.x, y: 0.0 }
-                                    nx2_v = vec.swizzle_f64x2_0_0(nx_i, rec.zero_f64x2())
-                                    ny_i = rec.F64x2 { x: nn.y, y: 0.0 }
-                                    ny2_v = vec.swizzle_f64x2_0_0(ny_i, rec.zero_f64x2())
-                                    nz_i = rec.F64x2 { x: nn.z, y: 0.0 }
-                                    nz2_v = vec.swizzle_f64x2_0_0(nz_i, rec.zero_f64x2())
-                                    nx2 = nx2_v
-                                    ny2 = ny2_v
-                                    nz2 = nz2_v
-                                } else {
-                                    nx2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                                    ny2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                                    nz2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                                }
                                 if sli >= 0 {
-                                    vimp_s = lbvh_pair_imp2(pairs, px2, py2, pz2, nx2, ny2, nz2, has_n)
+                                    vimp_s = lbvh_pair_imp2(pairs, px2, py2, pz2, n, has_n)
                                     if vimp_s.x > 0.0 {
                                         mem.store_f64(out_pmf, p_tree)
                                         id = sli
@@ -2643,7 +2607,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                                     pmf_cur = p_tree
                                     loop {
                                         pair = pairs + cur as i64 as usize * layout.LIGHT_SIBLING_PAIR_SIZE
-                                        vimp = lbvh_pair_imp2(pair, px2, py2, pz2, nx2, ny2, nz2, has_n)
+                                        vimp = lbvh_pair_imp2(pair, px2, py2, pz2, n, has_n)
                                         ci0_raw = vimp.x
                                         ci1_raw = vimp.y
                                         sum_raw = ci0_raw + ci1_raw
@@ -2756,27 +2720,8 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                                 py2 = vec.swizzle_f64x2_0_0(py_i, rec.zero_f64x2())
                                 pz_i = rec.F64x2 { x: p.z, y: 0.0 }
                                 pz2 = vec.swizzle_f64x2_0_0(pz_i, rec.zero_f64x2())
-                                nl2 = linalg_shims.vec3_len_sq(n)
-                                has_n = nl2 > 0.0
-                                if has_n {
-                                    nlen = ffi.sqrt_f64(nl2)
-                                    nn = linalg_shims.vec3_scale(n, 1.0 / nlen)
-                                    nx_i = rec.F64x2 { x: nn.x, y: 0.0 }
-                                    nx2_v = vec.swizzle_f64x2_0_0(nx_i, rec.zero_f64x2())
-                                    ny_i = rec.F64x2 { x: nn.y, y: 0.0 }
-                                    ny2_v = vec.swizzle_f64x2_0_0(ny_i, rec.zero_f64x2())
-                                    nz_i = rec.F64x2 { x: nn.z, y: 0.0 }
-                                    nz2_v = vec.swizzle_f64x2_0_0(nz_i, rec.zero_f64x2())
-                                    nx2 = nx2_v
-                                    ny2 = ny2_v
-                                    nz2 = nz2_v
-                                } else {
-                                    nx2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                                    ny2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                                    nz2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                                }
                                 if sli >= 0 {
-                                    vimp_s = lbvh_pair_imp2(pairs, px2, py2, pz2, nx2, ny2, nz2, has_n)
+                                    vimp_s = lbvh_pair_imp2(pairs, px2, py2, pz2, n, has_n)
                                     if vimp_s.x > 0.0 {
                                         mem.store_f64(out_pmf, p_tree)
                                         id = sli
@@ -2789,7 +2734,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                                     pmf_cur = p_tree
                                     loop {
                                         pair = pairs + cur as i64 as usize * layout.LIGHT_SIBLING_PAIR_SIZE
-                                        vimp = lbvh_pair_imp2(pair, px2, py2, pz2, nx2, ny2, nz2, has_n)
+                                        vimp = lbvh_pair_imp2(pair, px2, py2, pz2, n, has_n)
                                         ci0_raw = vimp.x
                                         ci1_raw = vimp.y
                                         sum_raw = ci0_raw + ci1_raw
@@ -2908,19 +2853,7 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
     var py2: rec.F64x2 = rec.zero_f64x2()
     var pz_i: rec.F64x2 = rec.zero_f64x2()
     var pz2: rec.F64x2 = rec.zero_f64x2()
-    var nl2: f64 = 0.0
-    var has_n: bool = false
-    var nlen: f64 = 0.0
-    var nn: rec.Vec3f = rec.zero_vec3f()
-    var nx_i: rec.F64x2 = rec.zero_f64x2()
-    var nx2_v: rec.F64x2 = rec.zero_f64x2()
-    var ny_i: rec.F64x2 = rec.zero_f64x2()
-    var ny2_v: rec.F64x2 = rec.zero_f64x2()
-    var nz_i: rec.F64x2 = rec.zero_f64x2()
-    var nz2_v: rec.F64x2 = rec.zero_f64x2()
-    var nx2: rec.F64x2 = rec.zero_f64x2()
-    var ny2: rec.F64x2 = rec.zero_f64x2()
-    var nz2: rec.F64x2 = rec.zero_f64x2()
+    let has_n = light_has_receiver_normal(n)
     var vimp_s: rec.F64x2 = rec.zero_f64x2()
     var trail: i64 = 0
     var cur: i32 = 0
@@ -2993,27 +2926,8 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
                     py2 = vec.swizzle_f64x2_0_0(py_i, rec.zero_f64x2())
                     pz_i = rec.F64x2 { x: p.z, y: 0.0 }
                     pz2 = vec.swizzle_f64x2_0_0(pz_i, rec.zero_f64x2())
-                    nl2 = linalg_shims.vec3_len_sq(n)
-                    has_n = nl2 > 0.0
-                    if has_n {
-                        nlen = ffi.sqrt_f64(nl2)
-                        nn = linalg_shims.vec3_scale(n, 1.0 / nlen)
-                        nx_i = rec.F64x2 { x: nn.x, y: 0.0 }
-                        nx2_v = vec.swizzle_f64x2_0_0(nx_i, rec.zero_f64x2())
-                        ny_i = rec.F64x2 { x: nn.y, y: 0.0 }
-                        ny2_v = vec.swizzle_f64x2_0_0(ny_i, rec.zero_f64x2())
-                        nz_i = rec.F64x2 { x: nn.z, y: 0.0 }
-                        nz2_v = vec.swizzle_f64x2_0_0(nz_i, rec.zero_f64x2())
-                        nx2 = nx2_v
-                        ny2 = ny2_v
-                        nz2 = nz2_v
-                    } else {
-                        nx2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                        ny2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                        nz2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                    }
                     if sli >= 0 {
-                        vimp_s = lbvh_pair_imp2(pairs, px2, py2, pz2, nx2, ny2, nz2, has_n)
+                        vimp_s = lbvh_pair_imp2(pairs, px2, py2, pz2, n, has_n)
                         return if vimp_s.x > 0.0 { p_tree } else { 0.0 }
                     }
                     trail = mem.load_i64(trails + lid64 as usize * 8)
@@ -3022,7 +2936,7 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
                     pmf = p_tree
                     loop {
                         pair = pairs + cur as i64 as usize * layout.LIGHT_SIBLING_PAIR_SIZE
-                        vimp = lbvh_pair_imp2(pair, px2, py2, pz2, nx2, ny2, nz2, has_n)
+                        vimp = lbvh_pair_imp2(pair, px2, py2, pz2, n, has_n)
                         ci0_raw = vimp.x
                         ci1_raw = vimp.y
                         sum_raw = ci0_raw + ci1_raw
@@ -3103,27 +3017,8 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
                     py2 = vec.swizzle_f64x2_0_0(py_i, rec.zero_f64x2())
                     pz_i = rec.F64x2 { x: p.z, y: 0.0 }
                     pz2 = vec.swizzle_f64x2_0_0(pz_i, rec.zero_f64x2())
-                    nl2 = linalg_shims.vec3_len_sq(n)
-                    has_n = nl2 > 0.0
-                    if has_n {
-                        nlen = ffi.sqrt_f64(nl2)
-                        nn = linalg_shims.vec3_scale(n, 1.0 / nlen)
-                        nx_i = rec.F64x2 { x: nn.x, y: 0.0 }
-                        nx2_v = vec.swizzle_f64x2_0_0(nx_i, rec.zero_f64x2())
-                        ny_i = rec.F64x2 { x: nn.y, y: 0.0 }
-                        ny2_v = vec.swizzle_f64x2_0_0(ny_i, rec.zero_f64x2())
-                        nz_i = rec.F64x2 { x: nn.z, y: 0.0 }
-                        nz2_v = vec.swizzle_f64x2_0_0(nz_i, rec.zero_f64x2())
-                        nx2 = nx2_v
-                        ny2 = ny2_v
-                        nz2 = nz2_v
-                    } else {
-                        nx2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                        ny2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                        nz2 = rec.F64x2 { x: 0.0, y: 0.0 }
-                    }
                     if sli >= 0 {
-                        vimp_s = lbvh_pair_imp2(pairs, px2, py2, pz2, nx2, ny2, nz2, has_n)
+                        vimp_s = lbvh_pair_imp2(pairs, px2, py2, pz2, n, has_n)
                         return if vimp_s.x > 0.0 { p_tree } else { 0.0 }
                     }
                     trail = mem.load_i64(trails + lid64 as usize * 8)
@@ -3132,7 +3027,7 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
                     pmf = p_tree
                     loop {
                         pair = pairs + cur as i64 as usize * layout.LIGHT_SIBLING_PAIR_SIZE
-                        vimp = lbvh_pair_imp2(pair, px2, py2, pz2, nx2, ny2, nz2, has_n)
+                        vimp = lbvh_pair_imp2(pair, px2, py2, pz2, n, has_n)
                         ci0_raw = vimp.x
                         ci1_raw = vimp.y
                         sum_raw = ci0_raw + ci1_raw

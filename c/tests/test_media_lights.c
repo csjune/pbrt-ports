@@ -2378,14 +2378,26 @@ static void test_light_tree_directional_pdf(void) {
         pbrt_light_init_point(&lights[i], xf_translate(positions[i]), pbrt_spec_param_const(1), 1, -1);
     PbrtLightSampler ls;
     pbrt_light_sampler_init(&ls, PBRT_LSAMPLER_BVH, lights, 3);
-    Vec3f n = v3_norm(vec3(3, -4, 12));
-    PbrtLightSampleCtx ctx = {.p = vec3(-0.875, -0.75, 1.125), .n = n, .ns = n};
-    Float expected = sizeof(Float) == 4 ? 0x1.d5459p-3f : 0x1.d544f161961aap-3;
-    i32 index = -1;
-    Float pdf = 0;
-    EXPECT_TRUE(pbrt_light_sampler_sample(&ls, ctx, 0.5, &index, &pdf));
-    EXPECT_TRUE(index == 1 && pdf == expected);
-    EXPECT_TRUE(pbrt_light_sampler_pmf(&ls, ctx, 1) == expected);
+    /* Preserve the supplied normal. Only the zero vector denotes a medium,
+     * even when the squared length of a nonzero normal rounds to zero. */
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float tiny = 0x1p-600;
+    const Float expected[] = {0x1.d544f161961aap-3, 0x1.7d0d6c99e4ae2p-3,
+                              0x1.0fd742ec6081ap-1, 0x1.fffcf418083bep-1};
+#else
+    const Float tiny = 0x1p-80f;
+    const Float expected[] = {0x1.d5459p-3f, 0x1.7d0dbap-3f, 0x1.0fd742p-1f, 0x1.480c8cp-1f};
+#endif
+    Vec3f normals[] = {v3_norm(vec3(3, -4, 12)), vec3(0.25, -0.75, 0.5), vec3(0, 0, 0), vec3(0, tiny, 0)};
+    const i32 ids[] = {1, 1, 0, 2};
+    for (i32 i = 0; i < 4; ++i) {
+        PbrtLightSampleCtx ctx = {.p = vec3(-0.875, -0.75, 1.125), .n = normals[i], .ns = normals[i]};
+        i32 index = -1;
+        Float pdf = 0;
+        EXPECT_TRUE(pbrt_light_sampler_sample(&ls, ctx, 0.5, &index, &pdf));
+        EXPECT_TRUE(index == ids[i] && pdf == expected[i]);
+        EXPECT_TRUE(pbrt_light_sampler_pmf(&ls, ctx, ids[i]) == expected[i]);
+    }
     pbrt_light_sampler_destroy(&ls);
     for (i32 i = 0; i < 3; ++i) pbrt_light_destroy(&lights[i]);
 }

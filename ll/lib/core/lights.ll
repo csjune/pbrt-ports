@@ -4388,12 +4388,27 @@ do_children:
   ret i32 %my
 }
 
+; A zero normal denotes a medium. Use the supplied surface normal directly,
+; as a second normalization changes the light distribution at grazing angles.
+define internal i1 @light_has_receiver_normal(%struct.Vec3f %n) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %n, 0
+  %y = extractvalue %struct.Vec3f %n, 1
+  %z = extractvalue %struct.Vec3f %n, 2
+  %nx = fcmp une float %x, 0.0
+  %ny = fcmp une float %y, 0.0
+  %nz = fcmp une float %z, 0.0
+  %xy = or i1 %nx, %ny
+  %any = or i1 %xy, %nz
+  ret i1 %any
+}
+
 ; 2-wide SIMD exact upstream pbrt-v4 LightBounds::Importance evaluated simultaneously for both siblings.
 ; Shared identically by pbrt_light_sampler_sample and pbrt_light_sampler_pmf!
 ; Computes: bounds distance clamp max(d^2, half_diag), BoundSubtendedDirections (with inside-sphere fallback),
 ; directional emission cone cos(max(0, theta_w - theta_o - theta_b)) tested against cosTheta_e,
 ; twoSided handling, and receiving surface normal cos(max(0, theta_i - theta_b)) when |n| > 0.
-define internal <2 x float> @lbvh_pair_imp2(ptr readonly captures(none) %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n) nounwind memory(read) alwaysinline {
+define internal <2 x float> @lbvh_pair_imp2(ptr readonly captures(none) %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, %struct.Vec3f %n, i1 %has_n) nounwind memory(read) alwaysinline {
 entry:
   ; Cache Line 0: cx, cy, cz, rad2, radius, wx, wy, wz
   %p0 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 0
@@ -4444,7 +4459,7 @@ entry:
   %phi = load <2 x float>, ptr %p11, align 8
   %two_s = load <2 x float>, ptr %p12, align 8
 
-  ; cosTheta_w = Dot(w, wi); if (twoSided) cosTheta_w = |cosTheta_w|; clamp [-1, 1]
+  ; cosTheta_w = Dot(w, wi); if (twoSided) cosTheta_w = |cosTheta_w|
   %cw0 = fmul <2 x float> %wx, %wix
   %cw1.mul = fmul <2 x float> %wy, %wiy
   %cw1 = fadd <2 x float> %cw0, %cw1.mul
@@ -4452,9 +4467,7 @@ entry:
   %cw_raw = fadd <2 x float> %cw1, %cw_raw.mul
   %acw = call <2 x float> @llvm.fabs.v2f32(<2 x float> %cw_raw)
   %is_ts = fcmp ogt <2 x float> %two_s, zeroinitializer
-  %cw_ts = select <2 x i1> %is_ts, <2 x float> %acw, <2 x float> %cw_raw
-  %cw_c0 = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %cw_ts, <2 x float> <float -1.0, float -1.0>)
-  %cw = call <2 x float> @llvm.minnum.v2f32(<2 x float> %cw_c0, <2 x float> <float 1.0, float 1.0>)
+  %cw = select <2 x i1> %is_ts, <2 x float> %acw, <2 x float> %cw_raw
 
   ; Compute sinTheta_w and cosTheta_b in a SINGLE 4-wide vsqrtps!
   %sin2_b = fdiv <2 x float> %rad2, %d2_safe
@@ -4496,23 +4509,18 @@ entry:
   br i1 %has_n, label %do_norm, label %after_norm
 do_norm:
   ; Each child uses the compensated Normal3 dot, including its residual.
-  %nx_0 = extractelement <2 x float> %nx2, i32 0
-  %ny_0 = extractelement <2 x float> %ny2, i32 0
-  %nz_0 = extractelement <2 x float> %nz2, i32 0
-  %n_0 = call %struct.Vec3f @pbrt_vec3_make(float %nx_0, float %ny_0, float %nz_0)
   %wix_0 = extractelement <2 x float> %wix, i32 0
   %wiy_0 = extractelement <2 x float> %wiy, i32 0
   %wiz_0 = extractelement <2 x float> %wiz, i32 0
   %wi_0 = call %struct.Vec3f @pbrt_vec3_make(float %wix_0, float %wiy_0, float %wiz_0)
-  %abs_0 = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi_0, %struct.Vec3f %n_0)
+  %abs_0 = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi_0, %struct.Vec3f %n)
   %wix_1 = extractelement <2 x float> %wix, i32 1
   %wiy_1 = extractelement <2 x float> %wiy, i32 1
   %wiz_1 = extractelement <2 x float> %wiz, i32 1
   %wi_1 = call %struct.Vec3f @pbrt_vec3_make(float %wix_1, float %wiy_1, float %wiz_1)
-  %abs_1 = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi_1, %struct.Vec3f %n_0)
+  %abs_1 = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi_1, %struct.Vec3f %n)
   %abs_low = insertelement <2 x float> poison, float %abs_0, i32 0
-  %ci_abs = insertelement <2 x float> %abs_low, float %abs_1, i32 1
-  %ci = call <2 x float> @llvm.minnum.v2f32(<2 x float> %ci_abs, <2 x float> <float 1.0, float 1.0>)
+  %ci = insertelement <2 x float> %abs_low, float %abs_1, i32 1
   %ci2 = fmul <2 x float> %ci, %ci
   %si2 = fsub <2 x float> <float 1.0, float 1.0>, %ci2
   %si2_p = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %si2, <2 x float> zeroinitializer)
@@ -4565,8 +4573,7 @@ define internal { i32, float } @exhaustive_bounded(ptr readonly captures(none) %
 entry:
   %pair = alloca %struct.LightSiblingPair, align 64
   %sample = icmp ne ptr %rng, null
-  %n2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %n)
-  %has_n = fcmp ogt float %n2, 0.0
+  %has_n = call i1 @light_has_receiver_normal(%struct.Vec3f %n)
   %px = extractvalue %struct.Vec3f %p, 0
   %px_i = insertelement <2 x float> poison, float %px, i32 0
   %px2 = shufflevector <2 x float> %px_i, <2 x float> poison, <2 x i32> zeroinitializer
@@ -4576,15 +4583,6 @@ entry:
   %pz = extractvalue %struct.Vec3f %p, 2
   %pz_i = insertelement <2 x float> poison, float %pz, i32 0
   %pz2 = shufflevector <2 x float> %pz_i, <2 x float> poison, <2 x i32> zeroinitializer
-  %nx = extractvalue %struct.Vec3f %n, 0
-  %nx_i = insertelement <2 x float> poison, float %nx, i32 0
-  %nx2 = shufflevector <2 x float> %nx_i, <2 x float> poison, <2 x i32> zeroinitializer
-  %ny = extractvalue %struct.Vec3f %n, 1
-  %ny_i = insertelement <2 x float> poison, float %ny, i32 0
-  %ny2 = shufflevector <2 x float> %ny_i, <2 x float> poison, <2 x i32> zeroinitializer
-  %nz = extractvalue %struct.Vec3f %n, 2
-  %nz_i = insertelement <2 x float> poison, float %nz, i32 0
-  %nz2 = shufflevector <2 x float> %nz_i, <2 x float> poison, <2 x i32> zeroinitializer
   br label %next
 
 next:
@@ -4597,7 +4595,7 @@ next:
   %lbp = getelementptr inbounds %struct.LBPrim, ptr %prim, i64 0, i32 1
   %lb = load %struct.LightBounds, ptr %lbp, align 4
   call void @lb_fill_sibling_pair(ptr %pair, %struct.LightBounds %lb, %struct.LightBounds zeroinitializer, i32 0, i32 0)
-  %imp = call <2 x float> @lbvh_pair_imp2(ptr %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %imp = call <2 x float> @lbvh_pair_imp2(ptr %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, %struct.Vec3f %n, i1 %has_n)
   %weight = extractelement <2 x float> %imp, i32 0
   %sum1 = fadd float %sum, %weight
   %hit = icmp eq i32 %light, %query
@@ -5486,34 +5484,12 @@ bvh_walk:
   %pz_i = insertelement <2 x float> poison, float %pz, i32 0
   %pz2 = shufflevector <2 x float> %pz_i, <2 x float> poison, <2 x i32> zeroinitializer
 
-  ; Normalize receiving shading normal once (|n|^2 > 0 => surface, else media)
-  %nl2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %n)
-  %has_n = fcmp ogt float %nl2, 0.0
-  br i1 %has_n, label %norm_n, label %after_n
-norm_n:
-  %nlen = call float @llvm.sqrt.f32(float %nl2)
-  %inv_nl = fdiv float 1.0, %nlen
-  %nn = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n, float %inv_nl)
-  %nx = extractvalue %struct.Vec3f %nn, 0
-  %ny = extractvalue %struct.Vec3f %nn, 1
-  %nz = extractvalue %struct.Vec3f %nn, 2
-  %nx_i = insertelement <2 x float> poison, float %nx, i32 0
-  %nx2_v = shufflevector <2 x float> %nx_i, <2 x float> poison, <2 x i32> zeroinitializer
-  %ny_i = insertelement <2 x float> poison, float %ny, i32 0
-  %ny2_v = shufflevector <2 x float> %ny_i, <2 x float> poison, <2 x i32> zeroinitializer
-  %nz_i = insertelement <2 x float> poison, float %nz, i32 0
-  %nz2_v = shufflevector <2 x float> %nz_i, <2 x float> poison, <2 x i32> zeroinitializer
-  br label %after_n
-after_n:
-  %nx2 = phi <2 x float> [ zeroinitializer, %bvh_walk ], [ %nx2_v, %norm_n ]
-  %ny2 = phi <2 x float> [ zeroinitializer, %bvh_walk ], [ %ny2_v, %norm_n ]
-  %nz2 = phi <2 x float> [ zeroinitializer, %bvh_walk ], [ %nz2_v, %norm_n ]
-
+  %has_n = call i1 @light_has_receiver_normal(%struct.Vec3f %n)
   %is_single = icmp sge i32 %sli, 0
   br i1 %is_single, label %single_leaf, label %descend
 
 single_leaf:
-  %vimp_s = call <2 x float> @lbvh_pair_imp2(ptr %pairs, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %vimp_s = call <2 x float> @lbvh_pair_imp2(ptr %pairs, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, %struct.Vec3f %n, i1 %has_n)
   %imp_s0 = extractelement <2 x float> %vimp_s, i32 0
   %s_ok = fcmp ogt float %imp_s0, 0.0
   br i1 %s_ok, label %single_hit, label %ret_none
@@ -5522,12 +5498,12 @@ single_hit:
   br label %selected
 
 descend:
-  %cur = phi i32 [ 0, %after_n ], [ %next_ref, %desc_cont ]
-  %u_cur = phi float [ %u_t, %after_n ], [ %u_next, %desc_cont ]
-  %pmf_cur = phi float [ %p_tree, %after_n ], [ %pmf_next, %desc_cont ]
+  %cur = phi i32 [ 0, %bvh_walk ], [ %next_ref, %desc_cont ]
+  %u_cur = phi float [ %u_t, %bvh_walk ], [ %u_next, %desc_cont ]
+  %pmf_cur = phi float [ %p_tree, %bvh_walk ], [ %pmf_next, %desc_cont ]
   %cur64 = sext i32 %cur to i64
   %pair = getelementptr inbounds %struct.LightSiblingPair, ptr %pairs, i64 %cur64
-  %vimp = call <2 x float> @lbvh_pair_imp2(ptr %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %vimp = call <2 x float> @lbvh_pair_imp2(ptr %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, %struct.Vec3f %n, i1 %has_n)
   %ci0_raw = extractelement <2 x float> %vimp, i32 0
   %ci1_raw = extractelement <2 x float> %vimp, i32 1
   %sum_raw = fadd float %ci0_raw, %ci1_raw
@@ -5704,34 +5680,12 @@ tree_lookup:
   %pz_i = insertelement <2 x float> poison, float %pz, i32 0
   %pz2 = shufflevector <2 x float> %pz_i, <2 x float> poison, <2 x i32> zeroinitializer
 
-  ; Normalize receiving shading normal identically to Sample
-  %nl2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %n)
-  %has_n = fcmp ogt float %nl2, 0.0
-  br i1 %has_n, label %p_norm_n, label %p_after_n
-p_norm_n:
-  %nlen = call float @llvm.sqrt.f32(float %nl2)
-  %inv_nl = fdiv float 1.0, %nlen
-  %nn = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n, float %inv_nl)
-  %nx = extractvalue %struct.Vec3f %nn, 0
-  %ny = extractvalue %struct.Vec3f %nn, 1
-  %nz = extractvalue %struct.Vec3f %nn, 2
-  %nx_i = insertelement <2 x float> poison, float %nx, i32 0
-  %nx2_v = shufflevector <2 x float> %nx_i, <2 x float> poison, <2 x i32> zeroinitializer
-  %ny_i = insertelement <2 x float> poison, float %ny, i32 0
-  %ny2_v = shufflevector <2 x float> %ny_i, <2 x float> poison, <2 x i32> zeroinitializer
-  %nz_i = insertelement <2 x float> poison, float %nz, i32 0
-  %nz2_v = shufflevector <2 x float> %nz_i, <2 x float> poison, <2 x i32> zeroinitializer
-  br label %p_after_n
-p_after_n:
-  %nx2 = phi <2 x float> [ zeroinitializer, %tree_lookup ], [ %nx2_v, %p_norm_n ]
-  %ny2 = phi <2 x float> [ zeroinitializer, %tree_lookup ], [ %ny2_v, %p_norm_n ]
-  %nz2 = phi <2 x float> [ zeroinitializer, %tree_lookup ], [ %nz2_v, %p_norm_n ]
-
+  %has_n = call i1 @light_has_receiver_normal(%struct.Vec3f %n)
   %is_single = icmp sge i32 %sli, 0
   br i1 %is_single, label %p_single, label %p_walk_init
 
 p_single:
-  %vimp_s = call <2 x float> @lbvh_pair_imp2(ptr %pairs, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %vimp_s = call <2 x float> @lbvh_pair_imp2(ptr %pairs, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, %struct.Vec3f %n, i1 %has_n)
   %imp_s0 = extractelement <2 x float> %vimp_s, i32 0
   %s_ok = fcmp ogt float %imp_s0, 0.0
   %s_res = select i1 %s_ok, float %p_tree, float 0.0
@@ -5748,7 +5702,7 @@ walk:
   %pmf = phi float [ %p_tree, %p_walk_init ], [ %pmf_n, %w_cont ]
   %cur64 = sext i32 %cur to i64
   %pair = getelementptr inbounds %struct.LightSiblingPair, ptr %pairs, i64 %cur64
-  %vimp = call <2 x float> @lbvh_pair_imp2(ptr %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %vimp = call <2 x float> @lbvh_pair_imp2(ptr %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, %struct.Vec3f %n, i1 %has_n)
   %ci0_raw = extractelement <2 x float> %vimp, i32 0
   %ci1_raw = extractelement <2 x float> %vimp, i32 1
   %sum_raw = fadd float %ci0_raw, %ci1_raw

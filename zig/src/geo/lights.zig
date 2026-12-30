@@ -1671,6 +1671,11 @@ inline fn sinSubClamped(sin_a: Float, cos_a: Float, sin_b: Float, cos_b: Float) 
     return sin_a * cos_b - cos_a * sin_b;
 }
 
+// A medium has no normal. Squaring a small nonzero normal can underflow.
+inline fn lightHasReceiverNormal(n: Vec3) bool {
+    return n.x != 0 or n.y != 0 or n.z != 0;
+}
+
 fn evalLightBoundsImportance(
     b: Bounds3,
     w: Vec3,
@@ -1703,7 +1708,7 @@ fn evalLightBoundsImportance(
     if (cos_thetap <= cos_theta_e) return 0.0;
 
     var imp = types.fmin(phi * cos_thetap / d2, types.float_max);
-    if (n.lenSq() > 0.0) {
+    if (lightHasReceiverNormal(n)) {
         const cos_theta_i = Vec3.absDotNormal(wi, n);
         const sin_theta_i = m.cfSafeSqrt(1.0 - cos_theta_i * cos_theta_i);
         const cos_thetap_i = cosSubClamped(sin_theta_i, cos_theta_i, sin_theta_b, cos_theta_b);
@@ -4180,7 +4185,7 @@ pub const BVHLightSampler = struct {
         u = types.fmin((u - p_inf) / (1.0 - p_inf), types.one_minus_eps);
         var node_idx: usize = 0;
         var pmf_val: Float = 1.0 - p_inf;
-        const has_normal = ctx.ns.lenSq() > 0.0;
+        const has_normal = lightHasReceiverNormal(ctx.ns);
 
         while (true) {
             const node = &self.nodes[node_idx];
@@ -4240,7 +4245,7 @@ pub const BVHLightSampler = struct {
         const p_inf: Float = @as(Float, @floatFromInt(n_inf)) / denom;
         var pmf_val: Float = 1.0 - p_inf;
         var node_idx: usize = 0;
-        const has_normal = ctx.ns.lenSq() > 0.0;
+        const has_normal = lightHasReceiverNormal(ctx.ns);
 
         while (true) {
             const node = &self.nodes[node_idx];
@@ -5107,13 +5112,20 @@ test "Light tree uses v4 quantization and a compensated receiver normal" {
     }
     var ls = try LightSampler.init(alloc, .bvh, store.slice());
     defer ls.deinit(alloc);
-    const n = Vec3.init(3, -4, 12).norm();
-    const ctx = LightSampleContext.surface(Vec3.init(-0.875, -0.75, 1.125), Vec3.zero(), n, n, 0);
-    const expected: Float = if (types.float_as_double) 0x1.d544f161961aap-3 else 0x1.d5459p-3;
-    const selected = ls.sample(ctx, 0.5).?;
-    try std.testing.expectEqual(1, selected.light_idx);
-    try std.testing.expectEqual(expected, selected.pmf);
-    try std.testing.expectEqual(expected, ls.pmf(ctx, 1));
+    // Preserve the normal even when its squared length rounds to zero.
+    const tiny: Float = if (types.float_as_double) 0x1p-600 else 0x1p-80;
+    const normals = [_]Vec3{ Vec3.init(3, -4, 12).norm(), Vec3.init(0.25, -0.75, 0.5), Vec3.zero(), Vec3.init(0, tiny, 0) };
+    const expected = if (types.float_as_double)
+        [_]Float{ 0x1.d544f161961aap-3, 0x1.7d0d6c99e4ae2p-3, 0x1.0fd742ec6081ap-1, 0x1.fffcf418083bep-1 }
+    else
+        [_]Float{ 0x1.d5459p-3, 0x1.7d0dbap-3, 0x1.0fd742p-1, 0x1.480c8cp-1 };
+    for (normals, [_]i32{ 1, 1, 0, 2 }, expected) |n, id, pmf| {
+        const ctx = LightSampleContext.surface(Vec3.init(-0.875, -0.75, 1.125), Vec3.zero(), n, n, 0);
+        const selected = ls.sample(ctx, 0.5).?;
+        try std.testing.expectEqual(id, selected.light_idx);
+        try std.testing.expectEqual(pmf, selected.pmf);
+        try std.testing.expectEqual(pmf, ls.pmf(ctx, id));
+    }
 }
 
 test "uniform light probability is rounded before promotion" {

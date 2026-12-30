@@ -929,9 +929,21 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "%re_z_ok = fcmp oeq double %re_z, f0x3FDE63D700000000",
                      "%re_z_ok = fcmp oeq double %re_z, f0x3FDE63D70A3D70A5",
                      "test_core.ll specular differential")
-    s = must_replace(s, "%reference = fcmp oeq double %sampled, f0x3FCD545900000000",
-                     "%reference = fcmp oeq double %sampled, f0x3FCD544F161961AA",
+    s = must_replace(s, "%n, i32 1, double f0x3FCD545900000000",
+                     "%n, i32 1, double f0x3FCD544F161961AA",
                      "test_core.ll oblique receiver probability")
+    s = must_replace(s, "%raw, i32 1, double f0x3FC7D0DBA0000000",
+                     "%raw, i32 1, double f0x3FC7D0D6C99E4AE2",
+                     "test_core.ll unscaled receiver probability")
+    s = must_replace(s, "zeroinitializer, i32 0, double f0x3FE0FD7420000000",
+                     "zeroinitializer, i32 0, double f0x3FE0FD742EC6081A",
+                     "test_core.ll medium receiver probability")
+    s = must_replace(s, "%tiny, i32 2, double f0x3FE480C8C0000000",
+                     "%tiny, i32 2, double f0x3FEFFFCF418083BE",
+                     "test_core.ll tiny receiver probability")
+    s = must_replace(s, "%tiny = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double f0x3AF0000000000000",
+                     "%tiny = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double f0x1A70000000000000",
+                     "test_core.ll underflowing receiver normal")
     s = must_replace(s, "%shadow_limit = fcmp oeq double %stm, f0x3FEFFF2E40000000",
                      "%shadow_limit = fcmp oeq double %stm, f0x3FEFFF2E48E90000",
                      "test_core.ll CPU shadow endpoint")

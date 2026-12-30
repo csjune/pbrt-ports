@@ -1439,7 +1439,15 @@ fn check_triangle_light_axis() {
     light_setup.light_sampler_free(ls)
 }
 
-// CPU v4's three-point light tree, with an oblique receiver normal.
+fn check_receiver_pmf(ls: usize, receiver: rec.Vec3f, n: rec.Vec3f, expected_id: i32, expected: f64) {
+    let pmf = mem.stack(8, 8)
+    let id = lights.light_sampler_sample(ls, receiver, n, 0.5, pmf)
+    c_check(id == expected_id)
+    c_check(mem.load_f64(pmf) == expected)
+    c_check(lights.light_sampler_pmf(ls, receiver, n, expected_id) == expected)
+}
+
+// CPU v4's three-point light tree, with surface and medium receivers.
 fn check_directional_pmf() {
     let count = 3 * layout.PBRT_LIGHT_SIZE
     let array = mem.stack(1536, 32) // 3 * PBRT_LIGHT_SIZE
@@ -1466,11 +1474,14 @@ fn check_directional_pmf() {
     light_setup.light_sampler_init(ls, 2, array, 3, 0)
     let receiver = linalg_shims.vec3_make(-0.875, -0.75, 1.125)
     let n = linalg_shims.vec3_normalize(linalg_shims.vec3_make(3.0, -4.0, 12.0))
-    let id = lights.light_sampler_sample(ls, receiver, n, 0.5, pmf)
-    let expected = mem.f64_from_bits(0x3fcd544f161961aa)
-    c_check(id == 1)
-    c_check(mem.load_f64(pmf) == expected)
-    c_check(lights.light_sampler_pmf(ls, receiver, n, 1) == expected)
+    // Preserve the normal even when its squared length rounds to zero.
+    let unscaled = linalg_shims.vec3_make(0.25, -0.75, 0.5)
+    let medium = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let tiny = linalg_shims.vec3_make(0.0, mem.f64_from_bits(0x1a70000000000000), 0.0)
+    check_receiver_pmf(ls, receiver, n, 1, mem.f64_from_bits(0x3fcd544f161961aa))
+    check_receiver_pmf(ls, receiver, unscaled, 1, mem.f64_from_bits(0x3fc7d0d6c99e4ae2))
+    check_receiver_pmf(ls, receiver, medium, 0, mem.f64_from_bits(0x3fe0fd742ec6081a))
+    check_receiver_pmf(ls, receiver, tiny, 2, mem.f64_from_bits(0x3fefffcf418083be))
     light_setup.light_sampler_free(ls)
 
     // UniformLightSampler computes 1.f / count before promotion.

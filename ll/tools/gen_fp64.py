@@ -1002,6 +1002,21 @@ def patch_test_core_ll(text: str) -> str:
         oblique = must_replace(oblique, single, double, "test_core.ll oblique exit")
     s = s[:lo] + oblique + s[hi:]
     # The four built-in color spaces have their own double-precision primaries.
+    lo = s.index("define internal void @test_sensor_calibration()")
+    hi = s.index("\n}", lo)
+    sensor = s[lo:hi]
+    for single, double in (
+        ("f0x400791D2C0000000", "f0x400791D3E6D8732C"),
+        ("f0xBFEBB2F720000000", "f0xBFEBB2F664E2F0A9"),
+        ("f0xBFD641E2C0000000", "f0xBFD641E2AF9D9C32"),
+        ("f0x3FEB7AE100000000", "f0x3FEB7AE1C550AC8E"),
+        ("f0x4010492F40000000", "f0x40104930B19070D6"),
+        ("f0x3FD64AA000000000", "f0x3FD64A844173A9CF"),
+        ("f0xBFCCA9B0A0000000", "f0xBFCCA9547FDDB060"),
+        ("f0xBFE41CE640000000", "f0xBFE41CEF68C2B6CB"),
+    ):
+        sensor = must_replace(sensor, single, double, "test_core.ll camera sensor calibration")
+    s = s[:lo] + sensor + s[hi:]
     for single, double in (
         ("f0xBE781192A0000000", "f0xBC9BF52D13E21E10"),
         ("f0xBFBFE36DE0000000", "f0xBFBFE36A741198C6"),
@@ -4261,26 +4276,14 @@ entry:
 ], align 8""",
         "film_camera.ll bradford and srgb fallback matrices",
     )
-    # 7. Upgrade CIE Spectra::D daylight illuminant constants from FP32 hex to exact FP64
+    # Spectra::D promotes its f32 literals and products in a double build.
+    # Undo the generic conversion of 0.03 in this function only.
+    start = s.index("define internal void @film_build_d_illum(")
+    end = s.index("\n}", start)
+    daylight = must_replace(s[start:end], "f0x3F9EB851EB851EB8", "f0x3F9EB851E0000000",
+                            "film_camera.ll Spectra::D coefficient")
+    s = s[:start] + daylight + s[end:]
     for old_hex, new_hex in (
-        ("f0x3FF7055320000000", "f0x3FF705532617C1BE"),  # 1.4388
-        ("f0x3FF7020C40000000", "f0x3FF7020C49BA5E35"),  # 1.4380
-        ("f0xC1F12993E0000000", "f0xC1F12993DC000000"),  # -4.607e9
-        ("f0xC1DDE5CF20000000", "f0xC1DDE5CF00000000"),  # -2.0064e9
-        ("f0x4058C70A40000000", "f0x4058C70A3D70A3D7"),  # 99.11
-        ("f0x406EEF5C40000000", "f0x406EEF5C28F5C28F"),  # 247.48
-        ("f0x3FCF3D74E0000000", "f0x3FCF3D74D594F26B"),  # 0.244063
-        ("f0x3FCE5753A0000000", "f0x3FCE5753A3EC02F3"),  # 0.237040
-        ("f0x4006F5C280000000", "f0x4006F5C28F5C28F6"),  # 2.870
-        ("f0x3FD19999A0000000", "f0x3FD199999999999A"),  # 0.275
-        ("f0x3F98ADABA0000000", "f0x3F98ADAB9F559B3D"),  # 0.0241
-        ("f0x3FD06594A0000000", "f0x3FD06594AF4F0D84"),  # 0.2562
-        ("f0xBFE77DBF40000000", "f0xBFE77DBF487FCB92"),  # -0.7341
-        ("f0xBFF59FBE80000000", "f0xBFF59FBE76C8B439"),  # -1.3515
-        ("f0xBFFC532620000000", "f0xBFFC532617C1BDA5"),  # -1.7703
-        ("f0x4017A54600000000", "f0x4017A5460AA64C30"),  # 5.9114
-        ("f0xC03F714120000000", "f0xC03F7141205BC01A"),  # -31.4424
-        ("f0x403E125AE0000000", "f0x403E125AEE631F8A"),  # 30.0717
         ("f0x3FD403B7E0000000", "f0x3FD403B7B00515E9"),  # D65 x = 0.3127269
         ("f0x3FD50EB760000000", "f0x3FD50EB752E80461"),  # D65 y = 0.3290232
     ):

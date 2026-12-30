@@ -272,19 +272,21 @@ SampledSpectrum pbrt_named_spectrum_sample(i32 id, const SampledWavelengths *swl
 }
 
 Float pbrt_cie_d_spectrum(Float temperature, Float lambda_nm) {
-    Float cct = temperature * PBRT_F(1.4388) / PBRT_F(1.4380);
-    if (cct < PBRT_F(4000.0)) return pbrt_blackbody_norm(lambda_nm, cct);
+    // Spectra::D uses float literals even in a double build. In particular
+    // the coefficient products are rounded before division by cct.
+    Float cct = temperature * 1.4388f / 1.4380f;
+    if (cct < 4000.0f) return pbrt_blackbody_norm(lambda_nm, cct);
     Float x;
-    if (cct <= PBRT_F(7000.0))
-        x = -PBRT_F(4.607) * PBRT_F(1e9) / (cct * cct * cct) + PBRT_F(2.9678) * PBRT_F(1e6) / (cct * cct) +
-            PBRT_F(0.09911) * PBRT_F(1e3) / cct + PBRT_F(0.244063);
+    if (cct <= 7000.0f)
+        x = -4.607f * 1e9f / (cct * cct * cct) + 2.9678f * 1e6f / (cct * cct) +
+            0.09911f * 1e3f / cct + 0.244063f;
     else
-        x = -PBRT_F(2.0064) * PBRT_F(1e9) / (cct * cct * cct) + PBRT_F(1.9018) * PBRT_F(1e6) / (cct * cct) +
-            PBRT_F(0.24748) * PBRT_F(1e3) / cct + PBRT_F(0.23704);
-    Float y = -PBRT_F(3.0) * x * x + PBRT_F(2.870) * x - PBRT_F(0.275);
-    Float M = PBRT_F(0.0241) + PBRT_F(0.2562) * x - PBRT_F(0.7341) * y;
-    Float M1 = (-PBRT_F(1.3515) - PBRT_F(1.7703) * x + PBRT_F(5.9114) * y) / M;
-    Float M2 = (PBRT_F(0.0300) - PBRT_F(31.4424) * x + PBRT_F(30.0717) * y) / M;
+        x = -2.0064f * 1e9f / (cct * cct * cct) + 1.9018f * 1e6f / (cct * cct) +
+            0.24748f * 1e3f / cct + 0.23704f;
+    Float y = -3.0f * x * x + 2.870f * x - 0.275f;
+    Float M = 0.0241f + 0.2562f * x - 0.7341f * y;
+    Float M1 = (-1.3515f - 1.7703f * x + 5.9114f * y) / M;
+    Float M2 = (0.0300f - 31.4424f * x + 30.0717f * y) / M;
 
     /* CIE S0/S1/S2 table: 107 points from 300..830nm in 5nm steps */
     const i32 n_s = 107;
@@ -537,9 +539,9 @@ Mat3 pbrt_white_balance_mat(Vec2f src_white_xy, Vec2f dst_white_xy) {
         {  PBRT_F(0.0389), -PBRT_F(0.0685),  PBRT_F(1.0296) }
     }};
     static const Mat3 XYZ_FROM_LMS = {{
-        {  PBRT_F(0.9869929), -PBRT_F(0.1470543),  PBRT_F(0.1599627) },
-        {  PBRT_F(0.4323053),  PBRT_F(0.5183603),  PBRT_F(0.0492912) },
-        { -PBRT_F(0.0085287),  PBRT_F(0.0400428),  PBRT_F(0.9684867) }
+        {  PBRT_F(0.986993), -PBRT_F(0.147054),  PBRT_F(0.159963) },
+        {  PBRT_F(0.432305),  PBRT_F(0.51836),  PBRT_F(0.0492912) },
+        { -PBRT_F(0.00852866),  PBRT_F(0.0400428),  PBRT_F(0.968487) }
     }};
     Vec3f src_xyz = pbrt_xy_to_xyz(src_white_xy, PBRT_F(1.0));
     Vec3f dst_xyz = pbrt_xy_to_xyz(dst_white_xy, PBRT_F(1.0));
@@ -550,7 +552,7 @@ Mat3 pbrt_white_balance_mat(Vec2f src_white_xy, Vec2f dst_white_xy) {
         { PBRT_F(0.0), dst_lms.y / src_lms.y, PBRT_F(0.0) },
         { PBRT_F(0.0), PBRT_F(0.0), dst_lms.z / src_lms.z }
     }};
-    return mat3_mul(XYZ_FROM_LMS, mat3_mul(scale, LMS_FROM_XYZ));
+    return mat3_mul(mat3_mul(XYZ_FROM_LMS, scale), LMS_FROM_XYZ);
 }
 
 /* ============================================================================
@@ -660,14 +662,23 @@ static const Float g_swatches[24][36] = {
       PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.033) }
 };
 
-static Float eval_swatch_clamped(i32 swatch_idx, Float lambda_nm) {
-    if (lambda_nm <= PBRT_F(380.0)) return g_swatches[swatch_idx][0];
-    if (lambda_nm >= PBRT_F(730.0)) return g_swatches[swatch_idx][35];
-    Float pos = (lambda_nm - PBRT_F(380.0)) * PBRT_F(0.1);
-    i32 i0 = (i32)pos;
-    if (i0 >= 35) return g_swatches[swatch_idx][35];
-    Float t = pos - (Float)i0;
-    return cf_lerp(t, g_swatches[swatch_idx][i0], g_swatches[swatch_idx][i0 + 1]);
+// FromInterleaved pads the visible range with copies at 359 and 831 nm.
+// Interpolating equal endpoints still incurs the two rounded products.
+static Float sensor_response(const Float *pairs, i32 nf, Float lambda) {
+    if (lambda < pairs[0])
+        return cf_lerp((lambda - 359) / (pairs[0] - 359), pairs[1], pairs[1]);
+    if (lambda > pairs[nf - 2])
+        return cf_lerp((lambda - pairs[nf - 2]) / (831 - pairs[nf - 2]),
+                       pairs[nf - 1], pairs[nf - 1]);
+    return pbrt_eval_pairs_clamped(pairs, nf, lambda);
+}
+
+static Float eval_swatch(i32 swatch, i32 k) {
+    const Float *row = g_swatches[swatch];
+    if (k < 20) return cf_lerp((Float)(k + 1) / 21, row[0], row[0]);
+    if (k >= 370) return cf_lerp((Float)(k - 370) / 101, row[35], row[35]);
+    i32 first = (k - 20) / 10;
+    return cf_lerp((Float)((k - 20) % 10) / 10, row[first], row[first + 1]);
 }
 
 i32 pbrt_find_sensor_id(const char *sensor_name) {
@@ -722,7 +733,7 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
         return true;
     }
 
-    /* Named camera sensor: build 471-entry clamped LUTs over [360..830]nm */
+    /* Named camera sensor: build 471-entry LUTs over [360..830]nm */
     const SensorDesc *desc = &g_sensor_descs[sid - 1];
     i32 nfr = 0, nfg = 0, nfb = 0, dummy = 0;
     const Float *rp = pbrt_find_named_spectrum(desc->r_name, &nfr, &dummy);
@@ -732,9 +743,9 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
 
     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
         Float lam = PBRT_LAMBDA_MIN + (Float)k;
-        s->r_lut[k] = pbrt_eval_pairs_clamped(rp, nfr, lam);
-        s->g_lut[k] = pbrt_eval_pairs_clamped(gp, nfg, lam);
-        s->b_lut[k] = pbrt_eval_pairs_clamped(bp, nfb, lam);
+        s->r_lut[k] = sensor_response(rp, nfr, lam);
+        s->g_lut[k] = sensor_response(gp, nfg, lam);
+        s->b_lut[k] = sensor_response(bp, nfb, lam);
     }
 
     Float temp = (wb_temp > PBRT_F(0.0)) ? wb_temp : PBRT_F(6500.0);
@@ -755,7 +766,7 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
         out_white_y += out_illum[k] * g_spec_CIE_Y[k];
     }
 
-    /* Project all 24 ColorChecker swatches over full [360..830]nm with [380..730]nm clamping */
+    /* Project all 24 ColorChecker swatches over the visible range. */
     Float A[24][3];
     Float B[24][3];
     if (!(sensor_white_g > PBRT_F(0.0) && out_white_y > PBRT_F(0.0))) return false;
@@ -765,8 +776,7 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
         Float cr = PBRT_F(0.0), cg = PBRT_F(0.0), cb = PBRT_F(0.0);
         Float ox = PBRT_F(0.0), oy = PBRT_F(0.0), oz = PBRT_F(0.0);
         for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
-            Float lam = PBRT_LAMBDA_MIN + (Float)k;
-            Float refl = eval_swatch_clamped(sw, lam);
+            Float refl = eval_swatch(sw, k);
             cr += s->r_lut[k] * refl * sensor_illum[k];
             cg += s->g_lut[k] * refl * sensor_illum[k];
             cb += s->b_lut[k] * refl * sensor_illum[k];
@@ -782,7 +792,7 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
         B[sw][2] = (oz / out_white_y) * y_scale;
     }
 
-    /* Linear least squares in f32: M = Transpose(Inverse(A^T A) * (A^T B)) */
+    /* Linear least squares in Float: M = Transpose(Inverse(A^T A) * (A^T B)) */
     Mat3 AtA = {{{0}}}, AtB = {{{0}}};
     for (i32 i = 0; i < 3; ++i) {
         for (i32 j = 0; j < 3; ++j) {

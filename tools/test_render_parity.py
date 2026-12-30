@@ -29,7 +29,7 @@ class CaseTests(unittest.TestCase):
                 'media': 112, 'nanovdb': 2, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 64,
                 'texture': 147,
-                'sampler': 36, 'seed': 36,
+                'sampler': 36, 'seed': 36, 'sensor': 8,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
                 'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 5,
@@ -164,6 +164,18 @@ class CaseTests(unittest.TestCase):
                     self.assertIn('"integer indices" [0 1 2 1 3 2]', c.control)
                     self.assertEqual(c.text.rsplit('Shape ', 1)[0], c.control.rsplit('Shape ', 1)[0])
                     self.assertEqual('--wavefront' in c.flags, '/wavefront/' in c.name)
+                elif c.name.startswith('sensor/'):
+                    _, sensor, space, temperature = c.name.split('/')
+                    self.assertTrue(c.replay)
+                    self.assertEqual(c.size, (8, 6))
+                    self.assertIn(f'ColorSpace "{space}"', c.text)
+                    self.assertIn(f'"string sensor" "{sensor}"', c.text)
+                    if temperature == 'default':
+                        self.assertEqual(sensor, 'nikon_d850')
+                        self.assertNotIn('whitebalance', c.text)
+                        self.assertEqual(c.text, c.control.replace(' "float whitebalance" 6500', ''))
+                    else:
+                        self.assertIn(f'"float whitebalance" {temperature}', c.text)
                 elif c.control and c.name.startswith('assembly/'):
                     self.assertTrue(c.replay)
                     self.assertNotIn('Import "', c.control)

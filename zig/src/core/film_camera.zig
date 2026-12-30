@@ -5081,6 +5081,37 @@ test "Camera minimum differentials, crop window EXR dataWindow, wide Mitchell, a
     }
 }
 
+test "sensor calibration at the CCT branch points and with D60 output" {
+    const Case = struct {
+        sensor: []const u8,
+        space: ColorSpaceId,
+        kelvin: Float,
+        index: usize,
+        expected: Float,
+    };
+    const cases = [_]Case{
+        .{ .sensor = "cie1931", .space = .srgb, .kelvin = 3200, .index = 0, .expected = if (Float == f64) 0x1.791d3e6d8732cp+1 else 0x1.791d2cp+1 },
+        .{ .sensor = "cie1931", .space = .dci_p3, .kelvin = 3998, .index = 3, .expected = if (Float == f64) -0x1.bb2f664e2f0a9p-1 else -0x1.bb2f72p-1 },
+        .{ .sensor = "cie1931", .space = .rec2020, .kelvin = 6997, .index = 1, .expected = if (Float == f64) -0x1.641e2af9d9c32p-2 else -0x1.641e2cp-2 },
+        .{ .sensor = "cie1931", .space = .aces2065_1, .kelvin = 6996, .index = 8, .expected = if (Float == f64) 0x1.b7ae1c550ac8ep-1 else 0x1.b7ae1p-1 },
+        .{ .sensor = "nikon_d850", .space = .srgb, .kelvin = 0, .index = 0, .expected = if (Float == f64) 0x1.04930b19070d6p+2 else 0x1.0492f4p+2 },
+        .{ .sensor = "nikon_d850", .space = .aces2065_1, .kelvin = 3200, .index = 2, .expected = if (Float == f64) 0x1.64a844173a9cfp-2 else 0x1.64aap-2 },
+        .{ .sensor = "canon_eos_100d", .space = .rec2020, .kelvin = 8000, .index = 1, .expected = if (Float == f64) -0x1.ca9547fddb06p-3 else -0x1.ca9b0ap-3 },
+        .{ .sensor = "sony_ilce_9", .space = .dci_p3, .kelvin = 3997, .index = 7, .expected = if (Float == f64) -0x1.41cef68c2b6cbp-1 else -0x1.41ce64p-1 },
+    };
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    for (cases) |case| {
+        var cfg = FilmConfig.default(1, 1);
+        cfg.sensor_name = case.sensor;
+        cfg.colorspace_id = case.space;
+        cfg.whitebalance = case.kelvin;
+        var film = try Film.init(std.testing.allocator, &cfg, &box);
+        defer film.deinit(std.testing.allocator);
+        const k = case.index;
+        try std.testing.expectEqual(case.expected, film.output_rgb_from_sensor_rgb.m[k / 3][k % 3]);
+    }
+}
+
 test "wide gamut to sRGB matrix coefficients follow v4 ordered FMAs" {
     const to = spec.getColorSpace(.srgb).rgb_from_xyz;
     const p3 = Mat3.mul(to, spec.getColorSpace(.dci_p3).xyz_from_rgb);

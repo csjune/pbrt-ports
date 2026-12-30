@@ -1949,6 +1949,32 @@ fn check_to_srgb(id: i32, index: usize, expected: f32) {
     c_check(mem.load_f32(matrix + index * 4) == expected)
 }
 
+fn check_sensor_matrix(sid: i32, space: i32, kelvin: f32, index: usize, expected: f32) {
+    let film = mem.stack(layout.PBRT_FILM_SIZE, 16)
+    let out = mem.stack(layout.SQUARE_MATRIX3_SIZE, 16)
+    mem.fill(film, 0, layout.PBRT_FILM_SIZE)
+    let cs = spectrum.colorspace_for_image(space)
+    mem.store_usize(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_COLOR_SPACE, cs)
+    film_camera.film_set_sensor_id(film, sid)
+    film_camera.film_set_whitebalance(film, kelvin)
+    film_camera.film_output_matrix(film, out)
+    c_check(mem.load_f32(out + index * 4) == expected)
+}
+
+// Native v4 outputs around the CCT branch points and with D60 output.
+fn test_sensor_calibration() {
+    c_begin(mem.literal("core/sensor_calibration"))
+    check_sensor_matrix(0, 1, 3200.0, 0, mem.f32_from_bits(0x403c8e96))
+    check_sensor_matrix(0, 2, 3998.0, 3, mem.f32_from_bits(0xbf5d97b9))
+    check_sensor_matrix(0, 3, 6997.0, 1, mem.f32_from_bits(0xbeb20f16))
+    check_sensor_matrix(0, 4, 6996.0, 8, mem.f32_from_bits(0x3f5bd708))
+    check_sensor_matrix(13, 1, 0.0, 0, mem.f32_from_bits(0x4082497a))
+    check_sensor_matrix(13, 4, 3200.0, 2, mem.f32_from_bits(0x3eb25500))
+    check_sensor_matrix(1, 3, 8000.0, 1, mem.f32_from_bits(0xbe654d85))
+    check_sensor_matrix(17, 2, 3997.0, 7, mem.f32_from_bits(0xbf20e732))
+    c_end()
+}
+
 fn check_illuminant(id: i32, r: f32, g: f32, b: f32) {
     let cs = spectrum.colorspace_for_image(id)
     let light = mem.load_usize(cs + layout.RGB_COLOR_SPACE_ILLUMINANT)
@@ -4395,6 +4421,7 @@ pub fn test_core_all() {
     test_light_tree_probes()
     test_spectral_light_bounds()
     test_exhaustive_lights()
+    test_sensor_calibration()
     test_illuminant_conversion()
     test_conductor_walk()
     test_layered_streams()

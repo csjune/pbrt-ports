@@ -746,54 +746,38 @@ pub fn film_set_imaging_ratio(film: usize, ratio: f64) {
     mem.store_f64(film + layout.PBRT_FILM_IMAGING_RATIO, ratio)
 }
 
+// Camera spectra extend their first and last knots to 359 and 831 nm.
+// Equal endpoints still round during interpolation.
 fn film_eval_pairs(pairs: usize, nfloats: i32, lam: f64) -> f64 {
-    let bad0: bool = pairs == 0
-    let n: i32 = nfloats / 2
-    if bad0 || (n <= 0) {
+    if pairs == 0 || nfloats < 2 {
         return 0.0
     }
-    let l0: f64 = mem.load_f64(pairs)
-    if lam <= l0 {
-        let v0_f: f64 = mem.load_f64(pairs + 8)
-        return v0_f
+    let first = mem.load_f64(pairs)
+    if lam < first {
+        let v = mem.load_f64(pairs + 8)
+        return float_bits.lerp((lam - 359.0) / (first - 359.0), v, v)
     }
-    let nm1: i32 = n - 1
-    let lnp: usize = pairs + (nm1 << 1) as i64 as usize * 8
-    let ln: f64 = mem.load_f64(lnp)
-    if !(lam >= ln) {
-        if n != 1 {
-            var i: i32 = 0
-            var exit_loop: i32 = 0
-            var a0p: usize = 0
-            var la: f64 = 0.0
-            var lb: f64 = 0.0
-            loop {
-                if i >= nm1 {
-                    exit_loop = 0
-                    break
-                }
-                a0p = pairs + (i << 1) as i64 as usize * 8
-                la = mem.load_f64(a0p)
-                lb = mem.load_f64(a0p + 16)
-                if lam <= lb {
-                    exit_loop = 1
-                    break
-                }
-                let i1: i32 = i + 1
-                i = i1
-            }
-            if exit_loop != 0 {
-                let va: f64 = mem.load_f64(a0p + 8)
-                let vb: f64 = mem.load_f64(a0p + 24)
-                let den: f64 = lb - la
-                let zden: bool = den <= 0.0
-                let res: f64 = float_bits.lerp(if zden { 0.0 } else { (lam - la) / den }, va, vb)
-                return res
-            }
-        }
+    let end = pairs + (nfloats - 2) as usize * 8
+    let last = mem.load_f64(end)
+    if lam > last {
+        let v = mem.load_f64(end + 8)
+        return float_bits.lerp((lam - last) / (831.0 - last), v, v)
     }
-    let vl: f64 = mem.load_f64(lnp + 8)
-    return vl
+    return spectrum.piecewise_linear_eval(pairs, nfloats, lam)
+}
+
+fn film_swatch(row: usize, k: i32) -> f64 {
+    if k < 20 {
+        let v = mem.load_f64(row)
+        return float_bits.lerp((k + 1) as f64 / 21.0, v, v)
+    }
+    if k >= 370 {
+        let v = mem.load_f64(row + 35 * 8)
+        return float_bits.lerp((k - 370) as f64 / 101.0, v, v)
+    }
+    let p = row + ((k - 20) / 10) as usize * 8
+    let t = ((k - 20) % 10) as f64 / 10.0
+    return float_bits.lerp(t, mem.load_f64(p), mem.load_f64(p + 8))
 }
 
 fn film_eval_xy(xs: usize, ys: usize, n: i32, lam: f64) -> f64 {
@@ -969,14 +953,15 @@ fn film_xy_to_xyz(x: f64, y: f64) -> rec.Vec3f {
         return rz
     }
     let X: f64 = x / y
-    let r: rec.Vec3f = linalg_shims.vec3_make(X, 1.0, (1.0 - (x + y)) / y)
+    let r: rec.Vec3f = linalg_shims.vec3_make(X, 1.0, (1.0 - x - y) / y)
     return r
 }
 
 // Populate [471 x float] with Spectra::D(temp_k) over 360..830nm matching v4/src/pbrt/util/spectrum.cpp
 fn film_build_d_illum(temp_k: f64, out471: usize) {
     let svals: usize = mem.stack(856, 8)
-    let cct: f64 = (temp_k * 1.4388) / 1.438
+    // Spectra::D starts with f32 literals and coefficient products.
+    let cct: f64 = (temp_k * 1.4388 as f32 as f64) / 1.438 as f32 as f64
     if cct < 4000.0 {
         var bi: i32 = 0
         loop {
@@ -993,22 +978,22 @@ fn film_build_d_illum(temp_k: f64, out471: usize) {
     let t_sq: f64 = cct * cct
     let t_cube: f64 = t_sq * cct
     let le7k: bool = cct <= 7000.0
-    let c3: f64 = if le7k { -4607000000.0 } else { -2006400000.0 }
-    let c2: f64 = if le7k { 2967800.0 } else { 1901800.0 }
-    let c1: f64 = if le7k { 99.11 } else { 247.48 }
-    let c0: f64 = if le7k { 0.244063 } else { 0.23704 }
+    let c3: f64 = if le7k { -4607000000.0 as f32 as f64 } else { -2006400100.0 as f32 as f64 }
+    let c2: f64 = if le7k { 2967800.0 as f32 as f64 } else { 1901800.0 as f32 as f64 }
+    let c1: f64 = if le7k { 99.11 as f32 as f64 } else { 247.48001 as f32 as f64 }
+    let c0: f64 = if le7k { 0.244063 as f32 as f64 } else { 0.23704 as f32 as f64 }
     let x3: f64 = c3 / t_cube
     let x2: f64 = c2 / t_sq
     let x1: f64 = c1 / cct
     let x: f64 = ((x3 + x2) + x1) + c0
     let mx2: f64 = (-3.0 * x) * x
-    let y: f64 = (mx2 + (2.87 * x)) - 0.275
-    let ma: f64 = 0.0241 + (0.2562 * x)
-    let M: f64 = ma + (-0.7341 * y)
-    let m1a: f64 = -1.3515 + (-1.7703 * x)
-    let M1: f64 = (m1a + (5.9114 * y)) / M
-    let m2a: f64 = 0.03 + (-31.4424 * x)
-    let M2: f64 = (m2a + (30.0717 * y)) / M
+    let y: f64 = (mx2 + (2.87 as f32 as f64 * x)) - 0.275 as f32 as f64
+    let ma: f64 = 0.0241 as f32 as f64 + (0.2562 as f32 as f64 * x)
+    let M: f64 = ma + (-0.7341 as f32 as f64 * y)
+    let m1a: f64 = -1.3515 as f32 as f64 + (-1.7703 as f32 as f64 * x)
+    let M1: f64 = (m1a + (5.9114 as f32 as f64 * y)) / M
+    let m2a: f64 = 0.03 as f32 as f64 + (-31.4424 as f32 as f64 * x)
+    let M2: f64 = (m2a + (30.0717 as f32 as f64 * y)) / M
     var si: i32 = 0
     var di: i32 = 0
     loop {
@@ -1067,10 +1052,13 @@ fn film_d_illum_xy(temp_k: f64) -> rec.Vec2f {
         sy = sy1
         sz = sz1
     }
-    let sum: f64 = (sx1 + sy1) + sz1
+    let x = sx1 / 106.856895
+    let y = sy1 / 106.856895
+    let z = sz1 / 106.856895
+    let sum: f64 = (x + y) + z
     let pos: bool = sum > 0.0
-    let rx: f64 = sx1 / sum
-    let ry: f64 = sy1 / sum
+    let rx: f64 = x / sum
+    let ry: f64 = y / sum
     let fx: f64 = if pos { rx } else { 0.3127269 }
     let fy: f64 = if pos { ry } else { 0.3290232 }
     let r0: rec.Vec2f = rec.Vec2f { x: fx, y: 0.0 }
@@ -1079,42 +1067,36 @@ fn film_d_illum_xy(temp_k: f64) -> rec.Vec2f {
 }
 
 // Compute 3x3 XYZFromSensorRGB for named camera sensor (sid in 1..17) via 24 ColorChecker swatches least squares
-fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, out_xyz_from_sensor: usize) -> i32 {
+fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, output_illum: usize, out_xyz_from_sensor: usize) -> i32 {
     let d_ill: usize = mem.stack(3768, 8)
-    let d65_ill: usize = mem.stack(3768, 8)
-    let nf_d65: usize = mem.stack(4, 4)
-    let dn_d65: usize = mem.stack(4, 4)
     let ata: usize = mem.stack(72, 8)
     let atb: usize = mem.stack(72, 8)
     let atai: usize = mem.stack(72, 8)
     let mt: usize = mem.stack(72, 8)
     let slut: usize = film_ensure_sensor_lut(sid)
     film_build_d_illum(if wb_temp > 0.0 { wb_temp } else { 6500.0 }, d_ill)
-    let d65_p: usize = spectrum_data.find_named_spectrum(mem.literal("stdillum-D65"), nf_d65, dn_d65)
-    let nfd65: i32 = mem.load_i32(nf_d65)
-    if d65_p == 0 {
+    if output_illum == 0 {
         return 0
     }
     var k: i32 = 0
     var wg: f64 = 0.0
     var wy: f64 = 0.0
-    var d65y: f64 = 0.0
+    var out_y: f64 = 0.0
     var wg1: f64 = 0.0
     var wy1: f64 = 0.0
-    var d65y1: f64 = 0.0
+    var out_y1: f64 = 0.0
     loop {
-        let v65: f64 = film_eval_pairs(d65_p, nfd65, (k + 360) as f64)
         let k64: i64 = k as u32 as i64
-        mem.store_f64(d65_ill + k64 as usize * 8, v65)
+        let vout = mem.load_f64(output_illum + k64 as usize * 8)
         let vdi: f64 = mem.load_f64(d_ill + k64 as usize * 8)
         let sl_v: rec.F64x4 = codec.read_f64x4(slut + k64 as usize * 32)
         let cy: f64 = mem.load_f64(data.spec_cie_y() + k64 as usize * 8)
         let p_wg: f64 = vdi * sl_v.y
         let p_wy: f64 = vdi * cy
-        let p_65: f64 = v65 * cy
+        let p_out: f64 = vout * cy
         wg1 = wg + p_wg
         wy1 = wy + p_wy
-        d65y1 = d65y + p_65
+        out_y1 = out_y + p_out
         let k1: i32 = k + 1
         if !(k1 < 471) {
             break
@@ -1122,10 +1104,10 @@ fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, out_xyz_from_sensor
         k = k1
         wg = wg1
         wy = wy1
-        d65y = d65y1
+        out_y = out_y1
     }
     let wg_ok: bool = wg1 > 0.0
-    if !(wg_ok && (d65y1 > 0.0)) {
+    if !(wg_ok && (out_y1 > 0.0)) {
         return 0
     }
     let ratio: f64 = wy1 / wg1
@@ -1148,20 +1130,10 @@ fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, out_xyz_from_sensor
         var oy1: f64 = 0.0
         var oz1: f64 = 0.0
         loop {
-            let lk_lo: i32 = if lk < 20 { 20 } else { lk }
-            let lk_off: i32 = (if lk_lo > 370 { 370 } else { lk_lo }) - 20
-            let seg: i32 = lk_off / 10
-            let rem: i32 = lk_off % 10
-            let seg_is35: bool = seg >= 35
-            let si_a: i32 = if seg_is35 { 34 } else { seg }
-            let si_b: i32 = si_a + 1
-            let tf: f64 = if seg_is35 { 1.0 } else { rem as f64 / 10.0 }
-            let swv0: f64 = mem.load_f64(sw_row + si_a as u32 as i64 as usize * 8)
-            let swv1: f64 = mem.load_f64(sw_row + si_b as u32 as i64 as usize * 8)
-            let sw_f: f64 = float_bits.lerp(tf, swv0, swv1)
+            let sw_f = film_swatch(sw_row, lk)
             let lk64: i64 = lk as u32 as i64
             let ldi_f: f64 = mem.load_f64(d_ill + lk64 as usize * 8)
-            let ld65_f: f64 = mem.load_f64(d65_ill + lk64 as usize * 8)
+            let out_f: f64 = mem.load_f64(output_illum + lk64 as usize * 8)
             let lsl_v: rec.F64x4 = codec.read_f64x4(slut + lk64 as usize * 32)
             let lcx_f: f64 = mem.load_f64(data.spec_cie_x() + lk64 as usize * 8)
             let lcy_f: f64 = mem.load_f64(data.spec_cie_y() + lk64 as usize * 8)
@@ -1169,9 +1141,9 @@ fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, out_xyz_from_sensor
             let dcr: f64 = (lsl_v.x * sw_f) * ldi_f
             let dcg: f64 = (lsl_v.y * sw_f) * ldi_f
             let dcb: f64 = (lsl_v.z * sw_f) * ldi_f
-            let dox: f64 = (lcx_f * sw_f) * ld65_f
-            let doy: f64 = (lcy_f * sw_f) * ld65_f
-            let doz: f64 = (lcz_f * sw_f) * ld65_f
+            let dox: f64 = (lcx_f * sw_f) * out_f
+            let doy: f64 = (lcy_f * sw_f) * out_f
+            let doz: f64 = (lcz_f * sw_f) * out_f
             cr1 = cr + dcr
             cg1 = cg + dcg
             cb1 = cb + dcb
@@ -1193,9 +1165,9 @@ fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, out_xyz_from_sensor
         let a0: f64 = cr1 / wg1
         let a1: f64 = cg1 / wg1
         let a2: f64 = cb1 / wg1
-        let b0: f64 = (ox1 / d65y1) * ratio
-        let b1: f64 = (oy1 / d65y1) * ratio
-        let b2: f64 = (oz1 / d65y1) * ratio
+        let b0: f64 = (ox1 / out_y1) * ratio
+        let b1: f64 = (oy1 / out_y1) * ratio
+        let b2: f64 = (oz1 / out_y1) * ratio
         let aa1: usize = ata + 8
         let aa2: usize = ata + 16
         let aa3: usize = ata + 24
@@ -1330,7 +1302,7 @@ fn film_compute_out_rgb_from_sensor(sid: i32, wb_temp: f64, output_cs: usize, ou
     }
     var visit_do_cie: bool = false
     if sid > 0 {
-        let nok: i32 = film_compute_named_sensor_xyz_mat(sid, wb_temp, xyz_from_sens)
+        let nok: i32 = film_compute_named_sensor_xyz_mat(sid, wb_temp, il, xyz_from_sens)
         if nok == 0 {
             visit_do_cie = true
         }
@@ -1507,7 +1479,8 @@ fn film_add_splat_channel(addr: usize, delta: f64) {
 }
 
 pub fn film_sensor_xyz_from_rgb(sid: i32, wb_temp: f64, out_mat: usize) -> i32 {
-    let r: i32 = film_compute_named_sensor_xyz_mat(sid, wb_temp, out_mat)
+    let il = mem.load_usize(spectrum.colorspace_srgb() + layout.RGB_COLOR_SPACE_ILLUMINANT)
+    let r: i32 = film_compute_named_sensor_xyz_mat(sid, wb_temp, il, out_mat)
     return r
 }
 

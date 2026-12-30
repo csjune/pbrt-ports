@@ -943,6 +943,35 @@ def sampling():
                            control=control, control_seed=seed, seed_key=key)
 
 
+def sensors():
+    # No surfaces. Vary the film's sensor and white point independently
+    # of path construction. The 3997/3998 and 6996/6997 K pairs straddle
+    # the piecewise CCT conversion after scaling by 1.4388f / 1.4380f.
+    for sensor, space, kelvin in (
+        ('cie1931', 'srgb', 3200),
+        ('cie1931', 'dci-p3', 3998),
+        ('cie1931', 'rec2020', 6997),
+        ('cie1931', 'aces2065-1', 6996),
+        ('nikon_d850', 'srgb', 0),
+        ('nikon_d850', 'aces2065-1', 3200),
+        ('canon_eos_100d', 'rec2020', 8000),
+        ('sony_ilce_9', 'dci-p3', 3997),
+    ):
+        wb = f' "float whitebalance" {kelvin}' if kelvin else ''
+        scene = f'''ColorSpace "{space}"
+Film "rgb" "string sensor" "{sensor}"{wb}
+    "integer xresolution" 8 "integer yresolution" 6 "bool savefp16" false
+Camera "perspective"
+Sampler "independent" "integer pixelsamples" 4
+Integrator "path" "integer maxdepth" 1
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+'''
+        control = '' if kelvin else scene.replace('"nikon_d850"', '"nikon_d850" "float whitebalance" 6500')
+        yield Case(f'sensor/{sensor}/{space}/{kelvin or "default"}', scene,
+                   (17,), size=(8, 6), replay=True, control=control)
+
+
 def cameras():
     start = 'LookAt 0 1.6 -5  0 0.95 0.5  0 1 0'
     move = f'''TransformTimes 1 3
@@ -1869,4 +1898,5 @@ def cases(fp64=False):
     yield from subsurface_motion()
     yield from sampling()
     yield from cameras()
+    yield from sensors()
     yield from surfaces()

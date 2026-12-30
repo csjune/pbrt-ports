@@ -2875,6 +2875,46 @@ entry:
   ret void
 }
 
+declare void @pbrt_film_set_sensor_id(ptr, i32)
+declare void @pbrt_film_set_whitebalance(ptr, float)
+declare void @pbrt_film_output_matrix(ptr, ptr)
+
+define internal void @check_sensor_matrix(i32 %sid, i32 %space, float %kelvin, i64 %index, float %expected) nounwind {
+entry:
+  %film = alloca %struct.PbrtFilm, align 16
+  %out = alloca [9 x float], align 16
+  store %struct.PbrtFilm zeroinitializer, ptr %film, align 16
+  %cs = call ptr @pbrt_colorspace_for_image(i32 %space)
+  %slot = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 1
+  store ptr %cs, ptr %slot, align 8
+  call void @pbrt_film_set_sensor_id(ptr %film, i32 %sid)
+  call void @pbrt_film_set_whitebalance(ptr %film, float %kelvin)
+  call void @pbrt_film_output_matrix(ptr %film, ptr %out)
+  %p = getelementptr float, ptr %out, i64 %index
+  %v = load float, ptr %p, align 4
+  %same = fcmp oeq float %v, %expected
+  call void @c_check(i1 %same)
+  ret void
+}
+
+@n_sensor_calibration = private unnamed_addr constant [24 x i8] c"core/sensor_calibration\00"
+
+; Native v4 outputs around the CCT branch points and with D60 output.
+define internal void @test_sensor_calibration() nounwind {
+entry:
+  call void @c_begin(ptr @n_sensor_calibration)
+  call void @check_sensor_matrix(i32 0, i32 1, float 3200.0, i64 0, float f0x403C8E96)
+  call void @check_sensor_matrix(i32 0, i32 2, float 3998.0, i64 3, float f0xBF5D97B9)
+  call void @check_sensor_matrix(i32 0, i32 3, float 6997.0, i64 1, float f0xBEB20F16)
+  call void @check_sensor_matrix(i32 0, i32 4, float 6996.0, i64 8, float f0x3F5BD708)
+  call void @check_sensor_matrix(i32 13, i32 1, float 0.0, i64 0, float f0x4082497A)
+  call void @check_sensor_matrix(i32 13, i32 4, float 3200.0, i64 2, float f0x3EB25500)
+  call void @check_sensor_matrix(i32 1, i32 3, float 8000.0, i64 1, float f0xBE654D85)
+  call void @check_sensor_matrix(i32 17, i32 2, float 3997.0, i64 7, float f0xBF20E732)
+  call void @c_end()
+  ret void
+}
+
 define internal void @check_illuminant(i32 %id, float %r, float %g, float %b) nounwind {
 entry:
   %cs = call ptr @pbrt_colorspace_for_image(i32 %id)
@@ -6908,6 +6948,7 @@ entry:
   call void @test_light_tree_probes()
   call void @test_spectral_light_bounds()
   call void @test_exhaustive_lights()
+  call void @test_sensor_calibration()
   call void @test_illuminant_conversion()
   call void @test_conductor_walk()
   call void @test_layered_streams()

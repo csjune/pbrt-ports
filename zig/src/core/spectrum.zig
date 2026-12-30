@@ -373,16 +373,20 @@ pub fn namedSpectrumSample(id: i32, swl: *const SampledWavelengths) SampledSpect
 }
 
 pub fn cieDSpectrum(temperature: Float, lambda_nm: Float) Float {
-    const cct = temperature * 1.4388 / 1.4380;
+    // Spectra::D rounds its literals and coefficient products to f32
+    // before evaluating the daylight model in the active precision.
+    const cct = temperature * @as(f32, 1.4388) / @as(f32, 1.4380);
     if (cct < 4000.0) return blackbodyNorm(lambda_nm, cct);
     const x: Float = if (cct <= 7000.0)
-        -4.607e9 / (cct * cct * cct) + 2.9678e6 / (cct * cct) + 0.09911e3 / cct + 0.244063
+        (@as(f32, -4.607) * 1e9) / (cct * cct * cct) + (@as(f32, 2.9678) * 1e6) / (cct * cct) +
+            (@as(f32, 0.09911) * 1e3) / cct + @as(f32, 0.244063)
     else
-        -2.0064e9 / (cct * cct * cct) + 1.9018e6 / (cct * cct) + 0.24748e3 / cct + 0.23704;
-    const y = -3.0 * x * x + 2.870 * x - 0.275;
-    const M = 0.0241 + 0.2562 * x - 0.7341 * y;
-    const M1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / M;
-    const M2 = (0.0300 - 31.4424 * x + 30.0717 * y) / M;
+        (@as(f32, -2.0064) * 1e9) / (cct * cct * cct) + (@as(f32, 1.9018) * 1e6) / (cct * cct) +
+            (@as(f32, 0.24748) * 1e3) / cct + @as(f32, 0.23704);
+    const y = -3.0 * x * x + @as(f32, 2.870) * x - @as(f32, 0.275);
+    const M = @as(f32, 0.0241) + @as(f32, 0.2562) * x - @as(f32, 0.7341) * y;
+    const M1 = (@as(f32, -1.3515) - @as(f32, 1.7703) * x + @as(f32, 5.9114) * y) / M;
+    const M2 = (@as(f32, 0.0300) - @as(f32, 31.4424) * x + @as(f32, 30.0717) * y) / M;
 
     const s_lam = &spec_data.spec_CIE_S_lambda;
     if (lambda_nm < s_lam[0] or lambda_nm > s_lam[s_lam.len - 1]) return 0.0;
@@ -658,9 +662,9 @@ pub fn whiteBalanceMat(src_white_xy: Vec2, dst_white_xy: Vec2) Mat3 {
         .{ 0.0389, -0.0685, 1.0296 },
     } };
     const xyz_from_lms = Mat3{ .m = .{
-        .{ 0.9869929, -0.1470543, 0.1599627 },
-        .{ 0.4323053, 0.5183603, 0.0492912 },
-        .{ -0.0085287, 0.0400428, 0.9684867 },
+        .{ 0.986993, -0.147054, 0.159963 },
+        .{ 0.432305, 0.51836, 0.0492912 },
+        .{ -0.00852866, 0.0400428, 0.968487 },
     } };
     const src_lms = lms_from_xyz.mulVec(xyToXyz(src_white_xy, 1.0));
     const dst_lms = lms_from_xyz.mulVec(xyToXyz(dst_white_xy, 1.0));
@@ -669,7 +673,7 @@ pub fn whiteBalanceMat(src_white_xy: Vec2, dst_white_xy: Vec2) Mat3 {
         .{ 0, dst_lms.y / src_lms.y, 0 },
         .{ 0, 0, dst_lms.z / src_lms.z },
     } };
-    return Mat3.mul(xyz_from_lms, Mat3.mul(scale_mat, lms_from_xyz));
+    return Mat3.mul(Mat3.mul(xyz_from_lms, scale_mat), lms_from_xyz);
 }
 
 pub inline fn linearToSrgb(v: Float) Float {
@@ -767,13 +771,23 @@ const swatches = [24][36]Float{
     .{ 0.031, 0.032, 0.032, 0.033, 0.033, 0.033, 0.033, 0.033, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.033 },
 };
 
-fn evalSwatchClamped(sw: usize, lambda_nm: Float) Float {
-    if (lambda_nm <= 380.0) return swatches[sw][0];
-    if (lambda_nm >= 730.0) return swatches[sw][35];
-    const pos = (lambda_nm - 380.0) * 0.1;
-    const idx0: usize = @intFromFloat(pos);
-    if (idx0 >= 35) return swatches[sw][35];
-    return types.flerp(pos - @as(Float, @floatFromInt(idx0)), swatches[sw][idx0], swatches[sw][idx0 + 1]);
+// FromInterleaved extends the end values to 359 and 831 nm. Even
+// equal endpoints are interpolated, with a rounding at each product.
+fn sensorResponse(pairs: []const Float, lambda_nm: Float) Float {
+    if (lambda_nm < pairs[0])
+        return types.flerp((lambda_nm - 359) / (pairs[0] - 359), pairs[1], pairs[1]);
+    const last = pairs[pairs.len - 2];
+    if (lambda_nm > last)
+        return types.flerp((lambda_nm - last) / (831 - last), pairs[pairs.len - 1], pairs[pairs.len - 1]);
+    return evalPairsClamped(pairs, lambda_nm);
+}
+
+fn evalSwatch(sw: usize, k: usize) Float {
+    const row = &swatches[sw];
+    if (k < 20) return types.flerp(@as(Float, @floatFromInt(k + 1)) / 21, row[0], row[0]);
+    if (k >= 370) return types.flerp(@as(Float, @floatFromInt(k - 370)) / 101, row[35], row[35]);
+    const first = (k - 20) / 10;
+    return types.flerp(@as(Float, @floatFromInt((k - 20) % 10)) / 10, row[first], row[first + 1]);
 }
 
 pub fn findSensorId(name: ?[]const u8) ?i32 {
@@ -826,9 +840,9 @@ pub const PixelSensor = struct {
         const be = spec_data.findNamedSpectrum(desc.b) orelse return null;
         for (0..n_cie_samples) |k| {
             const lam = lambda_min + @as(Float, @floatFromInt(k));
-            s.r_lut[k] = evalPairsClamped(re.data, lam);
-            s.g_lut[k] = evalPairsClamped(ge.data, lam);
-            s.b_lut[k] = evalPairsClamped(be.data, lam);
+            s.r_lut[k] = sensorResponse(re.data, lam);
+            s.g_lut[k] = sensorResponse(ge.data, lam);
+            s.b_lut[k] = sensorResponse(be.data, lam);
         }
 
         const temp = if (wb_temp > 0.0) wb_temp else 6500.0;
@@ -858,8 +872,7 @@ pub const PixelSensor = struct {
             var oy: Float = 0;
             var oz: Float = 0;
             for (0..n_cie_samples) |k| {
-                const lam = lambda_min + @as(Float, @floatFromInt(k));
-                const refl = evalSwatchClamped(sw, lam);
+                const refl = evalSwatch(sw, k);
                 cr += s.r_lut[k] * refl * sensor_illum[k];
                 cg += s.g_lut[k] * refl * sensor_illum[k];
                 cb += s.b_lut[k] * refl * sensor_illum[k];

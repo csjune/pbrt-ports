@@ -1464,6 +1464,65 @@ static void test_mipmap_unquantized_reductions(void) {
     sys_free(big_half);
 }
 
+// Selected v4 RGBFromSensorRGB coefficients. Temperatures straddle
+// the CCT branch points, and ACES uses D60 for the output swatches.
+static void test_sensor_calibration(void) {
+    static const struct {
+        const char *sensor;
+        PbrtColorSpaceId space;
+        Float kelvin;
+        i32 index;
+    } cases[] = {
+        { "cie1931", PBRT_CS_SRGB, 3200, 0 },
+        { "cie1931", PBRT_CS_DCI_P3, 3998, 3 },
+        { "cie1931", PBRT_CS_REC2020, 6997, 1 },
+        { "cie1931", PBRT_CS_ACES2065_1, 6996, 8 },
+        { "nikon_d850", PBRT_CS_SRGB, 0, 0 },
+        { "nikon_d850", PBRT_CS_ACES2065_1, 3200, 2 },
+        { "canon_eos_100d", PBRT_CS_REC2020, 8000, 1 },
+        { "sony_ilce_9", PBRT_CS_DCI_P3, 3997, 7 },
+    };
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    static const Float expected[] = {
+        0x1.791d3e6d8732cp+1,
+        -0x1.bb2f664e2f0a9p-1,
+        -0x1.641e2af9d9c32p-2,
+        0x1.b7ae1c550ac8ep-1,
+        0x1.04930b19070d6p+2,
+        0x1.64a844173a9cfp-2,
+        -0x1.ca9547fddb06p-3,
+        -0x1.41cef68c2b6cbp-1,
+    };
+#else
+    static const Float expected[] = {
+        0x1.791d2cp+1f,
+        -0x1.bb2f72p-1f,
+        -0x1.641e2cp-2f,
+        0x1.b7ae1p-1f,
+        0x1.0492f4p+2f,
+        0x1.64aap-2f,
+        -0x1.ca9b0ap-3f,
+        -0x1.41ce64p-1f,
+    };
+#endif
+    static_assert(sizeof(cases) / sizeof(cases[0]) == sizeof(expected) / sizeof(expected[0]));
+    PbrtFilter filter;
+    pbrt_filter_init_box(&filter, vec2(.5f, .5f));
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PbrtFilmConfig cfg = pbrt_film_config_default(1, 1);
+        cfg.sensor_name = cases[i].sensor;
+        cfg.colorspace_id = cases[i].space;
+        cfg.whitebalance = cases[i].kelvin;
+        PbrtFilm film;
+        bool ok = pbrt_film_init(&film, &cfg, &filter);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        i32 k = cases[i].index;
+        EXPECT_TRUE(film.output_rgb_from_sensor_rgb.m[k / 3][k % 3] == expected[i]);
+        pbrt_film_destroy(&film);
+    }
+}
+
 static void test_film_output_colorspace(void) {
     // v4 ConvertRGBColorSpace uses ordered FMAs even when cancellation
     // leaves a coefficient near zero (the P3 blue-to-red term).
@@ -2066,6 +2125,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(camera_minimum_differentials);
     TEST_RUN(perspective_oblique_raster);
     TEST_RUN(cameras_projective_and_spherical);
+    TEST_RUN(sensor_calibration);
     TEST_RUN(film_output_colorspace);
     TEST_RUN(film_transport);
     TEST_RUN(orthographic_origin_cancellation);

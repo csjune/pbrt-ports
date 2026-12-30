@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from check_camera_cli import CAMERAS, cases, check_camera_errors, check_projection, compare, run, scene, signal
 from check_film_cli import check_camera_transforms
+from check_minst_cli import check_renderer_suites
 
 
 def spot(x, y, value=1., *, crop=False):
@@ -19,6 +20,17 @@ def spot(x, y, value=1., *, crop=False):
 
 
 class CameraRegressionTest(unittest.TestCase):
+    @patch('check_minst_cli.subprocess.run')
+    def test_minst_requests_one_based_camera_diagnostics(self, invoke):
+        for fp64 in (False, True):
+            invoke.reset_mock()
+            check_renderer_suites('renderer', fp64=fp64)
+            film = [c.args[0] for c in invoke.call_args_list
+                    if Path(c.args[0][1]).name == 'check_film_cli.py']
+            self.assertEqual(len(film), 1)
+            self.assertIn('--check-camera-errors', film[0])
+            self.assertNotIn('--transforms-only', film[0])
+
     def test_inventory(self):
         frames = list(cases())
         self.assertEqual(len(frames), 53)

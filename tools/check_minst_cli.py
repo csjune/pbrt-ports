@@ -101,6 +101,18 @@ def check_force_diffuse(renderer, work):
     assert read_pfm(out)[:2] == (8, 8)
 
 
+def check_renderer_suites(renderer, *, fp64):
+    for name in ('mesh_cli', 'film_cli', 'sppm', 'function', 'portal_bdpt', 'transport_cli',
+                 'surface_cli', 'parity_cli'):
+        flags = ['--fp64'] if fp64 and name in ('portal_bdpt', 'transport_cli', 'surface_cli') else []
+        if name == 'film_cli':
+            flags = ['--check-camera-errors']
+        if name == 'function' and fp64:
+            flags = ['--double']
+        subprocess.run([sys.executable, TOOLS / f'check_{name}.py', *flags, renderer], check=True)
+    subprocess.run([sys.executable, TOOLS.parent / 'll/tests/check_film.py', renderer], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path, help='Directory holding all seven programs')
@@ -124,13 +136,7 @@ def main():
         check_force_diffuse(renderer, Path(temp))
     run_cli_checks(renderer, 'minst', fp64=args.fp64)
     check_motion(renderer, binary('imgtool'))
-    for name in ('mesh_cli', 'film_cli', 'sppm', 'function', 'portal_bdpt', 'transport_cli',
-                 'surface_cli', 'parity_cli'):
-        flags = ['--fp64'] if args.fp64 and name in ('portal_bdpt', 'transport_cli', 'surface_cli') else []
-        if name == 'function' and args.fp64:
-            flags = ['--double']
-        subprocess.run([sys.executable, TOOLS / f'check_{name}.py', *flags, renderer], check=True)
-    subprocess.run([sys.executable, TOOLS.parent / 'll/tests/check_film.py', renderer], check=True)
+    check_renderer_suites(renderer, fp64=args.fp64)
     print(f'All Minst CLI checks passed for {args.build}')
 
 

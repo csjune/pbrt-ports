@@ -191,9 +191,19 @@ PBRT_INLINE f64 sat_lookup_int(const PbrtSummedAreaTable *sat, i32 x, i32 y) {
     return sat->sum[(usize)y * (usize)sat->nx + (usize)x];
 }
 
-static f64 sat_lookup(const PbrtSummedAreaTable *sat, Float x, Float y) {
-    f64 sx = (f64)cf_clamp(x, PBRT_F(0.0), PBRT_F(1.0)) * (f64)sat->nx;
-    f64 sy = (f64)cf_clamp(y, PBRT_F(0.0), PBRT_F(1.0)) * (f64)sat->ny;
+// A normalized k/n can sit a fraction of a texel across the boundary
+// when promoted to double. Snap only exact Float encodings of k/n.
+static f64 sat_grid_coordinate(Float p, i32 n) {
+    p = cf_clamp(p, 0, 1);
+    f64 q = (f64)p * n;
+    if ((n & (n - 1)) != 0) {
+        i32 k = (i32)(q + 0.5);
+        if (p == (Float)k / n) return k;
+    }
+    return q;
+}
+
+static f64 sat_lookup(const PbrtSummedAreaTable *sat, f64 sx, f64 sy) {
     i32 x0 = (i32)sx, y0 = (i32)sy;
     f64 v00 = sat_lookup_int(sat, x0, y0);
     f64 v10 = sat_lookup_int(sat, x0 + 1, y0);
@@ -207,10 +217,12 @@ static f64 sat_lookup(const PbrtSummedAreaTable *sat, Float x, Float y) {
 Float pbrt_sat_integral(const PbrtSummedAreaTable *sat, Bounds2f extent) {
     if (!sat || !sat->sum || sat->nx <= 0 || sat->ny <= 0)
         return PBRT_F(0.0);
-    f64 s = (sat_lookup(sat, extent.pmax.x, extent.pmax.y) -
-             sat_lookup(sat, extent.pmin.x, extent.pmax.y)) +
-            (sat_lookup(sat, extent.pmin.x, extent.pmin.y) -
-             sat_lookup(sat, extent.pmax.x, extent.pmin.y));
+    f64 x0 = sat_grid_coordinate(extent.pmin.x, sat->nx);
+    f64 x1 = sat_grid_coordinate(extent.pmax.x, sat->nx);
+    f64 y0 = sat_grid_coordinate(extent.pmin.y, sat->ny);
+    f64 y1 = sat_grid_coordinate(extent.pmax.y, sat->ny);
+    f64 s = (sat_lookup(sat, x1, y1) - sat_lookup(sat, x0, y1)) +
+            (sat_lookup(sat, x0, y0) - sat_lookup(sat, x1, y0));
     return (Float)f64_max(s / (f64)((i64)sat->nx * (i64)sat->ny), 0.0);
 }
 
@@ -267,7 +279,7 @@ static Float wpc2d_sample_bisect_x(const PbrtSummedAreaTable *sat, Bounds2f b, F
 // Interpolate within the selected column. Rounded k/n coordinates can
 // include enough of a bright adjacent column to select an empty row.
 static f64 sat_column_prefix(const PbrtSummedAreaTable *sat, i32 x, Float y) {
-    f64 sy = (f64)cf_clamp(y, 0, 1) * sat->ny;
+    f64 sy = sat_grid_coordinate(y, sat->ny);
     i32 j = (i32)sy;
     f64 t = sy - j;
     f64 a = sat_lookup_int(sat, x + 1, j) - sat_lookup_int(sat, x, j);
@@ -275,24 +287,24 @@ static f64 sat_column_prefix(const PbrtSummedAreaTable *sat, i32 x, Float y) {
     return (1 - t) * a + t * b;
 }
 
-static Float sat_column_integral(const PbrtSummedAreaTable *sat, i32 x, Float lo, Float hi) {
-    f64 s = sat_column_prefix(sat, x, hi) - sat_column_prefix(sat, x, lo);
+static Float sat_column_integral(const PbrtSummedAreaTable *sat, i32 x, f64 bottom, Float hi) {
+    f64 s = sat_column_prefix(sat, x, hi) - bottom;
     return (Float)f64_max(s / ((f64)sat->nx * sat->ny), 0);
 }
 
 static Float wpc2d_sample_bisect_y(const PbrtSummedAreaTable *sat, i32 x, Bounds2f b,
-                                 Float cond_int, Float u) {
+                                 f64 bottom, Float cond_int, Float u) {
     Float lo = b.pmin.y, hi = b.pmax.y;
     i32 ny = sat->ny;
     while (cf_ceil((Float)ny * hi) - cf_floor((Float)ny * lo) > PBRT_F(1.0)) {
         Float mid = PBRT_F(0.5) * (lo + hi);
         if (mid == lo || mid == hi) break;
-        Float pm = sat_column_integral(sat, x, b.pmin.y, mid) / cond_int;
+        Float pm = sat_column_integral(sat, x, bottom, mid) / cond_int;
         if (pm > u) hi = mid;
         else        lo = mid;
     }
-    Float plo = sat_column_integral(sat, x, b.pmin.y, lo) / cond_int;
-    Float phi = sat_column_integral(sat, x, b.pmin.y, hi) / cond_int;
+    Float plo = sat_column_integral(sat, x, bottom, lo) / cond_int;
+    Float phi = sat_column_integral(sat, x, bottom, hi) / cond_int;
     Float den = phi - plo;
     Float t = (den > PBRT_F(0.0)) ? ((u - plo) / den) : PBRT_F(0.5);
     return cf_clamp(cf_lerp(t, lo, hi), lo, hi);
@@ -316,10 +328,11 @@ bool pbrt_wpc2d_sample(const PbrtWindowedPC2D *w, Vec2f u, Bounds2f b,
     p.x = wpc2d_keep_in_window(p.x, b.pmin.x, b.pmax.x, (Float)w->nx);
 
     i32 x = i32_clamp((i32)(p.x * w->nx), 0, w->nx - 1);
-    Float cond_int = sat_column_integral(&w->sat, x, b.pmin.y, b.pmax.y);
+    f64 bottom = sat_column_prefix(&w->sat, x, b.pmin.y);
+    Float cond_int = sat_column_integral(&w->sat, x, bottom, b.pmax.y);
     if (!(cond_int > PBRT_F(0.0))) return false;
 
-    p.y = wpc2d_sample_bisect_y(&w->sat, x, b, cond_int, u.y);
+    p.y = wpc2d_sample_bisect_y(&w->sat, x, b, bottom, cond_int, u.y);
     p.y = wpc2d_keep_in_window(p.y, b.pmin.y, b.pmax.y, (Float)w->ny);
     if (out_p) *out_p = p;
     if (out_pdf) *out_pdf = wpc2d_eval(w, p) / b_int;

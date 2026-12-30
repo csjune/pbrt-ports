@@ -423,19 +423,44 @@ entry:
   ret double %value
 }
 
+; Interpret an exact Float(k)/n as the grid boundary k. Neighboring values
+; still cover their sub-texel slivers. Powers of two scale exactly.
+define internal double @grid_coordinate(float %p, i64 %n) nounwind memory(none) {
+entry:
+  %pd = fpext float %p to double
+  %nd = uitofp i64 %n to double
+  %q = fmul double %pd, %nd
+  %prev = sub i64 %n, 1
+  %bits = and i64 %n, %prev
+  %exact = icmp eq i64 %bits, 0
+  br i1 %exact, label %done, label %check
+check:
+  %nearest = fadd double %q, 0.5
+  %k = fptoui double %nearest to i64
+  %kf = uitofp i64 %k to float
+  %nf = uitofp i64 %n to float
+  %boundary = fdiv float %kf, %nf
+  %match = fcmp oeq float %p, %boundary
+  %kd = uitofp i64 %k to double
+  %value = select i1 %match, double %kd, double %q
+  ret double %value
+done:
+  ret double %q
+}
+
 ; The CDF and search bounds use normalized renderer coordinates. Interpolate
 ; and difference the prefix sums in double before converting the integral.
 define internal float @mass(ptr %sat, i64 %n, <4 x float> %b) nounwind memory(read) {
 entry:
   %nf = uitofp i64 %n to double
-  %bd = fpext <4 x float> %b to <4 x double>
-  %nd = insertelement <4 x double> poison, double %nf, i32 0
-  %nv = shufflevector <4 x double> %nd, <4 x double> poison, <4 x i32> zeroinitializer
-  %grid = fmul <4 x double> %bd, %nv
-  %x0 = extractelement <4 x double> %grid, i32 0
-  %y0 = extractelement <4 x double> %grid, i32 1
-  %x1 = extractelement <4 x double> %grid, i32 2
-  %y1 = extractelement <4 x double> %grid, i32 3
+  %u0 = extractelement <4 x float> %b, i32 0
+  %v0 = extractelement <4 x float> %b, i32 1
+  %u1 = extractelement <4 x float> %b, i32 2
+  %v1 = extractelement <4 x float> %b, i32 3
+  %x0 = call double @grid_coordinate(float %u0, i64 %n)
+  %y0 = call double @grid_coordinate(float %v0, i64 %n)
+  %x1 = call double @grid_coordinate(float %u1, i64 %n)
+  %y1 = call double @grid_coordinate(float %v1, i64 %n)
   %a = call double @prefix(ptr %sat, i64 %n, double %x0, double %y0)
   %c = call double @prefix(ptr %sat, i64 %n, double %x0, double %y1)
   %d = call double @prefix(ptr %sat, i64 %n, double %x1, double %y1)
@@ -454,9 +479,7 @@ entry:
 ; k/n coordinates would let a bright neighboring column affect this CDF.
 define internal double @column_prefix(ptr %sat, i64 %n, i64 %column, float %y) nounwind memory(read) {
 entry:
-  %yd = fpext float %y to double
-  %nf = uitofp i64 %n to double
-  %row = fmul double %yd, %nf
+  %row = call double @grid_coordinate(float %y, i64 %n)
   %j = fptoui double %row to i64
   %jf = uitofp i64 %j to double
   %dy = fsub double %row, %jf

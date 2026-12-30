@@ -1753,6 +1753,31 @@ static void test_portal_window_precision(void) {
     pbrt_light_destroy(&l);
 }
 
+static void test_portal_grid_coordinates(void) {
+    // The window ends exactly on a texel boundary in renderer precision.
+    // The bright neighbor contributes neither to the PDF nor to the CDF.
+    for (i32 i = 0; i < 2; ++i) {
+        i32 n = i ? 25 : 3, k = i ? 7 : 1;
+        Float values[25] = {};
+        values[k - 1] = 1;
+        values[k] = i ? 0x1p52f : 0x1p26f;
+        Float lo = (Float)(k - 1) / n, hi = (Float)k / n;
+        for (i32 y = 0; y < 2; ++y) {
+            PbrtWindowedPC2D d;
+            pbrt_wpc2d_init(&d, values, y ? 1 : n, y ? n : 1);
+            Bounds2f b = y ? bounds2f_make(vec2(0, lo), vec2(1, hi))
+                           : bounds2f_make(vec2(lo, 0), vec2(hi, 1));
+            EXPECT_TRUE(pbrt_sat_integral(&d.sat, b) == (Float)1 / n);
+            Vec2f p = {};
+            Float pdf = 0;
+            EXPECT_TRUE(pbrt_wpc2d_sample(&d, vec2(.5f, .5f), b, &p, &pdf));
+            EXPECT_TRUE(pdf == n && pbrt_wpc2d_pdf(&d, p, b) == pdf);
+            EXPECT_NEAR_F64(y ? p.y : p.x, (lo + hi) / 2, pbrt_gamma(8));
+            pbrt_wpc2d_destroy(&d);
+        }
+    }
+}
+
 static void test_portal_conditional_column(void) {
     // The selected column emits only in the first row. Its bright neighbor
     // emits only in the second, so even a rounded sliver changes the median.
@@ -3562,6 +3587,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(image_infinite_pdf_direction);
     TEST_RUN(image_infinite_light_real_exr);
     TEST_RUN(portal_window_precision);
+    TEST_RUN(portal_grid_coordinates);
     TEST_RUN(portal_conditional_column);
     TEST_RUN(portal_window_endpoints);
     TEST_RUN(portal_sample_edges);

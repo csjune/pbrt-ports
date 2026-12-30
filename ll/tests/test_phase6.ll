@@ -1968,6 +1968,7 @@ test_lights:
   call void @check_grazing_portal()
   call void @check_portal_edges()
   call void @check_portal_neighbors()
+  call void @check_portal_grid_edges()
   call void @check_dim_portal()
   call void @check_clipped_portal()
   call void @check_portal_emission()
@@ -4535,6 +4536,152 @@ entry:
   ; In FP32 1/3 rounds up. In FP64 (7/25)*25 rounds above seven.
   call void @check_portal_neighbor(i32 3, i32 0, float 67108864.0, float 0.0)
   call void @check_portal_neighbor(i32 25, i32 6, float 2251799813685248.0, float f0x25800000)
+  ret void
+}
+
+; The high edge of one axis is a rounded k/n. Its next representable
+; coordinate, however, really does include part of the bright neighbor.
+define internal void @portal_grid_quad(ptr captures(none) %quad, float %high, i1 %vertical) nounwind {
+entry:
+  %pi = fadd float f0x40490FDB, 0.0
+  %half = fmul float %pi, 0.5
+  %scaled = fmul float %high, %pi
+  %angle = fsub float %scaled, %half
+  %slope = call float @pbrt_cpu_tanf(float %angle)
+  %x = select i1 %vertical, float 1.0, float %slope
+  %y = select i1 %vertical, float %slope, float 1.0
+  %c1 = insertvalue %struct.Vec3f { float -1.0, float 0.0, float 1.0 }, float %y, 1
+  %c2 = insertvalue %struct.Vec3f %c1, float %x, 0
+  %c3 = insertvalue %struct.Vec3f %c2, float -1.0, 1
+  %q1 = getelementptr %struct.Vec3f, ptr %quad, i32 1
+  %q2 = getelementptr %struct.Vec3f, ptr %quad, i32 2
+  %q3 = getelementptr %struct.Vec3f, ptr %quad, i32 3
+  store %struct.Vec3f { float -1.0, float -1.0, float 1.0 }, ptr %quad, align 4
+  store %struct.Vec3f %c1, ptr %q1, align 4
+  store %struct.Vec3f %c2, ptr %q2, align 4
+  store %struct.Vec3f %c3, ptr %q3, align 4
+  ret void
+}
+
+define internal void @check_portal_grid(i32 %n, i32 %k, double %bright, i1 %vertical) nounwind {
+entry:
+  %data = alloca %struct.Portal, align 8
+  %quad = alloca [4 x %struct.Vec3f], align 16
+  %texels = alloca [625 x <4 x float>], align 16
+  %sat = alloca [676 x double], align 8
+  %stride = add nuw nsw i32 %n, 1
+  %entries = mul nuw nsw i32 %stride, %stride
+  %delta = fsub double %bright, 1.0
+  %intensity = fptrunc double %bright to float
+  br label %fill
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %x = urem i32 %i, %stride
+  %y = udiv i32 %i, %stride
+  %axis = select i1 %vertical, i32 %y, i32 %x
+  %other = select i1 %vertical, i32 %x, i32 %y
+  %crossed = icmp ugt i32 %axis, %k
+  %count = uitofp i32 %other to double
+  %addition = fmul double %delta, %count
+  %extra = select i1 %crossed, double %addition, double 0.0
+  %base = mul nuw nsw i32 %x, %y
+  %normal = uitofp i32 %base to double
+  %value = fadd double %normal, %extra
+  %prefix = getelementptr double, ptr %sat, i32 %i
+  store double %value, ptr %prefix, align 8
+  %has_x = icmp ult i32 %x, %n
+  %has_y = icmp ult i32 %y, %n
+  %inside = and i1 %has_x, %has_y
+  br i1 %inside, label %texel, label %advance
+texel:
+  %row = mul nuw nsw i32 %y, %n
+  %offset = add nuw nsw i32 %row, %x
+  %dst = getelementptr <4 x float>, ptr %texels, i32 %offset
+  %lit = icmp eq i32 %axis, %k
+  %weight = select i1 %lit, float %intensity, float 1.0
+  %v0 = insertelement <4 x float> zeroinitializer, float %weight, i32 0
+  %v = insertelement <4 x float> %v0, float %weight, i32 3
+  store <4 x float> %v, ptr %dst, align 16
+  br label %advance
+advance:
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, %entries
+  br i1 %more, label %fill, label %setup
+setup:
+  %unit = load %struct.Portal, ptr @unit_portal, align 8
+  %p0 = insertvalue %struct.Portal %unit, i32 %n, 0
+  %p1 = insertvalue %struct.Portal %p0, ptr %texels, 2
+  %portal = insertvalue %struct.Portal %p1, ptr %sat, 3
+  store %struct.Portal %portal, ptr %data, align 8
+  %pi = fadd float f0x40490FDB, 0.0
+  %pi2 = fmul float %pi, %pi
+  %half = fmul float %pi, 0.5
+  %nf = uitofp i32 %n to float
+  %kf = uitofp i32 %k to float
+  %high = fdiv float %kf, %nf
+  call void @portal_grid_quad(ptr %quad, float %high, i1 %vertical)
+  ; [1/4,k/n] by [1/4,3/4] contains only unit-valued texels.
+  %four = mul nuw nsw i32 %k, 4
+  %num = sub nuw nsw i32 %four, %n
+  %den = mul nuw nsw i32 %n, 8
+  %numf = uitofp i32 %num to float
+  %denf = uitofp i32 %den to float
+  %area = fdiv float %numf, %denf
+  %width = fsub float %high, 0.25
+  %eps = call float @pbrt_gamma(i32 32)
+  br label %draw
+draw:
+  %u = phi float [ 0.125, %setup ], [ %updated, %draw ]
+  %ux = select i1 %vertical, float 0.5, float %u
+  %uy = select i1 %vertical, float %u, float 0.5
+  %uv0 = insertvalue %struct.Vec2f poison, float %ux, 0
+  %uv = insertvalue %struct.Vec2f %uv0, float %uy, 1
+  %s = call %struct.PortalSample @portal_round_trip(ptr %data, ptr %quad, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, i1 false)
+  %wx = extractvalue %struct.PortalSample %s, 0, 0
+  %wy = extractvalue %struct.PortalSample %s, 0, 1
+  %wz = extractvalue %struct.PortalSample %s, 0, 2
+  %pdf = extractvalue %struct.PortalSample %s, 1
+  %component = select i1 %vertical, float %wy, float %wx
+  %angle = call float @pbrt_cpu_atan2f(float %component, float %wz)
+  %shift = fadd float %angle, %half
+  %t = fdiv float %shift, %pi
+  %distance = fmul float %u, %width
+  %expected = fadd float 0.25, %distance
+  %coordinate = call i1 @p6_near(float %t, float %expected, float %eps)
+  %normalized = fmul float %pdf, %area
+  %scaled = fmul float %normalized, %pi2
+  %density = fmul float %scaled, %wz
+  %correct = call i1 @p6_near(float %density, float 1.0, float %eps)
+  call void @p6_check(i1 %coordinate)
+  call void @p6_check(i1 %correct)
+  %updated = fadd float %u, 0.375
+  %again = fcmp olt float %updated, 1.0
+  br i1 %again, label %draw, label %end
+end:
+  %check_next = icmp eq i32 %n, 25
+  br i1 %check_next, label %wider, label %done
+wider:
+  %next_edge = call float @lml_next_float_up(float %high)
+  call void @portal_grid_quad(ptr %quad, float %next_edge, i1 %vertical)
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %quad, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, i1 false, i1 false)
+  %p = extractvalue %struct.PortalSample %q, 1
+  %pos = fcmp ogt float %p, 0.0
+  %mass = fmul float %p, %area
+  %ratio = fmul float %mass, %pi2
+  %dimmer = fcmp olt float %ratio, f0x3F666666
+  %ok = and i1 %pos, %dimmer
+  call void @p6_check(i1 %ok)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @check_portal_grid_edges() nounwind {
+entry:
+  call void @check_portal_grid(i32 3, i32 2, double 67108864.0, i1 false)
+  call void @check_portal_grid(i32 3, i32 2, double 67108864.0, i1 true)
+  call void @check_portal_grid(i32 25, i32 14, double 2251799813685248.0, i1 false)
+  call void @check_portal_grid(i32 25, i32 14, double 2251799813685248.0, i1 true)
   ret void
 }
 

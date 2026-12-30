@@ -1383,6 +1383,35 @@ TEST(AliasTable, Varying) {
     }
 }
 
+TEST(SummedArea, NonBinaryWindowEdgesExcludeBrightNeighbors) {
+    for (int n : {3, 25})
+        for (bool vertical : {false, true}) {
+            int k = n == 3 ? 1 : 7;
+            Array2D<Float> values(vertical ? 1 : n, vertical ? n : 1);
+            for (int i = 0; i < n; ++i)
+                values(vertical ? 0 : i, vertical ? i : 0) =
+                    i == k - 1 ? 1 : i == k ? (n == 3 ? 0x1p26f : 0x1p52f) : 0;
+            SummedAreaTable sat(values);
+            WindowedPiecewiseConstant2D dist(values);
+            Float lo = Float(k - 1) / n, hi = Float(k) / n;
+            Bounds2f b(Point2f(vertical ? 0 : lo, vertical ? lo : 0),
+                       Point2f(vertical ? 1 : hi, vertical ? hi : 1));
+            EXPECT_EQ(sat.Integral(b), Float(1) / n);
+            for (Float u : {.125f, .5f, .875f}) {
+                Float pdf = 0;
+                auto p = dist.Sample({u, u}, b, &pdf);
+                ASSERT_TRUE(bool(p));
+                EXPECT_NEAR(((vertical ? p->y : p->x) - lo) / (hi - lo), u, 2e-6);
+                EXPECT_NEAR(pdf, n, 2e-6);
+                EXPECT_EQ(dist.PDF(*p, b), pdf);
+            }
+            if (n == 25) {
+                b.pMax[vertical ? 1 : 0] = NextFloatUp(hi);
+                EXPECT_GT(sat.Integral(b), Float(1) / n);
+            }
+        }
+}
+
 TEST(SummedArea, ConditionalColumnExcludesBrightNeighbor) {
     Array2D<Float> values(3, 2);
     for (int y = 0; y < 2; ++y)

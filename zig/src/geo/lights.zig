@@ -208,9 +208,20 @@ pub const SummedAreaTable = struct {
         return self.sum[y * @as(usize, @intCast(self.nx)) + x];
     }
 
-    fn lookup(self: *const SummedAreaTable, x: Float, y: Float) f64 {
-        const sx: f64 = @as(f64, @floatCast(types.fclamp(x, 0.0, 1.0))) * @as(f64, @floatFromInt(self.nx));
-        const sy: f64 = @as(f64, @floatCast(types.fclamp(y, 0.0, 1.0))) * @as(f64, @floatFromInt(self.ny));
+    // A normalized k/n can sit a fraction of a texel across the boundary
+    // when promoted to double. Snap only exact Float encodings of k/n.
+    fn gridCoordinate(value: Float, n: i32) f64 {
+        const p = types.fclamp(value, 0, 1);
+        const q = @as(f64, p) * @as(f64, @floatFromInt(n));
+        if ((n & (n - 1)) != 0) {
+            const k: i32 = @intFromFloat(q + 0.5);
+            if (p == @as(Float, @floatFromInt(k)) / @as(Float, @floatFromInt(n)))
+                return @floatFromInt(k);
+        }
+        return q;
+    }
+
+    fn lookup(self: *const SummedAreaTable, sx: f64, sy: f64) f64 {
         const x0: i32 = @intFromFloat(sx);
         const y0: i32 = @intFromFloat(sy);
         const v00 = self.lookupInt(x0, y0);
@@ -225,10 +236,12 @@ pub const SummedAreaTable = struct {
 
     pub fn integral(self: *const SummedAreaTable, extent: Bounds2) Float {
         if (self.sum.len == 0 or self.nx <= 0 or self.ny <= 0) return 0.0;
-        const s = (self.lookup(extent.pmax.x, extent.pmax.y) -
-            self.lookup(extent.pmin.x, extent.pmax.y)) +
-            (self.lookup(extent.pmin.x, extent.pmin.y) -
-                self.lookup(extent.pmax.x, extent.pmin.y));
+        const x0 = gridCoordinate(extent.pmin.x, self.nx);
+        const x1 = gridCoordinate(extent.pmax.x, self.nx);
+        const y0 = gridCoordinate(extent.pmin.y, self.ny);
+        const y1 = gridCoordinate(extent.pmax.y, self.ny);
+        const s = (self.lookup(x1, y1) - self.lookup(x0, y1)) +
+            (self.lookup(x0, y0) - self.lookup(x1, y0));
         const area_n: f64 = @floatFromInt(@as(i64, self.nx) * @as(i64, self.ny));
         return @floatCast(types.f64Max(s / area_n, 0.0));
     }
@@ -236,7 +249,7 @@ pub const SummedAreaTable = struct {
     // Interpolate within the selected column. Rounded k/n coordinates can
     // include enough of a bright adjacent column to select an empty row.
     fn columnPrefix(self: *const SummedAreaTable, x: i32, y: Float) f64 {
-        const sy = @as(f64, types.fclamp(y, 0, 1)) * @as(f64, @floatFromInt(self.ny));
+        const sy = gridCoordinate(y, self.ny);
         const j: i32 = @intFromFloat(sy);
         const t = sy - @as(f64, @floatFromInt(j));
         const a = self.lookupInt(x + 1, j) - self.lookupInt(x, j);
@@ -244,8 +257,8 @@ pub const SummedAreaTable = struct {
         return (1 - t) * a + t * b;
     }
 
-    fn columnIntegral(self: *const SummedAreaTable, x: i32, lo: Float, hi: Float) Float {
-        const s = self.columnPrefix(x, hi) - self.columnPrefix(x, lo);
+    fn columnIntegral(self: *const SummedAreaTable, x: i32, bottom: f64, hi: Float) Float {
+        const s = self.columnPrefix(x, hi) - bottom;
         const area_n: f64 = @floatFromInt(@as(i64, self.nx) * @as(i64, self.ny));
         return @floatCast(types.f64Max(s / area_n, 0));
     }
@@ -310,18 +323,18 @@ pub const WindowedPiecewiseConstant2D = struct {
         return types.fclamp(types.flerp(t, lo, hi), lo, hi);
     }
 
-    fn sampleBisectY(sat: *const SummedAreaTable, x: i32, b: Bounds2, cond_int: Float, u: Float) Float {
+    fn sampleBisectY(sat: *const SummedAreaTable, x: i32, b: Bounds2, bottom: f64, cond_int: Float, u: Float) Float {
         var lo = b.pmin.y;
         var hi = b.pmax.y;
         const nyf: Float = @floatFromInt(sat.ny);
         while (m.cfCeil(nyf * hi) - m.cfFloor(nyf * lo) > 1.0) {
             const mid = 0.5 * (lo + hi);
             if (mid == lo or mid == hi) break;
-            const pm = sat.columnIntegral(x, b.pmin.y, mid) / cond_int;
+            const pm = sat.columnIntegral(x, bottom, mid) / cond_int;
             if (pm > u) hi = mid else lo = mid;
         }
-        const plo = sat.columnIntegral(x, b.pmin.y, lo) / cond_int;
-        const phi = sat.columnIntegral(x, b.pmin.y, hi) / cond_int;
+        const plo = sat.columnIntegral(x, bottom, lo) / cond_int;
+        const phi = sat.columnIntegral(x, bottom, hi) / cond_int;
         const den = phi - plo;
         const t = if (den > 0.0) ((u - plo) / den) else 0.5;
         return types.fclamp(types.flerp(t, lo, hi), lo, hi);
@@ -346,10 +359,11 @@ pub const WindowedPiecewiseConstant2D = struct {
 
         const nxf: Float = @floatFromInt(self.nx);
         const x = std.math.clamp(@as(i32, @intFromFloat(p.x * nxf)), 0, self.nx - 1);
-        const cond_int = self.sat.columnIntegral(x, b.pmin.y, b.pmax.y);
+        const bottom = self.sat.columnPrefix(x, b.pmin.y);
+        const cond_int = self.sat.columnIntegral(x, bottom, b.pmax.y);
         if (!(cond_int > 0.0)) return null;
 
-        p.y = sampleBisectY(&self.sat, x, b, cond_int, u.y);
+        p.y = sampleBisectY(&self.sat, x, b, bottom, cond_int, u.y);
         p.y = keepInWindow(p.y, b.pmin.y, b.pmax.y, @floatFromInt(self.ny));
         return .{ .p = p, .pdf = self.eval(p) / b_int };
     }
@@ -4945,6 +4959,30 @@ test "Portal window keeps dim columns and evaluates the incident Jacobian" {
         const xy = wi.x * wi.y;
         const jac = (types.pi * types.pi) * (-wi.z + xy * xy / -wi.z);
         try t.expectEqual(density / jac, light.pdfLi(ctx, wi));
+    }
+}
+
+test "portal grid coordinates exclude the bright neighbor" {
+    // The window ends exactly on a texel boundary in renderer precision.
+    // The bright neighbor contributes neither to the PDF nor to the CDF.
+    for ([_]i32{ 3, 25 }) |n| {
+        const nf: Float = @floatFromInt(n);
+        const k: usize = if (n == 3) 1 else 7;
+        var values: [25]Float = @splat(0);
+        values[k - 1] = 1;
+        values[k] = if (n == 3) 0x1p26 else 0x1p52;
+        const lo = @as(Float, @floatFromInt(k - 1)) / nf;
+        const hi = @as(Float, @floatFromInt(k)) / nf;
+        for ([_]bool{ false, true }) |y| {
+            var d = try WindowedPiecewiseConstant2D.init(std.testing.allocator, &values, if (y) 1 else n, if (y) n else 1);
+            defer d.deinit(std.testing.allocator);
+            const b = if (y) Bounds2.init(Vec2.init(0, lo), Vec2.init(1, hi)) else Bounds2.init(Vec2.init(lo, 0), Vec2.init(hi, 1));
+            try std.testing.expectEqual(1 / nf, d.sat.integral(b));
+            const s = d.sample(Vec2.init(0.5, 0.5), b).?;
+            try std.testing.expectEqual(nf, s.pdf);
+            try std.testing.expectEqual(s.pdf, d.pdf(s.p, b));
+            try std.testing.expectApproxEqAbs((lo + hi) / 2, if (y) s.p.y else s.p.x, vm.gamma(8));
+        }
     }
 }
 

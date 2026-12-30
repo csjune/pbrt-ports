@@ -562,7 +562,7 @@ public sealed class SummedAreaTable
     // in y. Reconstructing x via k / width can include a bright neighbor.
     internal double ColumnPrefix(int column, Float y)
     {
-        double row = (double)y * sum.YSize();
+        double row = GridCoordinate(y, sum.YSize());
         int i = (int)row;
         double dy = row - i;
         double a = LookupInt(column + 1, i) - LookupInt(column, i);
@@ -570,11 +570,23 @@ public sealed class SummedAreaTable
         return (1 - dy) * a + dy * b;
     }
 
+    // Recognize only the exact Float representation of a grid edge.
+    private static double GridCoordinate(double p, int n)
+    {
+        double q = p * n;
+        if ((n & (n - 1)) != 0)
+        {
+            int k = (int)(q + .5);
+            if (p == (Float)k / n)
+                return k;
+        }
+        return q;
+    }
+
     internal double Lookup(double x, double y)
     {
-        // Rescale $(x,y)$ to table resolution and compute integer coordinates
-        x *= sum.XSize();
-        y *= sum.YSize();
+        x = GridCoordinate(x, sum.XSize());
+        y = GridCoordinate(y, sum.YSize());
         int x0 = (int)x, y0 = (int)y;
 
         // Bilinearly interpolate between surrounding table values

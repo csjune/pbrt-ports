@@ -1504,6 +1504,38 @@ public class AliasTableTests
 
 public class SummedAreaTests
 {
+    [Theory]
+    [InlineData(3, 1)]
+    [InlineData(25, 7)]
+    public void NonBinaryWindowEdgesExcludeBrightNeighbors(int n, int k)
+    {
+        foreach (bool vertical in new[] { false, true })
+        {
+            Array2D<Float> values = new(vertical ? 1 : n, vertical ? n : 1);
+            values[vertical ? 0 : k - 1, vertical ? k - 1 : 0] = 1;
+            values[vertical ? 0 : k, vertical ? k : 0] = (Float)(1L << (n == 3 ? 26 : 52));
+            SummedAreaTable sat = new(values);
+            WindowedPiecewiseConstant2D dist = new(values);
+            Float lo = (Float)(k - 1) / n, hi = (Float)k / n;
+            Bounds2f Window(Float end) =>
+                new(new Point2f(vertical ? 0 : lo, vertical ? lo : 0),
+                    new Point2f(vertical ? 1 : end, vertical ? end : 1));
+            Bounds2f b = Window(hi);
+            Assert.Equal((Float)1 / n, sat.Integral(b));
+            foreach (Float u in new Float[] { .125f, .5f, .875f })
+            {
+                var p = dist.Sample(new Point2f(u, u), b, out Float pdf);
+                Assert.True(p.HasValue);
+                Float t = ((vertical ? p.Value.y : p.Value.x) - lo) / (hi - lo);
+                Assert.True(Math.Abs(t - u) <= 2e-6);
+                Assert.True(Math.Abs(pdf - n) <= 2e-6);
+                Assert.Equal(pdf, dist.PDF(p.Value, b));
+            }
+            if (n == 25)
+                Assert.True(sat.Integral(Window(NextFloatUp(hi))) > (Float)1 / n);
+        }
+    }
+
     [Fact]
     public void ConditionalColumnExcludesBrightNeighbor()
     {

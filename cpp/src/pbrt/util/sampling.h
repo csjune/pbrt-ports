@@ -1111,7 +1111,7 @@ class SummedAreaTable {
     // in y. Reconstructing x via k / width can include a bright neighbor.
     PBRT_CPU_GPU
     double ColumnPrefix(int column, Float y) const {
-        double row = double(y) * sum.YSize();
+        double row = GridCoordinate(y, sum.YSize());
         int i = int(row);
         double dy = row - i;
         double a = LookupInt(column + 1, i) - LookupInt(column, i);
@@ -1123,11 +1123,23 @@ class SummedAreaTable {
 
   private:
     // SummedAreaTable Private Methods
+    // A window edge represented by Float(k) / n belongs exactly on k.
+    // Keep neighboring representable coordinates at their fractional positions.
+    PBRT_CPU_GPU
+    static double GridCoordinate(double p, int n) {
+        double q = p * n;
+        if ((n & (n - 1)) != 0) {
+            int k = int(q + .5);
+            if (p == Float(k) / n)
+                return k;
+        }
+        return q;
+    }
+
     PBRT_CPU_GPU
     double Lookup(double x, double y) const {
-        // Rescale $(x,y)$ to table resolution and compute integer coordinates
-        x *= sum.XSize();
-        y *= sum.YSize();
+        x = GridCoordinate(x, sum.XSize());
+        y = GridCoordinate(y, sum.YSize());
         int x0 = (int)x, y0 = (int)y;
 
         // Bilinearly interpolate between surrounding table values

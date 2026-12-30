@@ -90,14 +90,25 @@ fn prefix(sat: usize, n: i64, x: f64, y: f64) -> f64 {
     return ((((lx * ly) * a) + ((lx * fy) * c)) + ((fx * ly) * b)) + ((fx * fy) * d)
 }
 
+// Interpret an exact Float(k)/n as the grid boundary k. Neighboring values
+// still cover their sub-texel slivers. Powers of two scale exactly.
+fn grid_coordinate(p: f32, n: i64) -> f64 {
+    let q = p as f64 * (n as u64 as f64)
+    if (n & (n - 1)) != 0 {
+        let k = (q + 0.5) as u64
+        if p == (k as f32) / (n as u64 as f32) { return k as f64 }
+    }
+    return q
+}
+
 // The CDF and search bounds use normalized renderer coordinates. Interpolate
 // and difference the prefix sums in double before converting the integral.
 fn mass(sat: usize, n: i64, b: rec.F32x4) -> f32 {
     let nf: f64 = n as u64 as f64
-    let x0: f64 = b.x as f64 * nf
-    let y0: f64 = b.y as f64 * nf
-    let x1: f64 = b.z as f64 * nf
-    let y1: f64 = b.w as f64 * nf
+    let x0 = grid_coordinate(b.x, n)
+    let y0 = grid_coordinate(b.y, n)
+    let x1 = grid_coordinate(b.z, n)
+    let y1 = grid_coordinate(b.w, n)
     let a: f64 = prefix(sat, n, x0, y0)
     let c: f64 = prefix(sat, n, x0, y1)
     let d: f64 = prefix(sat, n, x1, y1)
@@ -109,7 +120,7 @@ fn mass(sat: usize, n: i64, b: rec.F32x4) -> f32 {
 // Subtract the two integer boundaries before interpolating in y. Rounded
 // k/n coordinates would let a bright neighboring column affect this CDF.
 fn column_prefix(sat: usize, n: i64, column: i64, y: f32) -> f64 {
-    let row = y as f64 * (n as u64 as f64)
+    let row = grid_coordinate(y, n)
     let j = row as u64 as i64
     let dy = row - (j as u64 as f64)
     let stride = n + 1

@@ -1444,6 +1444,7 @@ fn t_p6_cam_lights() {
     check_grazing_portal()
     check_portal_edges()
     check_portal_neighbors()
+    check_portal_grid_edges()
     check_dim_portal()
     check_clipped_portal()
     check_portal_emission()
@@ -2643,6 +2644,75 @@ fn check_portal_neighbors() {
     // In FP32 1/3 rounds up. In FP64 (7/25)*25 rounds above seven.
     check_portal_neighbor(3, 0, 67108864.0, 0.0)
     check_portal_neighbor(25, 6, 2251799813685248.0, 2.220446049250313e-16)
+}
+
+// The high edge of one axis is a rounded k/n. Its next representable
+// coordinate, however, really does include part of the bright neighbor.
+fn portal_grid_quad(quad: usize, high: f32, vertical: bool) {
+    let pi: f32 = 3.14159265358979323846
+    let slope = ffi.lml_tanf(high * pi - pi * 0.5 as f32)
+    let x = if vertical { 1.0 as f32 } else { slope }
+    let y = if vertical { slope } else { 1.0 as f32 }
+    codec.write_vec3f(quad, rec.Vec3f { x: -1.0, y: -1.0, z: 1.0 })
+    codec.write_vec3f(quad + layout.VEC3F_SIZE, rec.Vec3f { x: -1.0, y, z: 1.0 })
+    codec.write_vec3f(quad + 2 as usize * layout.VEC3F_SIZE, rec.Vec3f { x, y, z: 1.0 })
+    codec.write_vec3f(quad + 3 as usize * layout.VEC3F_SIZE, rec.Vec3f { x, y: -1.0, z: 1.0 })
+}
+
+fn check_portal_grid(n: i32, k: i32, bright: f64, vertical: bool) {
+    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
+    let quad = mem.stack(48, 16)
+    let rgb = mem.stack(10000, 16)
+    let sat = mem.stack(5408, 8)
+    let stride = n + 1
+    var i: i32 = 0
+    while i < stride * stride {
+        let x = i % stride
+        let y = i / stride
+        let axis = if vertical { y } else { x }
+        let other = if vertical { x } else { y }
+        let extra = if axis > k { (bright - 1.0) * (other as f64) } else { 0.0 as f64 }
+        mem.store_f64(sat + i as usize * 8, ((x * y) as f64) + extra)
+        if x < n && y < n {
+            let weight = if axis == k { bright as f32 } else { 1.0 as f32 }
+            let dst = rgb + (y * n + x) as usize * 16
+            codec.write_f32x4(dst, rec.F32x4 { x: weight, y: 0.0, z: 0.0, w: weight })
+        }
+        i = i + 1
+    }
+    let frame = codec.read_portal(fixtures.unit_portal()).frame
+    codec.write_portal(data_value, rec.Portal { resolution: n, frame, rgb, summed_area_table: sat })
+    let pi: f32 = 3.14159265358979323846
+    let high = (k as f32) / (n as f32)
+    portal_grid_quad(quad, high, vertical)
+    // [1/4,k/n] by [1/4,3/4] contains only unit-valued texels.
+    let area = ((4 * k - n) as f32) / ((8 * n) as f32)
+    let eps = float_bits.gamma(32)
+    var u: f32 = 0.125
+    while u < 1.0 {
+        let uv = if vertical { rec.Vec2f { x: 0.5, y: u } } else { rec.Vec2f { x: u, y: 0.5 } }
+        let s = portal_round_trip(data_value, quad, rec.zero_vec3f(), uv, false)
+        let w = s.direction
+        let axis = if vertical { w.y } else { w.x }
+        let t = (ffi.lml_atan2f(axis, w.z) + pi * 0.5 as f32) / pi
+        let expected = 0.25 as f32 + u * (high - 0.25 as f32)
+        p6_check(p6_near(t, expected, eps))
+        p6_check(p6_near(s.pdf * area * (pi * pi) * w.z, 1.0, eps))
+        u = u + 0.375 as f32
+    }
+    if n == 25 {
+        portal_grid_quad(quad, ffi.lml_next_float_up(high), vertical)
+        let center = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        let q = portal.portal_query(data_value, quad, rec.zero_vec3f(), rec.zero_vec2f(), center, false, false)
+        p6_check(q.pdf > 0.0 && q.pdf * area * (pi * pi) < 0.9 as f32)
+    }
+}
+
+fn check_portal_grid_edges() {
+    check_portal_grid(3, 2, 67108864.0, false)
+    check_portal_grid(3, 2, 67108864.0, true)
+    check_portal_grid(25, 14, 2251799813685248.0, false)
+    check_portal_grid(25, 14, 2251799813685248.0, true)
 }
 
 fn check_portal_corner(u: rec.Vec2f) {

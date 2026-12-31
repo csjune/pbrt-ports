@@ -1820,6 +1820,37 @@ done:
   ret i1 %ok
 }
 
+; On z = u*v the ray is constructed to hit at t = u = 1/2.
+; Rounding the whole discriminant once moves both FP64 values one ULP up.
+define internal i1 @v4_rounded_root() nounwind {
+entry:
+  %t = alloca [2 x float], align 8
+  %u = alloca [2 x float], align 8
+  %v = alloca [2 x float], align 8
+  %y = fdiv float 1.0, 5.0
+  %z = fdiv float 5.0, 7.0
+  %half_y = fmul float 0.5, %y
+  %twice_z = fmul float 2.0, %z
+  %dz = fsub float %half_y, %twice_z
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float %z)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float %y, float %dz)
+  ; The next representable value is an open bound. A one-ULP error loses the hit.
+  %limit = call float @lml_next_float_up(float 0.5)
+  %n = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, ptr %t, ptr %u, ptr %v)
+  %one = icmp eq i32 %n, 1
+  br i1 %one, label %check, label %done
+check:
+  %hit = load float, ptr %t, align 8
+  %param = load float, ptr %u, align 8
+  %distance = fcmp oeq float %hit, 0.5
+  %coordinate = fcmp oeq float %param, 0.5
+  %same = and i1 %distance, %coordinate
+  br label %done
+done:
+  %ok = phi i1 [ false, %entry ], [ %same, %check ]
+  ret i1 %ok
+}
+
 define internal void @test_v4_roots() nounwind {
 entry:
   %width = ptrtoint ptr getelementptr (float, ptr null, i64 1) to i64
@@ -1831,7 +1862,9 @@ entry:
   %slow = call i1 @v4_root_case(float %step)
   %fast = call i1 @v4_root_case(float %large)
   %extremes = and i1 %slow, %fast
-  %ok = and i1 %unit, %extremes
+  %scales = and i1 %unit, %extremes
+  %rounded = call i1 @v4_rounded_root()
+  %ok = and i1 %scales, %rounded
   %ret = zext i1 %ok to i32
   call void @lml_test_record(ptr @fp_roots, i32 %ret)
   ret void

@@ -1027,12 +1027,30 @@ fn v4_root_case(speed: f32) -> bool {
     return ok_value
 }
 
+// The ray hits z = u*v at t = u = 1/2. Rounding the entire
+// discriminant once moves both FP64 values one ULP up.
+fn v4_rounded_root() -> bool {
+    let t = mem.stack(8, 4)
+    let u = mem.stack(8, 4)
+    let v = mem.stack(8, 4)
+    let y = 1.0 as f32 / 5.0 as f32
+    let z = 5.0 as f32 / 7.0 as f32
+    let ro = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, z)
+    let rd = linalg_shims.vec3_make(1.0 as f32, y, 0.5 as f32 * y - 2.0 as f32 * z)
+    // The next representable value is an open bound. A one-ULP error loses the hit.
+    let limit = ffi.lml_next_float_up(0.5 as f32)
+    if shapes_ext.blp_intersect_hot(fixtures.fp_saddle(), ro, rd, limit, t, u, v) != 1 {
+        return false
+    }
+    return mem.load_f32(t) == 0.5 as f32 && mem.load_f32(u) == 0.5 as f32
+}
+
 fn test_v4_roots() {
     let step = ffi.lml_ldexpf(1.0 as f32, -80)
     let unit = v4_root_case(1.0 as f32)
     let slow = v4_root_case(step)
     let fast = v4_root_case(1.0 as f32 / step)
-    ffi.lml_test_record(mem.literal("parity/v4_sorted_patch_roots"), (unit && slow && fast) as i32)
+    ffi.lml_test_record(mem.literal("parity/v4_sorted_patch_roots"), (unit && slow && fast && v4_rounded_root()) as i32)
 }
 
 fn test_v4_cdf() {

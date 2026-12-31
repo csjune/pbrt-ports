@@ -5,6 +5,9 @@
 
 declare float @lml_fclamp(float, float, float) memory(none)
 declare float @llvm.fma.f32(float, float, float)
+declare float @llvm.sqrt.f32(float)
+declare float @llvm.copysign.f32(float, float)
+declare i1 @llvm.is.fpclass.f32(float, i32 immarg)
 declare float @pbrt_cpu_safe_asinf(float) memory(none)
 declare float @pbrt_cpu_safe_acosf(float) memory(none)
 declare i32 @lml_quadratic_compensated(float, float, float, ptr captures(none), ptr captures(none))
@@ -125,6 +128,44 @@ define dso_local float @pbrt_safe_acosf(float %x) nounwind memory(none) alwaysin
 }
 
 define dso_local i32 @pbrt_quadratic(float %af, float %bf, float %cf, ptr captures(none) %out_t0, ptr captures(none) %out_t1) nounwind alwaysinline {
+entry:
+  ; The FP32 library solver already uses v4's DifferenceOfProducts. In
+  ; FP64 its wider discriminant can move a patch hit by one or more ULPs.
+  %width = ptrtoint ptr getelementptr (float, ptr null, i64 1) to i64
+  %wide = icmp eq i64 %width, 8
+  %quadratic = fcmp one float %af, 0.0
+  %use_v4 = and i1 %wide, %quadratic
+  br i1 %use_v4, label %discriminant, label %library
+discriminant:
+  %a4 = fmul float 4.0, %af
+  %disc = call float @pbrt_diff_of_products(float %bf, float %bf, float %a4, float %cf)
+  ; Keep the library's scaling and cancellation guards outside the normal range.
+  %normal = call i1 @llvm.is.fpclass.f32(float %disc, i32 264)
+  br i1 %normal, label %sign, label %library
+sign:
+  %positive = fcmp ogt float %disc, 0.0
+  br i1 %positive, label %solve, label %miss
+solve:
+  %root = call float @llvm.sqrt.f32(float %disc)
+  %signed = call float @llvm.copysign.f32(float %root, float %bf)
+  %sum = fadd float %bf, %signed
+  %q = fmul float -0.5, %sum
+  %t0 = fdiv float %q, %af
+  %t1 = fdiv float %cf, %q
+  %bad0 = call i1 @llvm.is.fpclass.f32(float %t0, i32 519)
+  %bad1 = call i1 @llvm.is.fpclass.f32(float %t1, i32 519)
+  %bad = or i1 %bad0, %bad1
+  br i1 %bad, label %library, label %order
+order:
+  %swap = fcmp ogt float %t0, %t1
+  %lo = select i1 %swap, float %t1, float %t0
+  %hi = select i1 %swap, float %t0, float %t1
+  store float %lo, ptr %out_t0, align 4
+  store float %hi, ptr %out_t1, align 4
+  ret i32 1
+miss:
+  ret i32 0
+library:
   %r = call i32 @lml_quadratic_compensated(float %af, float %bf, float %cf, ptr %out_t0, ptr %out_t1)
   ret i32 %r
 }

@@ -1,5 +1,6 @@
 use abi.calls as ffi
 use abi.records as rec
+use std.native as mem
 
 pub fn gamma(n: i32) -> f64 {
     let ne: f64 = n as f64 * 1.1102230246251565e-16
@@ -77,8 +78,29 @@ pub fn safe_acosf(x: f64) -> f64 {
 }
 
 pub fn quadratic(af: f64, bf: f64, cf: f64, out_t0: usize, out_t1: usize) -> i32 {
-    let r: i32 = ffi.lml_quadratic_f64(af, bf, cf, out_t0, out_t1)
-    return r
+    // Match v4's rounded discriminant for patch intersections. Keep the
+    // library's scaling and cancellation guards outside the normal range.
+    if af == 0.0 {
+        return ffi.lml_quadratic_f64(af, bf, cf, out_t0, out_t1)
+    }
+    let disc = diff_of_products(bf, bf, 4.0 * af, cf)
+    let mag = ffi.fabs_f64(disc)
+    let inf = mem.f64_from_bits(0x7ff0000000000000)
+    if !(mag >= mem.f64_from_bits(0x0010000000000000) && mag < inf) {
+        return ffi.lml_quadratic_f64(af, bf, cf, out_t0, out_t1)
+    }
+    if disc < 0.0 {
+        return 0
+    }
+    let q = -0.5 * (bf + ffi.copysign_f64(ffi.sqrt_f64(disc), bf))
+    let t0 = q / af
+    let t1 = cf / q
+    if !(ffi.fabs_f64(t0) < inf && ffi.fabs_f64(t1) < inf) {
+        return ffi.lml_quadratic_f64(af, bf, cf, out_t0, out_t1)
+    }
+    mem.store_f64(out_t0, if t0 > t1 { t1 } else { t0 })
+    mem.store_f64(out_t1, if t0 > t1 { t0 } else { t1 })
+    return 1
 }
 
 // Note: pbrt_find_interval_f32 takes (arr, sz, val) while lml_find_interval_f32 takes (n, arr, val).

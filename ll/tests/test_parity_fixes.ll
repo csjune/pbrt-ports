@@ -2469,7 +2469,7 @@ declare float @llvm.sqrt.f32(float)
 @ns_ply_path = private unnamed_addr constant [32 x i8] c"build/test_tmp/pbrt-normals.ply\00"
 @ns_scene_path = private unnamed_addr constant [33 x i8] c"build/test_tmp/pbrt-normals.pbrt\00"
 @ns_ply = private unnamed_addr constant [253 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 3\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aproperty float nx\0Aproperty float ny\0Aproperty float nz\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 0 0 0 2\0A1 0 0 1 0 0\0A0 1 0 1 0 0\0A3 0 1 2\0A\00"
-@ns_scene = private unnamed_addr constant [594 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0ATranslate 2 0 0\0AScale 2 1 1\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0ATranslate 2 0 0\0AShape \22trianglemesh\22 \22point3 P\22 [0 0 0 1 0 0 0 1 0] \22normal N\22 [0 0 2 1 0 0 1 0 0] \22integer indices\22 [0 1 2]\0ATranslate 2 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0 1 0 0 0 1 0 1 1 0] \22normal N\22 [0 0 2 1 0 0 0 0 2 1 0 0] \22point2 uv\22 [0 0 2 0 0 1 2 1] \22integer indices\22 [0 1 2 3]\0ATranslate 2 0 0\0AAreaLightSource \22diffuse\22\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0A\00"
+@ns_scene = private unnamed_addr constant [849 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22bilinearmesh\22 \22point3 P\22 [24 0 0 28 -3 0 27 4 0 31 1 0] \22normal N\22 [3 4 3 3 4 3 3 4 3 3 4 3] \22integer indices\22 [0 1 2 3]\0AShape \22bilinearmesh\22 \22point3 P\22 [40 0 0 43 4 0 36 3 0 39 7 0] \22normal N\22 [3 4 3 3 4 3 3 4 3 3 4 3] \22integer indices\22 [0 1 2 3]\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0ATranslate 2 0 0\0AScale 2 1 1\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0ATranslate 2 0 0\0AShape \22trianglemesh\22 \22point3 P\22 [0 0 0 1 0 0 0 1 0] \22normal N\22 [0 0 2 1 0 0 1 0 0] \22integer indices\22 [0 1 2]\0ATranslate 2 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0 1 0 0 0 1 0 1 1 0] \22normal N\22 [0 0 2 1 0 0 0 0 2 1 0 0] \22point2 uv\22 [0 0 2 0 0 1 2 1] \22integer indices\22 [0 1 2 3]\0ATranslate 2 0 0\0AAreaLightSource \22diffuse\22\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0A\00"
 
 ; After Scale(2,1,1), half of the weight is on (0,0,2) and half
 ; on (0.5,0,0). Normalize only their sum: ns = (1,0,4)/sqrt(17).
@@ -2550,6 +2550,32 @@ fail:
   ret i1 false
 }
 
+; Rotating (4,-3,0) to the shading plane of (3,4,3) cancels the
+; X component exactly when the two products round separately. Check
+; both tangent slots by rotating the second patch's parameterization.
+define internal i1 @check_patch_tangent(ptr %bvh, float %x, float %y, i1 %use_v) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float 1.0)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 2.0, ptr %si)
+  %found = icmp ne i32 %hit, 0
+  br i1 %found, label %check, label %fail
+check:
+  %du = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
+  %dv = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 18
+  %ptr = select i1 %use_v, ptr %dv, ptr %du
+  %t = load %struct.Vec3f, ptr %ptr, align 4
+  %tx = extractvalue %struct.Vec3f %t, 0
+  %zero = fcmp oeq float %tx, 0.0
+  %len2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %t)
+  %valid = call i1 @approx_f(float %len2, float 25.0, float 0.000030517578125)
+  %ok = and i1 %zero, %valid
+  ret i1 %ok
+fail:
+  ret i1 false
+}
+
 define internal void @test_normal_weights() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
@@ -2575,7 +2601,11 @@ check:
   %both = and i1 %identity, %deferred
   %ply = and i1 %both, %emitter
   %inline = and i1 %tri, %blp
-  %all = and i1 %ply, %inline
+  %u = call i1 @check_patch_tangent(ptr %bvh, float 27.5, float 0.5, i1 false)
+  %v = call i1 @check_patch_tangent(ptr %bvh, float 39.5, float 3.5, i1 true)
+  %tangents = and i1 %u, %v
+  %weights = and i1 %ply, %inline
+  %all = and i1 %weights, %tangents
   br label %end
 end:
   %ok = phi i1 [ false, %entry ], [ false, %finalize ], [ %all, %check ]

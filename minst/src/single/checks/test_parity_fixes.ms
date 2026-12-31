@@ -1508,11 +1508,26 @@ fn check_normal_weights(bvh_2: usize, x: f32, ratio: f32) -> bool {
     return normal && (partials && (geometry && (orthogonal && rotated)))
 }
 
+// The X component cancels exactly when each product rounds separately.
+// Rotating the second patch's parameterization checks the other tangent.
+fn check_patch_tangent(bvh_2: usize, x: f32, y: f32, use_v: bool) -> bool {
+    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let ro: rec.Vec3f = linalg_shims.vec3_make(x, y, 1.0 as f32)
+    let rd: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, -1.0 as f32)
+    if bvh.bvh_intersect(bvh_2, ro, rd, 2.0 as f32, si) == 0 {
+        return false
+    }
+    let offset: usize = if use_v { layout.SURFACE_INTERACTION_SHADING_DPDV } else { layout.SURFACE_INTERACTION_SHADING_DPDU }
+    let t: rec.Vec3f = codec.read_vec3f(si + offset)
+    let valid: bool = approx_f(linalg_shims.vec3_len_sq(t), 25.0 as f32, 0.000030517578125 as f32)
+    return (t.x == 0.0 as f32) && valid
+}
+
 fn test_normal_weights() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     scene.scene_init(sc)
     let w0: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/pbrt-normals.ply"), mem.literal("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 0 0 2\n1 0 0 1 0 0\n0 1 0 1 0 0\n3 0 1 2\n"), 252)
-    let w1: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt-normals.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\nTranslate 2 0 0\nScale 2 1 1\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\nTranslate 2 0 0\nShape \"trianglemesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0] \"normal N\" [0 0 2 1 0 0 1 0 0] \"integer indices\" [0 1 2]\nTranslate 2 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0 1 1 0] \"normal N\" [0 0 2 1 0 0 0 0 2 1 0 0] \"point2 uv\" [0 0 2 0 0 1 2 1] \"integer indices\" [0 1 2 3]\nTranslate 2 0 0\nAreaLightSource \"diffuse\"\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\n"))
+    let w1: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt-normals.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"bilinearmesh\" \"point3 P\" [24 0 0 28 -3 0 27 4 0 31 1 0] \"normal N\" [3 4 3 3 4 3 3 4 3 3 4 3] \"integer indices\" [0 1 2 3]\nShape \"bilinearmesh\" \"point3 P\" [40 0 0 43 4 0 36 3 0 39 7 0] \"normal N\" [3 4 3 3 4 3 3 4 3 3 4 3] \"integer indices\" [0 1 2 3]\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\nTranslate 2 0 0\nScale 2 1 1\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\nTranslate 2 0 0\nShape \"trianglemesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0] \"normal N\" [0 0 2 1 0 0 1 0 0] \"integer indices\" [0 1 2]\nTranslate 2 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0 1 1 0] \"normal N\" [0 0 2 1 0 0 0 0 2 1 0 0] \"point2 uv\" [0 0 2 0 0 1 2 1] \"integer indices\" [0 1 2 3]\nTranslate 2 0 0\nAreaLightSource \"diffuse\"\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\n"))
     let rc: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/pbrt-normals.pbrt"), sc)
     var ok_value: bool = false
     if ((w0 & w1) & rc) != 0 {
@@ -1525,7 +1540,9 @@ fn test_normal_weights() {
             let blp: bool = check_normal_weights(bvh_2, 11.0 as f32, 4.0 as f32)
             let emitter: bool = check_normal_weights(bvh_2, 14.5 as f32, 4.0 as f32)
             let ply: bool = (identity && deferred) && emitter
-            let all_value: bool = ply && (tri && blp)
+            let u: bool = check_patch_tangent(bvh_2, 27.5 as f32, 0.5 as f32, false)
+            let v: bool = check_patch_tangent(bvh_2, 39.5 as f32, 3.5 as f32, true)
+            let all_value: bool = (ply && (tri && blp)) && (u && v)
             ok_value = all_value
         } else {
             ok_value = false

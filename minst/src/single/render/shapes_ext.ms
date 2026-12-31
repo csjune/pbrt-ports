@@ -620,8 +620,9 @@ pub fn bilinear_fill_si(shape: usize, shape_id: i32, rd: rec.Vec3f, t: f32, u: f
             let ng_face: rec.Vec3f = linalg_shims.vec3_face_forward(ng, ns1)
             let unit_n: rec.Vec3f = linalg_shims.vec3_normalize(ng)
             let rotation: rec.Frame = linalg_shims.rotate_from_to_rows(unit_n, ns1)
-            let ss: rec.Vec3f = linalg_shims.frame_to_local(rotation, dpdu)
-            let ts: rec.Vec3f = linalg_shims.frame_to_local(rotation, dpdv)
+            // Rotate both tangents using the separately rounded products of v4's Transform.
+            let ss: rec.Vec3f = linalg_shims.frame_to_local_unfused(rotation, dpdu)
+            let ts: rec.Vec3f = linalg_shims.frame_to_local_unfused(rotation, dpdv)
             n = ng_face
             ns = ns1
             let tangents = linalg_shims.shading_tangents(ss, ts)

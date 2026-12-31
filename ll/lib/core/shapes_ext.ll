@@ -93,7 +93,7 @@ declare i32 @lml_parallel_num_threads()
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 declare %struct.Frame @pbrt_rotate_from_to_rows(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
-declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f) nounwind memory(none)
+declare %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame, %struct.Vec3f) nounwind memory(none)
 declare { %struct.Vec3f, %struct.Vec3f } @pbrt_shading_tangents(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) nounwind memory(none)
 declare float @llvm.fabs.f32(float)
@@ -1072,8 +1072,9 @@ rotate:
   %ng_face = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %ng, %struct.Vec3f %ns1)
   %unit_n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ng)
   %rotation = call %struct.Frame @pbrt_rotate_from_to_rows(%struct.Vec3f %unit_n, %struct.Vec3f %ns1)
-  %ss_raw = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %rotation, %struct.Vec3f %dpdu)
-  %ts_raw = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %rotation, %struct.Vec3f %dpdv)
+  ; Rotate both tangents using the separately rounded products of v4's Transform.
+  %ss_raw = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %rotation, %struct.Vec3f %dpdu)
+  %ts_raw = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %rotation, %struct.Vec3f %dpdv)
   %tangents = call { %struct.Vec3f, %struct.Vec3f } @pbrt_shading_tangents(%struct.Vec3f %ss_raw, %struct.Vec3f %ts_raw)
   %ss = extractvalue { %struct.Vec3f, %struct.Vec3f } %tangents, 0
   %ts = extractvalue { %struct.Vec3f, %struct.Vec3f } %tangents, 1

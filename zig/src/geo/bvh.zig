@@ -2914,7 +2914,7 @@ fn emitCwLeaf(
             }
             const ml_idx = cur.n_multi_leaves;
             cur.n_multi_leaves += 1;
-            bvh.multi_leaves[ml_idx] = .{ .first = first, .count = cnt, .last_block_count = 0 };
+            bvh.multi_leaves[ml_idx] = .{ .first = first, .count = cnt, .last_block_count = 0, .bounds = n.bounds };
             return .{ .idx = ml_idx, .kind = .blp_multi, .meta = 0 };
         },
         .instance => {
@@ -4462,6 +4462,15 @@ fn bvhLeafExtClosest(
                 first = bvh.multi_leaves[cur_idx].first;
                 count = bvh.multi_leaves[cur_idx].count;
             }
+            // A coplanar patch can round its distance below the current hit.
+            // Test the exact binary leaf once, before visiting any of its patches.
+            if (hit.kind != .none) {
+                const box = if (cur_kind == .blp_multi)
+                    bvh.multi_leaves[cur_idx].bounds
+                else
+                    blpLeafBounds(bvh.hot_blps[first..][0..count]);
+                if (!binaryLeafHit(box, ray.*, cur_tmax.*, false)) return;
+            }
             for (0..count) |k| {
                 const idx = first + @as(u32, @intCast(k));
                 var bh: BlpHit = .{};
@@ -4621,6 +4630,15 @@ inline fn binaryLeafHit(box: Bounds3, ray: Ray, t_max: Float, initial: bool) boo
     const limit = if (initial) vm.nextFloatUp(t_max) else t_max;
     const interval = boundsIntersectRayRange(box, ray, limit) orelse return false;
     return interval.t0 < limit and interval.t1 > 0;
+}
+
+fn blpLeafBounds(patches: []const HotBLP) Bounds3 {
+    var box = Bounds3.empty();
+    for (patches) |q| {
+        box = box.unionBox(Bounds3.init(q.p00, q.p01));
+        box = box.unionBox(Bounds3.init(q.p10, q.p11));
+    }
+    return box;
 }
 
 inline fn triPoint(p: *const [3][8]Float, i: usize) Vec3 {
@@ -6188,6 +6206,66 @@ test "parallel Hoare swaps preserve coincident triangles in a leaf over 65535" {
                 const hit = bvh.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
                 try t.expectEqual(@as(i32, @intCast(if (method == .hlbvh) n - 1 - side else 1 - side)), hit.si.face_index);
             }
+        }
+    }
+}
+
+test "coplanar patches keep the binary leaf interval" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const alphaEval = struct {
+        fn eval(_: ?*anyopaque, _: i32, _: Vec2, _: i32) Float {
+            return 1;
+        }
+    }.eval;
+    // The second patch rounds t below z in both precisions. Its leaf can
+    // be entered at the initial limit, but not after another hit at z.
+    const z: Float = 1.9;
+    const ray = Ray.init(Vec3.zero(), Vec3.init(0, 0, 1), 0, -1);
+    // Equal centers keep both patches in one leaf. Repeating the second
+    // patch 256 times exercises the stored bounds of a large leaf.
+    const Case = struct { x: Float, first_z: Float, count: usize, winner: i32 };
+    for ([_]Case{
+        .{ .x = 1, .first_z = z, .count = 2, .winner = 2 },
+        .{ .x = 3, .first_z = z, .count = 2, .winner = 1 },
+        .{ .x = 3, .first_z = z, .count = 257, .winner = 1 },
+        .{ .x = 3, .first_z = 2, .count = 257, .winner = 2 },
+    }) |c| {
+        const x = c.x;
+        const a = c.first_z;
+        var p = [_]Vec3{
+            Vec3.init(-1, -1, a), Vec3.init(1, -1, a), Vec3.init(-1, 1, a), Vec3.init(1, 1, a),
+            Vec3.init(-1, -3, z), Vec3.init(x, -3, z), Vec3.init(-1, 3, z), Vec3.init(x, 3, z),
+        };
+        var idx: [4 * 257]i32 = undefined;
+        var faces: [257]i32 = undefined;
+        for (0..c.count) |i| {
+            @memcpy(idx[4 * i ..][0..4], if (i == 0) &[_]i32{ 0, 1, 2, 3 } else &[_]i32{ 4, 5, 6, 7 });
+            faces[i] = if (i == 0) 1 else 2;
+        }
+        var mesh = BilinearPatchMesh{
+            .p = &p,
+            .indices = idx[0 .. 4 * c.count],
+            .face_indices = faces[0..c.count],
+            .n_verts = 8,
+            .n_patches = @intCast(c.count),
+        };
+        const second = shapes.intersectBlpRaw(ray, z, p[4], p[5], p[6], p[7]) orelse return error.TestUnexpectedResult;
+        try t.expect(second.t < z);
+        for ([_]i32{ -1, 0 }) |alpha| {
+            var builder = BVHBuilder.init();
+            defer builder.deinit(alloc);
+            _ = try builder.addBlpmesh(alloc, &mesh, 7, -1, -1, -1, alpha);
+            var bvh = try builder.build(alloc);
+            defer bvh.deinit(alloc);
+            if (c.count > 255) try t.expectEqual(@as(usize, 1), bvh.multi_leaves.len);
+            const hit = bvh.intersect(ray, types.inf, alphaEval, null, 0) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(c.winner, hit.si.face_index);
+            try t.expectEqual(if (c.winner == 1) z else second.t, hit.t_hit);
+            const bounded = bvh.intersect(ray, z, alphaEval, null, 0) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(@as(i32, 2), bounded.si.face_index);
+            try t.expectEqual(second.t, bounded.t_hit);
+            try t.expect(bvh.intersectP(ray, z, alphaEval, null, 0));
         }
     }
 }

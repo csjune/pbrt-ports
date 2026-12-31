@@ -3624,6 +3624,18 @@ PBRT_NOINLINE static void bvh_leaf_curve_closest(
     }
 }
 
+PBRT_INLINE bool binary_leaf_hit(Bounds3f box, Ray ray, Float t_max, bool initial);
+
+static Bounds3f blp_leaf_bounds(const PbrtHotBLP *patches, u32 count) {
+    Bounds3f box = bounds3f_empty();
+    for (u32 i = 0; i < count; ++i) {
+        const PbrtHotBLP *q = &patches[i];
+        box = bounds3f_union(box, bounds3f_make(q->p00, q->p01));
+        box = bounds3f_union(box, bounds3f_make(q->p10, q->p11));
+    }
+    return box;
+}
+
 PBRT_NOINLINE static void bvh_leaf_ext_closest(
     const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
     const Ray *ray, PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u,
@@ -3635,6 +3647,13 @@ PBRT_NOINLINE static void bvh_leaf_ext_closest(
         if (cur_kind == PBRT_LEAF_BLP_MULTI) {
             first = bvh->multi_leaves[cur_idx].first;
             count = bvh->multi_leaves[cur_idx].count;
+        }
+        // A coplanar patch can round its distance below the current hit.
+        // Test the exact binary leaf once, before visiting any of its patches.
+        if (hit->kind != BVH_HIT_NONE) {
+            Bounds3f box = cur_kind == PBRT_LEAF_BLP_MULTI ? bvh->multi_leaves[cur_idx].bounds
+                                                          : blp_leaf_bounds(bvh->hot_blps + first, count);
+            if (!binary_leaf_hit(box, *ray, *cur_tmax, false)) return;
         }
         for (u32 i = 0; i < count; ++i) {
             PbrtBLPHit bh;
@@ -3876,7 +3895,7 @@ PBRT_NOINLINE static bool kd_intersect(const PbrtBVH *tree, Ray ray, Float limit
 }
 
 
-/* Conservative quantization can admit a triangle on the wrong side of a
+/* Conservative quantization can admit a primitive on the wrong side of a
  * slab, or a second leaf whose near plane is the current hit. The initial
  * upper endpoint is inclusive. Subsequent leaf entries are strictly nearer. */
 PBRT_INLINE bool binary_leaf_hit(Bounds3f box, Ray ray, Float t_max, bool initial) {

@@ -1445,6 +1445,51 @@ static bool brute_force_intersect(const BruteForceScene *sc, Ray ray, Float t_ma
     return hit;
 }
 
+static void test_cwbvh8_coplanar_patches(void) {
+    // The second patch rounds t below z in both precisions. Its leaf can
+    // be entered at the initial limit, but not after another hit at z.
+    const Float z = PBRT_F(1.9);
+    Ray ray = ray_make(vec3(0, 0, 0), vec3(0, 0, 1), 0, -1);
+    // Equal centers keep both patches in one leaf. Repeating the second
+    // patch 256 times exercises the stored bounds of a large leaf.
+    const struct { Float x, first_z; i32 count, winner; } cases[] = {
+        {1, z, 2, 2}, {3, z, 2, 1}, {3, z, 257, 1}, {3, 2, 257, 2},
+    };
+    for (usize k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+        Float x = cases[k].x, a = cases[k].first_z;
+        Vec3f p[] = {vec3(-1, -1, a), vec3(1, -1, a), vec3(-1, 1, a), vec3(1, 1, a),
+                     vec3(-1, -3, z), vec3(x, -3, z), vec3(-1, 3, z), vec3(x, 3, z)};
+        i32 indices[4 * 257], faces[257];
+        for (i32 i = 0; i < cases[k].count; ++i) {
+            for (i32 j = 0; j < 4; ++j) indices[4 * i + j] = (i ? 4 : 0) + j;
+            faces[i] = i ? 2 : 1;
+        }
+        PbrtBilinearPatchMesh mesh = {.p = p, .indices = indices, .face_indices = faces,
+                                      .n_verts = 8, .n_patches = cases[k].count};
+        PbrtBLPHit second = {};
+        EXPECT_TRUE(pbrt_intersect_blp_raw(ray, z, p[4], p[5], p[6], p[7], &second));
+        EXPECT_TRUE(second.t < z);
+        for (i32 alpha = -1; alpha <= 0; ++alpha) {
+            PbrtBVHBuilder bb;
+            pbrt_bvh_builder_init(&bb);
+            pbrt_bvh_builder_add_blpmesh(&bb, &mesh, 7, -1, -1, -1, alpha);
+            PbrtBVH bvh = {};
+            EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
+            if (cases[k].count > 255) EXPECT_TRUE(bvh.n_multi_leaves == 1);
+            SurfaceInteraction si = {};
+            Float t = 0, opacity = 1;
+            EXPECT_TRUE(pbrt_bvh_intersect(&bvh, ray, PBRT_INF, alpha_const_eval, &opacity, 0, &si, &t));
+            EXPECT_TRUE(si.face_index == cases[k].winner);
+            EXPECT_TRUE(t == (cases[k].winner == 1 ? z : second.t));
+            EXPECT_TRUE(pbrt_bvh_intersect(&bvh, ray, z, alpha_const_eval, &opacity, 0, &si, &t));
+            EXPECT_TRUE(si.face_index == 2 && t == second.t);
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&bvh, ray, z, alpha_const_eval, &opacity, 0));
+            pbrt_bvh_destroy(&bvh);
+            pbrt_bvh_builder_destroy(&bb);
+        }
+    }
+}
+
 static void test_cwbvh8_rounded_triangle_limit(void) {
     /* Scalar v4 accepts the first triangle at tMax, then tScaled *
      * (1 / det) rounds up one ULP. That admits the opposite winding,
@@ -2731,6 +2776,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(curve_extreme_scales);
     TEST_RUN(curves_and_568_fix);
     TEST_RUN(loop_subdiv);
+    TEST_RUN(cwbvh8_coplanar_patches);
     TEST_RUN(cwbvh8_rounded_triangle_limit);
     TEST_RUN(cwbvh8_coincident_order);
     TEST_RUN(shared_edge_order);

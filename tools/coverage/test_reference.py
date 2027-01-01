@@ -1,7 +1,9 @@
 """Test renderer identity and profile separation without launching a renderer."""
 
 from contextlib import redirect_stderr
+from hashlib import sha256
 import io
+import json
 import os
 from pathlib import Path
 import struct
@@ -16,6 +18,69 @@ from render_cases import Case
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_precision_from_native_and_ir_builds(self):
+        with TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'pbrt'
+            exe.touch()
+            run.check_precision(exe, True)  # ordinary build, no metadata
+            build = exe.with_name('build.json')
+            build.write_text(json.dumps(dict(port='cpp', build_id='id', bits=32,
+                                             build=[sha256(b'').hexdigest()])))
+            run.check_precision(exe, False)
+            with self.assertRaisesRegex(ValueError, 'FP32, requested FP64'):
+                run.check_precision(exe, True)
+            exe.write_bytes(b'rebuilt')
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                run.check_precision(exe, False)
+            build.unlink()
+            exe.with_name('instrumented').touch()
+            profile = exe.with_name('profile')
+            profile.write_text('minst64-' + 'b' * 64 + ' 120 2\n')
+            for path in (exe, exe.with_name('control')):
+                run.check_precision(path, True)
+                with self.assertRaisesRegex(ValueError, 'FP64, requested FP32'):
+                    run.check_precision(path, False)
+            profile.write_text('ll64-broken 2 2\n')
+            with self.assertRaisesRegex(ValueError, 'profile key'):
+                run.check_precision(exe, True)
+
+    def test_precision_from_portable_symbols(self):
+        with TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'Pbrt.Cmd'
+            pdb = exe.with_name('Pbrt.pdb')
+            pdb.write_bytes(b'options\0define\0TRACE,PBRT_FLOAT_AS_DOUBLE,RELEASE\0')
+            for name in ('Pbrt.Cmd', 'Pbrt.Cmd.exe', 'Pbrt.Cmd.dll'):
+                run.check_precision(exe.with_name(name), True)
+                with self.assertRaisesRegex(ValueError, 'FP64, requested FP32'):
+                    run.check_precision(exe.with_name(name), False)
+            exe.with_name('Pbrt.Cmd.pdb').write_bytes(b'\0define\0NOT_PBRT_FLOAT_AS_DOUBLE,NET\0')
+            with self.assertRaisesRegex(ValueError, 'FP32, requested FP64'):
+                run.check_precision(exe, True)
+
+    def test_drivers_check_candidate_and_reference_before_rendering(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'scenes').mkdir()
+            fp32, fp64 = (root / p / 'pbrt' for p in ('single', 'double'))
+            for exe, value in ((fp32, 'OFF'), (fp64, 'ON')):
+                exe.parent.mkdir()
+                exe.touch()
+                exe.with_name('CMakeCache.txt').write_text(f'PBRT_FLOAT_AS_DOUBLE:BOOL={value}\n')
+            for driver, flags in ((run, []), (production, ['--scenes', str(root / 'scenes')])):
+                for candidate, reference in ((fp32, fp64), (fp64, fp32)):
+                    for double in (False, True):
+                        args = [driver.__name__, str(candidate), '--reference', str(reference),
+                                '--manifest', str(root / 'output.json'), *flags]
+                        if double:
+                            args.append('--fp64')
+                        with (self.subTest(args=args), patch.object(sys, 'argv', args),
+                              patch.object(driver, 'select', side_effect=AssertionError('accepted')),
+                              redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit)):
+                            driver.main()
+                        wrong = fp32 if double else fp64
+                        self.assertIn(f'{wrong.resolve()} was built for FP', errors.getvalue())
+                        self.assertFalse((root / 'output.json').exists())
+
     @patch('run.preview_replay')
     @patch('run.render')
     def test_preview_gets_renderer_timeout(self, render, replay):

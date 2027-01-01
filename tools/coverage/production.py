@@ -12,7 +12,7 @@ import re
 import struct
 from tempfile import TemporaryDirectory
 
-from run import digest, difference, reference_env, render, same_renderer, select
+from run import check_precision, digest, difference, reference_env, render, same_renderer, select
 
 
 # Validate the root and all world assets, including landscape geometry
@@ -197,6 +197,9 @@ def main():
     if args.manifest.resolve() in (renderer, reference):
         parser.error('the manifest must be distinct from both executables')
     try:
+        check_precision(renderer, args.fp64)
+        if reference:
+            check_precision(reference, args.fp64)
         selected = select(CASES, args.case)
         inputs = {scene: load(scenes, scene) for scene in sorted({case.scene for case in selected})}
     except (OSError, ValueError) as exc:

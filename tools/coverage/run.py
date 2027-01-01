@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory, mkdtemp
 
@@ -30,6 +31,54 @@ def same_renderer(renderer, reference):
         return path
 
     return renderer.samefile(reference) or entry(renderer).samefile(entry(reference))
+
+
+def check_precision(exe, fp64):
+    """Reject a mislabeled workload when the build supplies precision metadata."""
+    expected = 64 if fp64 else 32
+    if exe.name.lower() in ('pbrt.cmd', 'pbrt.cmd.exe', 'pbrt.cmd.dll'):
+        # Roslyn records compiler options as NUL-delimited key/value pairs in
+        # portable PDBs. Both projects use the same Directory.Build.props.
+        for name in ('Pbrt.pdb', 'Pbrt.Cmd.pdb'):
+            symbols = exe.with_name(name)
+            if symbols.is_file():
+                options = re.findall(rb'\0define\0([^\0]+)\0', symbols.read_bytes())
+                if len(options) == 1:
+                    bits = 64 if b'PBRT_FLOAT_AS_DOUBLE' in options[0].split(b',') else 32
+                    if bits != expected:
+                        raise ValueError(f'{symbols} was built for FP{bits}, requested FP{expected}')
+        return
+    if exe.name not in ('pbrt', 'control'):
+        return
+    build = exe.with_name('build.json')
+    profile = exe.with_name('profile')
+    cmake = exe.with_name('CMakeCache.txt')
+    bits = None
+    if profile.is_file() and exe.with_name('instrumented').is_file():
+        # The IR collector's control and launcher live next to one profile key.
+        key = profile.read_text().partition(' ')[0]
+        match = re.fullmatch(r'(?:ll|minst)(32|64)-[0-9a-f]{64}', key)
+        if not match:
+            raise ValueError(f'Invalid coverage profile key in {profile}')
+        bits = int(match[1])
+    elif exe.name == 'pbrt' and build.is_file():
+        data = json.loads(build.read_text())
+        if (isinstance(data, dict) and data.get('port') in ('c', 'cpp', 'zig')
+                and 'build_id' in data):
+            hashes = data.get('build')
+            if (not isinstance(hashes, list) or not hashes
+                    or sha256(exe.read_bytes()).hexdigest() != hashes[0]):
+                raise ValueError(f'Executable does not match {build}')
+            bits = data.get('bits')
+            if bits not in (32, 64):
+                raise ValueError(f'Invalid precision in {build}')
+    elif exe.name == 'pbrt' and cmake.is_file():
+        match = re.search(r'^PBRT_FLOAT_AS_DOUBLE:BOOL=(ON|OFF|1|0|TRUE|FALSE)$',
+                          cmake.read_text(), re.MULTILINE | re.IGNORECASE)
+        if match:
+            bits = 64 if match[1].upper() in ('ON', '1', 'TRUE') else 32
+    if bits is not None and bits != expected:
+        raise ValueError(f'{exe} was built for FP{bits}, requested FP{expected}')
 
 
 def reference_env(root):
@@ -119,6 +168,12 @@ def main():
         parser.error('reference and candidate must be distinct')
     if args.manifest.resolve() in (renderer, reference):
         parser.error('the manifest must be distinct from both executables')
+    try:
+        check_precision(renderer, args.fp64)
+        if reference:
+            check_precision(reference, args.fp64)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     selected = select(SUITES[args.suite](args.fp64), args.case)
     if len({case.name for case in selected}) != len(selected):
         parser.error('duplicate case names')

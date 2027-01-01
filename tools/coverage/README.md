@@ -23,6 +23,13 @@ for the same precision check case names, seeds, dimensions and all RGB
 digests independently of execution order. Never compare different
 precisions as if they shared a reference.
 
+Pass `--fp64` for double precision, including for the public scene driver.
+Before rendering, both drivers check the candidate and optional reference
+against available build metadata (the CMake cache, the native build record,
+the IR profile key or Roslyn's defines in adjacent portable PDBs). Keep
+these files with their corresponding binaries. For standalone binaries
+without recognized metadata the caller must still supply the correct mode.
+
 Use `--suite baseline` for the initial 1,816 cases and 2,344 frames. The
 `additional` suite has 28 primary frames, 22 pairs of positive and negative
 controls, and three four-thread wavefront display replays. The separate

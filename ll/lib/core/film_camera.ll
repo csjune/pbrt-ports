@@ -3140,6 +3140,23 @@ entry:
   ret void
 }
 
+; ZSobol encodes the sample number in floor(log2(requested)) Morton bits.
+; Use the same count in the render loop and in standalone samplers.
+define dso_local i32 @pbrt_effective_spp(i32 %kind, i32 %requested) nounwind memory(none) {
+entry:
+  %z = icmp eq i32 %kind, 0
+  %many = icmp sgt i32 %requested, 1
+  %round = and i1 %z, %many
+  br i1 %round, label %lower, label %keep
+lower:
+  %zeros = call i32 @llvm.ctlz.i32(i32 %requested, i1 true)
+  %bits = sub i32 31, %zeros
+  %count = shl i32 1, %bits
+  ret i32 %count
+keep:
+  ret i32 %requested
+}
+
 define dso_local void @pbrt_sampler_init_config(ptr %samp, i32 %kind, i32 %spp, i32 %seed, i32 %mode, i32 %nx, i32 %no_jitter) nounwind {
 entry:
   %f0 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 0
@@ -3148,7 +3165,8 @@ entry:
   %f3 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 3
   ; D3-H1: Clamp spp to [1, 2^30] and compute ceil(log2(spp)) in O(1) via llvm.ctlz.i32
   %spp_lo = icmp slt i32 %spp, 1
-  %spp0 = select i1 %spp_lo, i32 1, i32 %spp
+  %positive = select i1 %spp_lo, i32 1, i32 %spp
+  %spp0 = call i32 @pbrt_effective_spp(i32 %kind, i32 %positive)
   %spp_hi = icmp sgt i32 %spp0, 1073741824
   %spp_c = select i1 %spp_hi, i32 1073741824, i32 %spp0
   store i32 %kind, ptr %f0, align 4

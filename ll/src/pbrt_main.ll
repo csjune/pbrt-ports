@@ -86,6 +86,7 @@ declare void @pbrt_scene_compact_meshes(ptr)
 declare void @pbrt_scene_free(ptr)
 declare void @pbrt_set_disable_image_textures(i32)
 declare void @pbrt_set_quick_render(i32)
+declare void @pbrt_apply_sampling_options(ptr, i32, i1)
 declare void @pbrt_set_displacement_edge_scale(float)
 declare void @pbrt_film_free(ptr)
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
@@ -970,46 +971,21 @@ err_parse:
   ret i32 1
 
 apply_ov:
-  %sr64 = load i64, ptr %spp_req, align 8
-  %ov_spp = icmp sgt i64 %sr64, 0
-  br i1 %ov_spp, label %set_spp, label %chk_wf_ov
-set_spp:
-  %sr32 = trunc i64 %sr64 to i32
-  %sc_spp = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 3
-  store i32 %sr32, ptr %sc_spp, align 4
-  ; An explicit --spp replaces both Stratified axes even for equal products.
-  %sx_override = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 46
-  store i32 0, ptr %sx_override, align 4
-  br label %chk_wf_ov
-
-chk_wf_ov:
   %wavefront = load i32, ptr %sc_wf, align 4
   %do_wf = icmp ne i32 %wavefront, 0
   %fd_on = call i1 @pbrt_force_diffuse_enabled(ptr %scene)
   %conflict = and i1 %fd_on, %do_wf
-  br i1 %conflict, label %err_fd_wf, label %check_quick
+  br i1 %conflict, label %err_fd_wf, label %apply_sampling
 err_fd_wf:
   call void @pbrt_err(ptr @s_err_fd_wf)
   call void @pbrt_scene_free(ptr %scene)
   call void @lml_parallel_cleanup()
   ret i32 1
-check_quick:
-  ; Ensure --quick forces spp=1 even when the scene omits Sampler (non-MLT)
-  %qk_on = icmp ne i32 %qk_v, 0
-  %no_spp_ov = icmp sle i64 %sr64, 0
-  %qk_chk_ik = and i1 %qk_on, %no_spp_ov
-  %ik_qk_p = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 4
-  %ik_qk = load i32, ptr %ik_qk_p, align 4
-  %not_mlt_qk = icmp ne i32 %ik_qk, 8
-  %qk_force1 = and i1 %qk_chk_ik, %not_mlt_qk
-  br i1 %qk_force1, label %qk_set1, label %chk_bounds_ov
-qk_set1:
-  %sc_spp_qk = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 3
-  store i32 1, ptr %sc_spp_qk, align 4
-  %sx_qk = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 46
-  store i32 0, ptr %sx_qk, align 4
-  br label %chk_bounds_ov
-chk_bounds_ov:
+apply_sampling:
+  %sr64 = load i64, ptr %spp_req, align 8
+  %sr32 = trunc i64 %sr64 to i32
+  %quick = icmp ne i32 %qk_v, 0
+  call void @pbrt_apply_sampling_options(ptr %scene, i32 %sr32, i1 %quick)
 
   ; Optional CLI --pixelbounds / --cropwindow override
   %ov_b = or i32 %has_pb, %has_cw

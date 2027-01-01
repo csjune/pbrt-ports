@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use checks.scene_files
+use common.check_sampling
 use formats.image_io
 use integrators.bdpt
 use integrators.path
@@ -5195,6 +5196,7 @@ pub fn test_core_all() {
     test_v4_sampler_sequences()
     test_pmj_pixels()
     test_sample_counts()
+    check_sampling.run()
     test_volpath_rng()
     test_sobol_sampler_simd8()
     test_glass_transport()

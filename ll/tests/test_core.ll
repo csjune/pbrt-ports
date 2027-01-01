@@ -1169,6 +1169,169 @@ done:
   ret void
 }
 
+@n_counts = private unnamed_addr constant [30 x i8] c"core/sampler_and_quick_counts\00"
+@n_bounds_spp = private unnamed_addr constant [29 x i8] c"core/zsobol_count_boundaries\00"
+@n_spp_opts = private unnamed_addr constant [32 x i8] c"core/sampling_option_precedence\00"
+@spp_file = private unnamed_addr constant [37 x i8] c"build/test_tmp/sampling-options.pbrt\00"
+@spp_independent = private unnamed_addr constant [121 x i8] c"Film \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16\0ASampler \22independent\22 \22integer pixelsamples\22 17\0AWorldBegin\0A\00"
+@spp_stratified = private unnamed_addr constant [136 x i8] c"Film \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16\0ASampler \22stratified\22 \22integer xsamples\22 3 \22integer ysamples\22 5\0AWorldBegin\0A\00"
+@spp_mlt = private unnamed_addr constant [194 x i8] c"Film \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16\0ASampler \22zsobol\22 \22integer pixelsamples\22 31\0AIntegrator \22mlt\22 \22integer mutationsperpixel\22 51 \22integer bootstrapsamples\22 80\0AWorldBegin\0A\00"
+
+declare void @pbrt_set_quick_render(i32)
+declare void @pbrt_apply_sampling_options(ptr, i32, i1)
+declare i32 @pbrt_effective_spp(i32, i32)
+
+define internal void @test_sample_counts() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %state = alloca %struct.PbrtSampler, align 8
+  store %struct.PbrtScene zeroinitializer, ptr %sc, align 32
+  %spp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %sampler = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 2
+  %ik = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %bs = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
+  %wf = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  %count = getelementptr %struct.PbrtSampler, ptr %state, i64 0, i32 1
+  call void @c_begin(ptr @n_counts)
+  br label %loop
+loop:
+  %kind = phi i32 [ 0, %entry ], [ %next, %loop ]
+  store i32 %kind, ptr %sampler, align 4
+  store i32 17, ptr %spp, align 4
+  call void @pbrt_apply_sampling_options(ptr %sc, i32 -1, i1 false)
+  %z = icmp eq i32 %kind, 0
+  %expected = select i1 %z, i32 16, i32 17
+  %scene = load i32, ptr %spp, align 4
+  %a = icmp eq i32 %scene, %expected
+  call void @c_check(i1 %a)
+  call void @pbrt_sampler_init(ptr %state, i32 %kind, i32 17, i32 0)
+  %standalone = load i32, ptr %count, align 4
+  %b = icmp eq i32 %standalone, %expected
+  call void @c_check(i1 %b)
+  call void @pbrt_apply_sampling_options(ptr %sc, i32 9, i1 true)
+  %independent = icmp eq i32 %kind, 1
+  %quick = select i1 %independent, i32 9, i32 1
+  %actual = load i32, ptr %spp, align 4
+  %c = icmp eq i32 %actual, %quick
+  call void @c_check(i1 %c)
+  %next = add nuw nsw i32 %kind, 1
+  %more = icmp ult i32 %next, 7
+  br i1 %more, label %loop, label %mlt
+mlt:
+  store i32 0, ptr %sampler, align 4
+  store i32 8, ptr %ik, align 4
+  store i32 80, ptr %bs, align 4
+  call void @pbrt_apply_sampling_options(ptr %sc, i32 97, i1 true)
+  %mutations = load i32, ptr %spp, align 4
+  %bootstrap = load i32, ptr %bs, align 4
+  %d = icmp eq i32 %mutations, 6
+  %e = icmp eq i32 %bootstrap, 5
+  call void @c_check(i1 %d)
+  call void @c_check(i1 %e)
+  call void @pbrt_apply_sampling_options(ptr %sc, i32 97, i1 false)
+  %full = load i32, ptr %spp, align 4
+  %f = icmp eq i32 %full, 97
+  call void @c_check(i1 %f)
+  store i32 1, ptr %wf, align 4
+  call void @pbrt_apply_sampling_options(ptr %sc, i32 97, i1 false)
+  %wave = load i32, ptr %spp, align 4
+  %g = icmp eq i32 %wave, 64
+  call void @c_check(i1 %g)
+  call void @c_end()
+  ret void
+}
+
+define internal void @test_count_boundaries() nounwind {
+entry:
+  call void @c_begin(ptr @n_bounds_spp)
+  br label %loop
+loop:
+  %power = phi i32 [ 2, %entry ], [ %next, %loop ]
+  %before = sub nsw i32 %power, 1
+  %after = add nsw i32 %power, 1
+  %half = lshr i32 %power, 1
+  %below = call i32 @pbrt_effective_spp(i32 0, i32 %before)
+  %equal = call i32 @pbrt_effective_spp(i32 0, i32 %power)
+  %above = call i32 @pbrt_effective_spp(i32 0, i32 %after)
+  %raw = call i32 @pbrt_effective_spp(i32 1, i32 %after)
+  %a = icmp eq i32 %below, %half
+  %b = icmp eq i32 %equal, %power
+  %c = icmp eq i32 %above, %power
+  %d = icmp eq i32 %raw, %after
+  call void @c_check(i1 %a)
+  call void @c_check(i1 %b)
+  call void @c_check(i1 %c)
+  call void @c_check(i1 %d)
+  %next = shl i32 %power, 1
+  %more = icmp ult i32 %power, 1073741824
+  br i1 %more, label %loop, label %done
+done:
+  %max = call i32 @pbrt_effective_spp(i32 0, i32 2147483647)
+  %large = icmp eq i32 %max, 1073741824
+  call void @c_check(i1 %large)
+  call void @c_end()
+  ret void
+}
+
+define internal void @check_sampling_options(ptr %src, i32 %requested, i1 %quick, i32 %wf, i32 %count, i32 %grid, i32 %bootstrap) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %written = call i32 @test_write_scene(ptr @spp_file, ptr %src)
+  %saved = icmp ne i32 %written, 0
+  call void @c_check(i1 %saved)
+  br i1 %saved, label %parse, label %done
+parse:
+  call void @pbrt_scene_init(ptr %sc)
+  %wf_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  store i32 %wf, ptr %wf_p, align 4
+  %flag = zext i1 %quick to i32
+  call void @pbrt_set_quick_render(i32 %flag)
+  %status = call i32 @pbrt_parse_scene_file(ptr @spp_file, ptr %sc)
+  call void @pbrt_set_quick_render(i32 0)
+  %removed = call i32 @lml_fs_remove(ptr @spp_file)
+  %read = icmp ne i32 %status, 0
+  call void @c_check(i1 %read)
+  br i1 %read, label %check, label %free
+check:
+  call void @pbrt_apply_sampling_options(ptr %sc, i32 %requested, i1 %quick)
+  %slot = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %nx = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 46
+  %bs = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
+  %spp = load i32, ptr %slot, align 4
+  %width = load i32, ptr %nx, align 4
+  %samples = load i32, ptr %bs, align 4
+  %a = icmp eq i32 %spp, %count
+  %b = icmp eq i32 %width, %grid
+  %c = icmp eq i32 %samples, %bootstrap
+  call void @c_check(i1 %a)
+  call void @c_check(i1 %b)
+  call void @c_check(i1 %c)
+  br label %free
+free:
+  call void @pbrt_scene_free(ptr %sc)
+  br label %done
+done:
+  ret void
+}
+
+; Explicit --spp drops a Stratified grid even for an equal product.
+; MLT overrides the sampler only on the CPU integrator path.
+define internal void @test_sampling_option_precedence() nounwind {
+entry:
+  call void @c_begin(ptr @n_spp_opts)
+  call void @check_sampling_options(ptr @spp_independent, i32 -1, i1 true, i32 0, i32 17, i32 0, i32 0)
+  call void @check_sampling_options(ptr @spp_independent, i32 9, i1 true, i32 0, i32 9, i32 0, i32 0)
+  call void @check_sampling_options(ptr @spp_stratified, i32 -1, i1 false, i32 0, i32 15, i32 3, i32 0)
+  call void @check_sampling_options(ptr @spp_stratified, i32 15, i1 false, i32 0, i32 15, i32 0, i32 0)
+  call void @check_sampling_options(ptr @spp_stratified, i32 9, i1 true, i32 0, i32 1, i32 0, i32 0)
+  call void @check_sampling_options(ptr @spp_mlt, i32 -1, i1 true, i32 0, i32 3, i32 0, i32 5)
+  call void @check_sampling_options(ptr @spp_mlt, i32 97, i1 true, i32 0, i32 6, i32 0, i32 5)
+  call void @check_sampling_options(ptr @spp_mlt, i32 -1, i1 false, i32 1, i32 16, i32 0, i32 80)
+  call void @check_sampling_options(ptr @spp_mlt, i32 17, i1 true, i32 1, i32 1, i32 0, i32 80)
+  call void @c_end()
+  ret void
+}
+
 ; Test 4: All 7 samplers + ZSobol base-4 decorrelation check
 define internal void @test_samplers() nounwind {
 entry:
@@ -8311,6 +8474,9 @@ entry:
   call void @test_compact_meshes()
   call void @test_diffuse_sampling_flags()
   call void @test_bsdf_all6()
+  call void @test_sample_counts()
+  call void @test_sampling_option_precedence()
+  call void @test_count_boundaries()
   call void @test_samplers()
   call void @test_film_filter()
   call void @test_parser_path_e2e()

@@ -5049,17 +5049,15 @@ camera:
   %f_mpp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 44
   %mpp_v = load i32, ptr %f_mpp, align 4
   %has_mpp_c = icmp sgt i32 %mpp_v, 0
-  %apply_mpp = and i1 %is_mlt_c, %has_mpp_c
+  %mlt_wf_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  %mlt_wf = load i32, ptr %mlt_wf_p, align 4
+  %cpu = icmp eq i32 %mlt_wf, 0
+  %cpu_mlt = and i1 %is_mlt_c, %cpu
+  %apply_mpp = and i1 %cpu_mlt, %has_mpp_c
   br i1 %apply_mpp, label %set_mlt_spp, label %cam_fin
 set_mlt_spp:
-  %qr_m = load i32, ptr @g_quick_render, align 4
-  %is_qr_m = icmp ne i32 %qr_m, 0
-  %mpp_q0 = sdiv i32 %mpp_v, 16
-  %mpp_q_lt1 = icmp slt i32 %mpp_q0, 1
-  %mpp_q = select i1 %mpp_q_lt1, i32 1, i32 %mpp_q0
-  %mpp_eff = select i1 %is_qr_m, i32 %mpp_q, i32 %mpp_v
   %sc_spp_c = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
-  store i32 %mpp_eff, ptr %sc_spp_c, align 4
+  store i32 %mpp_v, ptr %sc_spp_c, align 4
   br label %cam_fin
 cam_fin:
   ret i32 1
@@ -10976,17 +10974,14 @@ store_sampler:
   %sam_sc_rand = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 45
   %sam_sc_nx = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 46
   %sam_sc_nj = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 47
-  %qr_s = load i32, ptr @g_quick_render, align 4
-  %is_qr_s = icmp ne i32 %qr_s, 0
-  %sam_grid_eff = select i1 %is_qr_s, i32 0, i32 %sam_grid_x
-  %spp_eff = select i1 %is_qr_s, i32 1, i32 %spp
+  ; Defer --quick until the final sampler, integrator and CLI --spp are known.
   store i32 %sam_rmode, ptr %sam_sc_rand, align 4
-  store i32 %sam_grid_eff, ptr %sam_sc_nx, align 4
+  store i32 %sam_grid_x, ptr %sam_sc_nx, align 4
   store i32 %sam_no_jitter_i, ptr %sam_sc_nj, align 4
   %samp_def_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 67
   %samp_def = load i32, ptr %samp_def_p, align 4
   %sd = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_seed, i32 %samp_def)
-  store i32 %spp_eff, ptr %sc_spp, align 4
+  store i32 %spp, ptr %sc_spp, align 4
   store i32 %sd, ptr %sc_seed, align 4
   %sam_sd_arg = call ptr @pbrt_pl_find(ptr %pl, ptr @k_seed)
   %sam_explicit = icmp ne ptr %sam_sd_arg, null

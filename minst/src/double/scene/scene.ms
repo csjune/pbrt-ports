@@ -112,6 +112,22 @@ pub fn scene_init_sampler(sc: usize, samp: usize, kind: i32, spp: i32, seed: i32
     film_camera.sampler_init_config(samp, kind, spp, seed, mode, nx, nj)
 }
 
+// Report the effective count once per render, not once per sampler clone.
+fn warn_zsobol_count(requested: i32, actual: i32) {
+    let buf = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
+    ffi.lml_buf_init(buf)
+    let prefix = ffi.lml_buf_push_cstr(buf, mem.literal("ZSobolSampler requires a power-of-two sample count. Requested "))
+    ffi.lml_fmt_i64(buf, requested as i64)
+    let separator = ffi.lml_buf_push_cstr(buf, mem.literal(" samples per pixel, using "))
+    ffi.lml_fmt_i64(buf, actual as i64)
+    let dot = ffi.lml_buf_push_u8(buf, 46)
+    let end = ffi.lml_buf_push_u8(buf, 0)
+    if (prefix & separator & dot & end) != 0 {
+        args_log.warn(mem.load_usize(buf + layout.LML_BYTE_BUF_DATA))
+    }
+    ffi.lml_buf_free(buf)
+}
+
 // Apply command-line overrides after selecting the last sampler and
 // integrator. IndependentSampler keeps its count even in quick renders.
 // MLT uses mutations per pixel in this slot instead of sampler dimensions.
@@ -136,7 +152,11 @@ pub fn apply_sampling_options(sc: usize, requested: i32, quick: bool) {
             count = 1
             mem.store_i32(sc + layout.PBRT_SCENE_GRID_WIDTH, 0)
         }
-        count = film_camera.effective_spp(sampler, count)
+        let actual = film_camera.effective_spp(sampler, count)
+        if actual != count {
+            warn_zsobol_count(count, actual)
+        }
+        count = actual
     }
     mem.store_i32(slot, count)
 }

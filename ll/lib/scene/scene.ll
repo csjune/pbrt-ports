@@ -306,6 +306,103 @@ normal:
 
 declare void @pbrt_sampler_init_config(ptr, i32, i32, i32, i32, i32, i32)
 
+%struct.LmlByteBuf = type { ptr, i32, i32 }
+
+declare void @lml_buf_init(ptr)
+declare void @lml_buf_free(ptr)
+declare i32 @lml_buf_push_cstr(ptr, ptr)
+declare i32 @lml_buf_push_u8(ptr, i8)
+declare void @lml_fmt_i64(ptr, i64)
+declare i32 @pbrt_effective_spp(i32, i32)
+
+@zs_prefix = private unnamed_addr constant [63 x i8] c"ZSobolSampler requires a power-of-two sample count. Requested \00"
+@zs_between = private unnamed_addr constant [27 x i8] c" samples per pixel, using \00"
+
+; Report the effective count once per render, not once per sampler clone.
+define internal void @warn_zsobol_count(i32 %requested, i32 %actual) nounwind {
+entry:
+  %buf = alloca %struct.LmlByteBuf, align 8
+  call void @lml_buf_init(ptr %buf)
+  %prefix = call i32 @lml_buf_push_cstr(ptr %buf, ptr @zs_prefix)
+  %r64 = sext i32 %requested to i64
+  call void @lml_fmt_i64(ptr %buf, i64 %r64)
+  %separator = call i32 @lml_buf_push_cstr(ptr %buf, ptr @zs_between)
+  %a64 = sext i32 %actual to i64
+  call void @lml_fmt_i64(ptr %buf, i64 %a64)
+  %dot = call i32 @lml_buf_push_u8(ptr %buf, i8 46)
+  %end = call i32 @lml_buf_push_u8(ptr %buf, i8 0)
+  %a = and i32 %prefix, %separator
+  %b = and i32 %dot, %end
+  %both = and i32 %a, %b
+  %ok = icmp ne i32 %both, 0
+  br i1 %ok, label %report, label %done
+report:
+  %text = load ptr, ptr %buf, align 8
+  call void @pbrt_warn(ptr %text)
+  br label %done
+done:
+  call void @lml_buf_free(ptr %buf)
+  ret void
+}
+
+; Apply --spp before --quick. CPU MLT uses the scene's count slot for
+; mutations, whereas Wavefront always uses the selected camera sampler.
+define dso_local void @pbrt_apply_sampling_options(ptr %sc, i32 %requested, i1 %quick) nounwind {
+entry:
+  %sampler_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 2
+  %slot = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %ik_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %wf_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  %grid_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 46
+  %sampler = load i32, ptr %sampler_p, align 4
+  %initial = load i32, ptr %slot, align 4
+  %ik = load i32, ptr %ik_p, align 4
+  %wf = load i32, ptr %wf_p, align 4
+  %override = icmp sgt i32 %requested, 0
+  %count = select i1 %override, i32 %requested, i32 %initial
+  %mlt = icmp eq i32 %ik, 8
+  %cpu = icmp eq i32 %wf, 0
+  %mutations = and i1 %mlt, %cpu
+  br i1 %override, label %reset, label %select
+reset:
+  ; Replace both Stratified axes even if the product is unchanged.
+  store i32 0, ptr %grid_p, align 4
+  br label %select
+select:
+  br i1 %mutations, label %mlt_options, label %sampler_options
+mlt_options:
+  br i1 %quick, label %reduce, label %commit
+reduce:
+  %bootstrap_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
+  %bootstrap = load i32, ptr %bootstrap_p, align 4
+  %small_bs = icmp slt i32 %bootstrap, 16
+  %bs16 = sdiv i32 %bootstrap, 16
+  %reduced_bs = select i1 %small_bs, i32 1, i32 %bs16
+  store i32 %reduced_bs, ptr %bootstrap_p, align 4
+  %small = icmp slt i32 %count, 16
+  %m16 = sdiv i32 %count, 16
+  %reduced = select i1 %small, i32 1, i32 %m16
+  br label %commit
+sampler_options:
+  %not_independent = icmp ne i32 %sampler, 1
+  %one = and i1 %quick, %not_independent
+  br i1 %one, label %quick_sampler, label %ordinary
+quick_sampler:
+  store i32 0, ptr %grid_p, align 4
+  br label %commit
+ordinary:
+  %actual = call i32 @pbrt_effective_spp(i32 %sampler, i32 %count)
+  %changed = icmp ne i32 %actual, %count
+  br i1 %changed, label %warn, label %commit
+warn:
+  call void @warn_zsobol_count(i32 %count, i32 %actual)
+  br label %commit
+commit:
+  %effective = phi i32 [ %count, %mlt_options ], [ %reduced, %reduce ], [ 1, %quick_sampler ], [ %actual, %ordinary ], [ %actual, %warn ]
+  store i32 %effective, ptr %slot, align 4
+  ret void
+}
+
 ; Scene fields 45..47: randomization, requested grid width (0 = factor spp), no jitter.
 define dso_local void @pbrt_scene_init_sampler(ptr %sc, ptr %samp, i32 %kind, i32 %spp, i32 %seed) nounwind {
 entry:

@@ -94,6 +94,11 @@
   i32, i32, i32, i32, i32,
   [2 x { i32, i32, float }], i32, ptr
 }
+%struct.PbrtRNG = type { i64, i64 }
+%struct.PbrtSampler = type {
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float],
+  i64, i64, [64 x i64]
+}
 %struct.PbrtPlArena = type { ptr, i64, i64, ptr, i32, i32 }
 %struct.PbrtLex = type { ptr, i64, i64, i32, i32, ptr, i32, i32 }
 %struct.PbrtParamList = type { ptr, i32, i32 }
@@ -209,6 +214,17 @@ declare float @pbrt_measured_bsdf_pdf(ptr, %struct.Vec3f, %struct.Vec3f)
 declare %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>)
 declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
 
+%struct.CameraSample = type { %struct.Vec2f, float, float, %struct.Vec2f }
+declare ptr @pbrt_instance_motion_new(ptr, ptr, float, float)
+declare ptr @pbrt_instance_transform_at(ptr, ptr, float, ptr)
+declare i1 @pbrt_transforms_differ(ptr, ptr)
+declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
+declare %struct.CameraSample @pbrt_scene_camera_sample(ptr, ptr, ptr)
+declare void @pbrt_sampler_init(ptr, i32, i32, i32)
+declare void @pbrt_sampler_set_resolution(ptr, i32, i32)
+declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
+declare float @pbrt_sampler_get_1d(ptr)
+
 declare i32 @lml_str_eq(ptr, ptr)
 declare void @pbrt_lex_init(ptr, ptr, i64)
 declare void @pbrt_lex_free(ptr)
@@ -223,7 +239,6 @@ declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare void @pbrt_mat3_identity(ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare void @pbrt_xform_perspective_fov_deg(float, float, float, ptr)
-declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare void @pbrt_cpu_sincosf(float, ptr, ptr)
 declare { float, float } @pbrt_cpu_sincos_pairf(float)
 declare float @pbrt_cpu_safe_asinf(float)
@@ -1823,6 +1838,112 @@ failed:
   ret i1 false
 }
 
+define internal i1 @motion_endpoint(ptr %anim, float %time, ptr %expected) nounwind {
+entry:
+  %scratch = alloca %struct.Transform, align 32
+  %xf = call ptr @pbrt_instance_transform_at(ptr null, ptr %anim, float %time, ptr %scratch)
+  %inverse = getelementptr %struct.Transform, ptr %xf, i32 0, i32 1
+  %expected_inverse = getelementptr %struct.Transform, ptr %expected, i32 0, i32 1
+  %a = call i1 @pbrt_transforms_differ(ptr %xf, ptr %expected)
+  %b = call i1 @pbrt_transforms_differ(ptr %inverse, ptr %expected_inverse)
+  %different = or i1 %a, %b
+  %same = xor i1 %different, true
+  ret i1 %same
+}
+
+define internal i1 @clamp_and_stationary() nounwind {
+entry:
+  %a = alloca %struct.Transform, align 32
+  %b = alloca %struct.Transform, align 32
+  %scratch = alloca %struct.Transform, align 32
+  call void @pbrt_xform_translate(%struct.Vec3f { float -1.0, float 3.0, float 7.0 }, ptr %a)
+  call void @pbrt_xform_translate(%struct.Vec3f { float 3.0, float -1.0, float 9.0 }, ptr %b)
+  %anim = call ptr @pbrt_instance_motion_new(ptr %a, ptr %b, float 2.0, float 6.0)
+  %still = call ptr @pbrt_instance_motion_new(ptr %a, ptr %a, float 2.0, float 6.0)
+  %step = call ptr @pbrt_instance_motion_new(ptr %a, ptr %b, float 2.0, float 2.0)
+  %v0 = icmp ne ptr %anim, null
+  %v1 = icmp ne ptr %still, null
+  %v2 = icmp ne ptr %step, null
+  %both = and i1 %v0, %v1
+  %ready = and i1 %both, %v2
+  br i1 %ready, label %test, label %release
+test:
+  %before = call i1 @motion_endpoint(ptr %anim, float -1.0, ptr %a)
+  %start = call i1 @motion_endpoint(ptr %anim, float 2.0, ptr %a)
+  %end = call i1 @motion_endpoint(ptr %anim, float 6.0, ptr %b)
+  %after = call i1 @motion_endpoint(ptr %anim, float 8.0, ptr %b)
+  %quarter = call ptr @pbrt_instance_transform_at(ptr null, ptr %anim, float 3.0, ptr %scratch)
+  %origin = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %quarter, %struct.Vec3f zeroinitializer)
+  %interpolated = call i1 @near3(%struct.Vec3f %origin, %struct.Vec3f { float 0.0, float 2.0, float 7.5 })
+  %stationary = call i1 @motion_endpoint(ptr %still, float 4.0, ptr %a)
+  ; Equal transform times form a step after the shared endpoint.
+  %at = call i1 @motion_endpoint(ptr %step, float 2.0, ptr %a)
+  %past = call i1 @motion_endpoint(ptr %step, float 3.0, ptr %b)
+  %ok1 = and i1 %before, %start
+  %ok2 = and i1 %ok1, %end
+  %ok3 = and i1 %ok2, %after
+  %ok4 = and i1 %ok3, %interpolated
+  %ok5 = and i1 %ok4, %stationary
+  %ok6 = and i1 %ok5, %at
+  %ok7 = and i1 %ok6, %past
+  br label %release
+release:
+  %result = phi i1 [ false, %entry ], [ %ok7, %test ]
+  call void @lml_free(ptr %anim)
+  call void @lml_free(ptr %still)
+  call void @lml_free(ptr %step)
+  ret i1 %result
+}
+
+define internal i1 @no_pixel_jitter() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %sampler = alloca %struct.PbrtSampler, align 16
+  %filter = alloca %struct.PbrtFilter, align 8
+  call void @pbrt_scene_init(ptr %sc)
+  store %struct.PbrtFilter { i32 0, float 0.5, float 0.5, float 0.0, float 0.0 }, ptr %filter, align 8
+  %dim = getelementptr %struct.PbrtSampler, ptr %sampler, i32 0, i32 5
+  %mask = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 48
+  call void @pbrt_sampler_init(ptr %sampler, i32 0, i32 16, i32 71)
+  call void @pbrt_sampler_set_resolution(ptr %sampler, i32 32, i32 24)
+  call void @pbrt_sampler_start_pixel(ptr %sampler, i32 1, i32 2, i32 5, i32 0)
+  %regular = call %struct.CameraSample @pbrt_scene_camera_sample(ptr %sc, ptr %sampler, ptr %filter)
+  %before = load i32, ptr %dim, align 4
+  %first = call float @pbrt_sampler_get_1d(ptr %sampler)
+  ; Fix the lens and shutter without shifting the path sampler.
+  store i32 1, ptr %mask, align 4
+  call void @pbrt_sampler_start_pixel(ptr %sampler, i32 1, i32 2, i32 5, i32 0)
+  %fixed = call %struct.CameraSample @pbrt_scene_camera_sample(ptr %sc, ptr %sampler, ptr %filter)
+  %after = load i32, ptr %dim, align 4
+  %second = call float @pbrt_sampler_get_1d(ptr %sampler)
+  %d = icmp eq i32 %after, %before
+  %sample = fcmp oeq float %second, %first
+  %x = extractvalue %struct.CameraSample %fixed, 0, 0
+  %y = extractvalue %struct.CameraSample %fixed, 0, 1
+  %w = extractvalue %struct.CameraSample %fixed, 1
+  %t = extractvalue %struct.CameraSample %fixed, 2
+  %u = extractvalue %struct.CameraSample %fixed, 3, 0
+  %v = extractvalue %struct.CameraSample %fixed, 3, 1
+  %a = fcmp oeq float %x, 0.0
+  %b = fcmp oeq float %y, 0.0
+  %c = fcmp oeq float %w, 1.0
+  %e = fcmp oeq float %t, 0.5
+  %f = fcmp oeq float %u, 0.5
+  %g = fcmp oeq float %v, 0.5
+  %vary = extractvalue %struct.CameraSample %regular, 2
+  %moved = fcmp one float %vary, %t
+  call void @pbrt_scene_free(ptr %sc)
+  %ok1 = and i1 %a, %b
+  %ok2 = and i1 %ok1, %c
+  %ok3 = and i1 %ok2, %d
+  %ok4 = and i1 %ok3, %e
+  %ok5 = and i1 %ok4, %f
+  %ok6 = and i1 %ok5, %g
+  %ok7 = and i1 %ok6, %sample
+  %ok8 = and i1 %ok7, %moved
+  ret i1 %ok8
+}
+
 @arena_long = private unnamed_addr constant [11 x i8] c"wavelength\00"
 @arena_short = private unnamed_addr constant [4 x i8] c"rgb\00"
 ; Strings above 16 KiB use overflow storage. The seventeenth copy
@@ -2515,6 +2636,8 @@ free:
 @name_ply_attributes = private unnamed_addr constant [18 x i8] c"io/ply_attributes\00"
 @name_layer_roulette = private unnamed_addr constant [27 x i8] c"integrators/layer_roulette\00"
 @name_measured_normal = private unnamed_addr constant [25 x i8] c"material/measured_normal\00"
+@name_clamp_and_stationary = private unnamed_addr constant [28 x i8] c"motion/clamp_and_stationary\00"
+@name_no_pixel_jitter = private unnamed_addr constant [23 x i8] c"motion/no_pixel_jitter\00"
 @name_arena_growth = private unnamed_addr constant [20 x i8] c"parser/arena_growth\00"
 @name_emission_parameters = private unnamed_addr constant [27 x i8] c"parser/emission_parameters\00"
 @name_projection = private unnamed_addr constant [16 x i8] c"math/projection\00"
@@ -2606,6 +2729,12 @@ entry:
   %measured_normal = call i1 @measured_normal()
   %measured_normal.ok = zext i1 %measured_normal to i32
   call void @lml_test_record(ptr @name_measured_normal, i32 %measured_normal.ok)
+  %clamp_and_stationary = call i1 @clamp_and_stationary()
+  %clamp_and_stationary.ok = zext i1 %clamp_and_stationary to i32
+  call void @lml_test_record(ptr @name_clamp_and_stationary, i32 %clamp_and_stationary.ok)
+  %no_pixel_jitter = call i1 @no_pixel_jitter()
+  %no_pixel_jitter.ok = zext i1 %no_pixel_jitter to i32
+  call void @lml_test_record(ptr @name_no_pixel_jitter, i32 %no_pixel_jitter.ok)
   %arena_growth = call i1 @arena_growth()
   %arena_growth.ok = zext i1 %arena_growth to i32
   call void @lml_test_record(ptr @name_arena_growth, i32 %arena_growth.ok)

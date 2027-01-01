@@ -217,6 +217,9 @@ fn test_p7_path_capacity() {
     p7_begin(mem.literal("phase7/bdpt_path_capacity"))
     let local = mem.stack(layout.BDPT_LOCAL_PATH_BYTES, 32)
     let stride = layout.BDPT_VERTEX_SIZE
+    let minimum = bdpt.bdpt_paths(local, -1)
+    p7_chk(minimum.a == local && minimum.b == local + 2 * stride && minimum.c == 0)
+    ffi.lml_free(minimum.c)
     let full = bdpt.bdpt_paths(local, 62)
     p7_chk(full.a == local && full.b == local + 64 * stride && full.c == 0)
     p7_chk(full.b + 64 * stride == local + layout.BDPT_LOCAL_PATH_BYTES)

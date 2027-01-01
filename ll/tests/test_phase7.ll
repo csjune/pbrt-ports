@@ -509,6 +509,56 @@ entry:
   ret void
 }
 
+@n_path_capacity = private unnamed_addr constant [26 x i8] c"phase7/bdpt_path_capacity\00", align 1
+
+declare { ptr, ptr, ptr } @pbrt_bdpt_paths(ptr, i32)
+declare void @lml_free(ptr)
+
+; Each path reserves two endpoints in addition to maxDepth vertices.
+define internal void @test_p7_path_capacity() nounwind {
+entry:
+  %local = alloca [128 x %struct.BDPTVertex], align 32
+  call void @p7_begin(ptr @n_path_capacity)
+  %min = call { ptr, ptr, ptr } @pbrt_bdpt_paths(ptr %local, i32 -1)
+  %min.cam = extractvalue { ptr, ptr, ptr } %min, 0
+  %min.light = extractvalue { ptr, ptr, ptr } %min, 1
+  %min.heap = extractvalue { ptr, ptr, ptr } %min, 2
+  %min.expected = getelementptr %struct.BDPTVertex, ptr %min.cam, i64 2
+  %min.a = icmp eq ptr %min.cam, %local
+  %min.b = icmp eq ptr %min.light, %min.expected
+  %min.c = icmp eq ptr %min.heap, null
+  call void @p7_chk(i1 %min.a)
+  call void @p7_chk(i1 %min.b)
+  call void @p7_chk(i1 %min.c)
+  call void @lml_free(ptr %min.heap)
+  %full = call { ptr, ptr, ptr } @pbrt_bdpt_paths(ptr %local, i32 62)
+  %full.cam = extractvalue { ptr, ptr, ptr } %full, 0
+  %full.light = extractvalue { ptr, ptr, ptr } %full, 1
+  %full.heap = extractvalue { ptr, ptr, ptr } %full, 2
+  %full.expected = getelementptr %struct.BDPTVertex, ptr %full.cam, i64 64
+  %full.a = icmp eq ptr %full.cam, %local
+  %full.b = icmp eq ptr %full.light, %full.expected
+  %full.c = icmp eq ptr %full.heap, null
+  call void @p7_chk(i1 %full.a)
+  call void @p7_chk(i1 %full.b)
+  call void @p7_chk(i1 %full.c)
+  call void @lml_free(ptr %full.heap)
+  %large = call { ptr, ptr, ptr } @pbrt_bdpt_paths(ptr %local, i32 63)
+  %large.cam = extractvalue { ptr, ptr, ptr } %large, 0
+  %large.light = extractvalue { ptr, ptr, ptr } %large, 1
+  %large.heap = extractvalue { ptr, ptr, ptr } %large, 2
+  %large.expected = getelementptr %struct.BDPTVertex, ptr %large.cam, i64 65
+  %large.a = icmp eq ptr %large.cam, %large.heap
+  %large.b = icmp eq ptr %large.light, %large.expected
+  %large.c = icmp ne ptr %large.heap, null
+  call void @p7_chk(i1 %large.a)
+  call void @p7_chk(i1 %large.b)
+  call void @p7_chk(i1 %large.c)
+  call void @lml_free(ptr %large.heap)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_budget() nounwind {
 entry:
   %density = alloca float, align 4
@@ -4970,6 +5020,7 @@ entry:
   call void @check_aux(i1 true)
   call void @check_aux(i1 false)
   call void @test_p7_bootstrap_sum()
+  call void @test_p7_path_capacity()
   call void @test_p7_budget()
   call void @test_p7_hero()
   call void @test_p7_final_surface()

@@ -3374,12 +3374,12 @@ evaluate:
   store float 0.0, ptr %scale_p, align 4
   %disabled_table = call ptr @pbrt_bssrdf_eval_tabulated_params(ptr %preset, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, ptr %sigma, ptr %rho, ptr null)
   %disabled = load <4 x float>, ptr %sigma, align 32
-  %a = extractelement <4 x float> %baked, i32 0
-  %b = extractelement <4 x float> %dynamic, i32 0
-  %c = extractelement <4 x float> %disabled, i32 0
-  %positive = fcmp ogt float %a, 0.0
-  %same = fcmp oeq float %a, %b
-  %zero = fcmp oeq float %c, 0.0
+  %positive4 = fcmp ogt <4 x float> %baked, zeroinitializer
+  %same4 = fcmp oeq <4 x float> %baked, %dynamic
+  %zero4 = fcmp oeq <4 x float> %disabled, zeroinitializer
+  %positive = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %positive4)
+  %same = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %same4)
+  %zero = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %zero4)
   call void @p6_check(i1 %positive)
   call void @p6_check(i1 %same)
   call void @p6_check(i1 %zero)

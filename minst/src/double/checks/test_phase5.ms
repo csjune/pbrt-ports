@@ -540,6 +540,10 @@ fn test_p5_point() {
 // The 32-spp (16,4) fixture separately checks the shared port stream (C,
 // cpp, v4o); its hashed transmittance stream is not v4's uncontracted one.
 fn check_p5_scatter(name: usize, source: usize, spp: i32, x: i32, y: i32, expected: f64) {
+    check_p5_scatter_mode(name, source, spp, x, y, expected, false)
+}
+
+fn check_p5_scatter_mode(name: usize, source: usize, spp: i32, x: i32, y: i32, expected: f64, fixed_wavefront: bool) {
     var visit_fail: bool = false
     let scene_2: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let image_2: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
@@ -553,7 +557,14 @@ fn check_p5_scatter(name: usize, source: usize, spp: i32, x: i32, y: i32, expect
             let ready: i32 = scene.scene_finalize(scene_2)
             if ready != 0 {
                 mem.store_i32(scene_2 + layout.PBRT_SCENE_SPP, spp)
-                volpath.render_volpath_film(scene_2)
+                if fixed_wavefront {
+                    mem.store_i32(scene_2 + layout.PBRT_SCENE_SEED, 11)
+                    mem.store_i32(scene_2 + layout.PBRT_SCENE_OPTIONS_SEED, 11)
+                    mem.store_i32(scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK, 3)
+                    wavefront.render_wavefront_film(scene_2)
+                } else {
+                    volpath.render_volpath_film(scene_2)
+                }
                 let got: i32 = film_camera.film_to_image(scene_2 + layout.PBRT_SCENE_FILM, 1.0, image_2)
                 if got != 0 {
                     let red_f32_: f32 = ffi.lml_img_get_channel(image_2, x, y, 0, 3)
@@ -1009,6 +1020,9 @@ pub fn test_phase5_all() {
     check_p5_scatter(mem.literal("phase5/medium_triangle_shadow"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 32, 16, 4, 0.019517522305250168)
     check_p5_scatter(mem.literal("phase5/subsurface_filter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 16 \"integer yresolution\" 16\nLookAt 0 0 -4 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 35\nIntegrator \"volpath\" \"integer maxdepth\" 1\nSampler \"halton\" \"integer pixelsamples\" 1\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1]\nTexture \"skin\" \"spectrum\" \"checkerboard\" \"float uscale\" 128 \"float vscale\" 128 \"rgb tex1\" [.125 .125 .125] \"rgb tex2\" [.875 .875 .875]\nMaterial \"subsurface\" \"texture reflectance\" \"skin\" \"rgb mfp\" [.04 .04 .04] \"float eta\" 1.33\nShape \"sphere\"\n"), 1, 5, 6, 0.8506495356559753)
     check_p5_scatter(mem.literal("phase5/triangle_shadow_cpu"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 1, 9, 6, 0.22217299044132233)
+    // Fixed pixel and wavelength samples keep the shadow ray constant
+    // across the empty interface before the first diffuse surface.
+    check_p5_scatter_mode(mem.literal("phase5/wavefront_shadow_stream"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 19 \"integer yresolution\" 13\nPixelFilter \"box\"\nLookAt 0 0 0  0 0 1  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0 0 0] \"rgb sigma_a\" [0.25 0.25 0.25]\nCamera \"perspective\" \"float fov\" 24\nSampler \"independent\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nAttributeBegin\nMaterial \"interface\"\nShape \"disk\" \"float height\" 0.5 \"float radius\" 8\nAttributeEnd\nLightSource \"point\" \"point3 from\" [0 0 1] \"rgb I\" [30 30 30]\nMediumInterface \"fog\" \"\"\nMaterial \"diffuse\" \"rgb reflectance\" [0.5 0.5 0.5]\nShape \"disk\" \"float height\" 3 \"float radius\" 8\n"), 32, 9, 6, 0.8641021251678467, true)
     test_p5_volpath_wf()
     test_p5_cloud_intervals()
     test_p5_reg_media()

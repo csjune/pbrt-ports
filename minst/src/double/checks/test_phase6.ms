@@ -1904,6 +1904,49 @@ fn check_portal_rgb(first: usize, index: usize, r: f64, g: f64, b: f64) {
 }
 
 // CPU v4 scales for a one-pixel portal, zero map, uniform source and env.exr with/without a portal.
+// Preserve the original RGB values while fitting the spectra. Multiplying
+// before the fit gives different results for the Apple preset.
+fn t_p6_subsurface_scale() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let sigma = mem.stack(32, 32)
+    let rho = mem.stack(32, 32)
+    p6_begin(mem.literal("phase6/subsurface_spectral_scale"))
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/subsurface-scale.pbrt"), sc)
+    let parsed = status != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS) == 4
+    p6_check(parsed)
+    if parsed {
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        for i in 1..4 {
+            let material = codec.read_pbrt_material(mats + i as usize * layout.PBRT_MATERIAL_SIZE)
+            let red: f64 = if i == 3 { 0.25 } else { 2.29 }
+            p6_check(material.rgb1.x == red && material.param0 == 3.0)
+        }
+        let preset = mats + layout.PBRT_MATERIAL_SIZE
+        let direct = preset + layout.PBRT_MATERIAL_SIZE
+        bxdf.material_bake(preset, 0, 0)
+        let z = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        let wl = rec.F64x4 { x: 510.0, y: 560.0, z: 610.0, w: 660.0 }
+        let p = rec.zero_vec3f()
+        let uv = rec.zero_vec2f()
+        let footprint = rec.zero_texture_diffs()
+        p6_check(bssrdf.bss_eval_tabulated_params(preset, 0, p, 0, uv, footprint, z, wl, sigma, rho, 0) != 0)
+        let baked = codec.read_f64x4(sigma)
+        p6_check(bssrdf.bss_eval_tabulated_params(direct, 0, p, 0, uv, footprint, z, wl, sigma, rho, 0) != 0)
+        let dynamic = codec.read_f64x4(sigma)
+        mem.store_f64(preset + layout.PBRT_MATERIAL_PARAM0, 0.0)
+        p6_check(bssrdf.bss_eval_tabulated_params(preset, 0, p, 0, uv, footprint, z, wl, sigma, rho, 0) != 0)
+        let disabled = codec.read_f64x4(sigma)
+        for i in 0..4 {
+            let value = vec.at_f64x4(baked, i as i32)
+            p6_check(value > 0.0 && value == vec.at_f64x4(dynamic, i as i32))
+            p6_check(vec.at_f64x4(disabled, i as i32) == 0.0)
+        }
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_portal_illuminance() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     p6_begin(mem.literal("phase6/portal_illuminance"))
@@ -2721,6 +2764,7 @@ pub fn test_phase6_all() {
     t_p6_medium_emission()
     t_p6_light_scale()
     t_p6_portal_spectra()
+    t_p6_subsurface_scale()
     t_p6_portal_illuminance()
     t_p6_portal_lines()
     t_p6_blackbody_emission()

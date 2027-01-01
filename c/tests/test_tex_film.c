@@ -2282,12 +2282,136 @@ static void test_iss49_trilinear_base_blend(void) {
     sys_free(cimg.pixels_f32);
 }
 
+static void test_texture_store_png_and_ptex(void) {
+    PbrtTextureStore store;
+    pbrt_tex_store_init(&store);
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.filter_mode = PBRT_FILTER_POINT;
+    EXPECT_TRUE(pbrt_tex_store_load_mipmap(&store, "../ll/tests/data/no-such-map.png", opt) < 0);
+    i32 image = pbrt_tex_store_load_mipmap(&store, "../ll/tests/data/tex8.png", opt);
+    const PbrtMIPMap *mm = pbrt_tex_store_get_mipmap(&store, image);
+    EXPECT_TRUE(image == 0 && mm);
+    if (mm) {
+        EXPECT_TRUE(mm->orig_width == 256 && mm->orig_height == 256 && mm->n_levels == 9);
+        Vec3f first = pbrt_mipmap_lookup_rgb(mm, vec2(1.0 / 512, 1.0 / 512), vec2(0, 0), vec2(0, 0));
+        /* First source texel, before the scene's vertical UV flip. */
+        EXPECT_NEAR_F64(first.x, pbrt_srgb8_to_linear(188), 1e-7);
+        EXPECT_NEAR_F64(first.y, pbrt_srgb8_to_linear(249), 1e-7);
+        EXPECT_NEAR_F64(first.z, pbrt_srgb8_to_linear(231), 1e-7);
+    }
+
+    EXPECT_TRUE(pbrt_tex_store_load_ptex(&store, "../ll/tests/data/no-such-face.ptx") < 0);
+    i32 ptex = pbrt_tex_store_load_ptex(&store, "../ll/tests/data/test.ptx");
+    EXPECT_TRUE(ptex == 0 && store.n_ptexs == 1);
+    i32 scalar = pbrt_tex_add_float_ptex(&store, ptex, 2);
+    i32 albedo = pbrt_tex_add_spec_ptex(&store, ptex, PBRT_RGB_SPEC_ALBEDO, PBRT_CS_SRGB, 0.5);
+    /* Reference libPtex B-spline RGB samples at a texel center, a footprint and a face edge. */
+    const struct { i32 face; Float uv, width; Vec3f rgb; } samples[] = {
+        {0, 8.5 / 16, 0, {0.25f, 0.53333336f, 0.86410499f}},
+        {0, 0.5, 0.25, {0.23437499f, 0.51250005f, 0.56160372f}},
+        {3, 15.5 / 16, 0, {0.95295143f, 0.71504629f, 0.37316090f}},
+    };
+    SampledWavelengths swl = pbrt_swl_sample_visible(0.25);
+    for (i32 i = 0; i < 3; ++i) {
+        PbrtTexEvalCtx ctx = {.uv = {samples[i].uv, samples[i].uv}, .face_index = samples[i].face,
+                              .dudx = samples[i].width, .dvdy = samples[i].width};
+        Vec3f rgb = samples[i].rgb;
+        EXPECT_NEAR_F64(pbrt_tex_eval_float(&store, scalar, &ctx), 2 * (rgb.x + rgb.y + rgb.z) / 3, 2e-5);
+        SampledSpectrum ref = pbrt_rgb_albedo_sample(pbrt_colorspace_get(PBRT_CS_SRGB), v3_scale(rgb, 0.5), &swl);
+        SampledSpectrum got = pbrt_tex_eval_spectrum(&store, albedo, &ctx, &swl);
+        for (i32 lane = 0; lane < 4; ++lane) EXPECT_NEAR_F64(got[lane], ref[lane], 2e-5);
+    }
+    pbrt_tex_store_destroy(&store);
+}
+
+static void test_procedural_spectral_lanes(void) {
+    PbrtTextureStore store;
+    pbrt_tex_store_init(&store);
+    PbrtTexMapping3D map = pbrt_map3d_transform(xf_translate(vec3(1, 0, 0)));
+    i32 a = pbrt_tex_add_spec_constant(&store, pbrt_spec_constant(0.25));
+    i32 b = pbrt_tex_add_spec_constant(&store, pbrt_spec_constant(0.75));
+    i32 checker = pbrt_tex_add_spec_checkerboard3d(&store, map, a, b);
+    i32 scalar[] = {pbrt_tex_add_float_fbm(&store, map, 5, 0.625),
+                    pbrt_tex_add_float_wrinkled(&store, map, 5, 0.625),
+                    pbrt_tex_add_float_windy(&store, map)};
+    i32 spectral[] = {pbrt_tex_add_spec_fbm(&store, map, 5, 0.625),
+                      pbrt_tex_add_spec_wrinkled(&store, map, 5, 0.625),
+                      pbrt_tex_add_spec_windy(&store, map)};
+    SampledWavelengths swl = pbrt_swl_sample_visible(0.25);
+    const Float x[] = {-0.75, 0.25, 0};
+    const Float expected[] = {0.25, 0.75, 0.5};
+    for (i32 i = 0; i < 3; ++i) {
+        PbrtTexEvalCtx ctx = {.p = {x[i], 0.375, 0.625}, .dpdx = {0.0625, 0, 0}, .dpdy = {0, 0.125, 0}};
+        SampledSpectrum check = pbrt_tex_eval_spectrum(&store, checker, &ctx, &swl);
+        for (i32 lane = 0; lane < 4; ++lane) EXPECT_NEAR_F64(check[lane], expected[i], 1e-6);
+        Vec3f p = v3_add(ctx.p, vec3(1, 0, 0));
+        for (i32 k = 0; k < 3; ++k) {
+            Float f = pbrt_tex_eval_float(&store, scalar[k], &ctx);
+            if (k == 0) EXPECT_NEAR_F64(f, pbrt_fbm(p, ctx.dpdx, ctx.dpdy, 0.625, 5), 1e-7);
+            if (k == 1) EXPECT_NEAR_F64(f, pbrt_turbulence(p, ctx.dpdx, ctx.dpdy, 0.625, 5), 1e-7);
+            SampledSpectrum spec = pbrt_tex_eval_spectrum(&store, spectral[k], &ctx, &swl);
+            for (i32 lane = 0; lane < 4; ++lane) EXPECT_NEAR_F64(spec[lane], f, 1e-7);
+        }
+    }
+    pbrt_tex_store_destroy(&store);
+}
+
+static void test_rectangular_filters_and_negative_lobes(void) {
+    PbrtFilter box, triangle, mitchell;
+    const Vec2f radius = {2, 1};
+    pbrt_filter_init_box(&box, radius);
+    pbrt_filter_init_triangle(&triangle, radius);
+    pbrt_filter_init_mitchell(&mitchell, radius, 0, 0.5);
+    EXPECT_TRUE(pbrt_filter_integral(&box) == 8);
+    EXPECT_TRUE(pbrt_filter_eval(&box, vec2(-2, 1)) == 1);
+    EXPECT_TRUE(pbrt_filter_eval(&box, vec2(2, -1.125)) == 0);
+    PbrtFilterSample sample = pbrt_filter_sample(&box, vec2(0.25, 0.75));
+    EXPECT_TRUE(sample.p.x == -1 && sample.p.y == 0.5 && sample.weight == 1);
+    EXPECT_TRUE(pbrt_filter_integral(&triangle) == 4);
+    EXPECT_TRUE(pbrt_filter_eval(&triangle, vec2(-1, 0.5)) == 0.5);
+    EXPECT_TRUE(pbrt_filter_eval(&triangle, vec2(2, 0)) == 0);
+    sample = pbrt_filter_sample(&triangle, vec2(0.125, 0.875));
+    EXPECT_TRUE(sample.p.x == -1 && sample.p.y == 0.5 && sample.weight == 1);
+    /* B=0, C=1/2 is Catmull-Rom. At 3/4 radius its one-dimensional value is -1/16. */
+    EXPECT_TRUE(pbrt_filter_integral(&mitchell) == 0.5);
+    EXPECT_TRUE(pbrt_filter_eval(&mitchell, vec2(0, 0)) == 1);
+    EXPECT_TRUE(pbrt_filter_eval(&mitchell, vec2(-1.5, 0)) == -0.0625);
+    EXPECT_TRUE(pbrt_filter_eval(&mitchell, vec2(1.5, -0.75)) == 1.0 / 256);
+    EXPECT_TRUE(pbrt_filter_eval(&mitchell, vec2(2, 0)) == 0);
+    pbrt_filter_destroy(&mitchell);
+    pbrt_filter_destroy(&triangle);
+    pbrt_filter_destroy(&box);
+}
+
+static void test_animated_ray_inverse(void) {
+    Transform id = pbrt_transform_from_quat(pbrt_quat_identity());
+    Transform start = xf_compose(id, xf_translate(vec3(-2, 2, 0)));
+    Transform end = xf_translate(vec3(6, -2, 0));
+    PbrtAnimatedTransform at = pbrt_anim_xf_make(start, 1, end, 3);
+    const Float times[] = {-1, 1, 1.5, 2, 3, 4};
+    const Float x[] = {-1, -1, 1, 3, 7, 7}, y[] = {4, 4, 3, 2, 0, 0};
+    for (i32 i = 0; i < 6; ++i) {
+        Ray input = {.o = {1, 2, 0}, .d = {0, 0, 2}, .time = times[i], .medium_id = 17};
+        Ray world = pbrt_anim_xf_ray(&at, input);
+        EXPECT_TRUE(world.o.x == x[i] && world.o.y == y[i] && world.o.z == 0);
+        EXPECT_TRUE(world.d.x == 0 && world.d.y == 0 && world.d.z == 2);
+        Ray local = pbrt_anim_xf_inv_ray(&at, world);
+        EXPECT_TRUE(local.o.x == 1 && local.o.y == 2 && local.o.z == 0);
+        EXPECT_TRUE(local.d.x == 0 && local.d.y == 0 && local.d.z == 2);
+        EXPECT_TRUE(local.time == times[i] && local.medium_id == 17);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
     (void)argv;
     c_printf("=== C23 Textures, MIPMap, Film & Cameras Test Suite ===\n");
 
+    TEST_RUN(rectangular_filters_and_negative_lobes);
+    TEST_RUN(animated_ray_inverse);
+    TEST_RUN(texture_store_png_and_ptex);
+    TEST_RUN(procedural_spectral_lanes);
     TEST_RUN(spectrum_descriptor);
     TEST_RUN(mipmap_filters_and_wrap);
     TEST_RUN(ewa_fp32_reference);

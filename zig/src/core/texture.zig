@@ -3892,3 +3892,73 @@ test "MIPMap parallel NPOT U8/F32 paths, X-only/Y-only resize, gamma/linear U8, 
     const sp_ptx = store.evalSpectrum(s_ptx, &ctx, &swl);
     try t.expect(!spec.specHasNan(sp_ptx) and spec.specAnyNonzero(sp_ptx));
 }
+
+test "file texture store keeps the first PNG texel and scales Ptex by face and footprint" {
+    const alloc = std.testing.allocator;
+    var store = TextureStore.init();
+    defer store.deinit(alloc);
+    const opt = MIPMapOptions{ .filter_mode = .point };
+    try std.testing.expectError(error.FileNotFound, store.loadMipmap(alloc, "../ll/tests/data/no-such-map.png", opt));
+    const image = try store.loadMipmap(alloc, "../ll/tests/data/tex8.png", opt);
+    const mm = store.getMipmap(image) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(image == 0 and mm.orig_width == 256 and mm.orig_height == 256 and mm.levels.len == 9);
+    const first = mm.lookupRgb(Vec2.init(1.0 / 512.0, 1.0 / 512.0), .{}, .{});
+    // First source texel, before the scene's vertical UV flip.
+    try std.testing.expectApproxEqAbs(spec.srgb8ToLinear(188), first.x, 1e-7);
+    try std.testing.expectApproxEqAbs(spec.srgb8ToLinear(249), first.y, 1e-7);
+    try std.testing.expectApproxEqAbs(spec.srgb8ToLinear(231), first.z, 1e-7);
+
+    try std.testing.expectError(error.FileNotFound, store.loadPtex(alloc, "../ll/tests/data/no-such-face.ptx"));
+    const ptex = try store.loadPtex(alloc, "../ll/tests/data/test.ptx");
+    try std.testing.expect(ptex == 0 and store.ptexs.items.len == 1);
+    const scalar = try store.addFloatPtex(alloc, ptex, 2);
+    const albedo = try store.addSpecPtex(alloc, ptex, .albedo, .srgb, 0.5);
+    // Reference libPtex B-spline RGB samples at a texel center, a footprint and a face edge.
+    const samples = [_]struct { face: i32, uv: Float, width: Float, rgb: Vec3 }{
+        .{ .face = 0, .uv = 8.5 / 16.0, .width = 0, .rgb = Vec3.init(0.25, 0.53333336, 0.86410499) },
+        .{ .face = 0, .uv = 0.5, .width = 0.25, .rgb = Vec3.init(0.23437499, 0.51250005, 0.56160372) },
+        .{ .face = 3, .uv = 15.5 / 16.0, .width = 0, .rgb = Vec3.init(0.95295143, 0.71504629, 0.37316090) },
+    };
+    const swl = spec.sampleVisibleWavelengths(0.25);
+    for (samples) |s| {
+        const ctx = TexEvalContext{ .uv = Vec2.init(s.uv, s.uv), .face_index = s.face, .dudx = s.width, .dvdy = s.width };
+        try std.testing.expectApproxEqAbs(2 * (s.rgb.x + s.rgb.y + s.rgb.z) / 3, store.evalFloat(scalar, &ctx), 2e-5);
+        const ref = spec.rgbAlbedoSample(spec.getColorSpace(.srgb), s.rgb.scale(0.5), &swl);
+        const got = store.evalSpectrum(albedo, &ctx, &swl);
+        inline for (0..4) |lane| try std.testing.expectApproxEqAbs(ref[lane], got[lane], 2e-5);
+    }
+}
+
+test "transformed checker footprint and procedural values agree in all spectral lanes" {
+    const alloc = std.testing.allocator;
+    var store = TextureStore.init();
+    defer store.deinit(alloc);
+    const map = TexMapping3D.fromTransform(Transform.translate(Vec3.init(1, 0, 0)));
+    const a = try store.addSpecConstant(alloc, PbrtSpectrum.constant(0.25));
+    const b = try store.addSpecConstant(alloc, PbrtSpectrum.constant(0.75));
+    const checker = try store.addSpecCheckerboard3D(alloc, map, a, b);
+    const scalar = [_]i32{
+        try store.addFloatFbm(alloc, map, 5, 0.625),
+        try store.addFloatWrinkled(alloc, map, 5, 0.625),
+        try store.addFloatWindy(alloc, map),
+    };
+    const spectral = [_]i32{
+        try store.addSpecFbm(alloc, map, 5, 0.625),
+        try store.addSpecWrinkled(alloc, map, 5, 0.625),
+        try store.addSpecWindy(alloc, map),
+    };
+    const swl = spec.sampleVisibleWavelengths(0.25);
+    for ([_]Float{ -0.75, 0.25, 0 }, [_]Float{ 0.25, 0.75, 0.5 }) |x, expected| {
+        const ctx = TexEvalContext{ .p = Vec3.init(x, 0.375, 0.625), .dpdx = Vec3.init(0.0625, 0, 0), .dpdy = Vec3.init(0, 0.125, 0) };
+        const check = store.evalSpectrum(checker, &ctx, &swl);
+        inline for (0..4) |lane| try std.testing.expectApproxEqAbs(expected, check[lane], 1e-6);
+        const p = ctx.p.add(Vec3.init(1, 0, 0));
+        for (scalar, spectral, 0..) |f_id, s_id, k| {
+            const f = store.evalFloat(f_id, &ctx);
+            if (k == 0) try std.testing.expectApproxEqAbs(fbm(p, ctx.dpdx, ctx.dpdy, 0.625, 5), f, 1e-7);
+            if (k == 1) try std.testing.expectApproxEqAbs(turbulence(p, ctx.dpdx, ctx.dpdy, 0.625, 5), f, 1e-7);
+            const lanes = store.evalSpectrum(s_id, &ctx, &swl);
+            inline for (0..4) |lane| try std.testing.expectApproxEqAbs(f, lanes[lane], 1e-7);
+        }
+    }
+}

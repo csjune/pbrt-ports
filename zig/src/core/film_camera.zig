@@ -5585,3 +5585,46 @@ test "Realistic curved lens matches front cap area, cached density and square st
     try t.expect(wi.pdf_dir > 0);
     try t.expect(cam.sampleWi(target, .{}, 0.25, Vec2.init(0.85, 0.85)) == null);
 }
+
+test "rectangular filter support, triangle quantiles and negative Mitchell lobes" {
+    const t = std.testing;
+    const radius = Vec2.init(2, 1);
+    const box = Filter.initBox(radius);
+    const triangle = Filter.initTriangle(radius);
+    var mitchell = try Filter.initMitchell(t.allocator, radius, 0, 0.5);
+    defer mitchell.deinit(t.allocator);
+    try t.expect(box.getIntegral() == 8);
+    try t.expect(box.eval(Vec2.init(-2, 1)) == 1);
+    try t.expect(box.eval(Vec2.init(2, -1.125)) == 0);
+    const uniform = box.sample(Vec2.init(0.25, 0.75));
+    try t.expect(uniform.p.x == -1 and uniform.p.y == 0.5 and uniform.weight == 1);
+    try t.expect(triangle.getIntegral() == 4);
+    try t.expect(triangle.eval(Vec2.init(-1, 0.5)) == 0.5);
+    try t.expect(triangle.eval(Vec2.init(2, 0)) == 0);
+    const tent = triangle.sample(Vec2.init(0.125, 0.875));
+    try t.expect(tent.p.x == -1 and tent.p.y == 0.5 and tent.weight == 1);
+    // B=0, C=1/2 is Catmull-Rom. At 3/4 radius its one-dimensional value is -1/16.
+    try t.expect(mitchell.getIntegral() == 0.5);
+    try t.expect(mitchell.eval(.{}) == 1);
+    try t.expect(mitchell.eval(Vec2.init(-1.5, 0)) == -0.0625);
+    try t.expect(mitchell.eval(Vec2.init(1.5, -0.75)) == 1.0 / 256.0);
+    try t.expect(mitchell.eval(Vec2.init(2, 0)) == 0);
+}
+
+test "animated inverse rays clamp to the shutter and preserve direction, time and medium" {
+    const t = std.testing;
+    const id = Quaternion.identity().toTransform();
+    const start = id.compose(Transform.translate(Vec3.init(-2, 2, 0)));
+    const end = Transform.translate(Vec3.init(6, -2, 0));
+    const at = AnimatedTransform.make(start, 1, end, 3);
+    const times = [_]Float{ -1, 1, 1.5, 2, 3, 4 };
+    const x = [_]Float{ -1, -1, 1, 3, 7, 7 };
+    const y = [_]Float{ 4, 4, 3, 2, 0, 0 };
+    for (times, x, y) |time, wx, wy| {
+        const input = Ray.init(Vec3.init(1, 2, 0), Vec3.init(0, 0, 2), time, 17);
+        const world = at.applyRay(input);
+        try t.expectEqual(Vec3.init(wx, wy, 0), world.o);
+        try t.expectEqual(input.d, world.d);
+        try t.expectEqual(input, at.applyInvRay(world));
+    }
+}

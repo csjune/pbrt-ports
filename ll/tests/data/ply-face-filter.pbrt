@@ -1,0 +1,16 @@
+Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+WorldBegin
+Texture "flat" "float" "constant" "float value" 0
+
+Shape "plymesh" "string filename" "ply-mixed-ids.ply"
+Translate 2 0 0
+# An untagged, interleaved mesh uses the triangle-only displacement reader.
+Shape "plymesh" "string filename" "ply-mixed.ply"
+    "texture displacement" "flat" "float edgelength" 10
+
+AreaLightSource "diffuse"
+Translate 2 0 0
+Shape "plymesh" "string filename" "ply-mixed-ids.ply"
+Translate 2 0 0
+Shape "plymesh" "string filename" "ply-mixed-ids.ply"
+    "texture displacement" "flat" "float edgelength" 10

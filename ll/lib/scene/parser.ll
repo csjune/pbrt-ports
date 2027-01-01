@@ -281,9 +281,9 @@ declare i32 @lml_parse_f32(ptr, ptr, ptr)
 declare void @lml_img_free(ptr)
 declare i32 @pbrt_mipmap_init_ex(ptr, ptr, i32, i32, float, float, i1)
 declare i32 @pbrt_normalmap_take(ptr, ptr)
-declare i32 @pbrt_ply_read(ptr, ptr)
+declare i32 @pbrt_ply_read_with_flags(ptr, ptr, i32)
 declare i1 @pbrt_tri_has_faces(ptr) nounwind
-declare i32 @lml_ply_triquad_read_file(ptr, ptr)
+declare i32 @lml_ply_triquad_read_file_with_flags(ptr, ptr, i32)
 declare i32 @lml_ply_triquad_triangulate_inplace(ptr)
 declare void @lml_ply_triquad_free(ptr)
 
@@ -5806,7 +5806,8 @@ ret_v:
 ; Its splitter duplicates each face ID before further mesh refinement.
 define internal i1 @read_ply_faces(ptr %path, ptr %tq, i1 %displace) nounwind {
 entry:
-  %read = call i32 @lml_ply_triquad_read_file(ptr %path, ptr %tq)
+  ; Scene shapes retain only triangles and quads, along with their own face IDs.
+  %read = call i32 @lml_ply_triquad_read_file_with_flags(ptr %path, ptr %tq, i32 1)
   %valid = icmp ne i32 %read, 0
   br i1 %valid, label %check, label %fail
 check:
@@ -5848,8 +5849,8 @@ take:
   call void @lml_ply_triquad_free(ptr %tq)
   ret i1 %taken
 fallback:
-  ; Preserve inputs previously handled by the triangle-only reader.
-  %rc = call i32 @pbrt_ply_read(ptr %path, ptr %mesh)
+  ; Retain the same face filter when preserving interleaved primitive order.
+  %rc = call i32 @pbrt_ply_read_with_flags(ptr %path, ptr %mesh, i32 1)
   %valid = icmp ne i32 %rc, 0
   ret i1 %valid
 }

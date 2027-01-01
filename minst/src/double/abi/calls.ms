@@ -444,9 +444,13 @@ pub extern fn lml_ply_read_buf(arg0: ptr, arg1: i64, arg2: ptr) -> i32
 
 pub extern fn lml_ply_read_file(arg0: ptr, arg1: ptr) -> i32
 
+pub extern fn lml_ply_read_file_with_flags(path: ptr, mesh: ptr, flags: i32) -> i32
+
 pub extern fn lml_ply_triquad_free(arg0: ptr)
 
 pub extern fn lml_ply_triquad_read_file(arg0: ptr, arg1: ptr) -> i32
+
+pub extern fn lml_ply_triquad_read_file_with_flags(path: ptr, mesh: ptr, flags: i32) -> i32
 
 pub extern fn lml_ply_triquad_triangulate_inplace(arg0: ptr) -> i32
 

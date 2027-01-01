@@ -3609,8 +3609,11 @@ fn tessellate_curve_area_light(ctx: usize, curve: usize, nseg: i32) {
 
 // Split displaced quads while the PLY library still owns Float32 positions.
 // Its splitter duplicates each face ID before further mesh refinement.
+// Scene shapes retain only triangles and quads, along with their own face IDs.
+const PLY_TRIANGLES_AND_QUADS: i32 = 1
+
 fn read_ply_faces(path: usize, tq: usize, displace: bool) -> bool {
-    if ffi.lml_ply_triquad_read_file(path, tq) == 0 {
+    if ffi.lml_ply_triquad_read_file_with_flags(path, tq, PLY_TRIANGLES_AND_QUADS) == 0 {
         return false
     }
     if displace && mem.load_i32(tq + layout.LML_PLY_TRI_QUAD_MESH_N_QUADS) != 0 {
@@ -3632,8 +3635,8 @@ fn read_ply_faces(path: usize, tq: usize, displace: bool) -> bool {
 fn read_displaced_ply(path: usize, mesh: usize) -> bool {
     let tq = mem.stack(layout.LML_PLY_TRI_QUAD_MESH_SIZE, 8)
     if !read_ply_faces(path, tq, true) {
-        // Preserve inputs previously handled by the triangle-only reader.
-        return image.ply_read(path, mesh) != 0
+        // Retain the same face filter when preserving interleaved primitive order.
+        return image.ply_read_with_flags(path, mesh, PLY_TRIANGLES_AND_QUADS) != 0
     }
     let taken = take_triangles(mesh, tq)
     ffi.lml_ply_triquad_free(tq)

@@ -1088,7 +1088,11 @@ pub fn ply_promote_f32_to_f64(m: usize) -> i32 {
 }
 
 pub fn ply_read(path: usize, out_mesh: usize) -> i32 {
-    let r: i32 = ffi.lml_ply_read_file(path, out_mesh)
+    return ply_read_with_flags(path, out_mesh, 0)
+}
+
+pub fn ply_read_with_flags(path: usize, out_mesh: usize, flags: i32) -> i32 {
+    let r: i32 = ffi.lml_ply_read_file_with_flags(path, out_mesh, flags)
     if r == 0 {
         return 0
     }

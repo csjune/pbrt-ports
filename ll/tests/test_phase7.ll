@@ -2256,6 +2256,10 @@ entry:
 @s_ply_child = private unnamed_addr constant [72 x i8] c"# Included geometry\0A  Shape \22plymesh\22 \22string filename\22 \22p7_input.ply\22\0A\00"
 @s_ply_quad = private unnamed_addr constant [189 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 4\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 2\0A1 0 2\0A0 1 2\0A1 1 2\0A4 0 1 3 2\0A\00"
 @s_ply_short = private unnamed_addr constant [185 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 4\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 2\0A1 0 2\0A0 1 2\0A1 1 2\0A4 0 1\0A\00"
+@n_ply_filter = private unnamed_addr constant [27 x i8] c"phase7/ply_supported_faces\00"
+@p_ply_mixed = private unnamed_addr constant [32 x i8] c"tests/data/ply-face-filter.pbrt\00"
+@s_ply_empty = private unnamed_addr constant [173 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 3\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aelement face 0\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 2\0A1 0 2\0A0 1 2\0A\00"
+@s_ply_pentagon = private unnamed_addr constant [343 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 5\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aproperty float nx\0Aproperty float ny\0Aproperty float nz\0Aproperty float u\0Aproperty float v\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 2 0 0 1 0 0\0A1 0 2 0 0 1 1 0\0A1 1 2 0 0 1 1 1\0A0 1 2 0 0 1 0 1\0A0.5 1.5 2 0 0 1 0.5 1.5\0A5 0 1 2 4 3\0A\00"
 @s_ply_pair = private unnamed_addr constant [85 x i8] c"WorldBegin\0AInclude \22p7_child.pbrt\22\0AShape \22plymesh\22 \22string filename\22 \22p7_input.ply\22\0A\00"
 @s_ply_area = private unnamed_addr constant [62 x i8] c"WorldBegin\0AAreaLightSource \22diffuse\22\0AInclude \22p7_child.pbrt\22\0A\00"
 @s_ply_unnamed = private unnamed_addr constant [28 x i8] c"WorldBegin\0AShape \22plymesh\22\0A\00"
@@ -2287,6 +2291,19 @@ entry:
   call void @p7_chk(i1 %saved)
   call void @check_ply_input(ptr @s_ply_unnamed, i1 false)
   call void @check_ply_input(ptr @s_ply_absent, i1 false)
+  ; No input faces and no supported faces must both fail, including on retry.
+  %empty = call i32 @test_write_scene(ptr @p_ply_input, ptr @s_ply_empty)
+  %empty_saved = icmp ne i32 %empty, 0
+  call void @p7_chk(i1 %empty_saved)
+  call void @check_ply_input(ptr @s_ply_pair, i1 false)
+  call void @check_ply_input(ptr @s_ply_area, i1 false)
+  %pentagon = call i32 @test_write_scene(ptr @p_ply_input, ptr @s_ply_pentagon)
+  %pentagon_saved = icmp ne i32 %pentagon, 0
+  call void @p7_chk(i1 %pentagon_saved)
+  call void @check_ply_input(ptr @s_ply_pair, i1 false)
+  call void @check_ply_input(ptr @s_ply_area, i1 false)
+  call void @check_ply_input(ptr @s_ply_disp, i1 false)
+  call void @check_ply_input(ptr @s_ply_area_disp, i1 false)
   ; A quad-only mesh succeeds without producing any triangle buffers.
   %good = call i32 @test_write_scene(ptr @p_ply_input, ptr @s_ply_quad)
   %ready = icmp ne i32 %good, 0
@@ -2318,6 +2335,79 @@ entry:
 @s_edge_rounding = private unnamed_addr constant [294 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AScale 1.01e18 2e16 1\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1.0101979546543718e18\0A\00"
 
 declare i32 @pbrt_tri_face_index(ptr, i32) nounwind
+
+; The pentagon (77) must never displace either retained face ID. Untagged
+; mixed meshes use the triangle-only fallback during displacement.
+define internal void @test_p7_ply_supported_faces() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p7_begin(ptr @n_ply_filter)
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @p_ply_mixed, ptr %sc)
+  %nmp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 10
+  %nsp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 30
+  %nlp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %nm = load i32, ptr %nmp, align 4
+  %ns = load i32, ptr %nsp, align 4
+  %nl = load i32, ptr %nlp, align 4
+  %read = icmp ne i32 %parsed, 0
+  %meshes_ok = icmp eq i32 %nm, 4
+  %patches_ok = icmp eq i32 %ns, 2
+  %lights_ok = icmp eq i32 %nl, 5
+  %a = and i1 %read, %meshes_ok
+  %b = and i1 %patches_ok, %lights_ok
+  %ready = and i1 %a, %b
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %check, label %done
+check:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 29
+  %meshes = load ptr, ptr %mp, align 8
+  %shapes = load ptr, ptr %sp, align 8
+  %p0 = getelementptr %struct.PbrtShape, ptr %shapes, i64 0, i32 2
+  %p1 = getelementptr %struct.PbrtShape, ptr %shapes, i64 1, i32 2
+  %q0 = load i32, ptr %p0, align 4
+  %q1 = load i32, ptr %p1, align 4
+  %id0 = icmp eq i32 %q0, 42
+  %id1 = icmp eq i32 %q1, 42
+  call void @p7_chk(i1 %id0)
+  call void @p7_chk(i1 %id1)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %check ], [ %inc, %next ]
+  %mesh = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %i
+  %tp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
+  %nt = load i32, ptr %tp, align 4
+  %displaced = trunc i64 %i to i1
+  %expected = select i1 %displaced, i32 3, i32 1
+  %count_ok = icmp eq i32 %nt, %expected
+  call void @p7_chk(i1 %count_ok)
+  br i1 %count_ok, label %ids, label %next
+ids:
+  %untagged = icmp eq i64 %i, 1
+  %want = select i1 %untagged, i32 0, i32 9
+  %face = call i32 @pbrt_tri_face_index(ptr %mesh, i32 0)
+  %same = icmp eq i32 %face, %want
+  call void @p7_chk(i1 %same)
+  br i1 %displaced, label %split, label %next
+split:
+  %quad = select i1 %untagged, i32 0, i32 42
+  %left = call i32 @pbrt_tri_face_index(ptr %mesh, i32 1)
+  %right = call i32 @pbrt_tri_face_index(ptr %mesh, i32 2)
+  %first = icmp eq i32 %left, %quad
+  %second = icmp eq i32 %right, %quad
+  call void @p7_chk(i1 %first)
+  call void @p7_chk(i1 %second)
+  br label %next
+next:
+  %inc = add i64 %i, 1
+  %more = icmp ult i64 %inc, 4
+  br i1 %more, label %loop, label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
 
 define internal void @edge_counts(ptr %text, i32 %triangles, i32 %vertices) nounwind {
 entry:
@@ -4603,6 +4693,7 @@ entry:
   call void @test_p7_camera_metadata()
   call void @test_p7_motion()
   call void @test_p7_ply_input_errors()
+  call void @test_p7_ply_supported_faces()
   call void @test_p7_ply_edges()
   call void @test_p7_alpha_quadric()
   call void @test_p7_emitter()

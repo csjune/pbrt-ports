@@ -4879,8 +4879,8 @@ done:
 """
     s = must_replace(
         s,
-        """define dso_local i32 @pbrt_ply_read(ptr %path, ptr %out_mesh) nounwind alwaysinline {
-  %r = call i32 @lml_ply_read_file(ptr %path, ptr %out_mesh)
+        """define dso_local i32 @pbrt_ply_read_with_flags(ptr %path, ptr %out_mesh, i32 %flags) nounwind alwaysinline {
+  %r = call i32 @lml_ply_read_file_with_flags(ptr %path, ptr %out_mesh, i32 %flags)
   ret i32 %r
 }
 
@@ -4910,8 +4910,8 @@ define dso_local i32 @pbrt_ply_write_file(ptr %path, ptr %mesh) nounwind alwaysi
 }""",
         ply_helpers
         + """
-define dso_local i32 @pbrt_ply_read(ptr %path, ptr %out_mesh) nounwind {
-  %r = call i32 @lml_ply_read_file(ptr %path, ptr %out_mesh)
+define dso_local i32 @pbrt_ply_read_with_flags(ptr %path, ptr %out_mesh, i32 %flags) nounwind {
+  %r = call i32 @lml_ply_read_file_with_flags(ptr %path, ptr %out_mesh, i32 %flags)
   %ok = icmp ne i32 %r, 0
   br i1 %ok, label %prom, label %ret_fail
 prom:

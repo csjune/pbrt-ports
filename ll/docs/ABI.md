@@ -4,7 +4,7 @@ This document is the single source of truth for cross-module `%struct.*` layouts
 
 ## 1. OS & Standard Library Layer (`lml-std` + `lib/os/`)
 
-The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/2f98dd65d95a4224ec5d6cff72ab724103139b52/docs/api/README.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/286e9da6ca17056c52ac349bfdcacfa090f5a61d/docs/api/README.md). Rebuild all callers together; prior link names are not aliases.
+The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/2f98dd65d95a4224ec5d6cff72ab724103139b52/docs/api/README.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/76f4d8fa402b994ffd51c6225b00de19634825fa/docs/api/README.md). Rebuild all callers together; prior link names are not aliases.
 
 `@pbrt_sobol_sample_block8` handles lazy setup. Call `@pbrt_sobol_sample_prepared_block8` only after the renderer's table is prepared. Both sample eight consecutive dimensions, not eight paths.
 
@@ -184,6 +184,8 @@ with `@pbrt_mipmap_free`.
 `@pbrt_blp_intersect_hot` takes a hot bilinear patch, the ray origin and direction, `tMax` and three writable arrays of two floats each (`t`, `u`, `v`). It returns 0–2 intersections in increasing distance order. The FP32 solver needs no caller-supplied projection frame. The second root remains available to alpha-tested traversal.
 
 `PbrtTriMeshData` matches `LmlPlyMesh`, **not** the 80-byte `LmlPlyTriQuadMesh` used for mixed faces. The latter stores separate index buffers and optional face IDs in triangle-then-quad order. `@lml_ply_triquad_triangulate_inplace` duplicates each quad ID for both output triangles. `plytool` passes the owned mesh to `@lml_mesh_displace_triquad_from_image_inplace` and frees it with `@lml_ply_triquad_free`. The renderer keeps non-displaced quads bilinear.
+
+Scene PLY readers pass flag 1 to both `lml_ply_triquad_read_file_with_flags` and the displacement fallback `pbrt_ply_read_with_flags`. Only triangles and quads contribute geometry and face IDs. An empty result fails the load. General mesh I/O and `plytool` keep the default polygon triangulation with flag 0.
 
 `@pbrt_loopsubdiv_build` clamps levels to 0–5 and passes complete index triples to `@lml_mesh_loop_subdivide`. LML validates the input, assigns edge vertices in first-encounter order and emits four children per triangle. Their indices are `(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)`. Every fourth index therefore recovers the parent mesh. Walk those levels in order and apply each v4 weight before adding the term. Retain the LML result for a non-manifold ring.
 

@@ -1049,6 +1049,19 @@ fn test_p7_ply_input_errors() {
     p7_chk(scene_files.write_text(child, mem.literal("# Included geometry\n  Shape \"plymesh\" \"string filename\" \"p7_input.ply\"\n")) != 0)
     check_ply_input(mem.literal("WorldBegin\nShape \"plymesh\"\n"), false)
     check_ply_input(mem.literal("WorldBegin\nShape \"plymesh\" \"string filename\" \"p7_absent.ply\"\n"), false)
+    // No input faces and no supported faces must both fail, including on retry.
+    let empty = mem.literal("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar int vertex_indices\nend_header\n0 0 2\n1 0 2\n0 1 2\n")
+    p7_chk(scene_files.write_text(input, empty) != 0)
+    check_ply_input(pair, false)
+    check_ply_input(area, false)
+    let pentagon = mem.literal("ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty float u\nproperty float v\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 2 0 0 1 0 0\n1 0 2 0 0 1 1 0\n1 1 2 0 0 1 1 1\n0 1 2 0 0 1 0 1\n0.5 1.5 2 0 0 1 0.5 1.5\n5 0 1 2 4 3\n")
+    p7_chk(scene_files.write_text(input, pentagon) != 0)
+    let disp = mem.literal("WorldBegin\nTexture \"flat\" \"float\" \"constant\"\nShape \"plymesh\" \"string filename\" \"p7_input.ply\" \"texture displacement\" \"flat\"\n")
+    let area_disp = mem.literal("WorldBegin\nTexture \"flat\" \"float\" \"constant\"\nAreaLightSource \"diffuse\"\nShape \"plymesh\" \"string filename\" \"p7_input.ply\" \"texture displacement\" \"flat\"\n")
+    check_ply_input(pair, false)
+    check_ply_input(area, false)
+    check_ply_input(disp, false)
+    check_ply_input(area_disp, false)
     // A quad-only mesh succeeds without producing any triangle buffers.
     let quad = mem.literal("ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 2\n1 0 2\n0 1 2\n1 1 2\n4 0 1 3 2\n")
     p7_chk(scene_files.write_text(input, quad) != 0)
@@ -1059,10 +1072,50 @@ fn test_p7_ply_input_errors() {
     p7_chk(scene_files.write_text(input, short) != 0)
     check_ply_input(pair, false)
     check_ply_input(area, false)
-    check_ply_input(mem.literal("WorldBegin\nTexture \"flat\" \"float\" \"constant\"\nShape \"plymesh\" \"string filename\" \"p7_input.ply\" \"texture displacement\" \"flat\"\n"), false)
-    check_ply_input(mem.literal("WorldBegin\nTexture \"flat\" \"float\" \"constant\"\nAreaLightSource \"diffuse\"\nShape \"plymesh\" \"string filename\" \"p7_input.ply\" \"texture displacement\" \"flat\"\n"), false)
+    check_ply_input(disp, false)
+    check_ply_input(area_disp, false)
     ffi.lml_fs_remove(input)
     ffi.lml_fs_remove(child)
+    p7_end()
+}
+
+// The pentagon (77) must never displace either retained face ID. Untagged
+// mixed meshes use the triangle-only fallback during displacement.
+fn test_p7_ply_supported_faces() {
+    p7_begin(mem.literal("phase7/ply_supported_faces"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let parsed = parser.parse_scene_file(mem.literal("tests/data/ply-face-filter.pbrt"), sc)
+    let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MESHES)
+    let ns = mem.load_i32(sc + layout.PBRT_SCENE_N_SHAPES)
+    let nl = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+    let ready = parsed != 0 && nm == 4 && ns == 2 && nl == 5
+    p7_chk(ready)
+    if ready {
+        let patches = mem.load_usize(sc + layout.PBRT_SCENE_SHAPES)
+        p7_chk(mem.load_i32(patches + layout.PBRT_SHAPE_P0) == 42)
+        p7_chk(mem.load_i32(patches + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_P0) == 42)
+        let meshes = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+        var i: i32 = 0
+        while i < 4 {
+            let mesh = meshes + i as usize * layout.PBRT_TRI_MESH_SIZE
+            let nt = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS)
+            let displaced = (i & 1) != 0
+            let expected: i32 = if displaced { 3 } else { 1 }
+            p7_chk(nt == expected)
+            if nt == expected {
+                let tri: i32 = if i == 1 { 0 } else { 9 }
+                p7_chk(shapes_ext.tri_face_index(mesh, 0) == tri)
+                if displaced {
+                    let quad: i32 = if i == 1 { 0 } else { 42 }
+                    p7_chk(shapes_ext.tri_face_index(mesh, 1) == quad)
+                    p7_chk(shapes_ext.tri_face_index(mesh, 2) == quad)
+                }
+            }
+            i = i + 1
+        }
+    }
+    scene.scene_free(sc)
     p7_end()
 }
 
@@ -2456,6 +2509,7 @@ pub fn test_phase7_all() {
     test_p7_mis_order()
     test_p7_balance()
     test_p7_ply_input_errors()
+    test_p7_ply_supported_faces()
     test_p7_ply_edges()
     test_p7_alpha_quadric()
     test_p7_emitter()

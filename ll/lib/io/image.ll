@@ -65,6 +65,7 @@ declare i32 @pbrt_texture_build(ptr, ptr, i32, i32, float, float, i1, i1)
 declare void @lml_ply_free(ptr)
 declare i32 @lml_ply_read_buf(ptr, i64, ptr)
 declare i32 @lml_ply_read_file(ptr, ptr)
+declare i32 @lml_ply_read_file_with_flags(ptr, ptr, i32)
 declare i32 @lml_ply_write_file(ptr, ptr)
 
 @g_io_hooks_init = internal global i32 0, align 4
@@ -1383,7 +1384,12 @@ define dso_local void @pbrt_trimesh_free(ptr %m) nounwind alwaysinline {
 }
 
 define dso_local i32 @pbrt_ply_read(ptr %path, ptr %out_mesh) nounwind alwaysinline {
-  %r = call i32 @lml_ply_read_file(ptr %path, ptr %out_mesh)
+  %r = call i32 @pbrt_ply_read_with_flags(ptr %path, ptr %out_mesh, i32 0)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_ply_read_with_flags(ptr %path, ptr %out_mesh, i32 %flags) nounwind alwaysinline {
+  %r = call i32 @lml_ply_read_file_with_flags(ptr %path, ptr %out_mesh, i32 %flags)
   ret i32 %r
 }
 

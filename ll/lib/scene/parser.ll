@@ -333,7 +333,7 @@ declare i32 @pbrt_measured_sss_preset(ptr, ptr, ptr)
 declare i32 @pbrt_measured_bsdf_load(ptr)
 declare void @pbrt_loopsubdiv_build(ptr, i32, ptr, i32, i32, ptr, ptr, ptr, ptr)
 declare ptr @pbrt_compute_smooth_normals(ptr, i32, ptr, i32)
-declare ptr @pbrt_loopsubdiv_limit_normals(ptr, i32, ptr, i32)
+declare ptr @pbrt_loopsubdiv_normals(ptr, i32, ptr, i32, i32)
 declare i32 @pbrt_displace_mesh(ptr, ptr, ptr, i32, i32, float)
 declare double @pbrt_displace_estimate_tris(ptr, ptr, float)
 declare i32 @pbrt_displace_mesh_refine(ptr, ptr, ptr, i32, i32, float)
@@ -7336,7 +7336,7 @@ ls_build:
   %ok_out = and i1 %ok_out0, %ok_out1
   br i1 %ok_out, label %ls_xf_prep, label %ls_fail
 ls_xf_prep:
-  %on_p = call ptr @pbrt_loopsubdiv_limit_normals(ptr %ov_p, i32 %onv, ptr %oi_p, i32 %oni)
+  %on_p = call ptr @pbrt_loopsubdiv_normals(ptr %ov_p, i32 %onv, ptr %oi_p, i32 %oni, i32 %ls_nv)
   %ls_swh = call i32 @pbrt_mat4_swaps_handedness(ptr %ctm_m)
   %ls_rev = xor i32 %rev, %ls_swh
   %ls_neg_n = icmp ne i32 %rev, 0

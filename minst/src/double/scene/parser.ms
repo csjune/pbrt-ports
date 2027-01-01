@@ -4698,7 +4698,7 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_map
             let ok_oip: bool = oi_p != 0
             let ok_out0: bool = ok_ov0 && ok_ot0
             if ok_out0 && (ok_ovp && ok_oip) {
-                let on_p: usize = shapes_ext.loopsubdiv_limit_normals(ov_p, onv, oi_p, oni)
+                let on_p: usize = shapes_ext.loopsubdiv_normals(ov_p, onv, oi_p, oni, ls_nv)
                 let ls_swh: i32 = shapes.mat4_swaps_handedness(ctm_m)
                 let ls_rev: i32 = rev ^ ls_swh
                 let ls_neg_n: bool = rev != 0

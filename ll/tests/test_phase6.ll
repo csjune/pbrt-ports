@@ -4221,6 +4221,7 @@ entry:
   call void @t_p6_io()
   call void @t_p6_accel()
   call void @t_p6_shapes()
+  call void @t_p6_loop_order()
   call void @t_p6_patch_map()
   call void @t_p6_mats()
   call void @t_p6_subsurface_scale()
@@ -5480,6 +5481,83 @@ declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %
 
 ; PFM stores the bottom row first. Averaging signed channels gives weights
 ; [1, 1], then [0, 2]. The independent light image is a single white texel.
+; An asymmetric five-spoke fan with a noncyclic face order. Compare v4
+; bits for the center, boundary and edge vertices from both refinements.
+@t_loop_order = private unnamed_addr constant [24 x i8] c"phase6/loopsubdiv_order\00", align 1
+@s_loop_order_file = private unnamed_addr constant [30 x i8] c"build/test_p6_loop_order.pbrt\00", align 1
+@s_loop_order_scene = private unnamed_addr constant [223 x i8] c"WorldBegin\0AShape \22loopsubdiv\22 \22integer levels\22 2\0A    \22point3 P\22 [0.125 0 0.25  1.25 0 -0.375  0.5 1 0.625  -0.875 0.75 0.125  -0.5 -0.625 0.25  0.375 -0.875 0.375]\0A    \22integer indices\22 [3 4 0  0 2 3  1 2 0  4 5 0  0 5 1]\0A\00", align 1
+
+define internal void @check_loop_component(ptr %data, i32 %vertex, i32 %axis, i32 %expected32, i64 %expected64) nounwind {
+entry:
+  %v = getelementptr %struct.Vec3f, ptr %data, i32 %vertex
+  %component = getelementptr float, ptr %v, i32 %axis
+  %end = getelementptr %struct.Vec3f, ptr null, i32 1
+  %size = ptrtoint ptr %end to i64
+  %single = icmp eq i64 %size, 12
+  br i1 %single, label %fp32, label %fp64
+fp32:
+  %lo = load i32, ptr %component, align 4
+  %ok32 = icmp eq i32 %lo, %expected32
+  call void @p6_check(i1 %ok32)
+  ret void
+fp64:
+  %hi = load i64, ptr %component, align 4
+  %ok64 = icmp eq i64 %hi, %expected64
+  call void @p6_check(i1 %ok64)
+  ret void
+}
+
+define internal void @t_p6_loop_order() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_loop_order)
+  %file = call i32 @test_write_scene(ptr @s_loop_order_file, ptr @s_loop_order_scene)
+  %written = icmp ne i32 %file, 0
+  call void @p6_check(i1 %written)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_loop_order_file, ptr %sc)
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 10
+  %count = load i32, ptr %count_p, align 4
+  %one = icmp eq i32 %count, 1
+  %parsed = icmp ne i32 %status, 0
+  %ready = and i1 %one, %parsed
+  call void @p6_check(i1 %ready)
+  br i1 %ready, label %mesh, label %done
+mesh:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 9
+  %m = load ptr, ptr %mp, align 8
+  %ntp = getelementptr %struct.PbrtTriMesh, ptr %m, i32 0, i32 1
+  %pp = getelementptr %struct.PbrtTriMesh, ptr %m, i32 0, i32 2
+  %np = getelementptr %struct.PbrtTriMesh, ptr %m, i32 0, i32 3
+  %nv = load i32, ptr %m, align 4
+  %nt = load i32, ptr %ntp, align 4
+  %p = load ptr, ptr %pp, align 8
+  %n = load ptr, ptr %np, align 8
+  %vertices = icmp eq i32 %nv, 51
+  %faces = icmp eq i32 %nt, 80
+  %has_p = icmp ne ptr %p, null
+  %has_n = icmp ne ptr %n, null
+  %sizes = and i1 %vertices, %faces
+  %data = and i1 %has_p, %has_n
+  %valid = and i1 %sizes, %data
+  call void @p6_check(i1 %valid)
+  br i1 %valid, label %verify, label %done
+verify:
+  call void @check_loop_component(ptr %p, i32 0, i32 1, i32 1020054732, i64 4582862980812216727)
+  call void @check_loop_component(ptr %p, i32 1, i32 1, i32 1017957582, i64 4581737080905374108)
+  call void @check_loop_component(ptr %p, i32 7, i32 1, i32 3194556689, i64 13820740361466815011)
+  call void @check_loop_component(ptr %p, i32 17, i32 2, i32 1046765021, i64 4597202958063221692)
+  call void @check_loop_component(ptr %n, i32 0, i32 0, i32 1041017575, i64 4594117321981512232)
+  call void @check_loop_component(ptr %n, i32 6, i32 1, i32 1015455901, i64 4580394010875484597)
+  call void @check_loop_component(ptr %n, i32 7, i32 0, i32 3145643385, i64 13794480004365859708)
+  call void @check_loop_component(ptr %n, i32 17, i32 1, i32 3171534892, i64 13808380605168392077)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 @t_patch_map = private unnamed_addr constant [26 x i8] c"phase6/patch_emission_map\00", align 1
 @s_patch_file = private unnamed_addr constant [25 x i8] c"build/test_p6_patch.pbrt\00", align 1
 @s_patch_image = private unnamed_addr constant [24 x i8] c"build/test_p6_patch.pfm\00", align 1

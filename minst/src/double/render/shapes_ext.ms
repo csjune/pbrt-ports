@@ -738,6 +738,36 @@ pub fn loopsubdiv_build(verts_in: usize, nv_in: i32, idx_in: usize, ni_in: i32, 
     let lo: i32 = ffi.smax_i32(levels, 0)
     let lv: i32 = ffi.smin_i32(lo, 5)
     ffi.lml_mesh_loop_subdivide_f64(verts_in, nv_in, idx_in, (ni_in / 3) * 3, lv, out_v_p, out_nv_p, out_i_p, out_ni_p)
+    let idx = mem.load_usize(out_i_p)
+    let fallback = mem.load_usize(out_v_p)
+    if idx == 0 || fallback == 0 { return }
+    let final_nv = mem.load_i32(out_nv_p)
+    let final_ni = mem.load_i32(out_ni_p)
+    var stride = 1 as i32 << (lv * 2)
+    var ni = ni_in / 3 * 3
+    if ni as i64 * stride as i64 != final_ni as i64 || nv_in > final_nv { return }
+
+    // LML validates the mesh and builds the same four children as v4.
+    // Every fourth index is a parent index. Use these coarser views to
+    // apply the ordered v4 stencils without building another edge table.
+    let next_nv = mem.stack(4, 4)
+    var verts = verts_in
+    var nv = nv_in
+    loop {
+        let result = loop_pass(verts, nv, idx, ni, nv_in, stride, final_nv, next_nv)
+        if verts != verts_in { ffi.lml_free(verts) }
+        // Keep LML's original result for a non-manifold ring.
+        if result == 0 { return }
+        if stride == 1 {
+            ffi.lml_free(fallback)
+            mem.store_usize(out_v_p, result)
+            return
+        }
+        verts = result
+        nv = mem.load_i32(next_nv)
+        stride = stride / 4
+        ni = ni * 4
+    }
 }
 
 pub fn compute_smooth_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> usize {
@@ -745,10 +775,86 @@ pub fn compute_smooth_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> usi
     return result
 }
 
-// Exact Loop limit-surface unit tangent normals Normalize(Cross(T, S)) computed
-// from the subdivided mesh topology, with area-weighted face-normal fallback for
-// non-manifold or degenerate vertices. Matches v4/v4o/cs/c LoopSubdivide().
+// Center first, then one rounded product per neighbor in SDVertex::oneRing order.
+fn loop_weight(center: rec.Vec3f, ring: usize, count: i32, boundary: bool, limit: bool) -> rec.Vec3f {
+    let n = count as f64
+    if boundary {
+        let beta: f64 = if limit { 1.0 as f64 / 5.0 as f64 } else { 0.125 }
+        let first = codec.read_vec3f(ring)
+        let last = codec.read_vec3f(ring + (count - 1) as usize * layout.VEC3F_SIZE)
+        let c = linalg_shims.vec3_scale(center, 1.0 as f64 - 2.0 as f64 * beta)
+        let p = linalg_shims.vec3_add(c, linalg_shims.vec3_scale(first, beta))
+        return linalg_shims.vec3_add(p, linalg_shims.vec3_scale(last, beta))
+    }
+    let beta: f64 = if count == 3 { 0.1875 } else { 3.0 as f64 / (8.0 as f64 * n) }
+    let weight = if limit { 1.0 as f64 / (n + 3.0 as f64 / (8.0 as f64 * beta)) } else { beta }
+    var p = linalg_shims.vec3_scale(center, 1.0 as f64 - n * weight)
+    var j = 0 as i32
+    while j < count {
+        let v = codec.read_vec3f(ring + j as usize * layout.VEC3F_SIZE)
+        p = linalg_shims.vec3_add(p, linalg_shims.vec3_scale(v, weight))
+        j = j + 1
+    }
+    return p
+}
+
+// Each center child lists the three edge vertices in parent order. A
+// second visit replaces the boundary midpoint with the interior stencil.
+// The wedge buffer is now free to record the first opposite vertex.
+fn loop_edges(verts: usize, nv: i32, idx: usize, ni: i32, stride: i32, dest: usize, cap: i32, opposite: usize) -> i32 {
+    var cursor = nv
+    var face = 0 as i32
+    while face < ni {
+        let parent = idx + face as usize * stride as usize * 4
+        let child = parent + 9 as usize * stride as usize
+        var j = 0 as i32
+        while j < 3 {
+            let mid = mem.load_i32(child + j as usize * stride as usize)
+            if mid < nv || mid > cursor || mid >= cap { return 0 }
+            let a = mem.load_i32(parent + j as usize * stride as usize * 4)
+            let b = mem.load_i32(parent + ((j + 1) % 3) as usize * stride as usize * 4)
+            let c = mem.load_i32(parent + ((j + 2) % 3) as usize * stride as usize * 4)
+            let p = codec.read_vec3f(verts + a as usize * layout.VEC3F_SIZE)
+            let q = codec.read_vec3f(verts + b as usize * layout.VEC3F_SIZE)
+            let slot = opposite + (mid - nv) as usize * 4
+            let out = dest + mid as usize * layout.VEC3F_SIZE
+            if mid == cursor {
+                mem.store_i32(slot, c)
+                let sum = linalg_shims.vec3_add(linalg_shims.vec3_scale(p, 0.5), linalg_shims.vec3_scale(q, 0.5))
+                codec.write_vec3f(out, sum)
+                cursor = cursor + 1
+            } else {
+                let first = mem.load_i32(slot)
+                if first < 0 { return 0 }
+                mem.store_i32(slot, -1)
+                let r = codec.read_vec3f(verts + first as usize * layout.VEC3F_SIZE)
+                let s = codec.read_vec3f(verts + c as usize * layout.VEC3F_SIZE)
+                let pq = linalg_shims.vec3_add(linalg_shims.vec3_scale(p, 0.375), linalg_shims.vec3_scale(q, 0.375))
+                let pqr = linalg_shims.vec3_add(pq, linalg_shims.vec3_scale(r, 0.125))
+                codec.write_vec3f(out, linalg_shims.vec3_add(pqr, linalg_shims.vec3_scale(s, 0.125)))
+            }
+            j = j + 1
+        }
+        face = face + 3
+    }
+    return cursor
+}
+
+// For a standalone mesh every vertex is a control vertex.
 pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> usize {
+    return loopsubdiv_normals(verts, nv, idx, ni, nv)
+}
+
+pub fn loopsubdiv_normals(verts: usize, nv: i32, idx: usize, ni: i32, control_nv: i32) -> usize {
+    return loop_pass(verts, nv, idx, ni, control_nv, 1, nv, 0)
+}
+
+// Positions and limit tangents must use the same ordered one-ring.
+// Only normals use the face-normal fallback for degenerate vertices.
+fn loop_pass(verts: usize, nv: i32, idx: usize, ni: i32, control_nv: i32, stride: i32, final_nv: i32, next_nv: usize) -> usize {
+    let positions = next_nv != 0
+    if stride == 1 && nv != final_nv { return 0 }
+    let cap = if stride == 1 { nv } else { ffi.smin_i32(final_nv, nv + ni) }
     let s_acc: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let t_acc: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let fb_acc: usize = mem.stack(layout.VEC3F_SIZE, 8)
@@ -765,7 +871,7 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
     let nw64: i64 = nt as i64 * 3
     let nvp1_64: i64 = nv64 + 1
     let v3_sz: i64 = layout.VEC3F_SIZE as i64
-    let out_bytes: i64 = nv64 * v3_sz
+    let out_bytes: i64 = cap as i64 * v3_sz
     let i32_nv_b: i64 = nv64 << 2
     let i32_nvp1_b: i64 = nvp1_64 << 2
     let i32_nw_b: i64 = nw64 << 2
@@ -795,9 +901,9 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
             let d3: i64 = dt as i64 * 3
             let d3p1: i64 = d3 + 1
             let d3p2: i64 = d3 + 2
-            let dv0: i32 = mem.load_i32(idx + d3 as usize * 4)
-            let dv1: i32 = mem.load_i32(idx + d3p1 as usize * 4)
-            let dv2: i32 = mem.load_i32(idx + d3p2 as usize * 4)
+            let dv0: i32 = mem.load_i32(idx + d3 as usize * stride as usize * 4)
+            let dv1: i32 = mem.load_i32(idx + d3p1 as usize * stride as usize * 4)
+            let dv2: i32 = mem.load_i32(idx + d3p2 as usize * stride as usize * 4)
             let ok0: bool = dv0 as u32 < nv as u32
             let ok1: bool = dv1 as u32 < nv as u32
             let ok2: bool = dv2 as u32 < nv as u32
@@ -846,9 +952,9 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                     let f3: i64 = ft as i64 * 3
                     let f3p1: i64 = f3 + 1
                     let f3p2: i64 = f3 + 2
-                    let fv0: i32 = mem.load_i32(idx + f3 as usize * 4)
-                    let fv1: i32 = mem.load_i32(idx + f3p1 as usize * 4)
-                    let fv2: i32 = mem.load_i32(idx + f3p2 as usize * 4)
+                    let fv0: i32 = mem.load_i32(idx + f3 as usize * stride as usize * 4)
+                    let fv1: i32 = mem.load_i32(idx + f3p1 as usize * stride as usize * 4)
+                    let fv2: i32 = mem.load_i32(idx + f3p2 as usize * stride as usize * 4)
                     let c0p: usize = cur + fv0 as i64 as usize * 4
                     let c0: i32 = mem.load_i32(c0p)
                     mem.store_i32(c0p, c0 + 1)
@@ -870,6 +976,7 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                     let ft1: i32 = ft + 1
                     ft = ft1
                 }
+                var valid = true
                 while !(u >= nv) {
                     var visit_store_zero: bool = false
                     let u64_value: i64 = u as i64
@@ -914,7 +1021,11 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                             bm = bm1
                         }
                         if exit_bd_outer == 0 {
-                            var iw_cm: i32 = 0
+                            // v4 starts at the last incident face of each control vertex.
+                            // A new edge starts at the center child of its first face,
+                            // the third incident wedge. Refinement preserves that order.
+                            let start = if u < control_nv || udeg < 3 { udeg - 1 } else { 2 }
+                            var iw_cm: i32 = start
                             var iw_cnt: i32 = 0
                             var exit_walk_in_loop: i32 = 0
                             var iw_cnt1: i32 = 0
@@ -946,7 +1057,7 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                                     exit_walk_in_loop = 1
                                     break
                                 }
-                                if iw_m2 == 0 {
+                                if iw_m2 == start {
                                     exit_walk_in_loop = 2
                                     break
                                 }
@@ -962,7 +1073,9 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                                 }
                                 _ => {
                                     let in_man0: bool = iw_cnt1 == udeg
-                                    if in_man0 && (udeg >= 3) {
+                                    if in_man0 && udeg >= 3 && positions {
+                                        codec.write_vec3f(out_up, loop_weight(pu_v, ring, udeg, false, stride == 1))
+                                    } else if in_man0 && udeg >= 3 {
                                         codec.write_vec3f(s_acc, rec.zero_vec3f())
                                         codec.write_vec3f(t_acc, rec.zero_vec3f())
                                         let in_valf: f64 = udeg as f64
@@ -1033,7 +1146,9 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                                 bw_val = bw_cnt1
                             }
                             let bd_man0: bool = bw_val == (udeg + 1)
-                            if bd_man0 && (bw_val >= 2) {
+                            if bd_man0 && bw_val >= 2 && positions {
+                                codec.write_vec3f(out_up, loop_weight(pu_v, ring, bw_val, true, stride == 1))
+                            } else if bd_man0 && bw_val >= 2 {
                                 let b_last: i32 = bw_val - 1
                                 let br0: rec.Vec3f = codec.read_vec3f(ring)
                                 let brlast: rec.Vec3f = codec.read_vec3f(ring + b_last as i64 as usize * layout.VEC3F_SIZE)
@@ -1110,6 +1225,10 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                                 visit_fallback_init = true
                             }
                         }
+                        if visit_fallback_init && positions {
+                            valid = false
+                            break
+                        }
                         if visit_fallback_init {
                             codec.write_vec3f(fb_acc, rec.zero_vec3f())
                             var fm: i32 = 0
@@ -1139,10 +1258,15 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                         }
                     }
                     if visit_store_zero {
-                        codec.write_vec3f(out_up, rec.zero_vec3f())
+                        codec.write_vec3f(out_up, if positions { pu_v } else { rec.zero_vec3f() })
                     }
                     let u1: i32 = u + 1
                     u = u1
+                }
+                if valid && stride > 1 {
+                    let count = loop_edges(verts, nv, idx, ni, stride, out_n, cap, wnext)
+                    mem.store_i32(next_nv, count)
+                    valid = count != 0
                 }
                 ffi.lml_free(deg)
                 ffi.lml_free(off)
@@ -1150,6 +1274,10 @@ pub fn loopsubdiv_limit_normals(verts: usize, nv: i32, idx: usize, ni: i32) -> u
                 ffi.lml_free(wnext)
                 ffi.lml_free(wprev)
                 ffi.lml_free(ring)
+                if !valid {
+                    ffi.lml_free(out_n)
+                    return 0
+                }
                 return out_n
             }
         }

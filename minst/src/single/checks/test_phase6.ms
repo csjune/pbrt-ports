@@ -2453,6 +2453,37 @@ fn t_p6_hot_blp() {
     p6_end()
 }
 
+// An asymmetric five-spoke fan with a noncyclic face order. Compare v4
+// bits for the center, boundary and edge vertices from both refinements.
+fn t_p6_loop_order() {
+    p6_begin(mem.literal("phase6/loopsubdiv_order"))
+    let file = mem.literal("build/test_p6_loop_order.pbrt")
+    p6_check(scene_files.write_text(file, mem.literal("WorldBegin\nShape \"loopsubdiv\" \"integer levels\" 2\n    \"point3 P\" [0.125 0 0.25  1.25 0 -0.375  0.5 1 0.625  -0.875 0.75 0.125  -0.5 -0.625 0.25  0.375 -0.875 0.375]\n    \"integer indices\" [3 4 0  0 2 3  1 2 0  4 5 0  0 5 1]\n")) != 0)
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let ready = parser.parse_scene_file(file, sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_MESHES) == 1
+    p6_check(ready)
+    if ready {
+        let mesh = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+        let p = mem.load_usize(mesh + layout.PBRT_TRI_MESH_POSITIONS)
+        let n = mem.load_usize(mesh + layout.PBRT_TRI_MESH_NORMALS)
+        let valid = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS) == 51 && mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS) == 80 && p != 0 && n != 0
+        p6_check(valid)
+        if valid {
+            p6_check(codec.read_vec3f(p).y == mem.f32_from_bits(0x3CCCCCCC))
+            p6_check(codec.read_vec3f(p + 1 as usize * layout.VEC3F_SIZE).y == mem.f32_from_bits(0x3CACCCCE))
+            p6_check(codec.read_vec3f(p + 7 as usize * layout.VEC3F_SIZE).y == mem.f32_from_bits(0xBE691111))
+            p6_check(codec.read_vec3f(p + 17 as usize * layout.VEC3F_SIZE).z == mem.f32_from_bits(0x3E645DDD))
+            p6_check(codec.read_vec3f(n).x == mem.f32_from_bits(0x3E0CAAE7))
+            p6_check(codec.read_vec3f(n + 6 as usize * layout.VEC3F_SIZE).y == mem.f32_from_bits(0x3C86A09D))
+            p6_check(codec.read_vec3f(n + 7 as usize * layout.VEC3F_SIZE).x == mem.f32_from_bits(0xBB7EB579))
+            p6_check(codec.read_vec3f(n + 17 as usize * layout.VEC3F_SIZE).y == mem.f32_from_bits(0xBD09C82C))
+        }
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn patch_map_sample(ctx: usize) -> rec.Vec2f {
     return rec.Vec2f { x: 0.5, y: 0.75 }
 }
@@ -2601,6 +2632,7 @@ pub fn test_phase6_all() {
     t_p6_io()
     t_p6_accel()
     t_p6_shapes()
+    t_p6_loop_order()
     t_p6_patch_map()
     t_p6_mats()
     t_p6_image_scale()

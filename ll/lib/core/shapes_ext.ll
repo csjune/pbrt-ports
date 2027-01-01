@@ -1226,12 +1226,69 @@ declare void @lml_mesh_loop_subdivide(ptr, i32, ptr, i32, i32, ptr, ptr, ptr, pt
 
 define dso_local void @pbrt_loopsubdiv_build(ptr %verts_in, i32 %nv_in, ptr %idx_in, i32 %ni_in, i32 %levels, ptr %out_v_p, ptr %out_nv_p, ptr %out_i_p, ptr %out_ni_p) nounwind alwaysinline {
 entry:
+  %next_nv = alloca i32, align 4
   ; Preserve the renderer's level range and ignore partial trailing triples.
   %lo = call i32 @llvm.smax.i32(i32 %levels, i32 0)
   %lv = call i32 @llvm.smin.i32(i32 %lo, i32 5)
   %nt = sdiv i32 %ni_in, 3
   %ni = mul i32 %nt, 3
   call void @lml_mesh_loop_subdivide(ptr %verts_in, i32 %nv_in, ptr %idx_in, i32 %ni, i32 %lv, ptr %out_v_p, ptr %out_nv_p, ptr %out_i_p, ptr %out_ni_p)
+  %idx = load ptr, ptr %out_i_p, align 8
+  %fallback = load ptr, ptr %out_v_p, align 8
+  %final_nv = load i32, ptr %out_nv_p, align 4
+  %final_ni = load i32, ptr %out_ni_p, align 4
+  %has_i = icmp ne ptr %idx, null
+  %has_v = icmp ne ptr %fallback, null
+  %has_mesh = and i1 %has_i, %has_v
+  %shift = mul i32 %lv, 2
+  %step = shl i32 1, %shift
+  %ni64 = sext i32 %ni to i64
+  %step64 = zext i32 %step to i64
+  %required = mul i64 %ni64, %step64
+  %final_ni64 = sext i32 %final_ni to i64
+  %ok1 = icmp eq i64 %required, %final_ni64
+  %ok2 = icmp sle i32 %nv_in, %final_nv
+  %ok3 = and i1 %ok1, %ok2
+  %ok = and i1 %has_mesh, %ok3
+  br i1 %ok, label %refine, label %done
+
+; LML validates the mesh and builds the same four children as v4.
+; Every fourth index is a parent index. Use these coarser views to
+; apply the ordered v4 stencils without building another edge table.
+refine:
+  %verts = phi ptr [ %verts_in, %entry ], [ %result, %advance ]
+  %nv = phi i32 [ %nv_in, %entry ], [ %new_nv, %advance ]
+  %count = phi i32 [ %ni, %entry ], [ %new_count, %advance ]
+  %stride = phi i32 [ %step, %entry ], [ %new_stride, %advance ]
+  %result = call ptr @loop_pass(ptr %verts, i32 %nv, ptr %idx, i32 %count, i32 %nv_in, i32 %stride, i32 %final_nv, ptr %next_nv)
+  %borrowed = icmp eq ptr %verts, %verts_in
+  br i1 %borrowed, label %check, label %release
+
+release:
+  call void @lml_free(ptr %verts)
+  br label %check
+
+check:
+  ; Keep LML's original result for a non-manifold ring.
+  %bad = icmp eq ptr %result, null
+  br i1 %bad, label %done, label %complete
+
+complete:
+  %last = icmp eq i32 %stride, 1
+  br i1 %last, label %replace, label %advance
+
+advance:
+  %new_nv = load i32, ptr %next_nv, align 4
+  %new_count = mul i32 %count, 4
+  %new_stride = lshr i32 %stride, 2
+  br label %refine
+
+replace:
+  call void @lml_free(ptr %fallback)
+  store ptr %result, ptr %out_v_p, align 8
+  br label %done
+
+done:
   ret void
 }
 
@@ -1246,11 +1303,170 @@ entry:
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @pbrt_cpu_sinf(float) nounwind memory(none)
 
-; Exact Loop limit-surface unit tangent normals Normalize(Cross(T, S)) computed
-; from the subdivided mesh topology, with area-weighted face-normal fallback for
-; non-manifold or degenerate vertices. Matches v4/v4o/cs/c LoopSubdivide().
+; Center first, then one rounded product per neighbor in SDVertex::oneRing order.
+define internal %struct.Vec3f @loop_weight(%struct.Vec3f %center, ptr captures(none) %ring, i32 %count, i1 %boundary, i1 %limit) nounwind memory(argmem: read) {
+entry:
+  %valence = select i1 %boundary, i32 2, i32 %count
+  %n = sitofp i32 %valence to float
+  %three = icmp eq i32 %count, 3
+  %eight_n = fmul float 8.0, %n
+  %general = fdiv float 3.0, %eight_n
+  %beta = select i1 %three, float 0.1875, float %general
+  %eight_beta = fmul float 8.0, %beta
+  %ratio = fdiv float 3.0, %eight_beta
+  %denom = fadd float %n, %ratio
+  %gamma = fdiv float 1.0, %denom
+  %fifth = fdiv float 1.0, 5.0
+  %b_weight = select i1 %limit, float %fifth, float 0.125
+  %i_weight = select i1 %limit, float %gamma, float %beta
+  %weight = select i1 %boundary, float %b_weight, float %i_weight
+  %total = fmul float %n, %weight
+  %self = fsub float 1.0, %total
+  %initial = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %center, float %self)
+  %last = sub i32 %count, 1
+  %step = select i1 %boundary, i32 %last, i32 1
+  br label %accumulate
+
+accumulate:
+  %j = phi i32 [ 0, %entry ], [ %next, %accumulate ]
+  %p = phi %struct.Vec3f [ %initial, %entry ], [ %sum, %accumulate ]
+  %slot = getelementptr %struct.Vec3f, ptr %ring, i32 %j
+  %v = load %struct.Vec3f, ptr %slot, align 4
+  %term = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v, float %weight)
+  %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %term)
+  %next = add i32 %j, %step
+  %more = icmp slt i32 %next, %count
+  br i1 %more, label %accumulate, label %done
+
+done:
+  ret %struct.Vec3f %sum
+}
+
+; Each center child lists the three edge vertices in parent order. A
+; second visit replaces the boundary midpoint with the interior stencil.
+; The wedge buffer is now free to record the first opposite vertex.
+define internal i32 @loop_edges(ptr captures(none) %verts, i32 %nv, ptr captures(none) %idx, i32 %ni, i32 %stride, ptr captures(none) %dest, i32 %cap, ptr captures(none) %opposite) nounwind memory(argmem: readwrite) {
+entry:
+  %step = lshr i32 %stride, 2
+  %center = mul i32 %step, 9
+  br label %face
+
+face:
+  %f = phi i32 [ 0, %entry ], [ %f1, %advance ]
+  %n = phi i32 [ %nv, %entry ], [ %count, %advance ]
+  %start = mul i32 %f, %stride
+  %parent = getelementptr i32, ptr %idx, i32 %start
+  %child = getelementptr i32, ptr %parent, i32 %center
+  br label %edge
+
+edge:
+  %j = phi i32 [ 0, %face ], [ %j1, %store ]
+  %cursor = phi i32 [ %n, %face ], [ %count, %store ]
+  %offset = mul i32 %j, %step
+  %mid_p = getelementptr i32, ptr %child, i32 %offset
+  %mid = load i32, ptr %mid_p, align 4
+  %in_bounds = icmp ult i32 %mid, %cap
+  %fresh = icmp sge i32 %mid, %nv
+  %ordered = icmp sle i32 %mid, %cursor
+  %valid = and i1 %fresh, %ordered
+  %ok = and i1 %in_bounds, %valid
+  br i1 %ok, label %vertices, label %fail
+
+vertices:
+  %j1 = add i32 %j, 1
+  %j2 = add i32 %j, 2
+  %next = urem i32 %j1, 3
+  %prev = urem i32 %j2, 3
+  %ia = mul i32 %j, %stride
+  %ib = mul i32 %next, %stride
+  %ic = mul i32 %prev, %stride
+  %ap = getelementptr i32, ptr %parent, i32 %ia
+  %bp = getelementptr i32, ptr %parent, i32 %ib
+  %cp = getelementptr i32, ptr %parent, i32 %ic
+  %a = load i32, ptr %ap, align 4
+  %b = load i32, ptr %bp, align 4
+  %c = load i32, ptr %cp, align 4
+  %pp = getelementptr %struct.Vec3f, ptr %verts, i32 %a
+  %qp = getelementptr %struct.Vec3f, ptr %verts, i32 %b
+  %p = load %struct.Vec3f, ptr %pp, align 4
+  %q = load %struct.Vec3f, ptr %qp, align 4
+  %edge_id = sub i32 %mid, %nv
+  %slot = getelementptr i32, ptr %opposite, i32 %edge_id
+  %new = icmp eq i32 %mid, %cursor
+  br i1 %new, label %boundary, label %seen
+
+boundary:
+  store i32 %c, ptr %slot, align 4
+  %half_p = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %p, float 0.5)
+  %half_q = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %q, float 0.5)
+  %midpoint = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %half_p, %struct.Vec3f %half_q)
+  %cursor1 = add i32 %cursor, 1
+  br label %store
+
+seen:
+  %first = load i32, ptr %slot, align 4
+  %pair = icmp sge i32 %first, 0
+  br i1 %pair, label %interior, label %fail
+
+interior:
+  store i32 -1, ptr %slot, align 4
+  %rp = getelementptr %struct.Vec3f, ptr %verts, i32 %first
+  %sp = getelementptr %struct.Vec3f, ptr %verts, i32 %c
+  %r = load %struct.Vec3f, ptr %rp, align 4
+  %s = load %struct.Vec3f, ptr %sp, align 4
+  %wp = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %p, float 0.375)
+  %wq = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %q, float 0.375)
+  %wr = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %r, float 0.125)
+  %ws = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %s, float 0.125)
+  %pq = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %wp, %struct.Vec3f %wq)
+  %pqr = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pq, %struct.Vec3f %wr)
+  %pqrs = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pqr, %struct.Vec3f %ws)
+  br label %store
+
+store:
+  %count = phi i32 [ %cursor1, %boundary ], [ %cursor, %interior ]
+  %point = phi %struct.Vec3f [ %midpoint, %boundary ], [ %pqrs, %interior ]
+  %out = getelementptr %struct.Vec3f, ptr %dest, i32 %mid
+  store %struct.Vec3f %point, ptr %out, align 4
+  %more = icmp ult i32 %j1, 3
+  br i1 %more, label %edge, label %advance
+
+advance:
+  %f1 = add i32 %f, 3
+  %again = icmp slt i32 %f1, %ni
+  br i1 %again, label %face, label %done
+
+done:
+  ret i32 %count
+
+fail:
+  ret i32 0
+}
+
+; For a standalone mesh every vertex is a control vertex.
 define dso_local ptr @pbrt_loopsubdiv_limit_normals(ptr %verts, i32 %nv, ptr %idx, i32 %ni) nounwind {
 entry:
+  %result = call ptr @pbrt_loopsubdiv_normals(ptr %verts, i32 %nv, ptr %idx, i32 %ni, i32 %nv)
+  ret ptr %result
+}
+
+define dso_local ptr @pbrt_loopsubdiv_normals(ptr %verts, i32 %nv, ptr %idx, i32 %ni, i32 %control_nv) nounwind {
+entry:
+  %result = call ptr @loop_pass(ptr %verts, i32 %nv, ptr %idx, i32 %ni, i32 %control_nv, i32 1, i32 %nv, ptr null)
+  ret ptr %result
+}
+
+; Positions and limit tangents must use the same ordered one-ring.
+; Only normals use the face-normal fallback for degenerate vertices.
+define internal ptr @loop_pass(ptr %verts, i32 %nv, ptr %idx, i32 %ni, i32 %control_nv, i32 %stride, i32 %final_nv, ptr %next_nv) nounwind {
+entry:
+  %positions = icmp ne ptr %next_nv, null
+  %limit = icmp eq i32 %stride, 1
+  %mismatch = icmp ne i32 %nv, %final_nv
+  %wrong_count = and i1 %limit, %mismatch
+  %max_nv = add i32 %nv, %ni
+  %cap = call i32 @llvm.smin.i32(i32 %max_nv, i32 %final_nv)
+  %stride64 = zext i32 %stride to i64
   %s_acc = alloca %struct.Vec3f, align 8
   %t_acc = alloca %struct.Vec3f, align 8
   %fb_acc = alloca %struct.Vec3f, align 8
@@ -1261,7 +1477,8 @@ entry:
   %nt_bad = icmp sle i32 %nt, 0
   %bad0 = or i1 %v_null, %i_null
   %bad1 = or i1 %nv_bad, %nt_bad
-  %bad = or i1 %bad0, %bad1
+  %invalid = or i1 %bad0, %bad1
+  %bad = or i1 %invalid, %wrong_count
   br i1 %bad, label %ret_null, label %alloc_bufs
 
 alloc_bufs:
@@ -1271,7 +1488,9 @@ alloc_bufs:
   %nvp1_64 = add i64 %nv64, 1
   %v3_sz_p = getelementptr %struct.Vec3f, ptr null, i64 1
   %v3_sz = ptrtoint ptr %v3_sz_p to i64
-  %out_bytes = mul i64 %nv64, %v3_sz
+  %cap64 = sext i32 %cap to i64
+  %capacity = select i1 %limit, i64 %nv64, i64 %cap64
+  %out_bytes = mul i64 %capacity, %v3_sz
   %i32_nv_b = shl i64 %nv64, 2
   %i32_nvp1_b = shl i64 %nvp1_64, 2
   %i32_nw_b = shl i64 %nw64, 2
@@ -1310,9 +1529,10 @@ deg_loop:
 
 deg_step:
   %dt64 = sext i32 %dt to i64
-  %d3 = mul i64 %dt64, 3
-  %d3p1 = add i64 %d3, 1
-  %d3p2 = add i64 %d3, 2
+  %dbase = mul i64 %dt64, 3
+  %d3 = mul i64 %dbase, %stride64
+  %d3p1 = add i64 %d3, %stride64
+  %d3p2 = add i64 %d3p1, %stride64
   %dp0 = getelementptr i32, ptr %idx, i64 %d3
   %dp1 = getelementptr i32, ptr %idx, i64 %d3p1
   %dp2 = getelementptr i32, ptr %idx, i64 %d3p2
@@ -1385,9 +1605,10 @@ fill_loop:
 
 fill_step:
   %ft64 = sext i32 %ft to i64
-  %f3 = mul i64 %ft64, 3
-  %f3p1 = add i64 %f3, 1
-  %f3p2 = add i64 %f3, 2
+  %fbase = mul i64 %ft64, 3
+  %f3 = mul i64 %fbase, %stride64
+  %f3p1 = add i64 %f3, %stride64
+  %f3p2 = add i64 %f3p1, %stride64
   %fp0 = getelementptr i32, ptr %idx, i64 %f3
   %fp1 = getelementptr i32, ptr %idx, i64 %f3p1
   %fp2 = getelementptr i32, ptr %idx, i64 %f3p2
@@ -1434,7 +1655,7 @@ fill_step:
 vert_loop:
   %u = phi i32 [ 0, %fill_loop ], [ %u1, %vert_next ]
   %u_done = icmp sge i32 %u, %nv
-  br i1 %u_done, label %cleanup_ok, label %vert_start
+  br i1 %u_done, label %finish_vertices, label %vert_start
 
 vert_start:
   %u64 = sext i32 %u to i64
@@ -1450,7 +1671,8 @@ vert_start:
   br i1 %no_faces, label %store_zero, label %find_bd_init
 
 store_zero:
-  store %struct.Vec3f zeroinitializer, ptr %out_up, align 4
+  %isolated = select i1 %positions, %struct.Vec3f %pu_v, %struct.Vec3f zeroinitializer
+  store %struct.Vec3f %isolated, ptr %out_up, align 4
   br label %vert_next
 
 ; Detect whether vertex u lies on a boundary: a wedge m has no neighbor across (u, w_next[m])
@@ -1551,7 +1773,10 @@ walk_bd_done:
   %bd_man0 = icmp eq i32 %bw_val, %bd_exp
   %bd_man1 = icmp sge i32 %bw_val, 2
   %bd_man = and i1 %bd_man0, %bd_man1
-  br i1 %bd_man, label %bd_tangents, label %fallback_init
+  br i1 %bd_man, label %boundary_ring, label %fallback_init
+
+boundary_ring:
+  br i1 %positions, label %weighted, label %bd_tangents
 
 bd_tangents:
   %b_last = sub i32 %bw_val, 1
@@ -1646,12 +1871,19 @@ bd_v5_neg:
   store %struct.Vec3f %bt_neg, ptr %t_acc, align 4
   br label %emit_limit_n
 
-; --- Interior one-ring walk starting from wedge 0 (matches SDVertex::oneRing) ---
+; v4 starts at the last incident face of each control vertex. A new edge
+; starts at the center child of its first face, the third incident wedge.
+; Refinement preserves that order.
 walk_interior_init:
+  %control = icmp slt i32 %u, %control_nv
+  %short = icmp slt i32 %udeg, 3
+  %use_last = or i1 %control, %short
+  %last_wedge = sub i32 %udeg, 1
+  %start = select i1 %use_last, i32 %last_wedge, i32 2
   br label %walk_in_loop
 
 walk_in_loop:
-  %iw_cm = phi i32 [ 0, %walk_interior_init ], [ %iw_m2, %walk_in_found ]
+  %iw_cm = phi i32 [ %start, %walk_interior_init ], [ %iw_m2, %walk_in_found ]
   %iw_cnt = phi i32 [ 0, %walk_interior_init ], [ %iw_cnt1, %walk_in_found ]
   %iw_ok = icmp slt i32 %iw_cnt, %udeg
   br i1 %iw_ok, label %walk_in_push, label %walk_in_done
@@ -1688,14 +1920,24 @@ walk_in_snext:
   br label %walk_in_search
 
 walk_in_found:
-  %iw_back0 = icmp eq i32 %iw_m2, 0
+  %iw_back0 = icmp eq i32 %iw_m2, %start
   br i1 %iw_back0, label %walk_in_closed, label %walk_in_loop
 
 walk_in_closed:
   %in_man0 = icmp eq i32 %iw_cnt1, %udeg
   %in_man1 = icmp sge i32 %udeg, 3
   %in_man = and i1 %in_man0, %in_man1
-  br i1 %in_man, label %in_tangents_init, label %fallback_init
+  br i1 %in_man, label %interior_ring, label %fallback_init
+
+interior_ring:
+  br i1 %positions, label %weighted, label %in_tangents_init
+
+weighted:
+  %count = phi i32 [ %udeg, %interior_ring ], [ %bw_val, %boundary_ring ]
+  %boundary = phi i1 [ false, %interior_ring ], [ true, %boundary_ring ]
+  %value = call %struct.Vec3f @loop_weight(%struct.Vec3f %pu_v, ptr %ring, i32 %count, i1 %boundary, i1 %limit)
+  store %struct.Vec3f %value, ptr %out_up, align 4
+  br label %vert_next
 
 walk_in_abort:
   br label %fallback_init
@@ -1751,11 +1993,14 @@ store_limit_n:
 
 ; --- Area-weighted face-normal fallback for non-manifold or degenerate vertices ---
 fallback_init:
+  br i1 %positions, label %invalid_ring, label %face_fallback
+
+face_fallback:
   store %struct.Vec3f zeroinitializer, ptr %fb_acc, align 4
   br label %fallback_loop
 
 fallback_loop:
-  %fm = phi i32 [ 0, %fallback_init ], [ %fm1, %fallback_step ]
+  %fm = phi i32 [ 0, %face_fallback ], [ %fm1, %fallback_step ]
   %fm_done = icmp sge i32 %fm, %udeg
   br i1 %fm_done, label %fallback_emit, label %fallback_step
 
@@ -1795,6 +2040,19 @@ fallback_store_norm:
 vert_next:
   %u1 = add i32 %u, 1
   br label %vert_loop
+
+finish_vertices:
+  br i1 %limit, label %cleanup_ok, label %refine_edges
+
+refine_edges:
+  %new_count = call i32 @loop_edges(ptr %verts, i32 %nv, ptr %idx, i32 %ni, i32 %stride, ptr %out_n, i32 %cap, ptr %wnext)
+  store i32 %new_count, ptr %next_nv, align 4
+  %valid = icmp ne i32 %new_count, 0
+  br i1 %valid, label %cleanup_ok, label %invalid_ring
+
+invalid_ring:
+  call void @lml_free(ptr %ring)
+  br label %fail_oom
 
 cleanup_ok:
   call void @lml_free(ptr %deg)

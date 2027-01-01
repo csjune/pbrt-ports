@@ -131,10 +131,11 @@ The checks exposed these independently tested paths.
 - Light transport — separate radiance and sampling maps ([#381](https://github.com/csjune/pbrt-ports/issues/381)), wavelengths in BDPT and MLT ([#382](https://github.com/csjune/pbrt-ports/issues/382)) and light-tree power estimates ([#383](https://github.com/csjune/pbrt-ports/issues/383)).
 - Mesh inputs — failed PLY loads ([#388](https://github.com/csjune/pbrt-ports/issues/388)), empty shapes ([#389](https://github.com/csjune/pbrt-ports/issues/389)) and unsupported faces ([#390](https://github.com/csjune/pbrt-ports/issues/390)). The [mesh CLI checks](../tools/check_mesh_cli.py) cover missing assets and filtered faces separately from the four profiled stages.
 
-One reproducible camera defect remains outside the configurations above.
-If an extremely narrow mask blocks every complete pair of lens probes,
-v4, v4o, cpp and C# can return a nonfinite screen-space derivative.
-See [#387](https://github.com/csjune/pbrt-ports/issues/387) for the input and the results in each precision.
+Separate camera tests cover a narrow aperture outside the configurations above.
+Only complete lens probes contribute to the minimum ray differentials.
+If all 512 probes are blocked or incomplete, the camera uses zero for both axes.
+The tests also check that a mix of complete and incomplete probes retains a
+finite, nonzero footprint. See [#387](https://github.com/csjune/pbrt-ports/issues/387).
 
 ## Reproduction and scope
 

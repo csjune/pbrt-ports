@@ -80,6 +80,27 @@ class ChangedPorts(unittest.TestCase):
                         moved = dict(status='renamed', filename=new, previous_filename=old)
                         self.assertEqual(self.selected(event, caller, [moved]), expected)
 
+    def test_shared_image_fixtures(self):
+        cases = {
+            'll/tests/data/triangle-filter.ptx': {'ll', 'c', 'zig', 'v4o', 'cpp'},
+            'll/tests/data/quad-filter.ptx': {'ll', 'c', 'zig', 'v4o', 'cpp'},
+            'll/tests/data/rgb-filter.ptx': {'ll', 'v4o', 'cpp'},
+            'll/tests/data/quad-tiled.ptx': {'ll', 'c', 'zig'},
+            'll/tests/data/comp_piz.exr': {'ll', 'c', 'zig', 'cs', 'cpp'},
+            'll/tests/data/comp_dwaa_v2.exr': {'ll', 'c', 'zig', 'cs'},
+            'll/tests/data/invalid.exr': {'ll', 'c', 'zig'},
+            'll/tests/data/measured.bsdf': {'ll', 'c', 'zig', 'cs'},
+            'cs/tests/Pbrt.Tests/Data/piz16.exr': {'cs', 'll', 'c', 'zig', 'cpp'},
+            'cs/tests/Pbrt.Tests/Data/dwaa-idct.exr': {'cs', 'll', 'c', 'zig'},
+            'cs/tests/Pbrt.Tests/Data/b44-plinear.exr': {'cs', 'c', 'zig'},
+            'cs/tests/Pbrt.Tests/Data/unrelated.exr': {'cs'},
+        }
+        for caller in ('ci.yml', 'macos.yml'):
+            for filename, expected in cases.items():
+                with self.subTest(caller=caller, filename=filename):
+                    files = [dict(status='modified', filename=filename)]
+                    self.assertEqual(self.selected('push', caller, files), expected)
+
     def test_ordinary_paths(self):
         for event in ('push', 'pull_request'):
             for caller in ('ci.yml', 'macos.yml'):

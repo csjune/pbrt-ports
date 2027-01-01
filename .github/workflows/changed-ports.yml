@@ -98,6 +98,19 @@ jobs:
           changed '^(ll/|tools/check_companion_cli\.py$)' && ll=true || true
           changed '^(v4$|v4o/|cpp/tools/check_test_inventory\.py$)' && v4o=true || true
           changed '^cpp/' && cpp=true || true
+          # Unit suites also consume fixtures maintained by other ports.
+          if changed '^ll/tests/data/(triangle|quad|rgb)-filter\.ptx$'; then
+            cpp=true
+            v4o=true
+          fi
+          changed '^ll/tests/data/(comp_(piz|dwaa_v[12])\.exr|measured\.bsdf)$' && cs=true || true
+          changed '^(ll/tests/data/comp_piz|cs/tests/Pbrt\.Tests/Data/piz16)\.exr$' && cpp=true || true
+          changed '^cs/tests/Pbrt\.Tests/Data/(dwaa-(idct|rgba|tiled-layers)|dwab-y|multipart|piz16)\.exr$' && ll=true || true
+          if changed '^ll/tests/data/((test|triangle-filter|quad-filter|quad-tiled)\.ptx|(comp_(piz|dwaa_v[12])|invalid)\.exr|measured\.bsdf)$' ||
+             changed '^cs/tests/Pbrt\.Tests/Data/(dwaa-idct|dwab-y|b44-plinear|piz16)\.exr$'; then
+            c=true
+            zig=true
+          fi
           if changed '^(data/math/cpu/|tools/(cpu_math/|(test|check)_cpu_math\.py$))'; then
             v4o=true
             cpp=true

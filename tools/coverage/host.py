@@ -110,14 +110,27 @@ def main():
     parser.add_argument('out', type=Path, help='new results directory')
     parser.add_argument('--merge', type=Path, help='previous results for this build')
     parser.add_argument('--reference', type=Path)
+    parser.add_argument('--suite', choices=('baseline', 'additional', 'all', 'production'), default='all')
+    parser.add_argument('--scenes', type=Path, help='verified asset root for the production suite')
+    parser.add_argument('--diagnostics', action='store_true')
     parser.add_argument('--case', action='append', default=[])
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--timeout', type=int, default=120)
+    parser.add_argument('--timeout', type=int, default=600)
     args = parser.parse_args()
     args.renderer = args.renderer.resolve(strict=True)
     args.out = args.out.resolve()
-    cmd = [HERE / 'run.py', args.renderer, '--manifest', args.out / 'manifest.json',
-           '--jobs', str(args.jobs), '--timeout', str(args.timeout)]
+    production = args.suite == 'production'
+    if production != bool(args.scenes) or (production and args.diagnostics):
+        parser.error('use --scenes only and always with --suite production, without --diagnostics')
+    cmd = [HERE / ('production.py' if production else 'run.py'), args.renderer,
+           '--manifest', args.out / 'manifest.json', '--jobs', str(args.jobs),
+           '--timeout', str(args.timeout)]
+    if production:
+        cmd.extend(['--scenes', args.scenes.resolve(strict=True)])
+    else:
+        cmd.extend(['--suite', args.suite])
+        if args.diagnostics:
+            cmd.append('--diagnostics')
     if args.bits == 64:
         cmd.append('--fp64')
     if args.reference:

@@ -10,9 +10,12 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_render_parity import SHUTTER_CASES, check_mask, difference, select
+from check_render_parity import (FEATURE_CONTROLS, SHUTTER_CASES, check_feature_response,
+                                 check_mask, difference, preview_replay, select)
 from check_sppm import render
-from render_cases import cases, write_maps
+from render_cases import additional_cases, baseline_cases, cases, write_maps
+
+SUITES = {'all': cases, 'baseline': baseline_cases, 'additional': additional_cases}
 
 
 def exercise(case, renderer, reference, timeout):
@@ -21,22 +24,30 @@ def exercise(case, renderer, reference, timeout):
         write_maps(root)
         for name, data in case.files:
             (root / name).write_bytes(data if isinstance(data, bytes) else data.encode('utf-8'))
-        (root / 'scene.pbrt').write_text(case.text, encoding='utf-8')
-
-        def frame(exe, seed):
-            return render(exe, root, 1, *case.size, seed=seed, flags=('--quiet', *case.flags),
-                          allow_black=case.name.startswith(SHUTTER_CASES), timeout=timeout)
-
         rows = []
         for seed in case.seeds:
+            def frame(exe, threads=1, scene=case.text, flags=case.flags):
+                (root / 'scene.pbrt').write_text(scene, encoding='utf-8')
+                return render(exe, root, threads, *case.size, seed=seed, flags=('--quiet', *flags),
+                              allow_black=case.name.startswith(SHUTTER_CASES), timeout=timeout)
+
             try:
-                image = frame(renderer, seed)
+                image = frame(renderer)
                 if case.mask:
                     check_mask(image, case.mask)
                 if reference:
-                    error = difference(frame(reference, seed), image, *case.size)
+                    error = difference(frame(reference), image, *case.size)
                     if error:
                         raise ValueError(error)
+                if case.name.startswith(FEATURE_CONTROLS) and case.control and case.contrast:
+                    check_feature_response(case, image, frame(renderer, scene=case.control),
+                                           frame(renderer, scene=case.contrast))
+                if case.name.startswith('preview/') and '--wavefront' in case.flags and case.replay:
+                    saved, preview = preview_replay(frame, renderer, case)
+                    for label, pixels in (('saved', saved), ('preview', preview)):
+                        error = difference(image, pixels, *case.size)
+                        if error:
+                            raise ValueError(f'{label}: {error}')
             except Exception as exc:
                 raise RuntimeError(f'{case.name} seed={seed}: {exc}') from exc
             rows.append([case.name, seed, *case.size, sha256(image).hexdigest()])
@@ -48,15 +59,32 @@ def digest(rows):
     return sha256(json.dumps(sorted(rows), separators=(',', ':')).encode()).hexdigest()
 
 
+def diagnostics(renderer, fp64, timeout):
+    from check_film_cli import check_pfm_precision, check_spectral_sppm
+    from conversions import convert
+    from outputs import diagnostics as output_checks
+
+    if not __debug__:
+        raise ValueError('Diagnostics require Python assertions')
+    with TemporaryDirectory() as tmp:
+        check_pfm_precision(renderer, Path(tmp), timeout)
+        check_spectral_sppm(renderer, Path(tmp), timeout=timeout)
+    return dict(pfm_precision=True, spectral_sppm_rejected=True, conversions=convert(renderer, timeout),
+                **output_checks(renderer, fp64, timeout))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('renderer', type=Path)
     parser.add_argument('--reference', type=Path, help='also check each frame against this build')
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--fp64', action='store_true')
+    parser.add_argument('--suite', choices=SUITES, default='all')
+    parser.add_argument('--diagnostics', action='store_true',
+                        help='also check film precision, EXR, MSE curves and scene conversions')
     parser.add_argument('--case', action='append', default=[], help='repeatable case name or glob')
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--timeout', type=int, default=120, help='seconds per render')
+    parser.add_argument('--timeout', type=int, default=600, help='seconds per render')
     args = parser.parse_args()
     if args.jobs < 1 or args.timeout < 1:
         parser.error('jobs and timeout must be positive')
@@ -64,23 +92,39 @@ def main():
     reference = args.reference and args.reference.resolve(strict=True)
     if reference and reference.samefile(renderer):
         parser.error('reference and candidate must be distinct')
-    selected = select(cases(args.fp64), args.case)
+    if args.manifest.resolve() in (renderer, reference):
+        parser.error('the manifest must be distinct from both executables')
+    selected = select(SUITES[args.suite](args.fp64), args.case)
     if len({case.name for case in selected}) != len(selected):
         parser.error('duplicate case names')
 
     def run(case):
-        return exercise(case, renderer, reference, args.timeout)
+        try:
+            return exercise(case, renderer, reference, args.timeout)
+        except RuntimeError as error:
+            return str(error)
 
-    rows = []
+    rows, errors = [], []
     with ThreadPoolExecutor(args.jobs) as pool:
         for index, frames in enumerate(pool.map(run, selected), 1):
+            if isinstance(frames, str):
+                errors.append(frames)
+                print(frames, file=sys.stderr, flush=True)
+                continue
             rows.extend(frames)
             if index % 100 == 0:
                 print(f'{index}/{len(selected)} cases, {len(rows)} frames', flush=True)
+    if errors:
+        raise SystemExit(f'{len(errors)} of {len(selected)} cases failed')
     summary = dict(precision=64 if args.fp64 else 32, cases=len(selected),
                    frames=len(rows), rgb_sha256=digest(rows))
-    args.manifest.write_text(json.dumps(dict(summary, images=sorted(rows)), indent=2) + '\n',
-                             encoding='utf-8')
+    manifest = dict(summary, images=sorted(rows))
+    if args.diagnostics:
+        manifest['diagnostics'] = diagnostics(renderer, args.fp64, args.timeout)
+    with TemporaryDirectory(dir=args.manifest.parent) as temp:
+        output = Path(temp) / 'manifest.json'
+        output.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+        output.replace(args.manifest)
     print(json.dumps(summary), flush=True)
 
 

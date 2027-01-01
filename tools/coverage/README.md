@@ -6,6 +6,11 @@ do not measure CUDA, companion tools, or the unit-test binaries. Coverage
 shows which paths ran. Use the [parity checks](../../docs/V4_PARITY_TESTS.md)
 to test correctness, including their extra controls, replays, and seed checks.
 
+- [Freestanding C, C++ and Zig](native/README.md) use dedicated builds.
+- [LL and Minst](ir/README.md) collect hits in the pre-optimization IR.
+- [Public scene variants](PRODUCTION.md) exercise six additional camera,
+  estimator and sampler combinations with a pinned set of external assets.
+
 ## Shared workload
 
 [run.py](run.py) invokes the renderer once per primary case and seed in
@@ -18,6 +23,10 @@ for the same precision check case names, seeds, dimensions and all RGB
 digests independently of execution order. Never compare different
 precisions as if they shared a reference.
 
+Use `--suite baseline` for the initial 1,816 cases and 2,344 frames. The
+`additional` suite has 28 primary frames, 22 pairs of positive and negative
+controls, and three four-thread wavefront display replays. Only the primary
+frames enter the digest. The default `--suite all` includes both suites.
 Use `--case 'camera/*'` to narrow a run, repeat the option for multiple
 patterns, or omit it to include all cases. Use `--reference PATH` for a
 per-frame comparison with a separate uninstrumented reference. The driver
@@ -28,6 +37,17 @@ collector.
 python3 tools/coverage/run.py "$RENDERER" --manifest images.json --jobs 2
 python3 tools/coverage/run.py "$DOUBLE_RENDERER" --manifest double.json --fp64
 ```
+
+Add `--diagnostics` to exercise the following paths once per invocation.
+The results appear in the manifest separately from the primary frame count.
+
+- Check PFM precision at normal and high radiance and reject spectral SPPM
+  with or without illumination.
+- Validate a grid with an exact 100-pixel mask through compressed input,
+  formatting, v3 material upgrade, and export of 200 triangles to PLY.
+- Decode RGB, G-buffer and spectral EXR files in half and float formats.
+  Check the channel layout, finite values and independent texture readback.
+- Compare the six function integrators' numerical error curves.
 
 ## Clang source profiles for v4 and v4o
 
@@ -49,7 +69,7 @@ cmake -S "$port" -B "$work/build" -G Ninja \
     -DPBRT_FLOAT_AS_DOUBLE=$([[ $bits == 64 ]] && echo ON || echo OFF) \
     -DCMAKE_PROJECT_INCLUDE="$PWD/tools/coverage/clang.cmake" "${extra[@]}"
 ninja -C "$work/build" -j4 pbrt
-python3 tools/coverage/host.py "$port" "$bits" "$work/build/pbrt" "$work/base" --jobs 2
+python3 tools/coverage/host.py "$port" "$bits" "$work/build/pbrt" "$work/base" --jobs 2 --suite baseline
 llvm-cov show "$work/build/pbrt" -instr-profile "$work/base/merged.profdata" \
     -show-branches=count -sources "$PWD/$port/src/pbrt/cpu/integrators.cpp"
 ```
@@ -73,7 +93,7 @@ dotnet tool install --tool-path "$work/tools" coverlet.console --version 10.1.1
 export PATH="$work/tools:$PATH"
 dotnet build cs/src/Pbrt.Cmd/Pbrt.Cmd.csproj -c Release -o "$work/build" \
     -p:PbrtFloatAsDouble=$([[ $bits == 64 ]] && echo true || echo false)
-python3 tools/coverage/host.py cs "$bits" "$work/build/Pbrt.Cmd" "$work/base" --jobs 2
+python3 tools/coverage/host.py cs "$bits" "$work/build/Pbrt.Cmd" "$work/base" --jobs 2 --suite baseline
 ```
 
 The report includes only `Pbrt.dll` and `Pbrt.Cmd.dll`. It follows
@@ -87,3 +107,13 @@ selected cases, use a new output directory with `--merge "$work/base"`
 and the additional `--case` patterns. The driver verifies the build hashes
 before merging and rejects changes in the denominator. Keep the original
 source tree and executable intact until all measurements are done.
+
+For the paired measurement, use the same executable and precision throughout.
+To include the public variants, prepare `SCENES` using [PRODUCTION.md](PRODUCTION.md).
+
+```sh
+python3 tools/coverage/host.py "$port" "$bits" "$RENDERER" "$work/extended" \
+    --merge "$work/base" --suite additional --diagnostics --jobs 2
+python3 tools/coverage/host.py "$port" "$bits" "$RENDERER" "$work/combined" \
+    --merge "$work/extended" --suite production --scenes "$SCENES"
+```

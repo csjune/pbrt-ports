@@ -5,7 +5,7 @@ independent of the implementation being measured. Seeds select particular
 light, intersection and medium paths, including rare grazing shadow rays.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from math import prod
 from pathlib import Path
@@ -13,7 +13,7 @@ import struct
 import zlib
 
 from check_sppm import SCENE as PHOTON_ROOM
-from parity_cases import THREE, room
+from parity_cases import LENS, THREE, room
 
 
 @dataclass(frozen=True)
@@ -2230,7 +2230,7 @@ Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [{x-w} {-w} {-x} {x+w}
                            control=text if accel == 'kdtree' else '')
 
 
-def cases(fp64=False):
+def baseline_cases(fp64=False):
     yield from emitter_scales(fp64)
     yield from oblique_shadows(fp64)
     yield from shadow_limits(fp64)
@@ -2273,3 +2273,302 @@ def cases(fp64=False):
     yield from cameras()
     yield from sensors()
     yield from surfaces()
+
+
+def loop_subdivision():
+    # An open square fan with one valence-four interior vertex. The first
+    # level moves each boundary corner to 3/4 of its original position.
+    # Limit projection (1/5 per adjacent boundary vertex) yields corners at
+    # (+/-0.65, +/-0.65) and side midpoints at (+/-0.9, 0) or (0, +/-0.9).
+    header = '''Film "rgb" "bool savefp16" false "integer xresolution" 19 "integer yresolution" 19
+PixelFilter "box"
+Camera "orthographic" "float screenwindow" [-1.2 1.2 -1.2 1.2]
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+Material "diffuse"
+'''
+    fan = '''"point3 P" [-1 -1 2  1 -1 2  1 1 2  -1 1 2  0 0 2]
+    "integer indices" [0 4 1  1 4 2  2 4 3  3 4 0]
+'''
+    polygon = '''Shape "trianglemesh"
+    "point3 P" [-.65 -.65 2  0 -.9 2  .65 -.65 2  .9 0 2  .65 .65 2
+                 0 .9 2  -.65 .65 2  -.9 0 2  0 0 2]
+    "integer indices" [0 8 1  1 8 2  2 8 3  3 8 4  4 8 5  5 8 6  6 8 7  7 8 0]
+'''
+    # Film samples lie at multiples of 2.4/19. Sky is visible outside the
+    # octagon 13 max(|x|,|y|) + 5 min(|x|,|y|) <= 13 * .9.
+    mask = ''.join('1' if 13 * max(abs(x), abs(y)) + 5 * min(abs(x), abs(y)) > 13 * .9 * 19 / 2.4 else '0'
+                   for y in range(-9, 10) for x in range(-9, 10))
+    yield Case('geometry/loopsubdiv/limit', header + 'Shape "loopsubdiv" "integer levels" 1 ' + fan,
+               flags=('--disable-pixel-jitter', '--disable-wavelength-jitter'), size=(19, 19),
+               mask=mask, control=header + polygon, contrast=header + 'Shape "trianglemesh" ' + fan)
+
+
+def realistic_pupil(fp64=False):
+    # Reuse the singlet from check_camera_cli. A single independent lens
+    # sample per pixel makes the aperture's vignette visible. Keep pixel
+    # jitter enabled because disabling it also centers the lens sample.
+    # The explicit 16 mm aperture must give the same image with either
+    # physical stop. A circular aperture transmits 37/48 or 38/48 rays.
+    mask = ('101010000001011000001011110100010000111010000000' if fp64 else
+            '100011110011000100010000001010100010000100000101')
+    text = '''Film "rgb" "bool savefp16" false "integer xresolution" 8 "integer yresolution" 6
+PixelFilter "box"
+Camera "realistic" "string lensfile" "lens.dat" "float aperturediameter" 16
+    "float focusdistance" 2 "string aperture" "star"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+'''
+    yield Case('camera/realistic/pupil', text, (37,),
+               flags=('--disable-wavelength-jitter',), size=(8, 6), mask=mask,
+               files=(('lens.dat', LENS), ('wide.dat', LENS.replace('0 45 0 16', '0 45 0 20'))),
+               control=text.replace('lens.dat', 'wide.dat'),
+               contrast=text.replace(' "string aperture" "star"', ''))
+
+
+def observatory():
+    """Keep the authored world intact while varying incompatible render settings."""
+    base = Path(__file__).resolve().parents[1] / 'scenes/observatory'
+    original = (base / 'observatory.pbrt').read_text(encoding='utf-8')
+    world = (base / 'world.pbrt').read_text(encoding='utf-8')
+    assets = tuple((name, (base / name).read_bytes()) for name in
+                   ('atlas.png', 'winter.png', 'luna.png', 'corona.png', 'prism.ply'))
+    files = assets + (('world.pbrt', world),)
+
+    def setup(size, *, camera=None, sampler='"zsobol" "integer pixelsamples" 4',
+              integrator=None, pixel_filter=None):
+        width, height = size
+        options = {
+            'Film': f'"rgb" "integer xresolution" {width} "integer yresolution" {height} "bool savefp16" false',
+            'Camera': camera, 'Sampler': sampler, 'Integrator': integrator, 'PixelFilter': pixel_filter,
+        }
+        lines = []
+        for line in original.splitlines():
+            name = line.partition(' ')[0]
+            lines.append(f'{name} {options[name]}' if options.get(name) else line)
+        return '\n'.join(lines) + '\n'
+
+    # An explicit unit scale must match the implicit one. Removing only
+    # the print or the fog must have a visible effect, leaving all other
+    # geometry and lighting, including the lamp's emission, unchanged.
+    size = (128, 80)
+    text = setup(size)
+    for name, flags, directive in (
+        ('chart', (), 'Texture "print" "spectrum" "imagemap"'),
+        ('mist', WAVE, 'MakeNamedMedium "mist" "string type" "homogeneous"'),
+    ):
+        if world.count(directive) != 1:
+            raise ValueError(f'Expected one {directive} in the observatory')
+        variants = tuple((f'scale{i}.pbrt', world.replace(directive, f'{directive} "float scale" {i}'))
+                         for i in (0, 1))
+        yield Case(f'observatory/{name}', text, flags=flags, size=size, files=files + variants,
+                   control=text.replace('world.pbrt', 'scale1.pbrt'),
+                   contrast=text.replace('world.pbrt', 'scale0.pbrt'))
+
+    size = (64, 40)
+    yield Case('observatory/orthographic', setup(size, camera='"orthographic" "float screenwindow" [-8 8 -5 5]',
+               sampler='"stratified" "integer xsamples" 2 "integer ysamples" 2',
+               integrator='"bdpt" "integer maxdepth" 3', pixel_filter='"box"'), size=size, files=files)
+    yield Case('observatory/realistic', setup(size, camera='"realistic" "string lensfile" "lens.dat" '
+               '"float aperturediameter" 16 "float focusdistance" 11.45',
+               sampler='"paddedsobol" "integer pixelsamples" 4'),
+               size=size, files=files + (('lens.dat', LENS),))
+    size = (64, 32)
+    yield Case('observatory/panorama', setup(size, camera='"spherical" "string mapping" "equalarea"',
+               sampler='"halton" "integer pixelsamples" 4', pixel_filter='"triangle"'),
+               size=size, files=files)
+
+    # A display connection routes CPU wavefront renderers with a tiled
+    # fast path through their queue implementation. Keep this a single tile.
+    size = (24, 15)
+    yield Case('preview/observatory/wavefront', setup(size), flags=WAVE, size=size, files=files, replay=True)
+
+
+def ptex_quads(colors):
+    # One level of 2x2 RGB floats per quad, with no adjacent faces. Keep
+    # channel planes zipped even for flat colors so each face has a payload.
+    n = len(colors)
+    info = zlib.compress(struct.pack('<bbBB4i', 1, 1, 0, 0, -1, -1, -1, -1) * n)
+    means = zlib.compress(b''.join(struct.pack('<3f', *rgb) for rgb in colors))
+    blocks = [zlib.compress(b''.join(struct.pack('<f', value) * 4 for value in rgb))
+              for rgb in colors]
+    offsets = zlib.compress(b''.join(struct.pack('<I', (1 << 30) | len(b)) for b in blocks))
+    data = offsets + b''.join(blocks)
+    header = struct.pack('<4sIIIiHH6IQII', b'Ptex', 1, 1, 3, -1, 3, 1, n, 40, len(info),
+                         len(means), 16, 0, len(data), 0, 0)
+    return header + bytes(40) + info + means + struct.pack('<QII', len(data), len(offsets), n) + data
+
+
+def ptex_faces():
+    header = '''Film "rgb" "bool savefp16" false "integer xresolution" 2 "integer yresolution" 1
+PixelFilter "box"
+Camera "orthographic" "float screenwindow" [-2 2 -1 1]
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 1
+WorldBegin
+LightSource "point" "point3 from" [0 0 0] "rgb I" [12 12 12]
+'''
+    left = '-2 -1 2  0 -1 2  -2 1 2  0 1 2'
+    right = '0 -1 2  2 -1 2  0 1 2  2 1 2'
+    faces = f'''Texture "paint" "spectrum" "ptex" "string filename" "faces.ptx" "string encoding" "linear"
+Material "diffuse" "texture reflectance" "paint"
+Shape "bilinearmesh" "point3 P" [{left}  {right}]
+    "integer indices" [0 1 2 3  4 5 6 7] "integer faceIndices" [1 0]
+'''
+    control = f'''Material "diffuse" "rgb reflectance" [0 1 0]
+Shape "bilinearmesh" "point3 P" [{left}]
+Material "diffuse" "rgb reflectance" [1 0 0]
+Shape "bilinearmesh" "point3 P" [{right}]
+'''
+    yield Case('ptex/quad/faces', header + faces,
+               flags=('--disable-pixel-jitter', '--disable-wavelength-jitter'), size=(2, 1),
+               mask='11', files=(('faces.ptx', ptex_quads([(1, 0, 0), (0, 1, 0)])),),
+               control=header + control, contrast=header + faces.replace('[1 0]', '[0 1]'))
+    field = ' "integer faceIndices" [1 0]'
+    # Missing or incomplete face maps must default to face zero for every patch.
+    for name, mapping in (('default', ''), ('short', ' "integer faceIndices" [1]'),
+                          ('long', ' "integer faceIndices" [1 0 1]')):
+        yield Case(f'ptex/quad/{name}', header + faces.replace(field, mapping),
+                   flags=('--disable-pixel-jitter', '--disable-wavelength-jitter'), size=(2, 1),
+                   mask='11', files=(('faces.ptx', ptex_quads([(1, 0, 0), (0, 1, 0)])),),
+                   control=header + faces.replace('[1 0]', '[0 0]'), contrast=header + faces)
+
+    # Mixed PLY readers store triangles and quads separately. Each list
+    # must retain its own face IDs even after reordering. Swap both the
+    # palette and IDs in the control, only the IDs in the contrast.
+    ply = '''ply
+format ascii 1.0
+element vertex 7
+property float x
+property float y
+property float z
+property float u
+property float v
+element face 2
+property list uchar int vertex_indices
+property int face_indices
+end_header
+-2 -1 2 0 0
+0 -1 2 1 0
+0 1 2 1 1
+-2 1 2 0 1
+0 -1 2 0 0
+2 -1 2 1 0
+1 1 2 0.5 1
+4 0 1 2 3 {}
+3 4 5 6 {}
+'''
+    shape = 'Shape "plymesh" "string filename" "mixed.ply"'
+    for name, mesh in (
+        ('mixed', shape),
+        ('displaced', 'Texture "bump" "float" "constant" "float value" 0\n' +
+         shape + ' "texture displacement" "bump" "float edgelength" [1]'),
+    ):
+        scene = header + faces.split('Shape "bilinearmesh"')[0] + mesh + '\n'
+        reversed_ids = scene.replace('mixed.ply', 'swapped.ply')
+        yield Case(f'ptex/ply/{name}', scene,
+                   flags=('--disable-pixel-jitter', '--disable-wavelength-jitter'), size=(2, 1),
+                   mask='11', files=(('faces.ptx', ptex_quads([(1, 0, 0), (0, 1, 0)])),
+                                     ('swapped.ptx', ptex_quads([(0, 1, 0), (1, 0, 0)])),
+                                     ('mixed.ply', ply.format(1, 0)), ('swapped.ply', ply.format(0, 1))),
+                   control=reversed_ids.replace('faces.ptx', 'swapped.ptx'), contrast=reversed_ids)
+
+
+def decoder_case(name, w, h, source, control):
+    """Compare all texels with independent encodings at their centers."""
+    def scene(filename):
+        return f'''Film "rgb" "bool savefp16" false "integer xresolution" {w} "integer yresolution" {h}
+PixelFilter "box"
+Camera "orthographic" "float screenwindow" [-1 1 -1 1]
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 1
+WorldBegin
+LightSource "point" "point3 from" [0 0 0] "rgb I" [12 12 12]
+Texture "paint" "spectrum" "imagemap" "string filename" "{filename}"
+    "string encoding" "linear" "string filter" "point"
+Material "diffuse" "texture reflectance" "paint"
+Shape "bilinearmesh" "point3 P" [-1 -1 2  1 -1 2  -1 1 2  1 1 2]
+'''
+    white = ('white.png', png(1, 1, 3, b'\0\xff\xff\xff'))
+    return Case(name, scene(source[0]),
+                flags=('--disable-pixel-jitter', '--disable-wavelength-jitter', '--disable-texture-filtering'),
+                size=(w, h), files=(source, control, white), control=scene(control[0]),
+                contrast=scene(white[0]))
+
+
+def png_predictors():
+    """Exercise all five PNG row filters, including Paeth ties and wraparound."""
+    w, h = 8, 8
+    plain = bytearray()
+    encoded = bytearray()
+    prev = bytes(3 * w)
+    for y, kind in enumerate((0, 1, 2, 3, 4, 4, 4, 4)):
+        row = bytes((41 + 68 * x + 96 * y + 28 * x * y + 33 * k) & 255
+                    for x in range(w) for k in range(3))
+        plain.extend(b'\0' + row)
+        encoded.append(kind)
+        for i, value in enumerate(row):
+            left = row[i - 3] if i >= 3 else 0
+            up = prev[i]
+            corner = prev[i - 3] if i >= 3 else 0
+            estimate = left + up - corner
+            paeth = min((left, up, corner), key=lambda v: abs(estimate - v))
+            predict = (0, left, up, (left + up) // 2, paeth)[kind]
+            encoded.append((value - predict) & 255)
+        prev = row
+    yield decoder_case('image/png/predictors', w, h, ('filtered.png', png(w, h, 3, encoded)),
+                       ('plain.png', png(w, h, 3, plain)))
+
+
+def hdr_rgbe():
+    """Decode both RGBE storage modes and compare with bottom-up Float32 PFM."""
+    for w, label in ((4, 'flat'), (8, 'rle')):
+        h = 2
+        header = f'#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n'.encode('ascii')
+        data = bytearray(header)
+        rows = []
+        for y in range(h):
+            row = [(128 + x * 8, 176 - 32 * y, 30 + x + y, 128 - y) for x in range(w)]
+            row[0] = (0, 0, 0, 0)
+            if w < 8:
+                data.extend(v for p in row for v in p)
+            else:
+                data.extend((2, 2, 0, w))
+                for channel in zip(*row):
+                    if len(set(channel[1:])) == 1:
+                        data.extend((1, channel[0], 128 + w - 1, channel[1]))
+                    else:
+                        data.extend((w, *channel))
+            values = [v * 2.0 ** (e - 136) if e else 0.0
+                      for r, g, b, e in row for v in (r, g, b)]
+            rows.append(struct.pack(f'<{len(values)}f', *values))
+        pfm = f'PF\n{w} {h}\n-1\n'.encode('ascii') + b''.join(reversed(rows))
+        yield decoder_case(f'image/rgbe/{label}', w, h, ('input.hdr', bytes(data)), ('expected.pfm', pfm))
+
+
+def wavefront_previews():
+    # Use new seeds with a display connection to exercise the untiled
+    # subsurface and volumetric queues, checking against the tiled image.
+    for group, source in ((subsurface_motion(), 'subsurface/indirect/wavefront'),
+                          (media(), 'media/grid/wavefront/d3')):
+        case = next(c for c in group if c.name == source)
+        yield Case(f'preview/{source}', case.text, (19,), case.flags, case.size, replay=True)
+
+
+def additional_cases(fp64=False):
+    yield from loop_subdivision()
+    yield from realistic_pupil(fp64)
+    yield from observatory()
+    yield from wavefront_previews()
+    for case in (*ptex_faces(), *png_predictors(), *hdr_rgbe()):
+        yield case
+        yield replace(case, name=case.name + '/wavefront', flags=case.flags + WAVE)
+
+
+def cases(fp64=False):
+    yield from baseline_cases(fp64)
+    yield from additional_cases(fp64)

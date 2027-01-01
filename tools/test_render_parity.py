@@ -8,10 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from check_render_parity import (check_mask, compare, difference, material_choices, preview_pixels,
-                                 seed_groups, select)
+from check_render_parity import (check_feature_response, check_mask, compare, difference,
+                                 material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
-from render_cases import Case, cases, write_maps
+from render_cases import Case, additional_cases, baseline_cases, cases, write_maps
 
 
 def pixel(value):
@@ -26,13 +26,14 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 114, 'nanovdb': 2, 'cloud': 15, 'integrator': 46, 'photon-grid': 12, 'preview': 4,
+                'media': 114, 'nanovdb': 2, 'cloud': 15, 'integrator': 46, 'photon-grid': 12, 'preview': 7,
                 'measured': 25, 'mlt-chain': 2, 'lanczos': 4, 'light': 42, 'image-light': 72,
                 'texture': 147, 'filtering': 7, 'spectrum': 22, 'invert': 8, 'conductor': 8, 'terminal': 4,
                 'outer-scale': 10,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
-                'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
-                'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 33,
+                'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 37, 'filter': 15,
+                'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 21, 'mix': 33,
+                'observatory': 5, 'ptex': 12, 'image': 6,
                 'edge': 12, 'slab': 72, 'instance': 36, 'instance-depth': 2, 'curve': 108, 'displacement': 5,
                 'tie': 133, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
             for c in bank:
@@ -69,7 +70,7 @@ class CaseTests(unittest.TestCase):
                     self.assertEqual(file_scene.count('"samples.spd"'), 1)
                     self.assertEqual(file_scene.replace('"samples.spd"', '[' + ' '.join(table) + ']'), inline)
                     self.assertEqual(file_scene.replace('"samples.spd"', '[' + ' '.join(other) + ']'), c.contrast)
-                elif c.name.startswith('preview/'):
+                elif c.name.startswith('preview/sppm/'):
                     self.assertTrue(c.replay)
                     self.assertIn('Integrator "sppm"', c.text)
                     self.assertEqual('"float cropwindow"' in c.text, c.size != (24, 16))
@@ -247,6 +248,10 @@ class CaseTests(unittest.TestCase):
                     self.assertIn(f'Integrator "{expected}"', c.text)
                     self.assertEqual(c.text.replace('mask.png', 'solid.png'), c.control)
                     self.assertEqual(c.text.replace('4096', '1'), c.contrast)
+                elif c.name.startswith(('geometry/loopsubdiv/', 'camera/realistic/', 'observatory/', 'ptex/', 'image/')):
+                    if c.control:
+                        self.assertTrue(c.contrast)
+                        self.assertEqual(len({c.text, c.control, c.contrast}), 3)
                 elif c.contrast:
                     self.assertTrue(c.name.startswith('texel/'))
                     self.assertEqual(len({c.text, c.control, c.contrast}), 3)
@@ -297,6 +302,45 @@ class CaseTests(unittest.TestCase):
                 if c.probabilities:
                     self.assertEqual(sum(c.probabilities), 1)
                     self.assertTrue(c.replay)
+
+    def test_coverage_workloads(self):
+        for fp64 in (False, True):
+            baseline = list(baseline_cases(fp64))
+            self.assertEqual((len(baseline), sum(len(c.seeds) for c in baseline)), (1816, 2344))
+            extra = {case.name: case for case in additional_cases(fp64)}
+            self.assertEqual(len(extra), 28)
+            self.assertEqual(sum(len(c.seeds) for c in extra.values()), 28)
+            for name, case in extra.items():
+                if name.startswith(('ptex/', 'image/')) and not name.endswith('/wavefront'):
+                    wave = extra[name + '/wavefront']
+                    self.assertEqual((wave.text, wave.files), (case.text, case.files))
+                    self.assertEqual(wave.flags, (*case.flags, '--wavefront'))
+                    self.assertNotEqual(wave.control, wave.contrast)
+                if name.startswith('preview/'):
+                    self.assertTrue(case.replay)
+                    self.assertIn('--wavefront', case.flags)
+            self.assertEqual(extra['camera/realistic/pupil'].mask.count('1'), 17 if fp64 else 16)
+            self.assertEqual(extra['geometry/loopsubdiv/limit'].mask.count('1'), 216)
+            preview = extra['preview/observatory/wavefront']
+            self.assertTrue(preview.replay)
+            self.assertIn('--wavefront', preview.flags)
+            for name in ('chart', 'mist', 'orthographic', 'realistic', 'panorama'):
+                case = extra['observatory/' + name]
+                self.assertIn('Include "world.pbrt"', case.text)
+                self.assertIn('"bool savefp16" false', case.text)
+                files = dict(case.files)
+                self.assertEqual(files['world.pbrt'], dict(preview.files)['world.pbrt'])
+                for filename in ('atlas.png', 'winter.png', 'corona.png', 'luna.png', 'prism.ply'):
+                    self.assertIn(f'"{filename}"', files['world.pbrt'])
+                    self.assertTrue(files[filename])
+                if case.control:
+                    directive = ('Texture "print" "spectrum" "imagemap"' if name == 'chart' else
+                                 'MakeNamedMedium "mist" "string type" "homogeneous"')
+                    for value in (0, 1):
+                        variant = files[f'scale{value}.pbrt']
+                        scaled = f'{directive} "float scale" {value}'
+                        self.assertEqual(variant.count(scaled), 1)
+                        self.assertEqual(variant.replace(scaled, directive), files['world.pbrt'])
 
     def test_long_chain_budgets_and_signed_filters(self):
         bank = {c.name: c for c in cases() if c.name.startswith(('mlt-chain/', 'lanczos/'))}
@@ -435,6 +479,21 @@ class CaseTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def test_feature_controls_require_a_visible_response(self):
+        scene = Case('observatory/mist', '', size=(100, 80))
+        gray = pixel(0.5) * 8000
+        other = pixel(1) * 8000
+        check_feature_response(scene, gray, gray, other)
+        for noise in (gray, pixel(.5001) * 8000, pixel(1) + gray[12:]):
+            with self.assertRaisesRegex(ValueError, 'pixels responded'):
+                check_feature_response(scene, gray, gray, noise)
+        with self.assertRaisesRegex(ValueError, 'Equivalent scene'):
+            check_feature_response(scene, gray, other, other)
+        pupil = Case('camera/realistic/pupil', '', size=(1, 1), mask='1')
+        with self.assertRaisesRegex(ValueError, 'hit mask'):
+            check_feature_response(pupil, pixel(1), pixel(1), pixel(2))
+        check_feature_response(pupil, pixel(1), pixel(1), pixel(0))
+
     def test_reject_bad_frames(self):
         header = b'PF\n1 1\n-1.0\n'
         data = pixel(1)

@@ -18,6 +18,7 @@ from render_cases import cases, mix_scene, write_maps
 
 
 SHUTTER_CASES = ('subsurface/', 'boundary-time/')
+FEATURE_CONTROLS = ('geometry/loopsubdiv/', 'camera/realistic/', 'observatory/', 'ptex/', 'image/')
 
 
 def difference(expected, actual, width, height):
@@ -94,6 +95,29 @@ def check_mask(image, expected):
     actual = hit_mask(image)
     if actual != expected:
         raise ValueError(f'Expected hit mask {expected}, got {actual}')
+
+
+def check_feature_response(case, image, control, contrast):
+    mismatch = difference(image, control, *case.size)
+    if mismatch:
+        raise ValueError(f'Equivalent scene: {mismatch}')
+    if case.name.startswith('observatory/'):
+        # Ignore roundoff and require a region of the image to change.
+        changed = 0
+        for a, b in zip(struct.iter_unpack('<3f', image), struct.iter_unpack('<3f', contrast),
+                        strict=True):
+            scale = max(1, *map(abs, a), *map(abs, b))
+            changed += max(abs(x-y) for x, y in zip(a, b)) > 1e-3 * scale
+        if changed * 1000 < math.prod(case.size):
+            raise ValueError(f'Only {changed} pixels responded to the change')
+    elif case.mask:
+        if case.name.startswith('ptex/'):
+            if image == contrast:
+                raise ValueError('Changing face indices did not change the colors')
+        elif hit_mask(contrast) == case.mask:
+            raise ValueError('Changing the boundary did not affect the hit mask')
+    elif image == contrast:
+        raise ValueError('Negative control had no effect')
 
 
 def seed_groups(frames):
@@ -252,6 +276,10 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             check(stage, frame(exe, scene=case.control), image)
                             stage = f'{label} unsubdivided triangle'
                             check_mask(frame(exe, scene=case.contrast), '111')
+                        elif case.name.startswith(FEATURE_CONTROLS) and case.contrast:
+                            stage = f'{label} {group} feature control'
+                            check_feature_response(case, image, frame(exe, scene=case.control),
+                                                   frame(exe, scene=case.contrast))
                         elif case.contrast:
                             subject, what = {'nanovdb': ('NanoVDB', 'Density grid'),
                                              'cloud': ('cloud bounds', 'Cloud extinction'),
@@ -327,11 +355,13 @@ def main():
             bank = (c for c in bank if c.name.startswith('tie/'))
         elif args.mode == 'texels':
             bank = (c for c in bank if c.contrast and
-                    not c.name.startswith(('photon-grid/', 'displacement/', 'nanovdb/', 'cloud/', *SHUTTER_CASES)))
+                    not c.name.startswith(('photon-grid/', 'displacement/', 'nanovdb/', 'cloud/',
+                                           *SHUTTER_CASES, *FEATURE_CONTROLS)))
         elif args.mode == 'hits':
             bank = (c for c in bank if c.name.startswith(('edge/', 'slab/', 'instance/', 'curve/',
                                                           'shadow/', 'oblique/', 'emitter/')) or
-                    (c.name.startswith('displacement/') and c.mask))
+                    (c.name.startswith(('displacement/', 'geometry/loopsubdiv/', 'camera/realistic/'))
+                     and c.mask))
         elif args.mode == 'seeds':
             bank = (c for c in bank if c.control_seed is not None)
         bank = select(bank, args.case)

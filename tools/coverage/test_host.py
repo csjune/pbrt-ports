@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import host
-from run import digest, exercise
+from run import SUITES, digest, exercise
 from render_cases import Case
 
 
@@ -21,6 +21,31 @@ class WorkloadTest(unittest.TestCase):
         with patch('run.render', side_effect=[b'\0' * 12, b'\0' * 3 + b'\x80' + b'\0' * 8]):
             with self.assertRaisesRegex(RuntimeError, r'zero seed=7: 1/1 pixels differ'):
                 exercise(Case('zero', '', (7,), size=(1, 1)), 'port', 'v4', 5)
+
+    def test_suites(self):
+        for fp64 in (False, True):
+            names = {key: [c.name for c in generate(fp64)] for key, generate in SUITES.items()}
+            self.assertEqual(names['all'], names['baseline'] + names['additional'])
+            self.assertFalse(set(names['baseline']).intersection(names['additional']))
+
+    def test_contrast_is_checked_but_not_in_manifest(self):
+        case = Case('image/png/example', 'a', size=(1, 1), control='b', contrast='c')
+        rgb = b'\0' * 12
+        with patch('run.render', side_effect=[rgb, rgb, b'\1' * 12]):
+            self.assertEqual(len(exercise(case, 'port', None, 5)), 1)
+        with patch('run.render', return_value=rgb):
+            with self.assertRaisesRegex(RuntimeError, 'Negative control'):
+                exercise(case, 'port', None, 5)
+
+    def test_preview_checks_both_sources(self):
+        case = Case('preview/example', 'a', size=(1, 1), flags=('--wavefront',), replay=True)
+        rgb = b'\0' * 12
+        for index, label in enumerate(('saved', 'preview')):
+            replay = [rgb, rgb]
+            replay[index] = b'\1' * 12
+            with patch('run.render', return_value=rgb), patch('run.preview_replay', return_value=replay):
+                with self.assertRaisesRegex(RuntimeError, label + ': 1/1'):
+                    exercise(case, 'port', None, 5)
 
     def test_coverlet(self):
         source = str(host.ROOT / 'cs/src/Pbrt/Geometry.cs')

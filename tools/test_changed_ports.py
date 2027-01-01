@@ -64,6 +64,7 @@ class ChangedPorts(unittest.TestCase):
                     ('v4o/src/pbrt/cameras.cpp', 'docs/cameras.cpp', v4o),
                     ('tools/check_camera_cli.py', 'docs/check_camera_cli.py', fixtures),
                     ('tools/render_cases.py', 'docs/render_cases.py', fixtures),
+                    ('scenes/observatory/atlas.png', 'docs/observatory/atlas.png', fixtures),
                     ('tools/pgo/surface.pbrt', 'docs/scene.pbrt', PORTS),
                     ('.github/actions/compare-cpp/action.yml', 'docs/action.yml', cpp_checks),
                     ('data/math/cpu/base.h', 'docs/base.h', self.cpu_math_ports(caller)),

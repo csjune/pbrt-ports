@@ -124,8 +124,8 @@ first equals sign separates the option from its value. A second equals
 sign in a filename survives unchanged, while `--quiet=true=ignored` and
 empty boolean values must fail before writing an image.
 
-For each pair and precision, the suite runs 1,816 cases with 2,344 per-seed
-RGB comparisons. Each executable repeats 530 runs with four threads.
+For each pair and precision, the suite runs 1,844 cases with 2,372 per-seed
+RGB comparisons. Each executable repeats 533 runs with four threads.
 The cases cover medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -138,6 +138,21 @@ the hemisphere sample. The image must change. The dispersion case
 compares glass with an equivalent mixed material and checks that using a
 constant index of refraction changes the result.
 ACES cases also exercise D60 normalization and conversion to sRGB for PFM output.
+
+The [coverage workload](../tools/coverage/README.md) separates the original
+1,816 cases from 28 additions. A one-step Loop mesh must match a projected
+octagon and differ from the input square. The star aperture must match its
+stop-limited control and differ from a circular pupil. The Ptex cases check
+explicit, missing, short and long face maps and mixed triangle/quad PLY files
+with and without displacement. Each PNG row predictor and both flat and RLE
+RGBE data are checked at texel centers against a separate encoding.
+
+The [observatory](../scenes/observatory/README.md) runs at smaller resolutions
+with four camera types. Replacing the print or mist scale with 1 must preserve
+every pixel. A zero scale must change at least one pixel in a thousand beyond
+roundoff. Wavefront previews of the observatory, a scattering grid and a
+moving subsurface scene must reproduce both the saved file and the original
+single-threaded render over a loopback display connection.
 
 The `mlt-chain/*` and `lanczos/*` cases reproduce the inputs from
 [#218](https://github.com/csjune/pbrt-ports/issues/218) with seeds 0 through 3.

@@ -12,13 +12,9 @@ from tempfile import TemporaryDirectory
 from check_film_cli import check_camera_errors
 from check_render_parity import difference
 from check_sppm import render
+from parity_cases import LENS
 
 
-# A symmetric biconvex singlet and a 16 mm stop. Distances are in millimeters.
-LENS = '''50 5 1.5 20
--50 2 1 20
-0 45 0 16
-'''
 CAMERAS = {
     'perspective': '"perspective" "float fov" 53.130102',
     'orthographic': '"orthographic"',

@@ -14,6 +14,11 @@ class Case(NamedTuple):
     seed: int = 0
 
 
+# A symmetric biconvex singlet and a 16 mm stop. Distances are in millimeters.
+LENS = '''50 5 1.5 20
+-50 2 1 20
+0 45 0 16
+'''
 SOBOL = '"sobol" "integer pixelsamples" 8'
 FIXED = SOBOL + ' "integer seed" 11'
 DIFFUSE = 'Material "diffuse" "rgb reflectance" [0.42 0.42 0.42]'

@@ -285,6 +285,9 @@ declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare i32 @pbrt_image_read_meta(ptr, ptr, ptr)
 declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32)
 
+declare <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, ptr)
+declare void @pbrt_sort_edges(ptr, i32)
+
 ; At 8:1 spacing the first 30 splits peel off one point at a time.
 ; The balanced fallback divides the last 16 points at depths 30..33.
 ; Check every CDF midpoint, including right turns above bit 31.
@@ -2991,6 +2994,109 @@ free:
   ret i1 %result
 }
 
+@azimuth_file = private unnamed_addr constant [33 x i8] c"tests/data/measured-azimuth.bsdf\00"
+
+; Uniform VNDF, luminance, NDF and sigma. The spectral knots vary with
+; azimuth (-pi, 0, pi), elevation (0, pi/2) and wavelength (400, 700).
+; theta_m = pi/8 gives PDF = 1 / (sqrt(2) * pi^2) for either direction.
+define internal i1 @azimuth_value(ptr %mat, %struct.Vec3f %wo, <4 x float> %expected) nounwind {
+entry:
+  %p = alloca float, align 8
+  store float 0.0, ptr %p, align 8
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %f = call <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %n, <4 x float> <float 400.0, float 550.0, float 700.0, float 800.0>, ptr %p)
+  %a = load float, ptr %p, align 8
+  %b = call float @pbrt_measured_bsdf_pdf(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %n)
+  %d = fsub <4 x float> %f, %expected
+  %low = fcmp ogt <4 x float> %d, <float -0.00000095367431640625, float -0.00000095367431640625, float -0.00000095367431640625, float -0.00000095367431640625>
+  %high = fcmp olt <4 x float> %d, <float 0.00000095367431640625, float 0.00000095367431640625, float 0.00000095367431640625, float 0.00000095367431640625>
+  %channels = and <4 x i1> %low, %high
+  %values = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %channels)
+  %da = fsub float %a, f0x3D92BA8F
+  %db = fsub float %b, f0x3D92BA8F
+  %ea = call float @llvm.fabs.f32(float %da)
+  %eb = call float @llvm.fabs.f32(float %db)
+  %pa = fcmp olt float %ea, f0x358637BD
+  %pb = fcmp olt float %eb, f0x358637BD
+  %pdf = and i1 %pa, %pb
+  %ok = and i1 %values, %pdf
+  ret i1 %ok
+}
+
+define internal i1 @measured_azimuth() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  %id = call i32 @pbrt_measured_bsdf_load(ptr @azimuth_file)
+  %loaded = icmp sge i32 %id, 0
+  br i1 %loaded, label %evaluate, label %failed
+evaluate:
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  %slot = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  store i32 %id, ptr %slot, align 4
+  %x = call i1 @azimuth_value(ptr %mat, %struct.Vec3f { float f0x3F3504F3, float 0.0, float f0x3F3504F3 }, <4 x float> <float 0.203125, float 0.234375, float 0.265625, float 0.265625>)
+  %y = call i1 @azimuth_value(ptr %mat, %struct.Vec3f { float 0.0, float f0x3F3504F3, float f0x3F3504F3 }, <4 x float> <float 0.140625, float 0.171875, float 0.203125, float 0.203125>)
+  %ok = and i1 %x, %y
+  ret i1 %ok
+failed:
+  ret i1 false
+}
+
+; Ascending even positions followed by descending odd positions defeat
+; median-of-three pivots. At equal coordinates starts must precede ends
+; regardless of the primitive ID.
+define internal i1 @ordered_edges(i1 %paired) nounwind {
+entry:
+  %edges = alloca [1024 x { float, i32 }], align 16
+  %mode = zext i1 %paired to i32
+  br label %fill
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %fill ]
+  %half = lshr i32 %i, 1
+  %tail = sub i32 1023, %half
+  %bit = and i32 %i, 1
+  %even = icmp eq i32 %bit, 0
+  %slot = select i1 %even, i32 %half, i32 %tail
+  %edge = getelementptr { float, i32 }, ptr %edges, i32 %slot
+  %tag = getelementptr { float, i32 }, ptr %edge, i32 0, i32 1
+  %coord = lshr i32 %i, %mode
+  %position = uitofp i32 %coord to float
+  %kind = xor i32 %bit, %mode
+  %twice = shl i32 %i, 1
+  %key = or i32 %twice, %kind
+  store float %position, ptr %edge, align 4
+  store i32 %key, ptr %tag, align 4
+  %next = add nuw nsw i32 %i, 1
+  %last = icmp eq i32 %next, 1024
+  br i1 %last, label %sort, label %fill
+sort:
+  call void @pbrt_sort_edges(ptr %edges, i32 1024)
+  br label %check
+check:
+  %j = phi i32 [ 0, %sort ], [ %after, %advance ]
+  %q = getelementptr { float, i32 }, ptr %edges, i32 %j
+  %t = getelementptr { float, i32 }, ptr %q, i32 0, i32 1
+  %actual = load float, ptr %q, align 4
+  %packed = load i32, ptr %t, align 4
+  %rank = lshr i32 %j, %mode
+  %target = uitofp i32 %rank to float
+  %id = xor i32 %j, %mode
+  %high = shl i32 %id, 1
+  %low = and i32 %j, 1
+  %expected = or i32 %high, %low
+  %ordered = fcmp oeq float %actual, %target
+  %associated = icmp eq i32 %packed, %expected
+  %ok = and i1 %ordered, %associated
+  br i1 %ok, label %advance, label %failed
+advance:
+  %after = add nuw nsw i32 %j, 1
+  %done = icmp eq i32 %after, 1024
+  br i1 %done, label %pass, label %check
+pass:
+  ret i1 true
+failed:
+  ret i1 false
+}
+
 @name_deep_bit_trail = private unnamed_addr constant [22 x i8] c"lights/deep_bit_trail\00"
 @name_delta_lights = private unnamed_addr constant [25 x i8] c"integrators/delta_lights\00"
 @name_delta_intervals = private unnamed_addr constant [28 x i8] c"integrators/delta_intervals\00"
@@ -3033,6 +3139,9 @@ free:
 @name_render_coordinate_declarations = private unnamed_addr constant [36 x i8] c"core/render_coordinate_declarations\00"
 @name_option_precedence = private unnamed_addr constant [30 x i8] c"integrators/option_precedence\00"
 @name_wide_color_output = private unnamed_addr constant [23 x i8] c"film/wide_color_output\00"
+@name_measured_azimuth = private unnamed_addr constant [26 x i8] c"material/measured_azimuth\00"
+@name_ordered_edges = private unnamed_addr constant [18 x i8] c"bvh/ordered_edges\00"
+@name_coincident_edges = private unnamed_addr constant [21 x i8] c"bvh/coincident_edges\00"
 
 define dso_local void @test_conformance() nounwind {
 entry:
@@ -3163,5 +3272,14 @@ entry:
   %wide_color_output = call i1 @wide_color_output()
   %wide_color_output.ok = zext i1 %wide_color_output to i32
   call void @lml_test_record(ptr @name_wide_color_output, i32 %wide_color_output.ok)
+  %measured_azimuth = call i1 @measured_azimuth()
+  %measured_azimuth.ok = zext i1 %measured_azimuth to i32
+  call void @lml_test_record(ptr @name_measured_azimuth, i32 %measured_azimuth.ok)
+  %ordered_edges = call i1 @ordered_edges(i1 false)
+  %ordered_edges.ok = zext i1 %ordered_edges to i32
+  call void @lml_test_record(ptr @name_ordered_edges, i32 %ordered_edges.ok)
+  %coincident_edges = call i1 @ordered_edges(i1 true)
+  %coincident_edges.ok = zext i1 %coincident_edges to i32
+  call void @lml_test_record(ptr @name_coincident_edges, i32 %coincident_edges.ok)
   ret void
 }

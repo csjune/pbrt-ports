@@ -1350,3 +1350,49 @@ TEST(SurfaceInteraction, ExtremeTangentAspectRatio) {
     EXPECT_EQ(Vector3f(0, 0, 0), CrossForDirection({a, a, q}, {2 * a, 2 * a, 2 * q}));
     EXPECT_EQ(Vector3f(0, 0, 0), CrossForDirection({0, 0, 0}, {a, q, 0}));
 }
+
+TEST(SurfaceInteraction, InverseTransformRestoresPositionAndFrame) {
+    Point3f p(1, 2, 3);
+    SurfaceInteraction surface(Point3fi(p, {.125, .0625, .25}), {.25, .5}, {0, 0, 1},
+                               {1, 0, 0}, {0, 1, 0}, {}, {}, .375, false);
+    surface.faceIndex = 17;
+    surface.dpdx = {2, 1, 0};
+    surface.dpdy = {0, 1, 2};
+    Transform t = Translate({1, -3, 2}) * Scale(2, .5, 4);
+    auto moved = t(surface);
+    EXPECT_EQ(Point3f(3, -2, 14), moved.p());
+    auto restored = t.ApplyInverse(moved);
+    EXPECT_EQ(p, restored.p());
+    // Position uncertainty must travel through the same inverse transform
+    // as the point, including the nonuniform scale.
+    auto point = Inverse(t)(moved.pi);
+    EXPECT_EQ(point.Error(), restored.pi.Error());
+    EXPECT_EQ(surface.dpdu, restored.dpdu);
+    EXPECT_EQ(surface.dpdv, restored.dpdv);
+    EXPECT_EQ(surface.dpdx, restored.dpdx);
+    EXPECT_EQ(surface.dpdy, restored.dpdy);
+    EXPECT_EQ(surface.uv, restored.uv);
+    EXPECT_EQ(surface.faceIndex, restored.faceIndex);
+    EXPECT_EQ(surface.n, restored.n);
+    EXPECT_EQ(surface.shading.n, restored.shading.n);
+    EXPECT_EQ(surface.time, restored.time);
+}
+
+TEST(SurfaceInteraction, AnimatedInverseUsesTheShutterTime) {
+    AnimatedTransform moving(Translate({1, -3, 2}), 2, Translate({9, 1, -2}), 6);
+    Point3f p(1, 2, 3);
+    for (Float time : {1, 2, 3, 4, 5, 6, 7}) {
+        Float dt = Clamp(time, Float(2), Float(6)) - 2;
+        Vector3f offset(1 + 2 * dt, -3 + dt, 2 - dt);
+        SurfaceInteraction surface(Point3fi(p), {.25, .5}, {0, 0, 1}, {1, 0, 0},
+                                   {0, 1, 0}, {}, {}, time, false);
+        auto transformed = moving(surface);
+        EXPECT_EQ(p + offset, transformed.p());
+        EXPECT_EQ(surface.shading.n, transformed.shading.n);
+        auto original = moving.ApplyInverse(transformed);
+        EXPECT_EQ(p, original.p());
+        EXPECT_EQ(surface.dpdu, original.dpdu);
+        EXPECT_EQ(surface.dpdv, original.dpdv);
+        EXPECT_EQ(time, original.time);
+    }
+}

@@ -349,10 +349,10 @@ PBRT_CPU_GPU Interaction Transform::ApplyInverse(const Interaction &in) const {
 
 PBRT_CPU_GPU SurfaceInteraction Transform::ApplyInverse(const SurfaceInteraction &si) const {
     SurfaceInteraction ret;
-    ret.pi = (*this)(si.pi);
+    Transform t = Inverse(*this);
+    ret.pi = t(si.pi);
 
     // Transform remaining members of _SurfaceInteraction_
-    Transform t = Inverse(*this);
     ret.n = NormalizeInteractionDirection(t(si.n));
     ret.wo = NormalizeInteractionDirection(t(si.wo));
     ret.time = si.time;

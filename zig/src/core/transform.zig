@@ -824,3 +824,64 @@ test "right-handed quarter turns and their inverses permute the axes" {
         try t.expectApproxEqAbs(@as(Float, 0), rotation.applyInvVec(dst).sub(src).len(), 1e-6);
     }
 }
+
+test "inverse surface interaction restores derivatives, media and identifiers" {
+    const t = std.testing;
+    // A quarter turn after nonuniform scaling, then translation.
+    const xf = Transform.fromMat4(.{ .m = .{
+        .{ 0, -4, 0, 3 }, .{ 2, 0, 0, -5 }, .{ 0, 0, 0.5, 7 }, .{ 0, 0, 0, 1 },
+    } });
+    const si = SurfaceInteraction{
+        .p = Vec3.init(1, 2, -4),
+        .p_err = Vec3.init(0.01, 0.02, 0.03),
+        .n = Vec3.init(0, 0, 1),
+        .wo = Vec3.init(3, 4, 0).norm(),
+        .uv = vm.Vec2.init(0.25, 0.75),
+        .dpdu = Vec3.init(1, 0, 0),
+        .dpdv = Vec3.init(0, 2, 0),
+        .dndu = Vec3.init(2, 3, 0),
+        .dndv = Vec3.init(-1, 4, 0),
+        .shading = .{
+            .n = Vec3.init(0, 3, 4).norm(),
+            .dpdu = Vec3.init(2, 0, 0),
+            .dpdv = Vec3.init(0, 4, -3),
+            .dndu = Vec3.init(4, 0, 0),
+            .dndv = Vec3.init(0, 8, -6),
+        },
+        .dpdx = Vec3.init(1, 2, 0),
+        .dpdy = Vec3.init(-2, 1, 0),
+        .dudx = 0.5,
+        .dvdx = 2,
+        .dudy = -1,
+        .dvdy = 3,
+        .time = 0.25,
+        .material_id = 12,
+        .area_light_id = 13,
+        .medium_inside = 14,
+        .medium_outside = 15,
+        .face_index = 16,
+        .shape_id = 17,
+        .prim_id = 18,
+    };
+    const hit = xf.applySurfaceInteraction(&si);
+    try t.expectEqual(Vec3.init(-5, -3, 5), hit.p);
+    try t.expect(hit.dpdu.y == 2 and hit.dpdv.x == -8);
+    try t.expect(hit.dndu.x == -0.75 and hit.dndu.y == 1);
+    try t.expect(hit.shading.dndv.x == -2 and hit.shading.dndv.z == -12);
+    try t.expectEqual(Vec3.init(-8, 2, 0), hit.dpdx);
+    try t.expectEqual(Vec3.init(-4, -4, 0), hit.dpdy);
+    try t.expectApproxEqAbs(@as(Float, 0), hit.wo.sub(Vec3.init(-8, 3, 0).norm()).len(), 8 * types.machine_eps);
+    try t.expectApproxEqAbs(@as(Float, 0), hit.shading.n.sub(Vec3.init(-3, 0, 32).norm()).len(), 8 * types.machine_eps);
+
+    const back = xf.invert().applySurfaceInteraction(&hit);
+    inline for (.{ "p", "wo", "n", "dpdu", "dpdv", "dndu", "dndv", "dpdx", "dpdy" }) |field| {
+        try t.expectApproxEqAbs(@as(Float, 0), @field(back, field).sub(@field(si, field)).len(), 8 * types.machine_eps);
+    }
+    inline for (.{ "n", "dpdu", "dpdv", "dndu", "dndv" }) |field| {
+        try t.expectApproxEqAbs(@as(Float, 0), @field(back.shading, field).sub(@field(si.shading, field)).len(), 8 * types.machine_eps);
+    }
+    try t.expect(back.p_err.x >= si.p_err.x and back.p_err.y >= si.p_err.y and back.p_err.z >= si.p_err.z);
+    inline for (.{ "uv", "time", "dudx", "dvdx", "dudy", "dvdy", "material_id", "area_light_id", "medium_inside", "medium_outside", "face_index", "shape_id", "prim_id" }) |field| {
+        try t.expectEqual(@field(si, field), @field(back, field));
+    }
+}

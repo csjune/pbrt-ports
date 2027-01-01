@@ -2659,10 +2659,53 @@ static void test_continuous_pdf_integrals(void) {
     }
 }
 
+static void test_surface_interaction_inverse(void) {
+    /* A quarter turn after nonuniform scaling, then translation. */
+    Mat4 matrix = {{{0, -4, 0, 3}, {2, 0, 0, -5}, {0, 0, 0.5, 7}, {0, 0, 0, 1}}};
+    Transform t = xf_from_mat4(matrix), inv = xf_invert(t);
+    SurfaceInteraction si = {
+        .p = {1, 2, -4}, .p_err = {0.01f, 0.02f, 0.03f},
+        .n = {0, 0, 1}, .wo = v3_norm(vec3(3, 4, 0)), .uv = {0.25, 0.75},
+        .dpdu = {1, 0, 0}, .dpdv = {0, 2, 0}, .dndu = {2, 3, 0}, .dndv = {-1, 4, 0},
+        .shading = {.n = v3_norm(vec3(0, 3, 4)), .dpdu = {2, 0, 0}, .dpdv = {0, 4, -3},
+                    .dndu = {4, 0, 0}, .dndv = {0, 8, -6}},
+        .dpdx = {1, 2, 0}, .dpdy = {-2, 1, 0},
+        .dudx = 0.5, .dvdx = 2, .dudy = -1, .dvdy = 3, .time = 0.25,
+        .material_id = 12, .area_light_id = 13, .medium_inside = 14, .medium_outside = 15,
+        .face_index = 16, .shape_id = 17, .prim_id = 18,
+    };
+    SurfaceInteraction hit = xf_surface_interaction(&t, &si);
+    EXPECT_TRUE(hit.p.x == -5 && hit.p.y == -3 && hit.p.z == 5);
+    EXPECT_TRUE(hit.dpdu.y == 2 && hit.dpdv.x == -8);
+    EXPECT_TRUE(hit.dndu.x == -0.75 && hit.dndu.y == 1);
+    EXPECT_TRUE(hit.shading.dndv.x == -2 && hit.shading.dndv.z == -12);
+    EXPECT_TRUE(hit.dpdx.x == -8 && hit.dpdx.y == 2 && hit.dpdy.x == -4 && hit.dpdy.y == -4);
+    EXPECT_NEAR_F64(v3_len(v3_sub(hit.wo, v3_norm(vec3(-8, 3, 0)))), 0, 8 * PBRT_MACHINE_EPS);
+    EXPECT_NEAR_F64(v3_len(v3_sub(hit.shading.n, v3_norm(vec3(-3, 0, 32)))), 0, 8 * PBRT_MACHINE_EPS);
+
+    SurfaceInteraction back = xf_surface_interaction(&inv, &hit);
+    const Vec3f pairs[][2] = {
+        {back.p, si.p}, {back.wo, si.wo}, {back.n, si.n}, {back.shading.n, si.shading.n},
+        {back.dpdu, si.dpdu}, {back.dpdv, si.dpdv}, {back.dndu, si.dndu}, {back.dndv, si.dndv},
+        {back.shading.dpdu, si.shading.dpdu}, {back.shading.dpdv, si.shading.dpdv},
+        {back.shading.dndu, si.shading.dndu}, {back.shading.dndv, si.shading.dndv},
+        {back.dpdx, si.dpdx}, {back.dpdy, si.dpdy},
+    };
+    for (usize i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i)
+        EXPECT_NEAR_F64(v3_len(v3_sub(pairs[i][0], pairs[i][1])), 0, 8 * PBRT_MACHINE_EPS);
+    EXPECT_TRUE(back.p_err.x >= si.p_err.x && back.p_err.y >= si.p_err.y && back.p_err.z >= si.p_err.z);
+    EXPECT_TRUE(back.uv.x == 0.25 && back.uv.y == 0.75 && back.time == 0.25);
+    EXPECT_TRUE(back.dudx == 0.5 && back.dvdx == 2 && back.dudy == -1 && back.dvdy == 3);
+    EXPECT_TRUE(back.material_id == 12 && back.area_light_id == 13);
+    EXPECT_TRUE(back.medium_inside == 14 && back.medium_outside == 15);
+    EXPECT_TRUE(back.face_index == 16 && back.shape_id == 17 && back.prim_id == 18);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     c_printf("=== P2-A Core Optics Unit & Parity Test Suite ===\n");
+    TEST_RUN(surface_interaction_inverse);
     TEST_RUN(permutation_element_valid);
     TEST_RUN(permutation_element_uniform);
     TEST_RUN(bilinear_grid_and_zero_edges);

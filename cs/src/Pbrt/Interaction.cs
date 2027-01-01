@@ -747,8 +747,6 @@ public sealed partial class Transform
         return ret;
     }
 
-    // (pbrt's ApplyInverse(SurfaceInteraction) transforms _pi_ with this
-    // transformation, not its inverse.)
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public SurfaceInteraction ApplyInverse(in SurfaceInteraction si)
@@ -756,7 +754,7 @@ public sealed partial class Transform
         // Even the identity propagates point error and normalizes the frame.
         SurfaceInteraction ret = new()
         {
-            pi = Apply(si.pi),
+            pi = ApplyInverseAsForward(si.pi),
             // Transform remaining members of _SurfaceInteraction_
             n = SurfaceInteraction.NormalizeSurfaceNormal(ApplyInverse(si.n)),
             wo = SurfaceInteraction.NormalizeSurfaceVector(ApplyInverse(si.wo)),

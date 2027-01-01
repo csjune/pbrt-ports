@@ -31,6 +31,53 @@ public class GeometryScaleTests
     }
 
     [Fact]
+    public void InverseSurfaceTransformRestoresPositionAndFrame()
+    {
+        Point3f p = new(1, 2, 3);
+        SurfaceInteraction hit = new(new Point3fi(p, new Vector3f(0.125f, 0.0625f, 0.25f)),
+            new Point2f(0.25f, 0.5f), new Vector3f(0, 0, 1), new Vector3f(1, 0, 0),
+            new Vector3f(0, 1, 0), default, default, 0.375f, false)
+        {
+            faceIndex = 17, dpdx = new(2, 1, 0), dpdy = new(0, 1, 2)
+        };
+        Transform t = Translate(new Vector3f(1, -3, 2)) * Scale(2, 0.5f, 4);
+        SurfaceInteraction moved = t.Apply(hit);
+        Assert.Equal(new Point3f(3, -2, 14), moved.p());
+        SurfaceInteraction restored = t.ApplyInverse(moved);
+        Assert.Equal(p, restored.p());
+        Assert.Equal(Inverse(t).Apply(moved.pi).Error(), restored.pi.Error());
+        Assert.Equal(t.ApplyInverse((Interaction)moved).pi, restored.pi);
+        Assert.Equal(hit.dpdu, restored.dpdu);
+        Assert.Equal(hit.dpdv, restored.dpdv);
+        Assert.Equal(hit.dpdx, restored.dpdx);
+        Assert.Equal(hit.dpdy, restored.dpdy);
+        Assert.Equal(hit.n, restored.n);
+        Assert.Equal(hit.shading.n, restored.shading.n);
+        Assert.Equal(hit.uv, restored.uv);
+        Assert.Equal(hit.faceIndex, restored.faceIndex);
+        Assert.Equal(hit.time, restored.time);
+    }
+
+    [Fact]
+    public void AnimatedInverseSurfaceTransformUsesTheHitTime()
+    {
+        AnimatedTransform motion = new(Translate(new Vector3f(1, -3, 2)), 2,
+                                       Translate(new Vector3f(9, 1, -2)), 6);
+        Point3f p = new(1, 2, 3);
+        for (int time = 1; time <= 7; ++time)
+        {
+            int dt = Math.Clamp(time, 2, 6) - 2;
+            Vector3f offset = new(1 + 2 * dt, -3 + dt, 2 - dt);
+            SurfaceInteraction hit = new(new Point3fi(p), default, new Vector3f(0, 0, 1),
+                new Vector3f(1, 0, 0), new Vector3f(0, 1, 0), default, default, time, false);
+            var moved = motion.Apply(hit);
+            Assert.Equal(p + offset, moved.p());
+            Assert.Equal(p, motion.ApplyInverse(moved).p());
+            Assert.Equal(p - offset, motion.ApplyInverse(hit).p());
+        }
+    }
+
+    [Fact]
     public void TransformOffsetsBothEndsOfTheRayInterval()
     {
         for (int a = 0; a < 3; ++a)

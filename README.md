@@ -20,11 +20,12 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 
 ## Supported Targets
 
-[CI](.github/workflows/ci.yml) checks Linux and Windows on x64 and ARM64.
-[macOS](.github/workflows/macos.yml) checks Apple silicon independently.
-Both workflows use the same [port selection rules](.github/workflows/changed-ports.yml)
-on pushes to `master` and pull requests. Each can be run manually for all six ports.
-[Minst](.github/workflows/minst.yml) has its own workflow for all five targets.
+[CI](.github/workflows/ci.yml) and [Minst](.github/workflows/minst.yml) check Linux
+and Windows on x64 and ARM64. They select affected ports on pushes to `master`
+and pull requests. Both also support manual runs.
+To check all seven ports on Apple silicon, open
+[macOS](https://github.com/csjune/pbrt-ports/actions/workflows/macos.yml)
+in GitHub Actions and select **Run workflow**. This workflow runs only on request.
 
 | Target | `c` (Zero-CRT C23) | `ll` and `minst` (Zero-CRT LLVM 23) | `cpp` (Zero-CRT C++20) | `zig` (Zero-CRT Zig) | `v4o` (C++20) | `cs` (.NET 11) |
 |---|---|---|---|---|---|---|

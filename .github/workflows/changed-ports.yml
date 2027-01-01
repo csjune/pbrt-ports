@@ -2,11 +2,6 @@ name: Detect changed ports
 
 on:
   workflow_call:
-    inputs:
-      workflow_file:
-        description: Caller filename under .github/workflows
-        type: string
-        required: true
     outputs:
       c:
         value: ${{ jobs.changes.outputs.c }}
@@ -40,7 +35,6 @@ jobs:
       - name: Check changed paths
         id: filter
         env:
-          WORKFLOW_FILE: ${{ inputs.workflow_file }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -82,9 +76,7 @@ jobs:
           echo "Changed files:"
           printf '%s\n' "$FILES"
 
-          # A change to a caller only rebuilds that caller's targets.
-          if grep -Fxq ".github/workflows/$WORKFLOW_FILE" <<< "$FILES" ||
-             changed '^(\.github/workflows/changed-ports\.yml|data/rgbspectrum/.*|tools/(check_cli_flags|check_mesh_cli|check_film_cli|check_portal_bdpt|check_transport_cli|check_surface_cli|check_parity_cli|check_path_parity|check_rgb_tables|bin_to_rgbspectrum_cpp|test_parity|parity_cases|check_sppm|check_release_pgo|train_pgo|profile)\.py|tools/(profile_writer\.c|pgo\.mk|pgo/.*)|ll/tests/data/compact-meshes\.pbrt)$'; then
+          if changed '^(\.github/workflows/(ci|changed-ports)\.yml|data/rgbspectrum/.*|tools/(check_cli_flags|check_mesh_cli|check_film_cli|check_portal_bdpt|check_transport_cli|check_surface_cli|check_parity_cli|check_path_parity|check_rgb_tables|bin_to_rgbspectrum_cpp|test_parity|parity_cases|check_sppm|check_release_pgo|train_pgo|profile)\.py|tools/(profile_writer\.c|pgo\.mk|pgo/.*)|ll/tests/data/compact-meshes\.pbrt)$'; then
             run_all
           fi
 
@@ -130,10 +122,10 @@ jobs:
           fi
           changed '^data/math/(cpu/|(angles64|log64|kernels64)\.h$)' && c=true || true
           # The Linux LLVM job checks the generated CPU math IR with Clang 23.
-          if [ "$WORKFLOW_FILE" = ci.yml ] && changed '^data/math/cpu/'; then
+          if changed '^data/math/cpu/'; then
             ll=true
           fi
-          if [ "$WORKFLOW_FILE" = ci.yml ] && changed '^tools/check_function\.py$'; then
+          if changed '^tools/check_function\.py$'; then
             c=true
             ll=true
             zig=true
@@ -143,18 +135,15 @@ jobs:
             zig=true
           fi
           # Only Linux runs the four portable comparisons against cpp.
-          if [ "$WORKFLOW_FILE" = ci.yml ] && changed '^\.github/actions/compare-cpp/'; then
+          if changed '^\.github/actions/compare-cpp/'; then
             c=true
             cs=true
             ll=true
             zig=true
           fi
           if changed '^(scenes/observatory/|tools/(render_cases|check_render_parity|test_render_parity|check_camera_cli|test_camera_cli)\.py$)'; then
-            if [ "$WORKFLOW_FILE" = ci.yml ]; then
-              run_all
-            fi
-            v4o=true
-          elif [ "$WORKFLOW_FILE" = ci.yml ] && changed '^v4o/(CMakeLists\.txt$|cmake/|src/)'; then
+            run_all
+          elif changed '^v4o/(CMakeLists\.txt$|cmake/|src/)'; then
             cpp=true
           fi
           changed '^zig/' && zig=true || true

@@ -1,9 +1,6 @@
 name: macOS
 
 on:
-  push:
-    branches: [master]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -17,19 +14,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    name: macOS
-    permissions:
-      contents: read
-      pull-requests: read
-    uses: ./.github/workflows/changed-ports.yml
+  minst:
+    name: macOS ARM64 (minst)
+    uses: ./.github/workflows/minst-native.yml
     with:
-      workflow_file: macos.yml
+      os: macos-latest
 
   cross-platform-macos:
     name: macOS ARM64 (c, cs, ll, v4o, cpp, zig)
-    needs: changes
-    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.cs == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4o == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.zig == 'true'
     runs-on: macos-latest
     defaults:
       run:
@@ -38,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: ${{ needs.changes.outputs.ll == 'true' }}
+          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
@@ -46,14 +38,13 @@ jobs:
       # Port 1: cs (.NET 11)
       - name: "cs: Set up .NET 11"
         id: mac-cs-setup
-        if: needs.changes.outputs.cs == 'true'
         continue-on-error: true
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
 
       - name: "cs: Cache NuGet packages"
-        if: needs.changes.outputs.cs == 'true' && steps.mac-cs-setup.outcome == 'success'
+        if: steps.mac-cs-setup.outcome == 'success'
         continue-on-error: true
         uses: actions/cache@v4
         with:
@@ -63,7 +54,7 @@ jobs:
 
       - name: "cs: Restore, build, test, and verify CLI (Release, float)"
         id: mac-cs
-        if: needs.changes.outputs.cs == 'true' && steps.mac-cs-setup.outcome == 'success'
+        if: steps.mac-cs-setup.outcome == 'success'
         continue-on-error: true
         working-directory: cs
         run: |
@@ -76,7 +67,6 @@ jobs:
       # Shared Homebrew LLVM 23+ for c, ll, and cpp (kept out of GITHUB_PATH so v4o stays on Apple Clang)
       - name: Install Homebrew LLVM 23+ (shared by c, ll, and cpp)
         id: mac-llvm
-        if: needs.changes.outputs.c == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.cpp == 'true'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -93,7 +83,7 @@ jobs:
       # Port 2: c (Zero-CRT C23)
       - name: "Cache #embed binary LUTs"
         id: cache-c-data
-        if: needs.changes.outputs.c == 'true' && steps.mac-llvm.outcome == 'success'
+        if: steps.mac-llvm.outcome == 'success'
         continue-on-error: true
         uses: actions/cache@v4
         with:
@@ -102,7 +92,7 @@ jobs:
 
       - name: "c: Build, test and verify Zero-CRT in FP32 and FP64"
         id: mac-c
-        if: needs.changes.outputs.c == 'true' && steps.mac-llvm.outcome == 'success'
+        if: steps.mac-llvm.outcome == 'success'
         continue-on-error: true
         working-directory: c
         run: |
@@ -119,7 +109,7 @@ jobs:
       # Port 3: ll (Zero-CRT LLVM 23)
       - name: Fetch pinned lml CLI
         id: mac-lml-checkout
-        if: needs.changes.outputs.ll == 'true' && steps.mac-llvm.outcome == 'success'
+        if: steps.mac-llvm.outcome == 'success'
         continue-on-error: true
         uses: actions/checkout@v4
         with:
@@ -130,7 +120,7 @@ jobs:
 
       - name: Cache ll data tables
         id: cache-ll-data
-        if: needs.changes.outputs.ll == 'true' && steps.mac-llvm.outcome == 'success' && steps.mac-lml-checkout.outcome == 'success'
+        if: steps.mac-llvm.outcome == 'success' && steps.mac-lml-checkout.outcome == 'success'
         continue-on-error: true
         uses: actions/cache@v4
         with:
@@ -139,7 +129,7 @@ jobs:
 
       - name: "ll: Bootstrap lml, lint, test, build 7 CLIs, and verify Zero-CRT"
         id: mac-ll
-        if: needs.changes.outputs.ll == 'true' && steps.mac-llvm.outcome == 'success' && steps.mac-lml-checkout.outcome == 'success'
+        if: steps.mac-llvm.outcome == 'success' && steps.mac-lml-checkout.outcome == 'success'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -180,7 +170,6 @@ jobs:
       # Port 4: v4o (C++20, uses default Apple Clang)
       - name: "v4o: Install dependencies, build all CLIs, test, and verify CLI"
         id: mac-v4o
-        if: needs.changes.outputs.v4o == 'true'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -198,7 +187,7 @@ jobs:
       # Port 5: cpp (Zero-CRT C++20, uses Homebrew LLVM 23+)
       - name: "cpp: Build 7 CLIs + tests, verify Zero-CRT, and run CLI parity"
         id: mac-cpp
-        if: needs.changes.outputs.cpp == 'true' && steps.mac-llvm.outcome == 'success'
+        if: steps.mac-llvm.outcome == 'success'
         continue-on-error: true
         working-directory: cpp
         run: |
@@ -212,7 +201,6 @@ jobs:
       # Port 6: zig (Zero-CRT Zig 0.17.1)
       - name: "zig: Cache Zig ${{ env.ZIG_VER }}"
         id: mac-zig-cache
-        if: needs.changes.outputs.zig == 'true'
         continue-on-error: true
         uses: actions/cache@v4
         with:
@@ -221,7 +209,6 @@ jobs:
 
       - name: "zig: Install Zig, build 7 CLIs + tests, verify Zero-CRT, and run CLI parity"
         id: mac-zig
-        if: needs.changes.outputs.zig == 'true'
         continue-on-error: true
         working-directory: zig
         run: |
@@ -238,12 +225,6 @@ jobs:
 
       - name: Check macOS port outcomes
         env:
-          NEED_CS: ${{ needs.changes.outputs.cs }}
-          NEED_C: ${{ needs.changes.outputs.c }}
-          NEED_LL: ${{ needs.changes.outputs.ll }}
-          NEED_V4O: ${{ needs.changes.outputs.v4o }}
-          NEED_CPP: ${{ needs.changes.outputs.cpp }}
-          NEED_ZIG: ${{ needs.changes.outputs.zig }}
           OUT_CS: ${{ steps.mac-cs.outcome }}
           OUT_C: ${{ steps.mac-c.outcome }}
           OUT_LL: ${{ steps.mac-ll.outcome }}
@@ -255,29 +236,26 @@ jobs:
           failed=0
           {
             echo "### macOS ARM64 port results"
-            echo "| Port | Selected | Outcome |"
-            echo "|---|:---:|:---:|"
+            echo "| Port | Outcome |"
+            echo "|---|:---:|"
           } >> "$GITHUB_STEP_SUMMARY"
 
           check_port() {
-            local port="$1" needed="$2" outcome="$3"
-            if [ "$needed" != "true" ]; then
-              echo "$port: skipped (unchanged)"
-              echo "| \`$port\` | no | skipped (unchanged) |" >> "$GITHUB_STEP_SUMMARY"
-            elif [ "$outcome" = "success" ]; then
+            local port="$1" outcome="$2"
+            if [ "$outcome" = "success" ]; then
               echo "$port: PASS"
-              echo "| \`$port\` | yes | PASS |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| \`$port\` | PASS |" >> "$GITHUB_STEP_SUMMARY"
             else
               echo "::error::macOS $port failed (outcome=$outcome)"
-              echo "| \`$port\` | yes | FAIL (\`$outcome\`) |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| \`$port\` | FAIL (\`$outcome\`) |" >> "$GITHUB_STEP_SUMMARY"
               failed=1
             fi
           }
 
-          check_port cs "$NEED_CS" "$OUT_CS"
-          check_port c "$NEED_C" "$OUT_C"
-          check_port ll "$NEED_LL" "$OUT_LL"
-          check_port v4o "$NEED_V4O" "$OUT_V4O"
-          check_port cpp "$NEED_CPP" "$OUT_CPP"
-          check_port zig "$NEED_ZIG" "$OUT_ZIG"
+          check_port cs "$OUT_CS"
+          check_port c "$OUT_C"
+          check_port ll "$OUT_LL"
+          check_port v4o "$OUT_V4O"
+          check_port cpp "$OUT_CPP"
+          check_port zig "$OUT_ZIG"
           exit "$failed"

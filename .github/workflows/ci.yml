@@ -1,4 +1,4 @@
-# Linux and Windows (x64 and ARM64). macos.yml runs the macOS checks independently.
+# Linux and Windows (x64 and ARM64). macos.yml runs only on manual dispatch.
 name: CI
 
 on:
@@ -32,8 +32,6 @@ jobs:
       contents: read
       pull-requests: read
     uses: ./.github/workflows/changed-ports.yml
-    with:
-      workflow_file: ci.yml
 
   test-tools:
     name: Benchmark and profile tool tests (no render or training)

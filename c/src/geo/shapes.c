@@ -2983,13 +2983,14 @@ bool pbrt_loop_subdiv(const Transform *render_from_obj, bool reverse_orientation
                     ov->regular = true;
                     ov->boundary = (face->f[k] == nullptr);
                     ov->start_face = face->children[3];
-                    if (ov->boundary) {
-                        ov->p = v3_scale(v3_add(va->p, vb->p), PBRT_F(0.5));
-                    } else {
+                    /* Keep v4's term order. Each new point feeds later levels and normals. */
+                    Float weight = ov->boundary ? PBRT_F(0.5) : PBRT_F(0.375);
+                    ov->p = v3_add(v3_scale(va->p, weight), v3_scale(vb->p, weight));
+                    if (!ov->boundary) {
                         Vec3f o0 = sd_face_other_vert(face, va, vb)->p;
                         Vec3f o1 = sd_face_other_vert(face->f[k], va, vb)->p;
-                        ov->p = v3_add(v3_scale(v3_add(va->p, vb->p), PBRT_F(3.0) / PBRT_F(8.0)),
-                                       v3_scale(v3_add(o0, o1), PBRT_F(1.0) / PBRT_F(8.0)));
+                        ov->p = v3_add(ov->p, v3_scale(o0, PBRT_F(0.125)));
+                        ov->p = v3_add(ov->p, v3_scale(o1, PBRT_F(0.125)));
                     }
                     ent->odd_v = ov;
                     new_verts[new_nv++] = ov;
@@ -3085,11 +3086,10 @@ bool pbrt_loop_subdiv(const Transform *render_from_obj, bool reverse_orientation
                 } else if (val == 3) {
                     T = v3_sub(ring_scratch[1], v->p);
                 } else if (val == 4) {
-                    T = v3_add(v3_add(v3_scale(ring_scratch[0], -PBRT_F(1.0)),
-                                      v3_scale(ring_scratch[1], PBRT_F(2.0))),
-                               v3_add(v3_scale(ring_scratch[2], PBRT_F(2.0)),
-                                      v3_add(v3_scale(ring_scratch[3], -PBRT_F(1.0)),
-                                             v3_scale(v->p, -PBRT_F(2.0)))));
+                    T = v3_add(v3_neg(ring_scratch[0]), v3_scale(ring_scratch[1], PBRT_F(2.0)));
+                    T = v3_add(T, v3_scale(ring_scratch[2], PBRT_F(2.0)));
+                    T = v3_sub(T, ring_scratch[3]);
+                    T = v3_sub(T, v3_scale(v->p, PBRT_F(2.0)));
                 } else {
                     Float theta = PBRT_PI / (Float)(val - 1);
                     Float st, ct;
@@ -3108,7 +3108,7 @@ bool pbrt_loop_subdiv(const Transform *render_from_obj, bool reverse_orientation
         Vec3f n = v3_cross(T, S);
         Float nlen2 = v3_len_sq(n);
         if (nlen2 > PBRT_F(0.0))
-            n = v3_scale(n, PBRT_F(1.0) / cf_sqrt(nlen2));
+            n = v3_div(n, cf_sqrt(nlen2));
         n = xf_normal(xf, n);
         if (reverse_orientation) n = v3_neg(n);
         ns[i] = n;

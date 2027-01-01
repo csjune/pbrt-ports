@@ -4073,12 +4073,13 @@ pub fn loopSubdivide(
                         .boundary = (face.f[k] == null),
                         .start_face = face.children[3],
                     };
-                    if (ov.boundary) {
-                        ov.p = va.p.add(vb.p).scale(0.5);
-                    } else {
+                    // Keep v4's term order. Each new point feeds later levels and normals.
+                    const weight: Float = if (ov.boundary) 0.5 else 0.375;
+                    ov.p = va.p.scale(weight).add(vb.p.scale(weight));
+                    if (!ov.boundary) {
                         const o0 = sdFaceOtherVert(face, va, vb).p;
                         const o1 = sdFaceOtherVert(face.f[k].?, va, vb).p;
-                        ov.p = va.p.add(vb.p).scale(3.0 / 8.0).add(o0.add(o1).scale(1.0 / 8.0));
+                        ov.p = ov.p.add(o0.scale(0.125)).add(o1.scale(0.125));
                     }
                     ent.odd_v = ov;
                     new_verts[new_nv] = ov;
@@ -4202,7 +4203,7 @@ pub fn loopSubdivide(
         // Normalize in object space before applyNormal without renormalizing after (matches v4).
         var n = Vec3.cross(T, S);
         const nlen2 = n.lenSq();
-        if (nlen2 > 0.0) n = n.scale(1.0 / m.cfSqrt(nlen2));
+        if (nlen2 > 0.0) n = n.div(m.cfSqrt(nlen2));
         n = xf.applyNormal(n);
         if (reverse_orientation) n = n.neg();
         ns[vi] = n;
@@ -4959,6 +4960,26 @@ test "Curve flat, cylinder (#568 normal rotation), and ribbon intersection + Sha
     const shape_s = Shape{ .sphere = Sphere.init(Transform.identity(), false, 1.0, -1.0, 1.0, 360.0) };
     try t.expect(shape_s.intersect(Ray.init(Vec3.init(0, 0, -5), Vec3.init(0, 0, 1), 0, -1), 10.0) != null);
     try t.expectApproxEqAbs(@as(Float, 4.0 * types.pi), shape_s.area(), tol * 10.0);
+}
+
+test "LoopSubdiv preserves v4 edge weights and normal rounding" {
+    const alloc = std.testing.allocator;
+    // Asymmetric octahedron from the observatory.
+    const p = [_]Vec3{
+        Vec3.init(0, -0.24, 0), Vec3.init(0.16, 0, 0), Vec3.init(0, 0, -0.16),
+        Vec3.init(-0.16, 0, 0), Vec3.init(0, 0, 0.16), Vec3.init(0, 0.31, 0),
+    };
+    const idx = [_]i32{
+        0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 1, 4,
+        1, 2, 5, 2, 3, 5, 3, 4, 5, 4, 1, 5,
+    };
+    var sub = try loopSubdivide(alloc, null, false, 2, &idx, &p);
+    defer sub.deinit(alloc);
+    try std.testing.expectEqual(@as(i32, 66), sub.n_verts);
+    const y: Float = if (types.float_as_double) 0x1.1eb851eb851eap-7 else 0x1.1eb854p-7;
+    const nx: Float = if (types.float_as_double) 0x1.b29af26279980p-1 else 0x1.b29aeep-1;
+    try std.testing.expectEqual(y, sub.p[2].y);
+    try std.testing.expectEqual(nx, sub.n.?[25].x);
 }
 
 test "LoopSubdiv closed tetrahedron & open boundary mesh" {

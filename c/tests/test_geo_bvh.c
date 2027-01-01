@@ -1157,6 +1157,28 @@ static void verify_closed_subdiv_mesh(const PbrtTriangleMesh *m, i32 exp_verts, 
 static void test_loop_subdiv(void) {
     Transform id = xf_identity();
 
+    /* Asymmetric octahedron from the observatory. These v4 limit-surface values
+     * distinguish regrouped edge weights and reciprocal normal scaling. */
+    {
+        Vec3f p[6] = {
+            {0, -PBRT_F(0.24), 0}, {PBRT_F(0.16), 0, 0}, {0, 0, -PBRT_F(0.16)},
+            {-PBRT_F(0.16), 0, 0}, {0, 0, PBRT_F(0.16)}, {0, PBRT_F(0.31), 0},
+        };
+        i32 idx[24] = {0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 1, 4,
+                       1, 2, 5, 2, 3, 5, 3, 4, 5, 4, 1, 5};
+        PbrtTriangleMesh sub = {};
+        EXPECT_TRUE(pbrt_loop_subdiv(&id, false, 2, idx, 24, p, 6, &sub));
+        EXPECT_EQ_I64(sub.n_verts, 66);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(sub.p[2].y == 0x1.1eb851eb851eap-7);
+        EXPECT_TRUE(sub.n[25].x == 0x1.b29af26279980p-1);
+#else
+        EXPECT_TRUE(sub.p[2].y == 0x1.1eb854p-7f);
+        EXPECT_TRUE(sub.n[25].x == 0x1.b29aeep-1f);
+#endif
+        pbrt_trimesh_destroy(&sub);
+    }
+
     /* 4a. Closed outward-oriented tetrahedron (V=4, F=4 -> level 2: F=64, V=34) */
     {
         Vec3f tp[4] = {

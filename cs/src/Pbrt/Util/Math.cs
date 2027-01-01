@@ -552,9 +552,9 @@ public static partial class Util
     public static bool IsPowerOf2<T>(T v) where T : IBinaryInteger<T> => T.IsPow2(v);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsPowerOf4(int v) => v == 1 << (2 * Log4Int(v));
+    public static bool IsPowerOf4(int v) => v > 0 && v == 1 << (2 * Log4Int(v));
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsPowerOf4(long v) => v == 1 << (2 * Log4Int(v));
+    public static bool IsPowerOf4(long v) => v > 0 && v == 1L << (2 * Log4Int(v));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int RoundUpPow2(int v) => (int)BitOperations.RoundUpToPowerOf2((uint)v);
@@ -565,7 +565,7 @@ public static partial class Util
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int RoundUpPow4(int v) => IsPowerOf4(v) ? v : (1 << (2 * (1 + Log4Int(v))));
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static long RoundUpPow4(long v) => IsPowerOf4(v) ? v : (1 << (2 * (1 + Log4Int(v))));
+    public static long RoundUpPow4(long v) => IsPowerOf4(v) ? v : (1L << (2 * (1 + Log4Int(v))));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static CompensatedFloat TwoProd(Float a, Float b)

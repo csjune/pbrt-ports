@@ -3,7 +3,6 @@
 // SPDX: Apache-2.0
 //
 // C# port of src/pbrt/util/math_test.cpp
-// TODO: SquareMatrix * vector tests once vecmath is ported.
 
 using BigInteger = System.Numerics.BigInteger;
 
@@ -234,6 +233,28 @@ public class MathTests
                 next *= 4;
             }
             Assert.Equal(log4, Log4Int(v));
+        }
+    }
+
+    [Fact]
+    public void Pow4LongKeepsItsHighBits()
+    {
+        Assert.False(IsPowerOf4(0L));
+        Assert.False(IsPowerOf4(-4L));
+        for (int i = 0; i <= 31; ++i)
+        {
+            long p = 1L << (2 * i);
+            Assert.Equal(i, Log4Int(p));
+            Assert.Equal(i, Log4Int((ulong)p));
+            Assert.True(IsPowerOf4(p));
+            Assert.Equal(p, RoundUpPow4(p));
+            if (i > 0)
+                Assert.Equal(p, RoundUpPow4(p - 1));
+            if (i < 31)
+            {
+                Assert.False(IsPowerOf4(p + 1));
+                Assert.Equal(4 * p, RoundUpPow4(p + 1));
+            }
         }
     }
 

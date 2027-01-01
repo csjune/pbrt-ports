@@ -7,6 +7,7 @@ use checks.scene_files
 use common.check_environment
 use common.check_instance_frame
 use common.check_lanes
+use common.check_minimum
 use common.check_parameters
 use common.check_records
 use common.check_wide_film
@@ -258,6 +259,7 @@ pub fn run() {
     check_parameters.run()
     check_records.run()
     check_lanes.run()
+    check_minimum.run()
     check_environment.run()
     ffi.lml_test_record(mem.literal("lights/deep_bit_trail"), deep_light_tree() as i32)
     ffi.lml_test_record(mem.literal("intersection/instance_frame_round_trip"), check_instance_frame.round_trip() as i32)

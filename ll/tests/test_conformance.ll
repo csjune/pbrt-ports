@@ -94,6 +94,7 @@
   i32, i32, i32, i32, i32,
   [2 x { i32, i32, float }], i32, ptr
 }
+%struct.PbrtCamMinDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PbrtSampler = type {
   i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float],
@@ -216,6 +217,13 @@ declare <4 x float> @pbrt_measured_bsdf_f(ptr, %struct.Vec3f, %struct.Vec3f, <4 
 declare float @pbrt_measured_bsdf_pdf(ptr, %struct.Vec3f, %struct.Vec3f)
 declare %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>)
 declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
+
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare float @pbrt_vec3_len_sq(%struct.Vec3f)
+declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
+declare void @pbrt_camera_find_min_diffs(ptr, ptr)
+declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float)
+declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr, float)
 
 %struct.CameraSample = type { %struct.Vec2f, float, float, %struct.Vec2f }
 declare ptr @pbrt_instance_motion_new(ptr, ptr, float, float)
@@ -1949,6 +1957,268 @@ failed:
   ret i1 false
 }
 
+@minimum_lens_path = private unnamed_addr constant [27 x i8] c"build/test_tmp/minimum.dat\00"
+@minimum_mask = private unnamed_addr constant [27 x i8] c"build/test_tmp/minimum.pfm\00"
+@minimum_lens = private unnamed_addr constant [34 x i8] c"50 5 1.5 20\0A-50 2 1 20\0A0 45 0 16\0A\00"
+@minimum_slit = private unnamed_addr constant [13 x i8] c"Pf\0A512 1\0A-1\0A\00"
+@minimum_regular_header = private unnamed_addr constant [13 x i8] c"Pf\0A32 32\0A-1\0A\00"
+
+; Binary32 PFM in either build. The slit is one texel wide. The regular
+; aperture transmits the central 16x16 square, with a step at row 16.
+define internal i1 @minimum_write_mask(i1 %regular) nounwind {
+entry:
+  %data = alloca [4108 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr %data, i8 0, i64 4108, i1 false)
+  %header = select i1 %regular, ptr @minimum_regular_header, ptr @minimum_slit
+  call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %header, i64 12, i1 false)
+  %pixels = getelementptr i8, ptr %data, i64 12
+  br i1 %regular, label %square, label %slit
+square:
+  %i = phi i32 [ 0, %entry ], [ %next, %square ]
+  %row = lshr i32 %i, 4
+  %col = and i32 %i, 15
+  %base = shl i32 %row, 5
+  %offset = add i32 %base, 264
+  %index = add i32 %offset, %col
+  %value = getelementptr i32, ptr %pixels, i32 %index
+  %lower = icmp ult i32 %row, 8
+  %transmit = select i1 %lower, i32 1056964608, i32 1073741824
+  store i32 %transmit, ptr %value, align 4
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, 256
+  br i1 %done, label %write, label %square
+slit:
+  %opening = getelementptr i32, ptr %pixels, i64 257
+  store i32 1065353216, ptr %opening, align 4
+  br label %write
+write:
+  %n = select i1 %regular, i64 4108, i64 2060
+  %rc = call i32 @pbrt_write_entire_file(ptr @minimum_mask, ptr %data, i64 %n)
+  %ok = icmp ne i32 %rc, 0
+  ret i1 %ok
+}
+
+define internal i1 @minimum_zero(%struct.Vec3f %v) nounwind {
+entry:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %a = fcmp oeq float %x, 0.0
+  %b = fcmp oeq float %y, 0.0
+  %c = fcmp oeq float %z, 0.0
+  %ab = and i1 %a, %b
+  %all = and i1 %ab, %c
+  ret i1 %all
+}
+
+; Project the minimum position and direction differentials onto z=2.
+; No complete pair means exactly zero footprint and unchanged origins.
+define internal i1 @minimum_footprint(ptr %cam, i32 %pairs) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %md = alloca %struct.PbrtCamMinDiff, align 16
+  %origins = alloca [2 x %struct.Vec3f], align 16
+  %end = getelementptr %struct.PbrtCamMinDiff, ptr null, i64 1
+  %size = ptrtoint ptr %end to i64
+  call void @llvm.memset.p0.i64(ptr %md, i8 -91, i64 %size, i1 false)
+  call void @pbrt_camera_find_min_diffs(ptr %cam, ptr %md)
+  %min = load %struct.PbrtCamMinDiff, ptr %md, align 16
+  %xp = extractvalue %struct.PbrtCamMinDiff %min, 0
+  %yp = extractvalue %struct.PbrtCamMinDiff %min, 1
+  %xd = extractvalue %struct.PbrtCamMinDiff %min, 2
+  %yd = extractvalue %struct.PbrtCamMinDiff %min, 3
+  %p = insertvalue %struct.Vec3f zeroinitializer, float 2.0, 2
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %s0 = insertvalue %struct.SurfaceInteraction zeroinitializer, %struct.Vec3f %p, 0
+  %s1 = insertvalue %struct.SurfaceInteraction %s0, %struct.Vec3f %n, 3
+  store %struct.SurfaceInteraction %s1, ptr %si, align 32
+  %td = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float 1.0, ptr %si, float 0.5)
+  %dx = extractvalue %struct.TextureDiffs %td, 1
+  %dy = extractvalue %struct.TextureDiffs %td, 2
+  call void @pbrt_si_position_diffs(ptr %cam, ptr %md, float 1.0, ptr %si, ptr %origins, float 0.5)
+  %second = getelementptr %struct.Vec3f, ptr %origins, i64 1
+  %ox = load %struct.Vec3f, ptr %origins, align 4
+  %oy = load %struct.Vec3f, ptr %second, align 4
+  %sx = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %dx)
+  %sy = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %dy)
+  %ex = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %ox, %struct.Vec3f %sx)
+  %ey = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %oy, %struct.Vec3f %sy)
+  %mx = call i1 @minimum_zero(%struct.Vec3f %ex)
+  %my = call i1 @minimum_zero(%struct.Vec3f %ey)
+  %agree = and i1 %mx, %my
+  %no_pairs = icmp eq i32 %pairs, 0
+  br i1 %no_pairs, label %empty, label %active
+empty:
+  %zero.xp = call i1 @minimum_zero(%struct.Vec3f %xp)
+  %zero.yp = call i1 @minimum_zero(%struct.Vec3f %yp)
+  %zero.xd = call i1 @minimum_zero(%struct.Vec3f %xd)
+  %zero.yd = call i1 @minimum_zero(%struct.Vec3f %yd)
+  %zero.dx = call i1 @minimum_zero(%struct.Vec3f %dx)
+  %zero.dy = call i1 @minimum_zero(%struct.Vec3f %dy)
+  %empty1 = and i1 %agree, %zero.xp
+  %empty2 = and i1 %empty1, %zero.yp
+  %empty3 = and i1 %empty2, %zero.xd
+  %empty4 = and i1 %empty3, %zero.yd
+  %empty5 = and i1 %empty4, %zero.dx
+  %empty6 = and i1 %empty5, %zero.dy
+  ret i1 %empty6
+active:
+  %mixed = icmp eq i32 %pairs, 15
+  %xp.x = extractvalue %struct.Vec3f %xp, 0
+  %yp.y = extractvalue %struct.Vec3f %yp, 1
+  %xd.x = extractvalue %struct.Vec3f %xd, 0
+  %yd.y = extractvalue %struct.Vec3f %yd, 1
+  %px = fcmp ogt float %xp.x, 0.0
+  %py = fcmp olt float %yp.y, 0.0
+  %ux = fcmp ogt float %xd.x, 0.0
+  %uy = fcmp olt float %yd.y, 0.0
+  %dx.reference = select i1 %mixed, %struct.Vec3f { float f0x3D72B55F, float 0.0, float 0.0 }, %struct.Vec3f { float f0x3C56F545, float f0x39EE06D9, float 0.0 }
+  %dy.reference = select i1 %mixed, %struct.Vec3f { float 0.0, float f0xBD72A27F, float 0.0 }, %struct.Vec3f { float f0xB9ECFA6A, float f0xBC6221C9, float 0.0 }
+  ; Including the lone horizontal neighbor shrinks dx.x to 0.0592466.
+  %dx.x = extractvalue %struct.Vec3f %dx, 0
+  %delta.x = fsub float %dx.x, f0x3D72B55F
+  %delta.abs = call float @llvm.fabs.f32(float %delta.x)
+  %tight = fcmp olt float %delta.abs, f0x360637BD
+  %correct = select i1 %mixed, i1 %tight, i1 true
+  %ref.x = call i1 @near3(%struct.Vec3f %dx, %struct.Vec3f %dx.reference)
+  %ref.y = call i1 @near3(%struct.Vec3f %dy, %struct.Vec3f %dy.reference)
+  %ok1 = and i1 %agree, %px
+  %ok2 = and i1 %ok1, %py
+  %ok3 = and i1 %ok2, %ux
+  %ok4 = and i1 %ok3, %uy
+  %ok5 = and i1 %ok4, %ref.x
+  %ok6 = and i1 %ok5, %ref.y
+  %ok7 = and i1 %ok6, %correct
+  ret i1 %ok7
+}
+
+; The public pair is cleared when either axis is missing. Probe both
+; sides of the primary independently to verify the one-axis case.
+define internal i1 @minimum_one_axis(ptr %cam, %struct.Vec2f %p) nounwind {
+entry:
+  %step = fdiv float 13421773.0, 268435456.0
+  %x = extractvalue %struct.Vec2f %p, 0
+  %y = extractvalue %struct.Vec2f %p, 1
+  %xp = fadd float %x, %step
+  %p.xp = insertvalue %struct.Vec2f %p, float %xp, 0
+  %ray.xp = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %p.xp, %struct.Vec2f { float 0.5, float 0.5 }, float 0.5)
+  %d.xp = extractvalue %struct.Ray %ray.xp, 1
+  %zero.xp = call i1 @minimum_zero(%struct.Vec3f %d.xp)
+  %xm = fsub float %x, %step
+  %p.xm = insertvalue %struct.Vec2f %p, float %xm, 0
+  %ray.xm = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %p.xm, %struct.Vec2f { float 0.5, float 0.5 }, float 0.5)
+  %d.xm = extractvalue %struct.Ray %ray.xm, 1
+  %zero.xm = call i1 @minimum_zero(%struct.Vec3f %d.xm)
+  %yp = fadd float %y, %step
+  %p.yp = insertvalue %struct.Vec2f %p, float %yp, 1
+  %ray.yp = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %p.yp, %struct.Vec2f { float 0.5, float 0.5 }, float 0.5)
+  %d.yp = extractvalue %struct.Ray %ray.yp, 1
+  %zero.yp = call i1 @minimum_zero(%struct.Vec3f %d.yp)
+  %ym = fsub float %y, %step
+  %p.ym = insertvalue %struct.Vec2f %p, float %ym, 1
+  %ray.ym = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %p.ym, %struct.Vec2f { float 0.5, float 0.5 }, float 0.5)
+  %d.ym = extractvalue %struct.Ray %ray.ym, 1
+  %zero.ym = call i1 @minimum_zero(%struct.Vec3f %d.ym)
+  %blocked.x = and i1 %zero.xp, %zero.xm
+  %blocked.y = and i1 %zero.yp, %zero.ym
+  %through.x = xor i1 %blocked.x, true
+  %just.x = and i1 %through.x, %blocked.y
+  ret i1 %just.x
+}
+
+define internal i1 @minimum_diagonal(ptr %src, float %width, float %height, i32 %primary, i32 %complete) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %aux = alloca %struct.PbrtRayDiff, align 16
+  call void @pbrt_scene_init(ptr %sc)
+  %file = call i32 @test_write_scene(ptr @minimum_lens_path, ptr @minimum_lens)
+  %saved = icmp ne i32 %file, 0
+  %regular = icmp eq i32 %complete, 512
+  %mask = call i1 @minimum_write_mask(i1 %regular)
+  %ready = and i1 %saved, %mask
+  br i1 %ready, label %prepare, label %free
+prepare:
+  %parsed = call i1 @read_scene(ptr %sc, ptr %src, i32 -1)
+  br i1 %parsed, label %finalize, label %free
+finalize:
+  %finished = call i32 @pbrt_scene_finalize(ptr %sc)
+  %final = icmp ne i32 %finished, 0
+  %kind = load i32, ptr %sc, align 4
+  %realistic = icmp sge i32 %kind, 3
+  %run = and i1 %final, %realistic
+  br i1 %run, label %loop, label %free
+loop:
+  %i = phi i32 [ 0, %finalize ], [ %next, %advance ]
+  %valid = phi i32 [ 0, %finalize ], [ %accepted, %advance ]
+  %full = phi i32 [ 0, %finalize ], [ %pairs, %advance ]
+  %x_only = phi i32 [ 0, %finalize ], [ %partial, %advance ]
+  %fi = sitofp i32 %i to float
+  %t = fdiv float %fi, 511.0
+  %x = fmul float %t, %width
+  %y = fmul float %t, %height
+  %px = insertvalue %struct.Vec2f poison, float %x, 0
+  %p = insertvalue %struct.Vec2f %px, float %y, 1
+  %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %sc, %struct.Vec2f %p, %struct.Vec2f { float 0.5, float 0.5 }, float 0.5)
+  %origin = extractvalue %struct.Ray %ray, 0
+  %direction = extractvalue %struct.Ray %ray, 1
+  %length = call float @pbrt_vec3_len_sq(%struct.Vec3f %direction)
+  %through = fcmp ogt float %length, 0.0
+  %inc = zext i1 %through to i32
+  %accepted = add i32 %valid, %inc
+  br i1 %through, label %measure, label %advance
+measure:
+  call void @pbrt_camera_ray_diffs(ptr %sc, %struct.Vec2f %p, %struct.Vec2f { float 0.5, float 0.5 }, float 0.5, float 1.0, %struct.Vec3f %origin, %struct.Vec3f %direction, ptr %aux)
+  %r = load %struct.PbrtRayDiff, ptr %aux, align 16
+  %rx = extractvalue %struct.PbrtRayDiff %r, 2
+  %ry = extractvalue %struct.PbrtRayDiff %r, 3
+  %lx = call float @pbrt_vec3_len_sq(%struct.Vec3f %rx)
+  %ly = call float @pbrt_vec3_len_sq(%struct.Vec3f %ry)
+  %vx = fcmp ogt float %lx, 0.0
+  %vy = fcmp ogt float %ly, 0.0
+  %both = and i1 %vx, %vy
+  %whole = zext i1 %both to i32
+  %more = add i32 %full, %whole
+  %missing_x = fcmp oeq float %lx, 0.0
+  %missing_y = fcmp oeq float %ly, 0.0
+  %cleared = and i1 %missing_x, %missing_y
+  %mixed_case = icmp eq i32 %complete, 15
+  %test_axis = and i1 %cleared, %mixed_case
+  br i1 %test_axis, label %probe, label %advance
+probe:
+  %just_x = call i1 @minimum_one_axis(ptr %sc, %struct.Vec2f %p)
+  %single = zext i1 %just_x to i32
+  %some = add i32 %x_only, %single
+  br label %advance
+advance:
+  %pairs = phi i32 [ %full, %loop ], [ %more, %measure ], [ %more, %probe ]
+  %partial = phi i32 [ %x_only, %loop ], [ %x_only, %measure ], [ %some, %probe ]
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, 512
+  br i1 %done, label %inspect, label %loop
+inspect:
+  %a = icmp eq i32 %accepted, %primary
+  %b = icmp eq i32 %pairs, %complete
+  %mixed = icmp eq i32 %complete, 15
+  %one = icmp eq i32 %partial, 1
+  %c = select i1 %mixed, i1 %one, i1 true
+  %ab = and i1 %a, %b
+  %counts = and i1 %ab, %c
+  %footprint = call i1 @minimum_footprint(ptr %sc, i32 %complete)
+  %passed = and i1 %counts, %footprint
+  br label %free
+free:
+  %result = phi i1 [ false, %entry ], [ false, %prepare ], [ false, %finalize ], [ %passed, %inspect ]
+  call void @pbrt_scene_free(ptr %sc)
+  call i32 @lml_fs_remove(ptr @minimum_lens_path)
+  call i32 @lml_fs_remove(ptr @minimum_mask)
+  ret i1 %result
+}
+
+@minimum_partial_input = private unnamed_addr constant [291 x i8] c"Camera \22realistic\22 \22string lensfile\22 \22minimum.dat\22 \22float focusdistance\22 2 \22float aperturediameter\22 16 \22string aperture\22 \22minimum.pfm\22\0AFilm \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1 \22float diagonal\22 35\0APixelFilter \22box\22\0ASampler \22independent\22 \22integer pixelsamples\22 1\0AWorldBegin\0A\00"
+@minimum_mixed_input = private unnamed_addr constant [293 x i8] c"Camera \22realistic\22 \22string lensfile\22 \22minimum.dat\22 \22float focusdistance\22 2 \22float aperturediameter\22 16 \22string aperture\22 \22minimum.pfm\22\0AFilm \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16 \22float diagonal\22 35\0APixelFilter \22box\22\0ASampler \22independent\22 \22integer pixelsamples\22 1\0AWorldBegin\0A\00"
+@minimum_blocked_input = private unnamed_addr constant [293 x i8] c"Camera \22realistic\22 \22string lensfile\22 \22minimum.dat\22 \22float focusdistance\22 2 \22float aperturediameter\22 16 \22string aperture\22 \22minimum.pfm\22\0AFilm \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 128 \22float diagonal\22 35\0APixelFilter \22box\22\0ASampler \22independent\22 \22integer pixelsamples\22 1\0AWorldBegin\0A\00"
+@minimum_regular_input = private unnamed_addr constant [293 x i8] c"Camera \22realistic\22 \22string lensfile\22 \22minimum.dat\22 \22float focusdistance\22 2 \22float aperturediameter\22 16 \22string aperture\22 \22minimum.pfm\22\0AFilm \22rgb\22 \22integer xresolution\22 80 \22integer yresolution\22 40 \22float diagonal\22 35\0APixelFilter \22box\22\0ASampler \22independent\22 \22integer pixelsamples\22 1\0AWorldBegin\0A\00"
+
 define internal i1 @motion_endpoint(ptr %anim, float %time, ptr %expected) nounwind {
 entry:
   %scratch = alloca %struct.Transform, align 32
@@ -2748,6 +3018,10 @@ free:
 @name_ply_attributes = private unnamed_addr constant [18 x i8] c"io/ply_attributes\00"
 @name_layer_roulette = private unnamed_addr constant [27 x i8] c"integrators/layer_roulette\00"
 @name_measured_normal = private unnamed_addr constant [25 x i8] c"material/measured_normal\00"
+@name_minimum_partial = private unnamed_addr constant [23 x i8] c"camera/minimum_partial\00"
+@name_minimum_mixed = private unnamed_addr constant [21 x i8] c"camera/minimum_mixed\00"
+@name_minimum_blocked = private unnamed_addr constant [23 x i8] c"camera/minimum_blocked\00"
+@name_minimum_regular = private unnamed_addr constant [23 x i8] c"camera/minimum_regular\00"
 @name_clamp_and_stationary = private unnamed_addr constant [28 x i8] c"motion/clamp_and_stationary\00"
 @name_no_pixel_jitter = private unnamed_addr constant [23 x i8] c"motion/no_pixel_jitter\00"
 @name_arena_growth = private unnamed_addr constant [20 x i8] c"parser/arena_growth\00"
@@ -2844,6 +3118,18 @@ entry:
   %measured_normal = call i1 @measured_normal()
   %measured_normal.ok = zext i1 %measured_normal to i32
   call void @lml_test_record(ptr @name_measured_normal, i32 %measured_normal.ok)
+  %minimum_partial = call i1 @minimum_diagonal(ptr @minimum_partial_input, float 1.0, float 1.0, i32 16, i32 0)
+  %minimum_partial.ok = zext i1 %minimum_partial to i32
+  call void @lml_test_record(ptr @name_minimum_partial, i32 %minimum_partial.ok)
+  %minimum_mixed = call i1 @minimum_diagonal(ptr @minimum_mixed_input, float 16.0, float 16.0, i32 16, i32 15)
+  %minimum_mixed.ok = zext i1 %minimum_mixed to i32
+  call void @lml_test_record(ptr @name_minimum_mixed, i32 %minimum_mixed.ok)
+  %minimum_blocked = call i1 @minimum_diagonal(ptr @minimum_blocked_input, float 1.0, float 128.0, i32 0, i32 0)
+  %minimum_blocked.ok = zext i1 %minimum_blocked to i32
+  call void @lml_test_record(ptr @name_minimum_blocked, i32 %minimum_blocked.ok)
+  %minimum_regular = call i1 @minimum_diagonal(ptr @minimum_regular_input, float 80.0, float 40.0, i32 512, i32 512)
+  %minimum_regular.ok = zext i1 %minimum_regular to i32
+  call void @lml_test_record(ptr @name_minimum_regular, i32 %minimum_regular.ok)
   %clamp_and_stationary = call i1 @clamp_and_stationary()
   %clamp_and_stationary.ok = zext i1 %clamp_and_stationary to i32
   call void @lml_test_record(ptr @name_clamp_and_stationary, i32 %clamp_and_stationary.ok)

@@ -46,6 +46,7 @@ jobs:
           python3 zig/tools/gen-cpu-math.py --check
           python3 minst/tools/gen-cpu-math.py --check
       - run: python3 -m unittest discover -s tools -v
+      - run: python3 -m unittest discover -s tools/coverage -v
 
   build-and-test-cs:
     name: cs (ubuntu-latest, ${{ matrix.float }})
@@ -580,7 +581,7 @@ jobs:
           FP64_FLAG=""
           if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
           python3 tools/check_mesh_cli.py v4o/build/pbrt
-          python3 tools/check_film_cli.py --transforms-only _build-v4/pbrt
+          python3 tools/check_film_cli.py --require-sppm-location _build-v4/pbrt
           python3 tools/check_film_cli.py v4o/build/pbrt
           python3 tools/check_portal_bdpt.py $FP64_FLAG _build-v4/pbrt v4o/build/pbrt
           python3 tools/check_camera_cli.py v4o/build/pbrt --reference _build-v4/pbrt

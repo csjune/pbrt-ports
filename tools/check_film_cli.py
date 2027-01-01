@@ -8,7 +8,7 @@ import struct
 import subprocess
 import tempfile
 
-from check_sppm import decode_pfm, render
+from check_sppm import command, decode_pfm, render
 
 
 SCENE = '''Film "{kind}" "integer xresolution" 16 "integer yresolution" 12
@@ -171,7 +171,7 @@ def check_crop_camera(attrs):
                for a, b in zip(projection, ndc)), projection
 
 
-def check_pfm_precision(renderer, tmp):
+def check_pfm_precision(renderer, tmp, timeout=30):
     """PFM always stores full float values, even when the EXR default is HALF."""
     src = tmp / 'precision.pbrt'
     scene = '''Film "rgb" "integer xresolution" 1 "integer yresolution" 1 {options}
@@ -190,9 +190,9 @@ LightSource "infinite" "rgb L" [{level} {level} {level}]
         options = f'"string filename" "{filename}" {settings}'
         src.write_text(scene.format(level=level, options=options))
         flags = ['--outfile', out] if override else []
-        subprocess.run([renderer, '--quiet', '--nthreads', '1', '--seed', '0',
+        subprocess.run([*command(renderer), '--quiet', '--nthreads', '1', '--seed', '0',
                         '--disable-pixel-jitter', '--disable-wavelength-jitter', *flags, src],
-                       cwd=tmp, check=True, capture_output=True, timeout=30)
+                       cwd=tmp, check=True, capture_output=True, timeout=timeout)
         return decode_pfm(out.read_bytes(), 1, 1)
 
     for level in (1, 100000):
@@ -209,22 +209,40 @@ LightSource "infinite" "rgb L" [{level} {level} {level}]
                                       struct.unpack('<3f', control))
 
 
-def check(renderer, tmp, imgtool=None):
+def check_spectral_sppm(renderer, tmp, require_location=False, timeout=30):
+    # A dark scene need never reach the RGB conversion that fails on a
+    # spectral film. Reject the combination independently of path contents.
+    scene = tmp / 'spectral.pbrt'
+    source = SCENE.format(kind='spectral', integrator='sppm')
+    line = next(i for i, text in enumerate(source.splitlines(), 1) if text.startswith('Integrator '))
+    for lighting in ('lit', 'dark'):
+        out = tmp / f'spectral-{lighting}.exr'
+        text = source if lighting == 'lit' else '\n'.join(
+            row for row in source.splitlines() if not row.startswith('LightSource ')) + '\n'
+        scene.write_text(text, encoding='ascii')
+        out.unlink(missing_ok=True)
+        result = subprocess.run([*command(renderer), '--nthreads', '1', '--outfile', out, scene],
+                                cwd=tmp, capture_output=True, timeout=timeout)
+        if (result.returncode != 1 or out.exists() or
+                b'SPPM does not support spectral film' not in result.stderr or
+                (require_location and f'{scene.name}:{line}:'.encode() not in result.stderr)):
+            raise ValueError(f'{lighting} spectral SPPM: expected a scene error without output, '
+                             f'got {result.returncode} and {result.stderr[-512:]!r}')
+
+
+def check(renderer, tmp, imgtool=None, *, require_location=False):
     check_pfm_precision(renderer, tmp)
+    check_spectral_sppm(renderer, tmp, require_location)
     scene = tmp / 'in.pbrt'
     expected = b''.join(c + b'\0' + struct.pack('<i4xii', 2, 1, 1)
                         for c in (b'B', b'G', b'R')) + b'\0'
-    for kind in ('rgb', 'gbuffer', 'spectral'):
+    for kind in ('rgb', 'gbuffer'):
         out = tmp / (kind + '.exr')
         scene.write_text(SCENE.format(kind=kind, integrator='sppm'))
         result = subprocess.run([renderer, '--nthreads', '1', '--outfile', out, scene],
                                 capture_output=True, timeout=30)
-        if kind == 'spectral':
-            assert result.returncode == 1 and not out.exists(), result
-            assert b'SPPM does not support spectral film' in result.stderr, result
-        else:
-            assert result.returncode == 0, result
-            assert attributes(out)[b'channels'] == expected, kind
+        assert result.returncode == 0, result
+        assert attributes(out)[b'channels'] == expected, kind
 
     # Preserve absolute crop coordinates and use the actual illuminant white,
     # not the rounded D65 values commonly used by generic EXR encoders.
@@ -253,6 +271,8 @@ if __name__ == '__main__':
     parser.add_argument('--check-camera-errors', action='store_true',
                         help='Include shutter and lens diagnostics for ports with one-based columns')
     parser.add_argument('--transforms-only', action='store_true')
+    parser.add_argument('--require-sppm-location', action='store_true',
+                        help='require the Integrator line in the spectral SPPM diagnostic')
     parser.add_argument('--imgtool', type=Path, help='Check EXR transforms through info and conversions')
     args = parser.parse_args()
     for exe in args.renderers:
@@ -265,5 +285,6 @@ if __name__ == '__main__':
             if args.transforms_only:
                 print('PASS: camera transforms:', exe)
                 continue
-            check(exe.resolve(), Path(root), args.imgtool.resolve() if args.imgtool else None)
+            check(exe.resolve(), Path(root), args.imgtool.resolve() if args.imgtool else None,
+                  require_location=args.require_sppm_location)
         print('PASS: PFM precision, SPPM output and RGB EXR metadata:', exe)

@@ -3,6 +3,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use checks.scene_files
 use common.check_instance_frame
 use formats.image
 use formats.ptex
@@ -14,10 +15,12 @@ use numeric.sampling
 use numeric.spectrum
 use render.bssrdf
 use render.bxdf
+use render.film_camera
 use render.light_setup
 use render.lights
 use render.materials
 use render.procedural
+use render.realistic_cam
 use std.native as mem
 use tables.rgb2spec_init
 use tables.spectrum_data
@@ -141,17 +144,65 @@ fn ptex_rgb() -> bool {
     return valid
 }
 
+fn star_stop() -> bool {
+    if !realistic_cam.builtin_aperture(mem.literal("gaussian")) ||
+    !realistic_cam.builtin_aperture(mem.literal("square")) ||
+    !realistic_cam.builtin_aperture(mem.literal("pentagon")) ||
+    !realistic_cam.builtin_aperture(mem.literal("star")) ||
+    realistic_cam.builtin_aperture(mem.literal("external.exr")) {
+        return false
+    }
+    let file = mem.literal("build/test_tmp/star.dat")
+    if scene_files.write_text(file, mem.literal("0 45 0 16\n")) == 0 {
+        return false
+    }
+    let id = realistic_cam.realistic_lens_load_mask(file, 16.0, 2.0, 35.0, mem.literal("star"))
+    ffi.lml_fs_remove(file)
+    if id < 0 {
+        return false
+    }
+    let cam = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+    lin.xform_identity(xf)
+    film_camera.camera_init(cam, id + 3, xf, 45.0, 64, 64, 0.0, 2.0, 0.0, 1.0, 7, 0, -1.0, 1.0, -1.0, 1.0)
+    // With one planar stop there is no refraction. The star has a tip on
+    // the negative x axis and a notch on the positive x axis.
+    let weights = mem.stack(layout.VEC2F_SIZE, 8)
+    codec.write_vec2f(weights, rec.Vec2f { x: -1.0, y: -1.0 })
+    let p = rec.Vec2f { x: 32.0, y: 32.0 }
+    let u = rec.Vec2f { x: 0.125, y: 0.5 }
+    let left = realistic_cam.realistic_generate_ray_weighted(cam, id, p, u, 0.25, 7, weights, 0)
+    let plain = film_camera.camera_generate_ray(cam, p, u, 0.25)
+    let right = realistic_cam.realistic_generate_ray_weighted(cam, id, p, rec.Vec2f { x: 0.875, y: 0.5 }, 0.25, 7, weights + layout.VEC2F_SIZE / 2, 0)
+    let w = codec.read_vec2f(weights)
+    realistic_cam.realistic_lens_release(id)
+    let o = left.origin
+    let d = left.direction
+    let blocked = right.direction
+    return w.x > 0.25 && w.x < 0.375 && w.y == 0.0 &&
+    d.x < -0.125 && d.z > 0.96875 &&
+    ffi.fabs_f64(o.z as f64 - 0.045) < 1e-6 &&
+    ffi.fabs_f64((o.x / o.z * d.z - d.x) as f64) < 1e-6 &&
+    plain.origin.x == o.x && plain.origin.y == o.y && plain.origin.z == o.z &&
+    plain.direction.x == d.x && plain.direction.y == d.y && plain.direction.z == d.z &&
+    blocked.x == 0.0 && blocked.y == 0.0 && blocked.z == 0.0 &&
+    right.time == 0.25 && right.medium == 7
+}
+
 pub fn run() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("lights/deep_bit_trail"), deep_light_tree() as i32)
     ffi.lml_test_record(mem.literal("intersection/instance_frame_round_trip"), check_instance_frame.round_trip() as i32)
     ffi.lml_test_record(mem.literal("material/measured_normal"), bssrdf.check_measured_normal() as i32)
+    ffi.lml_test_record(mem.literal("material/bump_maps"), materials.check_bump_maps() as i32)
     ffi.lml_test_record(mem.literal("bsdf/diffuse_dispatch"), bxdf.check_diffuse_dispatch() as i32)
     ffi.lml_test_record(mem.literal("bsdf/thin_sheet"), bxdf.check_thin_sheet() as i32)
     ffi.lml_test_record(mem.literal("bsdf/transport_modes"), bdpt.check_transport_modes() as i32)
     ffi.lml_test_record(mem.literal("math/directed_rounding"), float_bits.check_directed_rounding() as i32)
     ffi.lml_test_record(mem.literal("math/cpu_helpers"), cpu_helpers() as i32)
     ffi.lml_test_record(mem.literal("math/projection"), lin.check_projection() as i32)
+    ffi.lml_test_record(mem.literal("camera/star_stop"), star_stop() as i32)
+    ffi.lml_test_record(mem.literal("film/box_sensor_splats"), film_camera.check_box_sensor_splats() as i32)
     ffi.lml_test_record(mem.literal("math/absolute_dot"), abs_dot() as i32)
     ffi.lml_test_record(mem.literal("sampling/fast_owen"), sampling.check_fast_owen() as i32)
     ffi.lml_test_record(mem.literal("spectrum/clamped_pairs"), clamped_spectrum() as i32)

@@ -1282,3 +1282,51 @@ TEST(Medium, RatioTrackingAgainstIntegratedExtinction) {
         EXPECT_NEAR(expected, sum / samples, .01) << type;
     }
 }
+
+TEST(Majorant, DiagnosticsTrackSegmentAndVoxelState) {
+    HomogeneousMajorantIterator homogeneous(.25f, 2.5f, SampledSpectrum(.75f));
+    RayMajorantIterator iter = &homogeneous;
+    std::string initial = iter.ToString();
+    EXPECT_NE(initial.find("HomogeneousMajorantIterator"), std::string::npos);
+    EXPECT_NE(initial.find("tMin: 0.25 tMax: 2.5"), std::string::npos);
+    EXPECT_NE(initial.find("sigma_maj: [ 0.75"), std::string::npos);
+    EXPECT_NE(initial.find("called: false"), std::string::npos);
+    auto segment = iter.Next();
+    ASSERT_TRUE(segment.has_value());
+    EXPECT_EQ(segment->sigma_maj[0], .75f);
+    EXPECT_NE(iter.ToString().find("called: true"), std::string::npos);
+    EXPECT_FALSE(iter.Next().has_value());
+
+    MajorantGrid grid(Bounds3f({0, 0, 0}, {1, 1, 1}), {2, 1, 1}, {});
+    grid.Set(0, 0, 0, 2);
+    grid.Set(1, 0, 0, 3);
+    Ray ray({.75f, .25f, .25f}, {-1, .125f, .125f});
+    DDAMajorantIterator dda(ray, 0, .75f, &grid, SampledSpectrum(.5f));
+    RayMajorantIterator cells = &dda;
+    std::string description = cells.ToString();
+    EXPECT_NE(description.find("step: [ -1 1 1 ]"), std::string::npos);
+    EXPECT_NE(description.find("voxel: [ 1 0 0 ]"), std::string::npos);
+    auto first = cells.Next();
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->tMax, .25f);
+    EXPECT_EQ(first->sigma_maj[0], 1.5f);
+    EXPECT_NE(cells.ToString().find("voxel: [ 0 0 0 ]"), std::string::npos);
+    auto next = cells.Next();
+    ASSERT_TRUE(next.has_value());
+    EXPECT_EQ(next->tMin, first->tMax);
+    EXPECT_EQ(next->sigma_maj[0], 1);
+}
+
+TEST(Medium, DiagnosticsIdentifyBoundaryAndPhase) {
+    ConstantSpectrum absorption(.25f), scattering(.75f), zero(0);
+    HomogeneousMedium fog(&absorption, &scattering, 2, &zero, 0, -.375f, {});
+    MediumInterface boundary(&fog, nullptr);
+    std::string description = boundary.ToString();
+    EXPECT_NE(description.find("inside: [ Homogeneous medium"), std::string::npos);
+    EXPECT_NE(description.find("outside: (nullptr)"), std::string::npos);
+    auto mp = boundary.inside.SamplePoint({}, SampledWavelengths::SampleVisible(.5f));
+    EXPECT_EQ(mp.sigma_a[0], .5f);
+    EXPECT_EQ(mp.sigma_s[0], 1.5f);
+    EXPECT_NE(mp.phase.ToString().find("HGPhaseFunction g: -0.375"), std::string::npos);
+    EXPECT_NE(description.find(mp.phase.ToString()), std::string::npos);
+}

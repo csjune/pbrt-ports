@@ -376,3 +376,28 @@ TEST(Texture, ImageFactoryUsesFlippedRowsAndInversion) {
 }
 
 }  // namespace
+
+TEST(Texture, DiagnosticsRetainMappedCornerAndMixOrder) {
+    UVMapping uv(2, -3, .125f, .75f);
+    FloatBilerpTexture corners(&uv, 1, 3, 5, 7);
+    FloatConstantTexture other(9), fraction(.25f);
+    FloatMixTexture mix(&corners, &other, &fraction);
+    FloatScaledTexture scaled(&mix, &fraction);
+    FloatTexture tree = &scaled;
+    TextureEvalContext ctx;
+    ctx.uv = {.4375f, .25f};  // (s,t) = (1,0) selects v10.
+    ctx.dudx = .125f;
+    ctx.dvdy = -.25f;
+    EXPECT_EQ(tree.Evaluate(ctx), 1.5f);
+    auto coord = uv.Map(ctx);
+    EXPECT_NE(coord.ToString().find("dsdx: 0.25"), std::string::npos);
+    EXPECT_NE(coord.ToString().find("dtdy: 0.75"), std::string::npos);
+    std::string description = tree.ToString();
+    EXPECT_NE(description.find("tex: [ FloatMixTexture"), std::string::npos);
+    EXPECT_NE(description.find("tex1: [ FloatBilerpTexture"), std::string::npos);
+    EXPECT_NE(uv.ToString().find("su: 2 sv: -3 du: 0.125 dv: 0.75"), std::string::npos);
+    EXPECT_NE(description.find("v00: 1 v01: 3 v10: 5 v11: 7"), std::string::npos);
+    EXPECT_NE(description.find("tex2: [ FloatConstantTexture value: 9"), std::string::npos);
+    EXPECT_NE(description.find("amount: [ FloatConstantTexture value: 0.25"),
+              std::string::npos);
+}

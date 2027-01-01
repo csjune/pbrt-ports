@@ -1048,3 +1048,30 @@ TEST(Light, InvisibleEmitterKeepsLightSampling) {
     EXPECT_EQ(visible.Phi(lambda), hidden.Phi(lambda));
 }
 }  // namespace
+
+TEST(Light, DiagnosticsDistinguishEmitterAndCone) {
+    ConstantSpectrum one(1);
+    Transform identity;
+    PointLight point(identity, {}, &one, 1.25f);
+    DistantLight sun(identity, &one, 2.5f);
+    UniformInfiniteLight sky(identity, &one, 1);
+    SpotLight spot(identity, {}, &one, 1, 45, 30);
+    std::string pointInfo = Light(&point).ToString();
+    std::string sunInfo = Light(&sun).ToString();
+    EXPECT_NE(pointInfo.find("PointLight type: DeltaPosition"), std::string::npos);
+    EXPECT_NE(pointInfo.find("scale: 1.25"), std::string::npos);
+    EXPECT_NE(sunInfo.find("DistantLight type: DeltaDirection"), std::string::npos);
+    EXPECT_NE(sunInfo.find("scale: 2.5"), std::string::npos);
+    EXPECT_NE(Light(&sky).ToString().find("UniformInfiniteLight type: Infinite"),
+              std::string::npos);
+
+    // The 30-degree inner cone and 45-degree outer cone are distinct from
+    // the 15-degree transition used by the light hierarchy.
+    std::string cone = Light(&spot).ToString();
+    EXPECT_NE(cone.find("cosFalloffStart: 0.8660"), std::string::npos);
+    EXPECT_NE(cone.find("cosFalloffEnd: 0.7071"), std::string::npos);
+    auto bound = spot.Bounds();
+    ASSERT_TRUE(bound.has_value());
+    EXPECT_NE(bound->ToString().find("cosTheta_o: 0.8660"), std::string::npos);
+    EXPECT_NE(bound->ToString().find("cosTheta_e: 0.9659"), std::string::npos);
+}

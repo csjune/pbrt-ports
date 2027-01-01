@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <pbrt/cameras.h>
+#include <pbrt/cmd/tooltest.h>
 #include <pbrt/cpu/aggregates.h>
 #include <pbrt/cpu/integrators.h>
 #include <pbrt/cpu/render.h>
@@ -842,6 +843,64 @@ TEST(Integrator, ScatteringFurnace) {
                 << integrator << " " << medium;
         }
     }
+}
+
+TEST(Integrator, BDPTSingleScatteringInFogSphere) {
+    ToolTestFiles files;
+    ASSERT_TRUE(files.created);
+    auto render = [&](bool scatter) {
+        std::string scene = R"(
+            LookAt 0 0 -3  0 0 0  0 1 0
+            Camera "perspective" "float fov" 90
+            Sampler "independent" "integer pixelsamples" 128
+            Film "rgb" "integer xresolution" 16 "integer yresolution" 16
+                "string filename" "$OUT$" "bool savefp16" false "string sensor" "cie1931"
+            PixelFilter "box"
+            Integrator "bdpt" "integer maxdepth" 1
+            WorldBegin
+            LightSource "point" "point3 from" [0 3 0] "spectrum I" [360 16 830 16]
+            MakeNamedMedium "fog" "string type" "homogeneous"
+        )";
+        scene += scatter
+                     ? R"("spectrum sigma_a" [360 .2 830 .2] "spectrum sigma_s" [360 .8 830 .8])"
+                     : R"("spectrum sigma_a" [360 1 830 1] "spectrum sigma_s" [360 0 830 0])";
+        scene += R"(
+            MediumInterface "fog" ""
+            Material "interface"
+            Shape "sphere" "float radius" 1
+        )";
+        return RenderTestScene(scene, files.Path("single-scattering.exr"), false);
+    };
+
+    // Only a medium vertex can connect the camera to this point source.
+    // With the same extinction but zero scattering all paths are black.
+    Image black = render(false);
+    ASSERT_EQ(black.Resolution(), Point2i(16, 16));
+    ASSERT_EQ(black.NChannels(), 3);
+    for (Point2i p : Bounds2i({0, 0}, black.Resolution()))
+        for (int c = 0; c < 3; ++c)
+            EXPECT_EQ(black.GetChannel(p, c), 0);
+
+    Image fog = render(true);
+    ASSERT_EQ(fog.Resolution(), Point2i(16, 16));
+    ASSERT_EQ(fog.NChannels(), 3);
+    EXPECT_GT(CenterAvgG(fog), 0);
+    for (int y : {0, 15})
+        for (int x : {0, 15})
+            for (int c = 0; c < 3; ++c)
+                EXPECT_EQ(fog.GetChannel({x, y}, c), 0);
+
+    // For unit extinction, integrate exp(-s-t)/r^2 over each camera chord:
+    // s and t are the in-medium camera and light distances, r the distance
+    // to the point light. The upper/lower ratio is 3.81 (1.64 without Tr).
+    double upper = 0, lower = 0;
+    for (int y = 5; y < 8; ++y)
+        for (int x = 5; x < 11; ++x) {
+            upper += fog.GetChannel({x, y}, 1);
+            lower += fog.GetChannel({x, 15 - y}, 1);
+        }
+    ASSERT_GT(lower, 0);
+    EXPECT_GT(upper, 2.2 * lower);
 }
 
 TEST(Integrator, AbsorbingSphereChordTransmittance) {

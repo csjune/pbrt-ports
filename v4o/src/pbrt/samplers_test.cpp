@@ -614,3 +614,32 @@ TEST(MLTSampler, DebugReplayAndCameraDimensionOrder) {
     EXPECT_EQ(1, b.filterWeight);
     EXPECT_EQ(10, replay.GetNextIndex());
 }
+
+TEST(Sampler, DiagnosticsFollowSampleAndDimension) {
+    StratifiedSampler stratified(2, 4, false, 17);
+    PaddedSobolSampler padded(8, RandomizeStrategy::FastOwen, 17);
+    PMJ02BNSampler pmj(16, 17);
+    for (Sampler sampler : {Sampler(&stratified), Sampler(&padded), Sampler(&pmj)}) {
+        sampler.StartPixelSample({7, 11}, 5, 4);
+        auto before = sampler.ToString();
+        EXPECT_NE(before.find("pixel: [ 7, 11 ]"), std::string::npos);
+        EXPECT_NE(before.find("sampleIndex: 5 dimension: 4"), std::string::npos);
+        auto xy = sampler.Get2D();
+        EXPECT_NE(sampler.ToString().find("dimension: 6"), std::string::npos);
+        sampler.StartPixelSample({7, 11}, 5, 4);
+        EXPECT_EQ(sampler.Get2D(), xy);
+    }
+    EXPECT_NE(stratified.ToString().find("xPixelSamples: 2 yPixelSamples: 4 jitter: false"),
+              std::string::npos);
+    EXPECT_NE(padded.ToString().find("samplesPerPixel: 8 seed: 17"), std::string::npos);
+    EXPECT_NE(pmj.ToString().find("samplesPerPixel: 16"), std::string::npos);
+
+    IndependentSampler random(8, 17);
+    random.StartPixelSample({7, 11}, 5, 4);
+    std::string initial = random.ToString();
+    Float first = random.Get1D();
+    EXPECT_NE(initial, random.ToString());
+    random.StartPixelSample({7, 11}, 5, 4);
+    EXPECT_EQ(initial, random.ToString());
+    EXPECT_EQ(first, random.Get1D());
+}

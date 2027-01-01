@@ -1624,3 +1624,39 @@ TEST(Material, CoatingFresnelAndRegularization) {
 }
 
 }  // namespace
+
+TEST(BxDF, DiagnosticsSeparateLobesAndTransport) {
+    EXPECT_EQ(ToString(TransportMode::Radiance), "Radiance");
+    EXPECT_EQ(ToString(!TransportMode::Radiance), "Importance");
+    EXPECT_EQ(ToString(BxDFReflTransFlags::Unset), "Unset");
+    EXPECT_EQ(ToString(BxDFFlags::Unset), "Unset");
+    std::string both = ToString(BxDFReflTransFlags::All);
+    EXPECT_NE(both.find("Reflection"), std::string::npos);
+    EXPECT_NE(both.find("Transmission"), std::string::npos);
+
+    DiffuseTransmissionBxDF sheet(SampledSpectrum(.25f), SampledSpectrum(.5f));
+    BxDF diffuse = &sheet;
+    std::string flags = ToString(diffuse.Flags());
+    EXPECT_NE(flags.find("Reflection"), std::string::npos);
+    EXPECT_NE(flags.find("Transmission"), std::string::npos);
+    EXPECT_NE(flags.find("Diffuse"), std::string::npos);
+    EXPECT_EQ(flags.find("Specular"), std::string::npos);
+    std::string rt = diffuse.ToString();
+    EXPECT_NE(rt.find("DiffuseTransmissionBxDF R: [ 0.25"), std::string::npos);
+    EXPECT_NE(rt.find("T: [ 0.5"), std::string::npos);
+
+    TrowbridgeReitzDistribution roughness(.125f, .375f);
+    DielectricBxDF glass(1.5f, roughness);
+    ThinDielectricBxDF thin(1.5f);
+    EXPECT_NE(ToString(glass.Flags()).find("Glossy"), std::string::npos);
+    EXPECT_NE(ToString(thin.Flags()).find("Specular"), std::string::npos);
+    EXPECT_NE(BxDF(&glass).ToString().find("alpha_x: 0.125 alpha_y: 0.375"),
+              std::string::npos);
+    EXPECT_NE(BxDF(&thin).ToString().find("ThinDielectricBxDF eta: 1.5"),
+              std::string::npos);
+    ConductorBxDF metal(roughness, SampledSpectrum(.75f), SampledSpectrum(2.5f));
+    std::string conductor = BxDF(&metal).ToString();
+    EXPECT_NE(conductor.find("eta: [ 0.75"), std::string::npos);
+    EXPECT_NE(conductor.find("k: [ 2.5"), std::string::npos);
+    EXPECT_EQ(ToString(metal.Flags()).find("Transmission"), std::string::npos);
+}

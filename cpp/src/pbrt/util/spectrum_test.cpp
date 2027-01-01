@@ -260,3 +260,28 @@ TEST(Spectrum, SampleArithmeticAndWavelengthIdentity) {
     for (int i = 1; i < NSpectrumSamples; ++i)
         EXPECT_EQ(0, hero.PDF()[i]);
 }
+
+TEST(Spectrum, DiagnosticsTrackWavelengthSelection) {
+    auto wavelengths = SampledWavelengths::SampleUniform(.375f, 400, 416);
+    std::string before = wavelengths.ToString();
+    EXPECT_NE(before.find("lambda: [ 406, 410, 414, 402 ]"), std::string::npos);
+    EXPECT_NE(before.find("pdf: [ 0.0625, 0.0625, 0.0625, 0.0625 ]"), std::string::npos);
+    wavelengths.TerminateSecondary();
+    EXPECT_NE(wavelengths.ToString().find("pdf: [ 0.015625, 0, 0, 0 ]"),
+              std::string::npos);
+    EXPECT_EQ(wavelengths.PDF()[0], .015625f);
+
+    auto dense = DenselySampledSpectrum::SampleFunction(
+        [](Float lambda) { return (lambda - 405) / 4; }, 406, 408);
+    std::string range = Spectrum(&dense).ToString();
+    EXPECT_NE(range.find("lambda_min: 406 lambda_max: 408"), std::string::npos);
+    EXPECT_NE(range.find("values: [ 0.25 0.5 0.75 ]"), std::string::npos);
+    EXPECT_EQ(dense.Sample(wavelengths)[0], .25f);
+    EXPECT_EQ(dense.Sample(wavelengths)[1], 0);
+    BlackbodySpectrum hot(6500);
+    ConstantSpectrum flat(.625f);
+    EXPECT_NE(Spectrum(&hot).ToString().find("BlackbodySpectrum T: 6500"),
+              std::string::npos);
+    EXPECT_NE(Spectrum(&flat).ToString().find("ConstantSpectrum c: 0.625"),
+              std::string::npos);
+}

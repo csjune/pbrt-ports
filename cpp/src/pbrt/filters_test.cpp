@@ -199,3 +199,23 @@ TEST(Filter, TabulatedWeightsRetainNegativeLobes) {
         EXPECT_EQ(!filter.Is<GaussianFilter>(), negative > 0);
     }
 }
+
+TEST(Filter, DiagnosticsRetainSupportAndKernelParameters) {
+    Vector2f radius(.75f, 1.25f);
+    BoxFilter box(radius);
+    TriangleFilter tent(radius);
+    GaussianFilter gaussian(radius, .375f);
+    MitchellFilter mitchell(radius, .125f, .25f);
+    LanczosSincFilter sinc(radius, 2.5f);
+    // Equal support is not enough to identify the reconstruction kernel.
+    for (Filter f : {Filter(&box), Filter(&tent), Filter(&gaussian), Filter(&mitchell),
+                     Filter(&sinc)}) {
+        EXPECT_NE(f.ToString().find("radius: [ 0.75, 1.25 ]"), std::string::npos);
+        EXPECT_EQ(f.Radius(), radius);
+    }
+    EXPECT_NE(Filter(&box).ToString().find("BoxFilter"), std::string::npos);
+    EXPECT_NE(Filter(&tent).ToString().find("TriangleFilter"), std::string::npos);
+    EXPECT_NE(Filter(&gaussian).ToString().find("sigma: 0.375"), std::string::npos);
+    EXPECT_NE(Filter(&mitchell).ToString().find("b: 0.125 c: 0.25"), std::string::npos);
+    EXPECT_NE(Filter(&sinc).ToString().find("tau: 2.5"), std::string::npos);
+}

@@ -1818,3 +1818,21 @@ TEST(Curve, FactorySplitsBezierAndBSplineBases) {
                 }
             }
 }
+
+TEST(Shape, DiagnosticsUseEffectiveClipAndOrientation) {
+    Transform reflected = Scale(-1, 1, 1);
+    Sphere sphere(&reflected, &reflected, false, 2, -4, .75f, 90);
+    Disk disk(&reflected, &reflected, true, .5f, 3, 1.25f, 180);
+    Cylinder cylinder(&reflected, &reflected, false, 2, 3, -1, 90);
+    std::string cap = Shape(&sphere).ToString();
+    EXPECT_NE(cap.find("radius: 2 zMin: -2 zMax: 0.75"), std::string::npos);
+    EXPECT_NE(cap.find("phiMax: 1.570"), std::string::npos);
+    EXPECT_NE(cap.find("reverseOrientation: false"), std::string::npos);
+    EXPECT_NE(cap.find("transformSwapsHandedness: true"), std::string::npos);
+    std::string annulus = Shape(&disk).ToString();
+    EXPECT_NE(annulus.find("height: 0.5 radius: 3 innerRadius: 1.25"), std::string::npos);
+    EXPECT_NE(annulus.find("reverseOrientation: true"), std::string::npos);
+    EXPECT_NE(annulus.find("phiMax: 3.141"), std::string::npos);
+    EXPECT_NE(Shape(&cylinder).ToString().find("radius: 2 zMin: -1 zMax: 3"),
+              std::string::npos);
+}

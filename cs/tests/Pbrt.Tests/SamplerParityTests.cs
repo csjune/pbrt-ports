@@ -11,6 +11,83 @@ namespace Pbrt.Tests;
 public class SamplerParityTests
 {
     [Fact]
+    public void ZSobolReportsAndUsesCompleteSampleBlocks()
+    {
+        Point2i resolution = new(8, 8), pixel = new(1, 0);
+        TextWriter previous = Console.Error;
+        using StringWriter output = new();
+        try
+        {
+            Console.SetError(output);
+            foreach ((int requested, int count) in new[] { (16, 16), (31, 16), (17, 16), (32, 32), (33, 32) })
+            {
+                output.GetStringBuilder().Clear();
+                ZSobolSampler sampler = new(requested, resolution, RandomizeStrategy.FastOwen, 7);
+                Assert.Equal(count, sampler.SamplesPerPixel());
+                if (requested == count)
+                    Assert.Empty(output.ToString());
+                else
+                {
+                    Assert.Contains(requested.ToString(), output.ToString());
+                    Assert.Contains(count.ToString(), output.ToString());
+                }
+                HashSet<Point2f> samples = [];
+                ZSobolSampler reference = new(count, resolution, RandomizeStrategy.FastOwen, 7);
+                for (int i = 0; i < count; ++i)
+                {
+                    sampler.StartPixelSample(pixel, i);
+                    reference.StartPixelSample(pixel, i);
+                    Point2f point = sampler.GetPixel2D();
+                    Assert.Equal(reference.GetPixel2D(), point);
+                    Assert.True(samples.Add(point));
+                }
+            }
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+    }
+
+    [Fact]
+    public void SampleCountOverridesFollowTheSampler()
+    {
+        var saved = (Options.pixelSamples, Options.quickRender);
+        try
+        {
+            int Count(string sampler)
+            {
+                string parameter = sampler == "stratified" ? "xsamples" : "pixelsamples";
+                ParsedParameter samples = new(new()) { type = "integer", name = parameter, ints = [17] };
+                return Sampler.Create(sampler, new([samples], RGBColorSpace.sRGB), new(8, 8), null)
+                    .SamplesPerPixel();
+            }
+
+            Options.quickRender = false;
+            Options.pixelSamples = null;
+            Assert.Equal(16, Count("zsobol"));
+            Assert.Equal(17, Count("independent"));
+            Assert.Equal(17, Count("sobol"));
+            Assert.Equal(17, Count("paddedsobol"));
+            Options.pixelSamples = 33;
+            Assert.Equal(32, Count("zsobol"));
+            Assert.Equal(33, Count("independent"));
+            Assert.Equal(33, Count("halton"));
+            Options.quickRender = true;
+            Assert.Equal(33, Count("independent"));
+            foreach (string name in new[] { "zsobol", "sobol", "paddedsobol", "halton", "pmj02bn", "stratified" })
+                Assert.Equal(1, Count(name));
+            Options.pixelSamples = null;
+            Assert.Equal(17, Count("independent"));
+            Assert.Equal(1, Count("zsobol"));
+        }
+        finally
+        {
+            (Options.pixelSamples, Options.quickRender) = saved;
+        }
+    }
+
+    [Fact]
     public void OneMinusEpsilonBounds()
     {
         // The first stream starts with 0xffffffff1b406a50. It rounds to one

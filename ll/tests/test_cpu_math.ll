@@ -83,8 +83,174 @@ entry:
   ret i1 %result
 }
 
+; Both entry points stay fixed-width when the renderer changes precision.
+declare float @pbrt_cpu_cbrtf(float)
+declare float @pbrt_cpu_erfinvf(float)
+declare float @pbrt_cpu_safe_asinf(float)
+declare float @pbrt_cpu_safe_acosf(float)
+declare double @pbrt_cpu_safe_asin(double)
+declare double @pbrt_cpu_safe_acos(double)
+declare void @pbrt_cpu_sincosf(float, ptr, ptr)
+declare void @pbrt_cpu_sincos(double, ptr, ptr)
+declare { float, float } @pbrt_cpu_sincos_pairf(float)
+declare { double, double } @pbrt_cpu_sincos_pair(double)
+declare <4 x float> @pbrt_cpu_exp4f(<4 x float>)
+declare <4 x float> @pbrt_cpu_log4f(<4 x float>)
+declare <4 x double> @pbrt_cpu_exp4(<4 x double>)
+declare <4 x double> @pbrt_cpu_log4(<4 x double>)
+declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
+declare void @lml_buf_init(ptr)
+declare void @lml_buf_free(ptr)
+declare i32 @lml_str_eq(ptr, ptr)
+declare void @pbrt_append_f32(ptr, float)
+declare i32 @pbrt_parse_number_f32(ptr, i64, i1, ptr)
+
+%struct.LmlByteBuf = type { ptr, i32, i32 }
+
+@name_fixed_cpu = private unnamed_addr constant [22 x i8] c"math/cpu_fixed_widths\00"
+@name_f32_text = private unnamed_addr constant [17 x i8] c"io/binary32_text\00"
+
+define internal i1 @fixed_cpu() nounwind {
+entry:
+  %s32p = alloca float, align 8
+  %c32p = alloca float, align 8
+  ; The pointer API must preserve negative zero, including on wider builds.
+  call void @pbrt_cpu_sincosf(float f0x80000000, ptr %s32p, ptr %c32p)
+  %s32v = load float, ptr %s32p, align 8
+  %c32v = load float, ptr %c32p, align 8
+  %signed32 = call i1 @check32(i1 true, float %s32v, float f0x80000000)
+  %unit32 = call i1 @check32(i1 %signed32, float %c32v, float 1.0)
+  %pair32 = call { float, float } @pbrt_cpu_sincos_pairf(float 0.5)
+  %s32 = extractvalue { float, float } %pair32, 0
+  %c32 = extractvalue { float, float } %pair32, 1
+  %sin32 = call i1 @check32(i1 %unit32, float %s32, float f0x3EF57744)
+  %cos32 = call i1 @check32(i1 %sin32, float %c32, float f0x3F60A940)
+  %hi32 = call float @pbrt_cpu_safe_asinf(float 1.125)
+  %lo32 = call float @pbrt_cpu_safe_acosf(float -1.125)
+  %half32 = call i1 @check32(i1 %cos32, float %hi32, float f0x3FC90FDB)
+  %full32 = call i1 @check32(i1 %half32, float %lo32, float f0x40490FDB)
+  %log32 = call <4 x float> @pbrt_cpu_log4f(<4 x float> <float f0x00000000, float f0x3F000000, float f0x3F800000, float f0x40000000>)
+  %log32.valid = fcmp oeq <4 x float> %log32, <float f0xFF800000, float f0xBF317218, float f0x00000000, float f0x3F317218>
+  %log32.all = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %log32.valid)
+  %exp32 = call <4 x float> @pbrt_cpu_exp4f(<4 x float> <float f0xFF800000, float f0xBF800000, float f0x00000000, float f0x7F800000>)
+  %exp32.valid = fcmp oeq <4 x float> %exp32, <float f0x00000000, float f0x3EBC5AB2, float f0x3F800000, float f0x7F800000>
+  %exp32.all = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %exp32.valid)
+  %s64p = alloca double, align 8
+  %c64p = alloca double, align 8
+  ; The pointer API must preserve negative zero, including on wider builds.
+  call void @pbrt_cpu_sincos(double f0x8000000000000000, ptr %s64p, ptr %c64p)
+  %s64v = load double, ptr %s64p, align 8
+  %c64v = load double, ptr %c64p, align 8
+  %signed64 = call i1 @check64(i1 true, double %s64v, double f0x8000000000000000)
+  %unit64 = call i1 @check64(i1 %signed64, double %c64v, double 1.0)
+  %pair64 = call { double, double } @pbrt_cpu_sincos_pair(double 0.5)
+  %s64 = extractvalue { double, double } %pair64, 0
+  %c64 = extractvalue { double, double } %pair64, 1
+  %sin64 = call i1 @check64(i1 %unit64, double %s64, double f0x3FDEAEE8744B05F0)
+  %cos64 = call i1 @check64(i1 %sin64, double %c64, double f0x3FEC1528065B7D50)
+  %hi64 = call double @pbrt_cpu_safe_asin(double 1.125)
+  %lo64 = call double @pbrt_cpu_safe_acos(double -1.125)
+  %half64 = call i1 @check64(i1 %cos64, double %hi64, double f0x3FF921FB54442D18)
+  %full64 = call i1 @check64(i1 %half64, double %lo64, double f0x400921FB54442D18)
+  %log64 = call <4 x double> @pbrt_cpu_log4(<4 x double> <double f0x0000000000000000, double f0x3FE0000000000000, double f0x3FF0000000000000, double f0x4000000000000000>)
+  %log64.valid = fcmp oeq <4 x double> %log64, <double f0xFFF0000000000000, double f0xBFE62E42FEFA39EF, double f0x0000000000000000, double f0x3FE62E42FEFA39EF>
+  %log64.all = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %log64.valid)
+  %exp64 = call <4 x double> @pbrt_cpu_exp4(<4 x double> <double f0xFFF0000000000000, double f0xBFF0000000000000, double f0x0000000000000000, double f0x7FF0000000000000>)
+  %exp64.valid = fcmp oeq <4 x double> %exp64, <double f0x0000000000000000, double f0x3FD78B56362CEF38, double f0x3FF0000000000000, double f0x7FF0000000000000>
+  %exp64.all = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %exp64.valid)
+  %root = call float @pbrt_cpu_cbrtf(float -8.0)
+  %inv = call float @pbrt_cpu_erfinvf(float 0.5)
+  %cube = call i1 @check32(i1 %full32, float %root, float -2.0)
+  %erf = call i1 @check32(i1 %cube, float %inv, float f0x3EF430FE)
+  %ok1 = and i1 %erf, %full64
+  %ok2 = and i1 %ok1, %log32.all
+  %ok3 = and i1 %ok2, %exp32.all
+  %ok4 = and i1 %ok3, %log64.all
+  %ok5 = and i1 %ok4, %exp64.all
+  ret i1 %ok5
+}
+
+; The same formatter writes m44f EXR attributes and binary32 PLY values
+; in both builds. Check spelling and bit-for-bit parsing of finite values.
+define internal i1 @float_text_case(float %v, ptr %expected, i1 %finite) nounwind {
+entry:
+  %buf = alloca %struct.LmlByteBuf, align 8
+  %number = alloca float, align 4
+  call void @lml_buf_init(ptr %buf)
+  call void @pbrt_append_f32(ptr %buf, float %v)
+  %data = load ptr, ptr %buf, align 8
+  %allocated = icmp ne ptr %data, null
+  br i1 %allocated, label %compare, label %finish
+compare:
+  %match = call i32 @lml_str_eq(ptr %data, ptr %expected)
+  %same = icmp ne i32 %match, 0
+  %parse = and i1 %same, %finite
+  br i1 %parse, label %round_trip, label %finish
+round_trip:
+  %length = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
+  %n = load i32, ptr %length, align 4
+  %size = zext i32 %n to i64
+  store float 0.0, ptr %number, align 4
+  %status = call i32 @pbrt_parse_number_f32(ptr %data, i64 %size, i1 false, ptr %number)
+  %parsed = icmp ne i32 %status, 0
+  %actual = load float, ptr %number, align 4
+  %valid = call i1 @check32(i1 %parsed, float %actual, float %v)
+  br label %finish
+finish:
+  %ok = phi i1 [ false, %entry ], [ %same, %compare ], [ %valid, %round_trip ]
+  call void @lml_buf_free(ptr %buf)
+  ret i1 %ok
+}
+
+@f32_negzero = private unnamed_addr constant [3 x i8] c"-0\00"
+@f32_tiny = private unnamed_addr constant [6 x i8] c"1e-45\00"
+@f32_normal = private unnamed_addr constant [14 x i8] c"1.1754944e-38\00"
+@f32_small = private unnamed_addr constant [5 x i8] c"1e-7\00"
+@f32_fixed = private unnamed_addr constant [9 x i8] c"0.000001\00"
+@f32_fraction = private unnamed_addr constant [8 x i8] c"-31.125\00"
+@f32_integer = private unnamed_addr constant [10 x i8] c"100000000\00"
+@f32_large = private unnamed_addr constant [4 x i8] c"1e9\00"
+@f32_max = private unnamed_addr constant [13 x i8] c"3.4028235e38\00"
+@f32_inf = private unnamed_addr constant [4 x i8] c"Inf\00"
+@f32_ninf = private unnamed_addr constant [5 x i8] c"-Inf\00"
+@f32_nan = private unnamed_addr constant [4 x i8] c"NaN\00"
+
+define internal i1 @binary32_text() nounwind {
+entry:
+  %negzero = call i1 @float_text_case(float f0x80000000, ptr @f32_negzero, i1 true)
+  %tiny = call i1 @float_text_case(float f0x00000001, ptr @f32_tiny, i1 true)
+  %normal = call i1 @float_text_case(float f0x00800000, ptr @f32_normal, i1 true)
+  %small = call i1 @float_text_case(float f0x33D6BF95, ptr @f32_small, i1 true)
+  %fixed = call i1 @float_text_case(float f0x358637BD, ptr @f32_fixed, i1 true)
+  %fraction = call i1 @float_text_case(float f0xC1F90000, ptr @f32_fraction, i1 true)
+  %integer = call i1 @float_text_case(float f0x4CBEBC20, ptr @f32_integer, i1 true)
+  %large = call i1 @float_text_case(float f0x4E6E6B28, ptr @f32_large, i1 true)
+  %max = call i1 @float_text_case(float f0x7F7FFFFF, ptr @f32_max, i1 true)
+  %inf = call i1 @float_text_case(float f0x7F800000, ptr @f32_inf, i1 false)
+  %ninf = call i1 @float_text_case(float f0xFF800000, ptr @f32_ninf, i1 false)
+  %nan = call i1 @float_text_case(float f0x7FC12345, ptr @f32_nan, i1 false)
+  %ok1 = and i1 %negzero, %tiny
+  %ok2 = and i1 %ok1, %normal
+  %ok3 = and i1 %ok2, %small
+  %ok4 = and i1 %ok3, %fixed
+  %ok5 = and i1 %ok4, %fraction
+  %ok6 = and i1 %ok5, %integer
+  %ok7 = and i1 %ok6, %large
+  %ok8 = and i1 %ok7, %max
+  %ok9 = and i1 %ok8, %inf
+  %ok10 = and i1 %ok9, %ninf
+  %ok11 = and i1 %ok10, %nan
+  ret i1 %ok11
+}
+
 define dso_local void @test_cpu_math() nounwind {
 entry:
+  %fixed = call i1 @fixed_cpu()
+  %fixed_ok = zext i1 %fixed to i32
+  call void @lml_test_record(ptr @name_fixed_cpu, i32 %fixed_ok)
+  %text = call i1 @binary32_text()
+  %text_ok = zext i1 %text to i32
+  call void @lml_test_record(ptr @name_f32_text, i32 %text_ok)
   ; exponential rounding
   %v1 = call float @pbrt_cpu_expf(float f0xBB4A2C40)
   %ok1 = call i1 @check32(i1 true, float %v1, float f0x3F7F3623)

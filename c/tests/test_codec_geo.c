@@ -997,10 +997,55 @@ static void test_nanovdb_real_production(void) {
 }
 #endif
 
+static void test_ply_parallel_triangles_and_invalid_tail(void) {
+    // One face past a 32768-face chunk boundary, with the final index at nverts-1.
+    const char *path = "build/test_tmp/parallel_triangle_strip.ply";
+    ByteBuf b = {};
+    bbuf_str(&b,
+        "ply\nformat binary_little_endian 1.0\n"
+        "element vertex 32771\nproperty float x\nproperty float y\nproperty float z\n"
+        "element face 32769\nproperty list uchar int vertex_indices\nend_header\n");
+    for (i32 i = 0; i < 32771; ++i) {
+        bbuf_f32_le(&b, (f32)i);
+        bbuf_f32_le(&b, (f32)(i & 1));
+        bbuf_f32_le(&b, -0.25f);
+    }
+    for (i32 i = 0; i < 32769; ++i) {
+        bbuf_u8(&b, 3);
+        bbuf_i32_le(&b, i);
+        bbuf_i32_le(&b, i + 1);
+        bbuf_i32_le(&b, i + 2);
+    }
+    sys_parallel_init(2);
+    CTriQuadMesh mesh = {};
+    EXPECT_TRUE(sys_write_entire_file(path, b.data, b.len));
+    EXPECT_TRUE(c_ply_read(path, &mesh));
+    EXPECT_TRUE(mesh.n_verts == 32771 && mesh.n_tris == 32769 && mesh.n_quads == 0);
+    for (i32 i = 0; i < mesh.n_tris; ++i) {
+        EXPECT_TRUE(mesh.tri_indices[3 * i] == i && mesh.tri_indices[3 * i + 1] == i + 1 &&
+                    mesh.tri_indices[3 * i + 2] == i + 2);
+    }
+    for (i32 i = 0; i < mesh.n_verts; ++i) {
+        EXPECT_TRUE(mesh.p[3 * i] == (Float)i && mesh.p[3 * i + 1] == (Float)(i & 1) &&
+                    mesh.p[3 * i + 2] == PBRT_F(-0.25));
+    }
+    c_triquad_free(&mesh);
+    b.len -= 4;
+    bbuf_i32_le(&b, 32771);
+    EXPECT_TRUE(sys_write_entire_file(path, b.data, b.len));
+    EXPECT_TRUE(!c_ply_read(path, &mesh));
+    EXPECT_TRUE(!mesh.p && !mesh.tri_indices);
+    c_triquad_free(&mesh);
+    sys_parallel_cleanup();
+    (void)sys_unlink(path);
+    bbuf_free(&b);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc; (void)argv;     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT PLY & NanoVDB Codec Tests ===\n");
+    TEST_RUN(ply_parallel_triangles_and_invalid_tail);
     TEST_RUN(ply_ascii_precision);
     TEST_RUN(ply_ascii_mixed_556);
     TEST_RUN(ply_binary_le_and_be);

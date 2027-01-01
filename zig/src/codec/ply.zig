@@ -2510,3 +2510,48 @@ test "PLY displace serial DFS and parallel BFS refinement with face_indices" {
     try t.expect(bfs_mesh.tri_face_indices != null);
     for (bfs_mesh.tri_face_indices.?) |fi| try t.expectEqual(@as(i32, 42), fi);
 }
+
+test "PLY parallel triangle unpacking preserves face order and validates the partial last chunk" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(alloc);
+    try b.appendSlice(alloc,
+        \\ply
+        \\format binary_little_endian 1.0
+        \\element vertex 32771
+        \\property float x
+        \\property float y
+        \\property float z
+        \\element face 32769
+        \\property list uchar int vertex_indices
+        \\end_header
+        \\
+    );
+    for (0..32771) |i| {
+        try appendF32Le(&b, alloc, @floatFromInt(i));
+        try appendF32Le(&b, alloc, @floatFromInt(i & 1));
+        try appendF32Le(&b, alloc, -0.25);
+    }
+    for (0..32769) |i| {
+        try b.append(alloc, 3);
+        for (0..3) |j| try appendI32Le(&b, alloc, @intCast(i + j));
+    }
+    const saved = thread.getNumThreads();
+    defer thread.setNumThreads(saved);
+    thread.setNumThreads(2);
+    var mesh = try readMem(alloc, b.items);
+    defer mesh.deinit(alloc);
+    try t.expectEqual(32771, mesh.n_verts);
+    try t.expectEqual(32769, mesh.n_tris);
+    try t.expectEqual(0, mesh.n_quads);
+    try t.expectEqual(32769 * 3, mesh.tri_indices.len);
+    for (mesh.tri_indices, 0..) |idx, i| try t.expectEqual(@as(i32, @intCast(i / 3 + i % 3)), idx);
+    for (0..32771) |i| {
+        try t.expectEqual(@as(Float, @floatFromInt(i)), mesh.p[i * 3]);
+        try t.expectEqual(@as(Float, @floatFromInt(i & 1)), mesh.p[i * 3 + 1]);
+        try t.expectEqual(@as(Float, -0.25), mesh.p[i * 3 + 2]);
+    }
+    std.mem.writeInt(i32, b.items[b.items.len - 4 ..][0..4], 32771, .little);
+    try t.expectError(error.IndexOutOfBounds, readMem(alloc, b.items));
+}

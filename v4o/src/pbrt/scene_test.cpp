@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/memory.h>
 #include <pbrt/options.h>
 #include <pbrt/scene.h>
 #include <pbrt/parser.h>
@@ -977,6 +978,81 @@ TEST(SceneBuilder, IncludesAndImportedObjectDefinitions) {
     scene.CreateMaterials(scene.CreateTextures(), &named, &materials);
     ASSERT_EQ(1u, named.size());
     EXPECT_TRUE(named["paint"].Is<DiffuseMaterial>());
+}
+
+}  // namespace
+
+namespace {
+Light CreateTestPortal(const RGBColorSpace *space, const char *spectrum,
+                       const char *filename, Allocator alloc) {
+    SceneParameters p;
+    p.Floats("point3", "portal", {-1, -1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1});
+    p.Floats("float", "scale", {2});
+    if (spectrum)
+        p.Add("spectrum", "L").AddString(spectrum);
+    if (filename)
+        p.Add("string", "filename").AddString(filename);
+    ParsedParameterVector params;
+    for (auto &v : p.values)
+        params.push_back(&v);
+    CameraTransform camera{AnimatedTransform(Transform())};
+    return Light::Create("infinite", ParameterDictionary(params, space), Transform(),
+                         camera, nullptr, nullptr, alloc);
+}
+
+TEST(Light, FilePortalUsesImageRadiance) {
+    const std::string file = TestPath("portal-input.exr");
+    Image map(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+    RGB rgb(.25f, .5f, .75f);
+    for (int c = 0; c < 3; ++c)
+        map.SetChannel({0, 0}, c, rgb[c]);
+    ImageMetadata metadata;
+    metadata.colorSpace = RGBColorSpace::sRGB;
+    ASSERT_TRUE(map.Write(file, metadata));
+    pstd::pmr::monotonic_buffer_resource arena;
+    auto light = CreateTestPortal(RGBColorSpace::ACES2065_1, nullptr, file.c_str(),
+                                  Allocator(&arena));
+    EXPECT_TRUE(RemoveFile(file));
+    ASSERT_TRUE(light.Is<PortalImageInfiniteLight>());
+    EXPECT_EQ(LightType::Infinite, light.Type());
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    Float scale = 2 / SpectrumToPhotometric(&RGBColorSpace::sRGB->illuminant);
+    auto radiance = scale * RGBIlluminantSpectrum(*RGBColorSpace::sRGB, rgb).Sample(lambda);
+    EXPECT_EQ(radiance, light.Le(Ray(Point3f(), Vector3f(0, 0, 1)), lambda));
+    EXPECT_EQ(SampledSpectrum(0), light.Le(Ray(Point3f(), Vector3f(0, 0, -1)), lambda));
+    // The only texel is at normal incidence and the aperture has area four.
+    auto flux = light.Phi(lambda);
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        EXPECT_NEAR(4 * radiance[i] / Sqr(Pi), flux[i], 16 * MachineEpsilon * flux[i]);
+}
+
+TEST(Light, PortalWithDefaultEmission) {
+    for (auto space : {RGBColorSpace::sRGB, RGBColorSpace::ACES2065_1}) {
+        pstd::pmr::monotonic_buffer_resource arena;
+        Allocator alloc(&arena);
+        const char *name = space == RGBColorSpace::sRGB ? "stdillum-D65" : "illum-acesD60";
+        Light explicitLight = CreateTestPortal(space, name, nullptr, alloc);
+        Light implicitLight = CreateTestPortal(space, nullptr, nullptr, alloc);
+        ASSERT_TRUE(implicitLight.Is<PortalImageInfiniteLight>());
+        ASSERT_TRUE(explicitLight.Is<PortalImageInfiniteLight>());
+        EXPECT_EQ(LightType::Infinite, implicitLight.Type());
+        auto lambda = SampledWavelengths::SampleUniform(.5f);
+        auto radiance = explicitLight.Le(Ray(Point3f(), Vector3f(0, 0, 1)), lambda);
+        EXPECT_GT(radiance[0], 0);
+        EXPECT_EQ(radiance, implicitLight.Le(Ray(Point3f(), Vector3f(0, 0, 1)), lambda));
+        EXPECT_EQ(explicitLight.Phi(lambda), implicitLight.Phi(lambda));
+        LightSampleContext ctx(Point3f(), {}, {});
+        for (Point2f u : {Point2f(.25f, .75f), Point2f(.5f, .5f)}) {
+            auto a = explicitLight.SampleLi(ctx, u, lambda);
+            auto b = implicitLight.SampleLi(ctx, u, lambda);
+            ASSERT_TRUE(a.has_value());
+            ASSERT_TRUE(b.has_value());
+            EXPECT_EQ(a->wi, b->wi);
+            EXPECT_GT(a->pdf, 0);
+            EXPECT_EQ(a->pdf, b->pdf);
+            EXPECT_EQ(a->L, b->L);
+        }
+    }
 }
 
 }  // namespace

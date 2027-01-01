@@ -1766,10 +1766,11 @@ Light Light::Create(const std::string &name, const ParameterDictionary &paramete
                 // an emissive bilinear patch at the portal location, though
                 // that doesn't allow things like putting an emissive sphere out
                 // there for the sun, so here we go...
-                if (!L[0].Is<RGBIlluminantSpectrum>())
+                Spectrum emission = L.empty() ? Spectrum(&colorSpace->illuminant) : L[0];
+                if (!L.empty() && !emission.Is<RGBIlluminantSpectrum>())
                     Warning(loc, "Converting non-RGB \"L\" parameter to RGB so that a "
                                  "portal light can be used.");
-                XYZ xyz = SpectrumToXYZ(L[0]);
+                XYZ xyz = SpectrumToXYZ(emission);
                 RGB rgb = RGBColorSpace::sRGB->ToRGB(xyz);
 
                 int res = 1;  // happily, this all just works.

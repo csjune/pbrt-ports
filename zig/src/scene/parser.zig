@@ -4376,3 +4376,46 @@ test "seventeen large strings survive parameter growth, the following directive 
     try t.expectEqual(@as(Float, 3), cap.saved[1].getOneFloat("radius", -1));
     for (&cap.saved) |*pl| try t.expect(pl.firstUnused() == null);
 }
+
+test "gzip scene members join split tokens and reject a damaged final member before any callbacks" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const deflate = @import("../codec/deflate.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(fs.defaultIo(), &dir_buf);
+    const path = try std.fs.path.join(alloc, &.{ dir_buf[0..len], "members.pbrt.gz" });
+    defer alloc.free(path);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var tail: usize = 0;
+    const parts = [_][]const u8{ "WorldBeg", "", "in\nShape \"sphere\"\n", "Shape \"disk\"\n" };
+    for (parts, 0..) |part, i| {
+        const gz = try deflate.gzipCompress(alloc, part, if (i == 0) 0 else 6);
+        defer alloc.free(gz);
+        tail = buf.items.len;
+        try buf.appendSlice(alloc, gz);
+    }
+    try fs.writeFile(path, buf.items);
+    var stats = TestCountStats{};
+    var target = stats.makeTarget();
+    var err: ParseError = .{};
+    try t.expect(parseFile(alloc, path, &target, &err));
+    try t.expect(!err.has_error and stats.world_begins == 1 and stats.shapes == 2 and stats.end_of_files == 1);
+
+    // The prefix alone is valid. A bad final member must prevent all callbacks.
+    const n = buf.items.len;
+    for ([_]usize{ tail, tail + 3, n - 8, n - 4, n }) |off| {
+        if (off < n) buf.items[off] ^= 0x20;
+        try fs.writeFile(path, buf.items[0..if (off < n) n else n - 1]);
+        if (off < n) buf.items[off] ^= 0x20;
+        stats = .{};
+        try t.expect(!parseFile(alloc, path, &target, &err));
+        try t.expect(err.has_error and std.mem.indexOf(u8, err.message(), "gzip decompression failed") != null);
+        try t.expectEqualStrings(path, err.filename());
+        try t.expect(err.line == 1 and err.column == 1);
+        try t.expect(stats.directives == 0 and stats.end_of_files == 0);
+    }
+}

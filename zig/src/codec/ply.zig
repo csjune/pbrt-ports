@@ -2648,3 +2648,37 @@ test "PLY mixed faces averaging thirteen bytes fall back to the variable length 
     try t.expect(mesh.tri_face_indices == null and mesh.quad_face_indices == null);
     try t.expectError(error.InvalidPly, readMem(alloc, b.items[0 .. b.items.len - 1]));
 }
+
+test "gzip PLY members join a split property name and reject a corrupt empty member after the mesh" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(fs.defaultIo(), &dir_buf);
+    const path = try std.fs.path.join(alloc, &.{ dir_buf[0..len], "members.ply.gz" });
+    defer alloc.free(path);
+
+    const header = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\n" ++
+        "property float z\nelement face 1\nproperty list uchar int vertex_ind";
+    const body = "ices\nend_header\n0 0 0\n2 0 0\n0 3 0\n3 0 1 2\n";
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for ([_][]const u8{ header, "", body, "" }, [_]i32{ 6, 6, 0, 6 }) |part, level| {
+        const gz = try deflate.gzipCompress(alloc, part, level);
+        defer alloc.free(gz);
+        try buf.appendSlice(alloc, gz);
+    }
+    try fs.writeFile(path, buf.items);
+    var mesh = try readFile(alloc, path);
+    defer mesh.deinit(alloc);
+    try t.expect(mesh.n_verts == 3 and mesh.n_tris == 1 and mesh.n_quads == 0);
+    try t.expect(mesh.p[3] == 2 and mesh.p[7] == 3);
+    try t.expectEqualSlices(i32, &.{ 0, 1, 2 }, mesh.tri_indices);
+
+    // Even the empty member after a complete mesh must have a valid trailer.
+    buf.items[buf.items.len - 4] ^= 1;
+    try fs.writeFile(path, buf.items);
+    try t.expectError(error.ChecksumMismatch, readFile(alloc, path));
+    try t.expectError(error.ChecksumMismatch, readMem(alloc, buf.items));
+}

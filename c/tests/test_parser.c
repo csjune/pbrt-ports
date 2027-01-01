@@ -1,5 +1,6 @@
 // c/tests/test_parser.c — Zero-CRT C23 unit & 19-scene production smoke tests for PBRT lexer/parser.
 #include "codec/codec.h"
+#include "gzip_fixture.h"
 #include "scene/number.h"
 #include "scene/parser.h"
 #include "sys/io_fmt.h"
@@ -1280,6 +1281,45 @@ static void test_large_string_array_and_following_directive(void) {
     sys_free(src);
 }
 
+static void test_gzip_scene_members(void) {
+    /* Split a token across independent stored and compressed members. */
+    u8 buf[512];
+    usize n = 0;
+    bool ok = append_gzip_member(buf, sizeof(buf), &n, "WorldBeg", 0) &&
+              append_gzip_member(buf, sizeof(buf), &n, "", 6) &&
+              append_gzip_member(buf, sizeof(buf), &n, "in\nShape \"sphere\"\n", 6);
+    usize tail = n;
+    ok = ok && append_gzip_member(buf, sizeof(buf), &n, "Shape \"disk\"\n", 6);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    char name[80], path[128];
+    c_snprintf(name, sizeof(name), "members-%llu.pbrt.gz", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
+    CountStats stats;
+    PbrtParserTarget target;
+    init_counting_target(&target, &stats);
+    PbrtParseError err = {};
+    EXPECT_TRUE(sys_write_entire_file(path, buf, n));
+    EXPECT_TRUE(pbrt_parse_file(path, &target, &err));
+    EXPECT_TRUE(!err.has_error && stats.world_begins == 1 && stats.shapes == 2 && stats.end_of_files == 1);
+
+    /* The prefix alone is valid. A bad final member must prevent all callbacks. */
+    const usize offsets[] = { tail, tail + 3, n - 8, n - 4, n };
+    for (usize i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        usize off = offsets[i];
+        if (off < n) buf[off] ^= 0x20;
+        EXPECT_TRUE(sys_write_entire_file(path, buf, off < n ? n : n - 1));
+        if (off < n) buf[off] ^= 0x20;
+        init_counting_target(&target, &stats);
+        EXPECT_TRUE(!pbrt_parse_file(path, &target, &err));
+        EXPECT_TRUE(err.has_error && c_strstr(err.message, "gzip decompression failed"));
+        EXPECT_TRUE(err.loc.filename && c_streq(err.loc.filename, path) && err.loc.line == 1 && err.loc.column == 1);
+        EXPECT_TRUE(stats.directives == 0 && stats.end_of_files == 0);
+    }
+    (void)sys_unlink(path);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     if (argc > 1 && c_streq(argv[1], "--stdin")) {
@@ -1299,6 +1339,7 @@ int c_main(int argc, char **argv) {
     }
     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT PBRT-v4 Lexer & Parser Tests ===\n");
+    TEST_RUN(gzip_scene_members);
     TEST_RUN(large_string_array_and_following_directive);
     TEST_RUN(lexer_lookahead_and_empty_input);
     TEST_RUN(cli_hex_float_and_range);

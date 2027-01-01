@@ -1,6 +1,9 @@
 // c/tests/test_codec_geo.c — Zero-CRT C23 unit & integration tests for PLY & NanoVDB codecs.
 
 #include "codec/codec.h"
+#ifndef STUB_GZIP
+#include "gzip_fixture.h"
+#endif
 #include "nanovdb_fixture.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
@@ -1077,10 +1080,49 @@ static void test_ply_mixed_thirteen_byte_average(void) {
     bbuf_free(&b);
 }
 
+#ifndef STUB_GZIP
+static void test_gzip_ply_members(void) {
+    const char *header =
+        "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\n"
+        "property float z\nelement face 1\nproperty list uchar int vertex_ind";
+    const char *body = "ices\nend_header\n0 0 0\n2 0 0\n0 3 0\n3 0 1 2\n";
+    u8 buf[512];
+    usize n = 0;
+    bool ok = append_gzip_member(buf, sizeof(buf), &n, header, 6) &&
+              append_gzip_member(buf, sizeof(buf), &n, "", 6) &&
+              append_gzip_member(buf, sizeof(buf), &n, body, 0) &&
+              append_gzip_member(buf, sizeof(buf), &n, "", 6);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    char name[80], path[128];
+    c_snprintf(name, sizeof(name), "members-%llu.ply.gz", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
+    EXPECT_TRUE(sys_write_entire_file(path, buf, n));
+    CTriQuadMesh mesh = {};
+    EXPECT_TRUE(c_ply_read(path, &mesh));
+    EXPECT_TRUE(mesh.n_verts == 3 && mesh.n_tris == 1 && mesh.n_quads == 0);
+    EXPECT_TRUE(mesh.p && mesh.p[3] == 2 && mesh.p[7] == 3);
+    const i32 indices[] = { 0, 1, 2 };
+    EXPECT_TRUE(mesh.tri_indices && memcmp(mesh.tri_indices, indices, sizeof(indices)) == 0);
+    c_triquad_free(&mesh);
+
+    /* Even the empty member after a complete mesh must have a valid trailer. */
+    buf[n - 4] ^= 1;
+    EXPECT_TRUE(sys_write_entire_file(path, buf, n));
+    EXPECT_TRUE(!c_ply_read(path, &mesh));
+    EXPECT_TRUE(!mesh.p && !mesh.tri_indices && mesh.n_verts == 0 && mesh.n_tris == 0);
+    c_triquad_free(&mesh);
+    (void)sys_unlink(path);
+}
+#endif
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc; (void)argv;     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT PLY & NanoVDB Codec Tests ===\n");
+#ifndef STUB_GZIP
+    TEST_RUN(gzip_ply_members);
+#endif
     TEST_RUN(ply_mixed_thirteen_byte_average);
     TEST_RUN(ply_parallel_triangles_and_invalid_tail);
     TEST_RUN(ply_ascii_precision);

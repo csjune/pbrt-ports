@@ -1506,6 +1506,62 @@ static void test_png_gray_paeth_ties(void) {
     }
 }
 
+static void expect_gzip_failure(const u8 *src, usize size) {
+    usize n = 1;
+    u8 *data = c_gzip_decompress(src, size, &n);
+    EXPECT_TRUE(!data && n == 0);
+    sys_free(data);
+}
+
+static void test_gzip_member_boundaries(void) {
+    /* Independent stored block with FEXTRA, FNAME, FCOMMENT and FHCRC.
+       Header CRC32 ends in f00a. The CRC32 of "pbrt-zig" is f3344780. */
+    static const u8 member[] = {
+        0x1f, 0x8b, 8, 0x1e, 0, 0, 0, 0, 0, 0xff, 2, 0, 'X', 'Y',
+        't', 'e', 's', 't', '.', 'b', 'i', 'n', 0, 'c', 'o', 'm', 'm', 'e', 'n', 't', 0,
+        0x0a, 0xf0, 1, 8, 0, 0xf7, 0xff, 'p', 'b', 'r', 't', '-', 'z', 'i', 'g',
+        0x80, 0x47, 0x34, 0xf3, 8, 0, 0, 0,
+    };
+    static const u8 empty[] = {
+        0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    u8 bytes[sizeof(empty) + sizeof(member) + sizeof(empty)];
+    memcpy(bytes, empty, sizeof(empty));
+    memcpy(bytes + sizeof(empty), member, sizeof(member));
+    memcpy(bytes + sizeof(empty) + sizeof(member), empty, sizeof(empty));
+    usize n;
+    u8 *data = c_gzip_decompress(bytes, sizeof(bytes), &n);
+    EXPECT_TRUE(data && n == 8 && !memcmp(data, "pbrt-zig", 8));
+    sys_free(data);
+    data = c_gzip_decompress(empty, sizeof(empty), &n);
+    EXPECT_TRUE(data && n == 0);
+    sys_free(data);
+
+    /* Check each optional field, the header CRC itself, the data CRC and ISIZE. */
+    const usize flips[] = { 0, 2, 12, 14, 23, 31, 32, sizeof(member) - 8, sizeof(member) - 4 };
+    for (usize i = 0; i < sizeof(flips) / sizeof(flips[0]); ++i) {
+        u8 *field = bytes + sizeof(empty) + flips[i];
+        *field ^= 1;
+        expect_gzip_failure(bytes, sizeof(bytes));
+        *field ^= 1;
+    }
+    for (usize cut = 1; cut < sizeof(member); ++cut)
+        expect_gzip_failure(bytes, sizeof(empty) + cut);
+
+    /* The next raw stream was compressed with a preset dictionary "pbrt-zig".
+       No gzip member may use the preceding member as its dictionary. */
+    static const u8 dependent[] = {
+        0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 0x2b, 0x80, 0xd2, 0,
+        0x80, 0x47, 0x34, 0xf3, 8, 0, 0, 0,
+    };
+    u8 joined[sizeof(member) + sizeof(dependent) + sizeof(empty)];
+    memcpy(joined, member, sizeof(member));
+    memcpy(joined + sizeof(member), dependent, sizeof(dependent));
+    memcpy(joined + sizeof(member) + sizeof(dependent), empty, sizeof(empty));
+    expect_gzip_failure(joined, sizeof(joined) - sizeof(empty));
+    expect_gzip_failure(joined, sizeof(joined));
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     for (int i = 1; i < argc; ++i) {
@@ -1516,6 +1572,7 @@ int c_main(int argc, char **argv) {
     sys_parallel_init(4);
 
     c_printf("=== C23 Zero-CRT Codec & Image Test Suite ===\n");
+    TEST_RUN(gzip_member_boundaries);
     TEST_RUN(png_gray_paeth_ties);
     TEST_RUN(ptex_constant_face_channels);
     TEST_RUN(qoi_opcodes_and_gamma);

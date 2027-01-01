@@ -371,6 +371,8 @@ const InfOutBuf = struct {
 };
 
 fn inflateCore(src: []const u8, ob: *InfOutBuf, out_consumed: ?*usize) !void {
+    // Concatenated gzip members share output storage, never a DEFLATE dictionary.
+    const history_start = ob.len;
     var br = InfBitReader{ .src = src };
     var lit_tbl = HuffTable{};
     var dist_tbl = HuffTable{};
@@ -567,7 +569,7 @@ fn inflateCore(src: []const u8, ob: *InfOutBuf, out_consumed: ?*usize) !void {
                         bitbuf >>= @as(u6, @intCast(dextra));
                         bits -= dextra;
                     }
-                    if (dist == 0 or dist > out_len) return error.InvalidData;
+                    if (dist == 0 or dist > out_len - history_start) return error.InvalidData;
 
                     const dst = out_buf[out_len..];
                     const msrc_off = out_len - dist;
@@ -637,7 +639,7 @@ fn inflateCore(src: []const u8, ob: *InfOutBuf, out_consumed: ?*usize) !void {
                             br.bits -= dextra;
                         }
 
-                        if (dist == 0 or dist > ob.len) return error.InvalidData;
+                        if (dist == 0 or dist > ob.len - history_start) return error.InvalidData;
                         if (length > ob.buf.len - ob.len) try ob.ensure(length);
 
                         const msrc_off = ob.len - dist;
@@ -768,6 +770,7 @@ pub fn gzipDecompress(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     while (pos < src.len) {
         if (src.len - pos < 18) return error.InvalidHeader;
         if (src[pos] != 0x1F or src[pos + 1] != 0x8B or src[pos + 2] != 8) return error.InvalidHeader;
+        const header_start = pos;
         const flg = src[pos + 3];
         if ((flg & 0xE0) != 0) return error.InvalidHeader;
         pos += 10;
@@ -790,6 +793,9 @@ pub fn gzipDecompress(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
         }
         if ((flg & 0x02) != 0) { // FHCRC
             if (src.len - pos < 2) return error.InvalidHeader;
+            const expected = std.mem.readInt(u16, src[pos..][0..2], .little);
+            if (@as(u16, @truncate(crc32(0, src[header_start..pos]))) != expected)
+                return error.ChecksumMismatch;
             pos += 2;
         }
 
@@ -1205,7 +1211,7 @@ test "dynamic huffman zlib and gzip header flags" {
     try gz.appendSlice(alloc, &.{ 2, 0, 'X', 'Y' }); // FEXTRA (xlen=2)
     try gz.appendSlice(alloc, "test.bin\x00"); // FNAME
     try gz.appendSlice(alloc, "comment\x00"); // FCOMMENT
-    try gz.appendSlice(alloc, &.{ 0x12, 0x34 }); // FHCRC
+    try gz.appendSlice(alloc, &.{ 0x0a, 0xf0 }); // FHCRC of the preceding 31 bytes
     try gz.appendSlice(alloc, raw_hello);
     var trailer: [8]u8 = undefined;
     std.mem.writeInt(u32, trailer[0..4], crc32(0, "pbrt-zig"), .little);
@@ -1215,4 +1221,46 @@ test "dynamic huffman zlib and gzip header flags" {
     const gz_dec = try gzipDecompress(alloc, gz.items);
     defer alloc.free(gz_dec);
     try std.testing.expectEqualStrings("pbrt-zig", gz_dec);
+}
+
+test "gzip member boundaries isolate optional headers, trailer checks and compression history" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    // Independent stored block with FEXTRA, FNAME, FCOMMENT and FHCRC.
+    // Header CRC32 ends in f00a. The CRC32 of "pbrt-zig" is f3344780.
+    const member = "\x1f\x8b\x08\x1e\x00\x00\x00\x00\x00\xff\x02\x00XY" ++
+        "test.bin\x00comment\x00\x0a\xf0\x01\x08\x00\xf7\xffpbrt-zig" ++
+        "\x80\x47\x34\xf3\x08\x00\x00\x00";
+    const empty = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00";
+    var bytes = (empty ++ member ++ empty).*;
+    const data = try gzipDecompress(alloc, &bytes);
+    defer alloc.free(data);
+    try t.expectEqualStrings("pbrt-zig", data);
+    const empty_data = try gzipDecompress(alloc, empty);
+    defer alloc.free(empty_data);
+    try t.expectEqual(0, empty_data.len);
+
+    // Check each optional field, the header CRC itself, the data CRC and ISIZE.
+    for ([_]usize{ 0, 2, 12, 14, 23, 31, 32, member.len - 8, member.len - 4 }) |offset| {
+        bytes[empty.len + offset] ^= 1;
+        defer bytes[empty.len + offset] ^= 1;
+        try t.expectError(if (offset <= 2) error.InvalidHeader else error.ChecksumMismatch, gzipDecompress(alloc, &bytes));
+    }
+    for (1..member.len) |cut| {
+        if (gzipDecompress(alloc, bytes[0 .. empty.len + cut])) |partial| {
+            alloc.free(partial);
+            return error.TruncatedMemberAccepted;
+        } else |err| switch (err) {
+            error.InvalidHeader, error.InvalidData => {},
+            else => return err,
+        }
+    }
+
+    // The next raw stream was compressed with a preset dictionary "pbrt-zig".
+    // No gzip member may use the preceding member as its dictionary.
+    const dependent = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x2b\x80\xd2\x00" ++
+        "\x80\x47\x34\xf3\x08\x00\x00\x00";
+    try t.expectError(error.InvalidData, gzipDecompress(alloc, member ++ dependent));
+    try t.expectError(error.InvalidData, gzipDecompress(alloc, member ++ dependent ++ empty));
 }

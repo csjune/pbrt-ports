@@ -5628,3 +5628,160 @@ test "animated inverse rays clamp to the shutter and preserve direction, time an
         try t.expectEqual(input, at.applyInvRay(world));
     }
 }
+
+test "wide Rec.2020 crop preserves EXR metadata and converts the weighted corners to sRGB for PFM" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    var cfg = FilmConfig.default(130, 130);
+    cfg.pixel_bounds = .{ .pmin = Point2i.init(1, 1), .pmax = Point2i.init(129, 129) };
+    cfg.colorspace_id = .rec2020;
+    cfg.write_fp16 = false;
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    film.spp = 16;
+    const swl = SampledWavelengths{ .lambda = spec.specSplat(555), .pdf = spec.specSplat(1) };
+    film.addSample(Point2i.init(1, 1), spec.specSplat(1), &swl, null, 2);
+    film.addSample(Point2i.init(128, 128), spec.specSplat(1), &swl, null, 1);
+    film.addSample(Point2i.init(128, 128), spec.specZero(), &swl, null, 1);
+    film.addSample(Point2i.init(129, 1), spec.specSplat(10), &swl, null, 1);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    // CIE XYZ at 555 nm, in linear Rec.2020 (EXR) and linear sRGB (PFM).
+    const expected = [_][3]f32{ .{ 0.52189, 1.27518, -0.02832 }, .{ 0.119292, 1.37991, -0.169417 } };
+    for ([_][]const u8{ "crop.exr", "crop.pfm" }, expected, 0..) |name, rgb, i| {
+        const path = try std.fs.path.join(t.allocator, &.{ dir, name });
+        defer t.allocator.free(path);
+        try film.writeImage(t.allocator, path, 1);
+        var img = try codec.readImage(t.allocator, path, .linear, 0);
+        defer img.deinit(t.allocator);
+        try t.expectEqual(128, img.width);
+        try t.expectEqual(128, img.height);
+        try t.expectEqual(3, img.n_channels);
+        try t.expectEqual(@as(codec.ImgColorSpace, if (i == 0) .rec2020 else .srgb), img.colorspace);
+        if (i == 0) {
+            try t.expect(img.data_x0 == 1 and img.data_y0 == 1 and img.data_x1 == 129 and img.data_y1 == 129);
+            try t.expect(img.full_w == 130 and img.full_h == 130 and img.spp == 16);
+        }
+        const pixels = img.pixels_f32 orelse return error.TestUnexpectedResult;
+        const last = (128 * 128 - 1) * 3;
+        for (rgb, 0..) |v, ch| {
+            try t.expectApproxEqAbs(v, pixels[ch], 1e-3);
+            try t.expectApproxEqAbs(v * 0.5, pixels[last + ch], 1e-3);
+        }
+        try t.expect(std.mem.allEqual(f32, pixels[3..last], 0));
+    }
+}
+
+test "perspective footprints scale and saturate with missing or parallel differential rays" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const cfg = FilmConfig.default(100, 100);
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    const screen = defaultScreenWindow(film.full_resolution, 0);
+    var cam = Camera.initPerspective(null, &film, 0, 1, -1, 10, screen, 0, 10);
+    defer cam.deinit(t.allocator);
+
+    const hit = SurfaceInteraction{
+        .p = Vec3.init(0, 0, 5),
+        .n = Vec3.init(0, 0, -1),
+        .time = 0.5,
+        .dpdu = Vec3.init(1, 0, 0),
+        .dpdv = Vec3.init(0, 1, 0),
+    };
+    const base = cam.approximateDpDxy(hit.p, hit.n, hit.time, 1);
+    // The minimum over the film is slightly smaller than a pixel at the center.
+    const size = 2 * m.cfTan(vm.radians(5)) * hit.p.z / 100;
+    try t.expectApproxEqAbs(size, base.dpdx.len(), 0.03 * size);
+    try t.expectApproxEqAbs(size, base.dpdy.len(), 0.03 * size);
+    const missing = RayDiff{};
+    const parallel = RayDiff{ .has_diffs = true, .rx_d = Vec3.init(1, 0, 0), .ry_d = Vec3.init(0, 1, 1) };
+    for ([_]i32{ 1, 16, 64, 256 }, [_]Float{ 1, 0.25, 0.125, 0.125 }) |count, scale| {
+        const dx = base.dpdx.scale(scale);
+        const dy = base.dpdy.scale(scale);
+        for ([_]?*const RayDiff{ null, &missing, &parallel, null }, 0..) |rd, i| {
+            var si = hit;
+            if (i == 3)
+                approximateDifferentials(&si, &cam, scale)
+            else
+                computeDifferentials(&si, rd, &cam, count, false);
+            try t.expectEqual(dx, si.dpdx);
+            try t.expectEqual(dy, si.dpdy);
+            try t.expect(si.dudx == dx.x and si.dvdx == dx.y and si.dudy == dy.x and si.dvdy == dy.y);
+        }
+    }
+}
+
+test "orthographic animated screen window preserves world and camera origins and pixel spacing" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const cfg = FilmConfig.default(80, 40);
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    // CameraWorld uses the camera's midpoint (3, 3, 2) as its origin.
+    const world_from_render = Transform.translate(Vec3.init(3, 3, 2));
+    const rotation = Transform.rotateY(90);
+    const moving = AnimatedTransform.make(
+        Transform.compose(Transform.translate(Vec3.init(-2, -1, 1)), rotation),
+        0,
+        Transform.compose(Transform.translate(Vec3.init(2, 1, -1)), rotation),
+        1,
+    );
+    const screen = Bounds2.init(Vec2.init(-1, -2), Vec2.init(3, 1));
+    var cam = Camera.initOrthographic(&moving, &film, 0, 1, -1, screen, 0, 10);
+    defer cam.deinit(t.allocator);
+    for ([_]Float{ 0, 0.25, 0.5, 1 }) |time| {
+        const s = CameraSample{ .p_film = Vec2.init(20, 30), .p_lens = Vec2.init(0.5, 0.5), .time = time };
+        var rd: RayDiff = .{};
+        try t.expect(cam.generateRayDifferential(s, null, &rd) == 1 and rd.has_diffs);
+        const world = Vec3.init(1 + 4 * time, 2 + 2 * time - 1.25, 3 - 2 * time);
+        const origin = world_from_render.applyInvPoint(world);
+        try t.expectEqual(time, rd.ray.time);
+        try t.expect(world_from_render.applyPoint(rd.ray.o).sub(world).len() < 1e-6);
+        try t.expect(rd.ray.o.sub(origin).len() < 1e-6);
+        try t.expect(rd.ray.d.sub(Vec3.init(1, 0, 0)).len() < 1e-6);
+        const local = moving.applyInvPoint(origin, time);
+        try t.expect(local.sub(Vec3.init(0, -1.25, 0)).len() < 1e-6);
+        try t.expect(rd.rx_o.sub(origin.add(Vec3.init(0, 0, -0.05))).len() < 1e-6);
+        try t.expect(rd.ry_o.sub(origin.add(Vec3.init(0, -0.075, 0))).len() < 1e-6);
+    }
+}
+
+test "spherical camera mappings cover both hemispheres and sort the shutter times" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const cfg = FilmConfig.default(80, 40);
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    for ([_]SphericalMapping{ .equirectangular, .equal_area }) |mapping| {
+        var cam = Camera.initSpherical(null, &film, 0.75, 0.25, -1, mapping);
+        defer cam.deinit(t.allocator);
+        try t.expect(cam.sampleTime(0) == 0.25 and cam.sampleTime(1) == 0.75);
+        var s = CameraSample{ .p_film = Vec2.init(40, 20), .p_lens = Vec2.init(0.5, 0.5), .time = 0.25 };
+        var ray: Ray = .{};
+        try t.expect(cam.generateRay(s, null, &ray) == 1);
+        const axis = if (mapping == .equirectangular) Vec3.init(-1, 0, 0) else Vec3.init(0, 1, 0);
+        try t.expect(ray.d.sub(axis).len() < 1e-6);
+        var sum = Vec3.zero();
+        for (0..16) |iy| {
+            const y = @as(Float, @floatFromInt(iy)) + 0.5;
+            for (0..32) |ix| {
+                const x = @as(Float, @floatFromInt(ix)) + 0.5;
+                s.p_film = Vec2.init(x * 2.5, y * 2.5);
+                var rd: RayDiff = .{};
+                try t.expect(cam.generateRay(s, null, &ray) == 1);
+                try t.expect(cam.generateRayDifferential(s, null, &rd) == 1 and rd.has_diffs);
+                try t.expect(ray.time == 0.375 and rd.ray.time == ray.time);
+                try t.expectEqual(ray.d, rd.ray.d);
+                try t.expectApproxEqAbs(@as(Float, 1), ray.d.len(), 1e-5);
+                if (mapping == .equirectangular)
+                    try t.expectApproxEqAbs(m.cfCos(types.pi * y / 16), ray.d.y, 1e-6);
+                sum = sum.add(ray.d);
+            }
+        }
+        try t.expect(sum.len() / 512 < 1e-5);
+    }
+}

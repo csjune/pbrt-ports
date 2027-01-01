@@ -2397,3 +2397,46 @@ test "Ptex half tiles preserve constant regions and midpoint rounding" {
     try expectPtexGray(tiled, 0, 0.75, 0.625, 0.5, 0, 0, 1, 0x1.404p-1);
     try expectPtexGray(tiled, 0, 0.75, 0.625, 1, 0, 0, 0.5, 0x1.244834p-1);
 }
+
+test "Ptex constant neighborhoods decode gray, alpha, half and unclipped float channels" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const cases = [_]struct { u32, u16, i32, []const u8, [4]f32 }{
+        .{ 0, 1, -1, &.{85}, .{ 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1 } },
+        .{ 0, 2, -1, &.{ 51, 204 }, .{ 0.2, 0.8, 0, 1 } },
+        .{ 1, 2, 1, &.{ 0x34, 0x12, 0xcd, 0xab }, .{ 4660.0 / 65535.0, 4660.0 / 65535.0, 4660.0 / 65535.0, 43981.0 / 65535.0 } },
+        .{ 2, 4, 3, &.{ 0, 0xb4, 0, 0x3e, 0, 0x3a, 0, 0x34 }, .{ -0.25, 1.5, 0.75, 0.25 } },
+        .{ 3, 3, -1, &.{ 0, 0, 0, 0x40, 0, 0, 0, 0xbf, 0, 0, 0x80, 0x3e }, .{ 2, -0.5, 0.25, 1 } },
+    };
+    const face = PtexFaceInfo{ .flags = 5 }; // constant + nbConstant
+    const fi = try deflate.zlibCompress(alloc, std.mem.asBytes(&face), 6);
+    defer alloc.free(fi);
+    const level = try deflate.zlibCompress(alloc, &.{ 0, 0, 0, 0 }, 6);
+    defer alloc.free(level);
+    const info = PtexLevelInfo{ .leveldatasize = level.len, .levelheadersize = @intCast(level.len), .nfaces = 1 };
+    for (cases) |case| {
+        const cd = try deflate.zlibCompress(alloc, case[3], 6);
+        defer alloc.free(cd);
+        var header: [64]u8 = @splat(0);
+        @memcpy(header[0..4], "Ptex");
+        std.mem.writeInt(u32, header[4..8], 1, .little);
+        std.mem.writeInt(u32, header[8..12], 1, .little);
+        std.mem.writeInt(u32, header[12..16], case[0], .little);
+        std.mem.writeInt(i32, header[16..20], case[2], .little);
+        std.mem.writeInt(u16, header[20..22], case[1], .little);
+        std.mem.writeInt(u16, header[22..24], 1, .little);
+        std.mem.writeInt(u32, header[24..28], 1, .little);
+        std.mem.writeInt(u32, header[32..36], @intCast(fi.len), .little);
+        std.mem.writeInt(u32, header[36..40], @intCast(cd.len), .little);
+        std.mem.writeInt(u32, header[40..44], @sizeOf(PtexLevelInfo), .little);
+        std.mem.writeInt(u64, header[48..56], level.len, .little);
+        const bytes = try std.mem.concat(alloc, u8, &.{ &header, fi, cd, std.mem.asBytes(&info), level });
+        defer alloc.free(bytes);
+        const ptx = try PtexTexture.openMem(alloc, bytes);
+        defer ptx.deinit();
+        for ([_]f32{ 0, 1 }) |width| {
+            const rgba = ptx.eval(0, 0.25, 0.75, width, 0, 0, width);
+            for (case[4], rgba) |expected, actual| try t.expectApproxEqAbs(expected, actual, 1e-7);
+        }
+    }
+}

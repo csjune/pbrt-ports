@@ -1418,6 +1418,62 @@ static void test_exr_yca_chromaticities_and_upsampling(void) {
     }
 }
 
+static void test_ptex_constant_face_channels(void) {
+    // One constant quad with no varying neighbors, so every footprint reads constdata.
+    u8 face[20] = {0, 0, 0, 5};
+    memset(face + 4, 255, 16);
+    const u8 fdh[4] = {};
+    const struct { u32 type; u16 channels; i32 alpha; u8 bytes[12]; f32 expected[4]; } cases[] = {
+        {0, 1, -1, {85}, {1.f / 3, 1.f / 3, 1.f / 3, 1}},
+        {0, 2, -1, {51, 204}, {0.2f, 0.8f, 0, 1}},
+        {1, 2, 1, {0x34, 0x12, 0xcd, 0xab},
+         {4660.f / 65535, 4660.f / 65535, 4660.f / 65535, 43981.f / 65535}},
+        {2, 4, 3, {0, 0xb4, 0, 0x3e, 0, 0x3a, 0, 0x34}, {-0.25f, 1.5f, 0.75f, 0.25f}},
+        {3, 3, -1, {0, 0, 0, 0x40, 0, 0, 0, 0xbf, 0, 0, 0x80, 0x3e}, {2, -0.5f, 0.25f, 1}},
+    };
+    const char *path = "build/test_tmp/constant_face.ptx";
+    usize fi_size, level_size;
+    u8 *fi = c_zlib_compress(face, sizeof(face), &fi_size, 6);
+    u8 *level = c_zlib_compress(fdh, sizeof(fdh), &level_size, 6);
+    EXPECT_TRUE(fi && level);
+    for (usize i = 0; fi && level && i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const usize widths[] = {1, 2, 2, 4};
+        usize n = widths[cases[i].type] * cases[i].channels, cd_size;
+        u8 *cd = c_zlib_compress(cases[i].bytes, n, &cd_size, 6);
+        EXPECT_TRUE(cd != nullptr);
+        if (!cd) continue;
+        // Ptex v1 header followed by compressed face info, constants and a single level.
+        const u32 header[16] = {
+            0x78657450, 1, 1, cases[i].type, (u32)cases[i].alpha, 0x10000u | cases[i].channels, 1, 0,
+            (u32)fi_size, (u32)cd_size, 16, 0, (u32)level_size,
+        };
+        const u32 info[4] = {(u32)level_size, 0, (u32)level_size, 1};
+        usize size = sizeof(header) + fi_size + cd_size + sizeof(info) + level_size;
+        u8 *file = sys_alloc(size);
+        memcpy(file, header, sizeof(header));
+        memcpy(file + sizeof(header), fi, fi_size);
+        memcpy(file + sizeof(header) + fi_size, cd, cd_size);
+        memcpy(file + sizeof(header) + fi_size + cd_size, info, sizeof(info));
+        memcpy(file + size - level_size, level, level_size);
+        EXPECT_TRUE(sys_write_entire_file(path, file, size));
+        sys_free(file);
+        sys_free(cd);
+        CPtexTexture *ptx = c_ptex_open(path);
+        EXPECT_TRUE(ptx != nullptr);
+        if (!ptx) continue;
+        for (i32 width = 0; width <= 1; ++width) {
+            f32 rgba[4];
+            c_ptex_eval(ptx, 0, 0.25f, 0.75f, (f32)width, 0, 0, (f32)width, rgba);
+            for (usize ch = 0; ch < 4; ++ch)
+                EXPECT_NEAR_F32(rgba[ch], cases[i].expected[ch], 1e-7f);
+        }
+        c_ptex_close(ptx);
+    }
+    sys_free(fi);
+    sys_free(level);
+    (void)sys_unlink(path);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     for (int i = 1; i < argc; ++i) {
@@ -1428,6 +1484,7 @@ int c_main(int argc, char **argv) {
     sys_parallel_init(4);
 
     c_printf("=== C23 Zero-CRT Codec & Image Test Suite ===\n");
+    TEST_RUN(ptex_constant_face_channels);
     TEST_RUN(qoi_opcodes_and_gamma);
     TEST_RUN(exr_yca_chromaticities_and_upsampling);
     TEST_RUN(crc_adler);

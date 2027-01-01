@@ -2855,9 +2855,95 @@ static void test_iss49_disk_and_transform(void) {
     EXPECT_TRUE(tmax < PBRT_F(100.0) - pbrt_gamma(3) * PBRT_F(1e5));
 }
 
+static void test_quadric_area_density_limits(void) {
+    Transform xf = xf_translate(vec3(1, -2, 3));
+    PbrtSphere sphere = pbrt_sphere_make(xf, false, 2, 1, -3, 180);
+    PbrtCylinder cylinder = pbrt_cylinder_make(xf, true, 3, 2, -2, 90);
+    PbrtDisk disk = pbrt_disk_make(xf, true, 1, 3, 1, 180);
+    Vec2f u = vec2(0.5, 0.25);
+    PbrtShapeSample s = pbrt_sphere_sample(&sphere, u);
+    PbrtShapeSample c = pbrt_cylinder_sample(&cylinder, u);
+    PbrtShapeSample d = pbrt_disk_sample(&disk, vec2(0.75, 0.5));
+    EXPECT_TRUE(s.valid && c.valid && d.valid);
+    EXPECT_TRUE(s.pdf == pbrt_sphere_pdf(&sphere));
+    EXPECT_TRUE(c.pdf == pbrt_cylinder_pdf(&cylinder));
+    EXPECT_TRUE(d.pdf == pbrt_disk_pdf(&disk));
+    EXPECT_NEAR_F64(s.pdf * 6 * PBRT_PI, 1, 1e-6);
+    EXPECT_NEAR_F64(c.pdf * 6 * PBRT_PI, 1, 1e-6);
+    EXPECT_NEAR_F64(d.pdf * 4 * PBRT_PI, 1, 1e-6);
+    EXPECT_NEAR_F64(v3_dist(s.p, vec3(1, 0, 3)), 0, 1e-6);
+    EXPECT_NEAR_F64(v3_dot(c.n, v3_sub(c.p, vec3(1, -2, 3))), -3, 1e-6);
+    EXPECT_TRUE(c.uv.x == 0.25 && c.uv.y == 0.5);
+    EXPECT_NEAR_F64(v3_dist(d.p, vec3(2.5, -2, 4)), 0, 1e-6);
+    EXPECT_TRUE(d.n.z == -1 && d.uv.y == 0.75);
+
+    sphere = pbrt_sphere_make(xf, false, 1, -1, 1, -10);
+    cylinder = pbrt_cylinder_make(xf, false, 1, 2, 2, 360);
+    disk = pbrt_disk_make(xf, false, 0, 1, 1, 360);
+    EXPECT_TRUE(pbrt_sphere_pdf(&sphere) == 0 && !pbrt_sphere_sample(&sphere, u).valid);
+    EXPECT_TRUE(pbrt_cylinder_pdf(&cylinder) == 0 && !pbrt_cylinder_sample(&cylinder, u).valid);
+    EXPECT_TRUE(pbrt_disk_pdf(&disk) == 0 && !pbrt_disk_sample(&disk, u).valid);
+}
+
+static void test_surface_sampling_context_and_rotation(void) {
+    SurfaceInteraction si = {
+        .p = vec3(1, 2, 3), .p_err = vec3(0, 0, 0.125), .time = 0.75,
+        .n = vec3(0, 0, 1), .shading.n = vec3(0, 1, 0),
+    };
+    PbrtShapeSampleContext ctx = pbrt_ssc_from_si(&si);
+    EXPECT_TRUE(ctx.n.z == 1 && ctx.ns.y == 1 && ctx.p_err.z == 0.125);
+    for (i32 side = -1; side <= 1; side += 2) {
+        Ray r = pbrt_ssc_spawn_ray(&ctx, vec3(0, 0, (Float)side));
+        EXPECT_TRUE(r.o.x == 1 && r.o.y == 2 && (r.o.z - 3) * (Float)side > 0.125);
+        EXPECT_TRUE(r.d.z == (Float)side && r.time == 0.75 && r.medium_id == -1);
+    }
+
+    Vec3f x = vec3(1, 0, 0), y = vec3(0, 1, 0), z = vec3(0, 0, 1);
+    const Vec3f from[] = {x, x, y, z, v3_norm(vec3(2, -1, 3))};
+    const Vec3f to[] = {x, y, z, v3_neg(z), v3_norm(vec3(-3, 1, 2))};
+    for (usize i = 0; i < sizeof(from) / sizeof(from[0]); ++i) {
+        Transform rot = pbrt_xf_rotate_from_to(from[i], to[i]);
+        EXPECT_NEAR_F64(v3_dist(xf_vec(&rot, from[i]), to[i]), 0, 1e-6);
+        EXPECT_NEAR_F64(v3_dist(xf_inv_vec(&rot, to[i]), from[i]), 0, 1e-6);
+        Vec3f cross = v3_cross(xf_vec(&rot, x), xf_vec(&rot, y));
+        EXPECT_NEAR_F64(v3_dist(cross, xf_vec(&rot, z)), 0, 1e-6);
+    }
+}
+
+static void test_curve_area_and_subdivision(void) {
+    Vec3f line[4] = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {3, 0, 0}};
+    PbrtCurve parent = pbrt_curve_make(line, 0.25, 0.75, PBRT_CURVE_FLAT, nullptr, 0, 1, 2, false, false);
+    EXPECT_TRUE(pbrt_curve_area(&parent) == 1.5);
+    Float sum = 0;
+    for (u32 i = 0; i < 4; ++i) {
+        PbrtCurve part;
+        pbrt_curve_extract_subseg(&parent, i, &part);
+        Float area = pbrt_curve_area(&part);
+        EXPECT_TRUE(area == (Float)(15 + 6 * i) / 64);
+        sum += area;
+    }
+    EXPECT_TRUE(sum == pbrt_curve_area(&parent));
+
+    // The midpoint of this arch is (0, 1.5, 2), far from the unsplit chord.
+    Vec3f arch[4] = {{-3, 0, 2}, {-1, 2, 2}, {1, 2, 2}, {3, 0, 2}};
+    PbrtCurve bent = pbrt_curve_make(arch, 0.125, 0.125, PBRT_CURVE_FLAT, nullptr, 0, 1, 0, false, false);
+    Ray ray = ray_make(vec3(0, 1.5, 0), vec3(0, 0, 1), 0, -1);
+    SurfaceInteraction hit = {};
+    Float distance = 0;
+    EXPECT_TRUE(pbrt_curve_intersect(&bent, ray, 3, nullptr, nullptr, -1, 0, &hit, &distance));
+    EXPECT_NEAR_F64(distance, 2, 1e-6);
+    EXPECT_NEAR_F64(hit.uv.x, 0.5, 1e-6);
+    EXPECT_NEAR_F64(hit.dpdu.x, 6, 1e-6);
+    ray.o.y = 0;
+    EXPECT_TRUE(!pbrt_curve_intersect_p(&bent, ray, 3, nullptr, nullptr, -1, 0));
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     c_printf("=== P3-A: C23 Geo Shapes & CWBVH8/Tri8/HotCurve Tests ===\n");
+    TEST_RUN(quadric_area_density_limits);
+    TEST_RUN(surface_sampling_context_and_rotation);
+    TEST_RUN(curve_area_and_subdivision);
     TEST_RUN(static_layouts);
 #ifdef PBRT_FLOAT_AS_DOUBLE
     TEST_RUN(fp64_high_offset_precision);

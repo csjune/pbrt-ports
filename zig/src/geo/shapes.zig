@@ -5185,3 +5185,91 @@ test "Alpha pass-through on Sphere/Cylinder/BilinearPatch, Curve split/basis, & 
     try t.expectApproxEqAbs(@as(Float, 10.0), bm.p[0].x, tol);
     try t.expectEqual(@as(i32, 1), bm.n_patches);
 }
+
+test "quadrics use reciprocal clipped area and have zero density for empty surfaces" {
+    const t = std.testing;
+    const xf = Transform.translate(Vec3.init(1, -2, 3));
+    const sphere = Sphere.init(xf, false, 2, 1, -3, 180);
+    const cylinder = Cylinder.init(xf, true, 3, 2, -2, 90);
+    const disk = Disk.init(xf, true, 1, 3, 1, 180);
+    const u = Vec2.init(0.5, 0.25);
+    const s = sphere.sample(u);
+    const c = cylinder.sample(u);
+    const d = disk.sample(Vec2.init(0.75, 0.5));
+    try t.expect(s.valid and c.valid and d.valid);
+    try t.expectEqual(sphere.pdf(), s.pdf);
+    try t.expectEqual(cylinder.pdf(), c.pdf);
+    try t.expectEqual(disk.pdf(), d.pdf);
+    try t.expectApproxEqAbs(@as(Float, 1), s.pdf * 6 * types.pi, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 1), c.pdf * 6 * types.pi, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 1), d.pdf * 4 * types.pi, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 0), s.p.dist(Vec3.init(1, 0, 3)), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, -3), c.n.dot(c.p.sub(Vec3.init(1, -2, 3))), 1e-6);
+    try t.expectEqual(Vec2.init(0.25, 0.5), c.uv);
+    try t.expectApproxEqAbs(@as(Float, 0), d.p.dist(Vec3.init(2.5, -2, 4)), 1e-6);
+    try t.expect(d.n.z == -1 and d.uv.y == 0.75);
+
+    const empty_s = Sphere.init(xf, false, 1, -1, 1, -10);
+    const empty_c = Cylinder.init(xf, false, 1, 2, 2, 360);
+    const empty_d = Disk.init(xf, false, 0, 1, 1, 360);
+    try t.expect(empty_s.pdf() == 0 and !empty_s.sample(u).valid);
+    try t.expect(empty_c.pdf() == 0 and !empty_c.sample(u).valid);
+    try t.expect(empty_d.pdf() == 0 and !empty_d.sample(u).valid);
+}
+
+test "surface sample contexts offset on the geometric normal and shape rotations preserve orientation" {
+    const t = std.testing;
+    const x = Vec3.init(1, 0, 0);
+    const y = Vec3.init(0, 1, 0);
+    const z = Vec3.init(0, 0, 1);
+    const si = SurfaceInteraction{
+        .p = Vec3.init(1, 2, 3),
+        .p_err = Vec3.init(0, 0, 0.125),
+        .time = 0.75,
+        .n = z,
+        .shading = .{ .n = y },
+    };
+    const ctx = ShapeSampleContext.fromSi(&si);
+    try t.expectEqual(z, ctx.n);
+    try t.expectEqual(y, ctx.ns);
+    try t.expectEqual(si.p_err, ctx.p_err);
+    for ([_]Float{ -1, 1 }) |side| {
+        const ray = ctx.spawnRay(z.scale(side));
+        try t.expect(ray.o.x == 1 and ray.o.y == 2 and (ray.o.z - 3) * side > 0.125);
+        try t.expect(ray.d.z == side and ray.time == 0.75 and ray.medium_id == -1);
+    }
+    const from = [_]Vec3{ x, x, y, z, Vec3.init(2, -1, 3).norm() };
+    const to = [_]Vec3{ x, y, z, z.neg(), Vec3.init(-3, 1, 2).norm() };
+    for (from, to) |a, b| {
+        const rot = rotateFromTo(a, b);
+        try t.expectApproxEqAbs(@as(Float, 0), rot.applyVec(a).dist(b), 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 0), rot.applyInvVec(b).dist(a), 1e-6);
+        const cross = Vec3.cross(rot.applyVec(x), rot.applyVec(y));
+        try t.expectApproxEqAbs(@as(Float, 0), cross.dist(rot.applyVec(z)), 1e-6);
+    }
+}
+
+test "varying width curve areas sum over subsegments and the arch hit requires subdivision" {
+    const t = std.testing;
+    const line = [4]Vec3{ Vec3.zero(), Vec3.init(1, 0, 0), Vec3.init(2, 0, 0), Vec3.init(3, 0, 0) };
+    const parent = Curve.init(line, 0.25, 0.75, .flat, null, 0, 1, 2, false, false);
+    try t.expectEqual(@as(Float, 1.5), parent.area());
+    var sum: Float = 0;
+    for (0..4) |i| {
+        const part = parent.extractSubseg(@intCast(i));
+        const area = part.area();
+        try t.expectEqual(@as(Float, @floatFromInt(15 + 6 * i)) / 64, area);
+        sum += area;
+    }
+    try t.expectEqual(parent.area(), sum);
+    // The midpoint of this arch is (0, 1.5, 2), far from the unsplit chord.
+    const arch = [4]Vec3{ Vec3.init(-3, 0, 2), Vec3.init(-1, 2, 2), Vec3.init(1, 2, 2), Vec3.init(3, 0, 2) };
+    const bent = Curve.init(arch, 0.125, 0.125, .flat, null, 0, 1, 0, false, false);
+    var ray = Ray.init(Vec3.init(0, 1.5, 0), Vec3.init(0, 0, 1), 0, -1);
+    const hit = bent.intersect(ray, 3, null, null, -1, 0) orelse return error.TestUnexpectedResult;
+    try t.expectApproxEqAbs(@as(Float, 2), hit.t_hit, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 0.5), hit.intr.uv.x, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 6), hit.intr.dpdu.x, 1e-6);
+    ray.o.y = 0;
+    try t.expect(!bent.intersectP(ray, 3, null, null, -1, 0));
+}

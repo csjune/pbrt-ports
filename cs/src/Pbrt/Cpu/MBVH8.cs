@@ -4199,6 +4199,16 @@ internal sealed unsafe partial class MBVH8Tree : IDisposable
             first = rl.First;
             cnt = rl.Count;
         }
+        else if (bestHitKind != HIT_NONE)
+        {
+            // A rounded object-space hit may precede its render-space bounds.
+            // After a hit, recheck the original leaf once before descending.
+            Bounds3f bounds = instances[hotInstIndices[first]].WorldBounds;
+            for (int i = 1; i < cnt; ++i)
+                bounds = Union(bounds, instances[hotInstIndices[first + i]].WorldBounds);
+            if (!BVHAggregate.IntersectSlabs(bounds, ray, curTMax))
+                return false;
+        }
         for (int i = 0; i < cnt; ++i)
         {
             int instIdx = hotInstIndices[first + i];

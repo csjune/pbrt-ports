@@ -42,6 +42,53 @@ public class AggregatesTests
     }
 
     [Theory]
+    [InlineData(1, 1.9f, 1, 2)] // Equal centers share one leaf.
+    [InlineData(3, 1.9f, 1, 1)]
+    [InlineData(3, 1.9f, 15, 1)] // Last inline count.
+    [InlineData(3, 1.9f, 16, 1)] // Stored range.
+    [InlineData(3, 2f, 1, 2)]   // A genuinely closer leaf still wins.
+    public void PackedInstanceLeafInterval(float x, float firstZ, int copies, int expected)
+    {
+        if (!System.Runtime.Intrinsics.X86.Avx2.IsSupported || !System.Runtime.Intrinsics.X86.Fma.IsSupported)
+            return;
+
+        static MBVH8Tree Patch(float x, float y, float z, int face)
+        {
+            BilinearPatchMesh mesh = new(new Transform(), false, [0, 1, 2, 3],
+                [new(-1, -y, z), new(x, -y, z), new(-1, y, z), new(x, y, z)], null, null, [face], null);
+            BVHBatchInput batch = new();
+            batch.AddQuadMesh(mesh, null, null, default, false);
+            return MBVH8Tree.Build(batch, 1, BVHAggregate.SplitMethod.SAH);
+        }
+
+        // The second patch rounds t below its plane. A translated sibling
+        // widens the quantization interval without intersecting the ray.
+        const float z = 1.9f;
+        using var first = Patch(1, 1, firstZ, 1);
+        using var second = Patch(x, 3, z, 2);
+        StaticInstanceTransform identity = new(new Transform());
+        Transform off = Translate(new Vector3f(20, 0, -1));
+        BVHBatchInput instances = new();
+        instances.AddInstance(first, identity, first.RootBounds);
+        instances.AddInstance(first, new StaticInstanceTransform(off), off.Apply(first.RootBounds));
+        for (int i = 0; i < copies; ++i)
+            instances.AddInstance(second, identity, second.RootBounds);
+        using var tree = MBVH8Tree.Build(instances, 1, BVHAggregate.SplitMethod.SAH);
+        Ray ray = new(new Point3f(), new Vector3f(0, 0, 1));
+        Assert.True(second.TryIntersect(ray, z, out var local));
+        Assert.True(local.tHit < z);
+        Assert.True(tree.TryIntersect(ray, Infinity, out var hit));
+        Assert.Equal(expected, hit.intr.faceIndex);
+        Assert.Equal(expected == 1 ? firstZ : local.tHit, hit.tHit);
+
+        // At the initial distance limit, the second leaf must still be visited.
+        Assert.True(tree.TryIntersect(ray, z, out var endpoint));
+        Assert.Equal(2, endpoint.intr.faceIndex);
+        Assert.Equal(local.tHit, endpoint.tHit);
+        Assert.True(tree.IntersectP(ray, z));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void PackedMeshPositions(bool alpha)

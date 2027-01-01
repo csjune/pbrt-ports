@@ -65,35 +65,43 @@ fn binary_bvh() -> bool {
 }
 
 // Neutral coefficients have the same value at all four wavelengths.
-// The third component is the expected extinction along a shadow ray.
+// The third component is the weight of the sole emitting voxel.
 fn rgb_cell(med: usize, p: rec.Vec3f, expected: rec.Vec3f) -> bool {
     let sw = spectrum.swl_sample_visible(0.5)
     let props = media.medium_sample_point(med, p, sw.lambda)
     let a = props.sigma_a
     let s = props.sigma_s
     let t = media.medium_sample_sigma_t_ray(med, p, lin.vec3_make(1.0, 0.0, 0.0), 0.0, sw.lambda, 0, 0)
-    return a.x == expected.x && a.y == a.x && a.z == a.x && a.w == a.x && s.x == expected.y && s.y == s.x && s.z == s.x && s.w == s.x && t.x == expected.z && t.y == t.x && t.z == t.x && t.w == t.x
+    if a.x != expected.x || a.y != a.x || a.z != a.x || a.w != a.x || s.x != expected.y || s.y != s.x || s.z != s.x || s.w != s.x {
+        return false
+    }
+    if t.x != expected.x + expected.y || t.y != t.x || t.z != t.x || t.w != t.x {
+        return false
+    }
+    let il = mem.load_usize(spectrum.colorspace_srgb() + layout.RGB_COLOR_SPACE_ILLUMINANT)
+    let white = spectrum.densely_sampled_eval4(il, sw.lambda)
+    if white.x <= 0.0 || white.y <= 0.0 || white.z <= 0.0 || white.w <= 0.0 {
+        return false
+    }
+    let le = props.le
+    return le.x == white.x * expected.z && le.y == white.y * expected.z && le.z == white.z * expected.z && le.w == white.w * expected.z
 }
 
 fn grid_samples(med: usize) -> bool {
-    let left = lin.vec3_make(0.25, 0.5, 0.5)
-    let middle = lin.vec3_make(0.5, 0.5, 0.5)
-    let right = lin.vec3_make(0.75, 0.5, 0.5)
-    let edge = lin.vec3_make(0.0, 0.5, 0.5)
-    if !rgb_cell(med, left, lin.vec3_make(0.5, 0.5, 1.0)) || !rgb_cell(med, middle, lin.vec3_make(1.0, 0.25, 1.25)) {
+    let left = lin.vec3_make(0.25, 0.25, 0.25)
+    let middle = lin.vec3_make(0.5, 0.25, 0.25)
+    let right = lin.vec3_make(0.75, 0.25, 0.25)
+    let edge = lin.vec3_make(0.0, 0.25, 0.25)
+    if !rgb_cell(med, left, lin.vec3_make(0.5, 0.5, 1.0)) || !rgb_cell(med, middle, lin.vec3_make(1.0, 0.25, 0.5)) {
         return false
     }
-    if !rgb_cell(med, right, lin.vec3_make(1.5, 0.0, 1.5)) || !rgb_cell(med, edge, lin.vec3_make(0.25, 0.25, 0.5)) {
+    // The missing neighbor at the lower boundary contributes zero.
+    if !rgb_cell(med, right, lin.vec3_make(1.5, 0.0, 0.0)) || !rgb_cell(med, edge, lin.vec3_make(0.25, 0.25, 0.5)) {
         return false
     }
-    // Outside neighbors contribute zero. At x=0 the result therefore
-    // matches the midpoint between the emitting and black voxels.
-    let sw = spectrum.swl_sample_visible(0.5)
-    let a = media.medium_sample_point(med, left, sw.lambda).le
-    let b = media.medium_sample_point(med, middle, sw.lambda).le
-    let c = media.medium_sample_point(med, right, sw.lambda).le
-    let d = media.medium_sample_point(med, edge, sw.lambda).le
-    return a.x > 0.0 && a.y > 0.0 && a.z > 0.0 && a.w > 0.0 && b.x == a.x * 0.5 && b.y == a.y * 0.5 && b.z == a.z * 0.5 && b.w == a.w * 0.5 && c.x == 0.0 && c.y == 0.0 && c.z == 0.0 && c.w == 0.0 && d.x == b.x && d.y == b.y && d.z == b.z && d.w == b.w
+    // All eight weights are positive. At fractions (1/2, 3/4, 7/8)
+    // the scaled coefficients are 83/64 and 84/64. Voxel 000 gets 1/64.
+    return rgb_cell(med, lin.vec3_make(0.5, 0.625, 0.6875), lin.vec3_make(1.296875, 1.3125, 0.015625))
 }
 
 fn rgb_grid() -> bool {
@@ -102,9 +110,12 @@ fn rgb_grid() -> bool {
     var valid = parser.parse_scene_file(mem.literal("tests/data/rgb-grid.pbrt"), sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA) == 1
     if valid {
         let med = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA)
-        valid = grid_samples(med)
-        media.medium_bake(med)
-        valid = grid_samples(med) && valid
+        // Parsing already baked the spectra alongside the majorant grid.
+        // Borrow the RGB arrays without the cache. Only the scene owns them.
+        let raw = mem.stack(layout.PBRT_MEDIUM_SIZE, 16)
+        mem.copy(raw, med, layout.PBRT_MEDIUM_SIZE)
+        mem.store_usize(raw + layout.PBRT_MEDIUM_MAJORANT_GRID, 0)
+        valid = mem.load_usize(med + layout.PBRT_MEDIUM_MAJORANT_GRID) != 0 && grid_samples(med) && grid_samples(raw)
     }
     scene.scene_free(sc)
     return valid

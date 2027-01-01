@@ -2621,9 +2621,9 @@ done:
 
 ; The spectrum of a neutral RGB coefficient is constant. At the outer
 ; boundary the absent neighbor contributes zero, not the nearest voxel.
-define internal <4 x float> @check_grid_voxel(ptr %med, float %x, float %absorb, float %scatter) nounwind {
+define internal void @check_grid_voxel(ptr %med, float %x, float %y, float %z, float %absorb, float %scatter, float %weight) nounwind {
 entry:
-  %p = call %struct.Vec3f @pbrt_vec3_make(float %x, float 0.5, float 0.5)
+  %p = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
   %d = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
   %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
   %wl = extractvalue %struct.SampledWavelengths %sw, 0
@@ -2645,12 +2645,38 @@ entry:
   %tc = fcmp oeq <4 x float> %shadow, %expect
   %valid = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %tc)
   call void @p6_check(i1 %valid)
-  ret <4 x float> %le
+  ; Only the first voxel emits white light in the default sRGB space.
+  %srgb = call ptr @pbrt_colorspace_for_image(i32 1)
+  %one = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
+  %white = call <4 x float> @pbrt_illuminant_in_space(ptr %srgb, %struct.Vec3f %one, <4 x float> %wl)
+  %w0 = insertelement <4 x float> poison, float %weight, i32 0
+  %weights = shufflevector <4 x float> %w0, <4 x float> poison, <4 x i32> zeroinitializer
+  %want_le = fmul <4 x float> %white, %weights
+  %lit = fcmp ogt <4 x float> %white, zeroinitializer
+  %ec = fcmp oeq <4 x float> %le, %want_le
+  %both = and <4 x i1> %lit, %ec
+  %emission = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %both)
+  call void @p6_check(i1 %emission)
+  ret void
+}
+
+define internal void @check_grid_samples(ptr %med) nounwind {
+entry:
+  ; Two centers, their midpoint, and the lower boundary.
+  call void @check_grid_voxel(ptr %med, float 0.25, float 0.25, float 0.25, float 0.5, float 0.5, float 1.0)
+  call void @check_grid_voxel(ptr %med, float 0.5, float 0.25, float 0.25, float 1.0, float 0.25, float 0.5)
+  call void @check_grid_voxel(ptr %med, float 0.75, float 0.25, float 0.25, float 1.5, float 0.0, float 0.0)
+  call void @check_grid_voxel(ptr %med, float 0.0, float 0.25, float 0.25, float 0.25, float 0.25, float 0.5)
+  ; All eight weights are positive. At fractions (1/2, 3/4, 7/8)
+  ; the scaled coefficients are 83/64 and 84/64. Voxel 000 gets 1/64.
+  call void @check_grid_voxel(ptr %med, float 0.5, float 0.625, float 0.6875, float 1.296875, float 1.3125, float 0.015625)
+  ret void
 }
 
 define internal void @test_rgb_grid() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
+  %raw = alloca %struct.PbrtMedium, align 32
   call void @p6_begin(ptr @t_rgb_grid)
   call void @pbrt_scene_init(ptr %sc)
   %parsed = call i32 @pbrt_parse_scene_file(ptr @s_rgb_grid, ptr %sc)
@@ -2664,27 +2690,20 @@ entry:
 media:
   %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 23
   %med = load ptr, ptr %mp, align 8
-  br label %sample
-sample:
-  %baked = phi i1 [ false, %media ], [ true, %bake ]
-  %left = call <4 x float> @check_grid_voxel(ptr %med, float 0.25, float 0.5, float 0.5)
-  %mid = call <4 x float> @check_grid_voxel(ptr %med, float 0.5, float 1.0, float 0.25)
-  %right = call <4 x float> @check_grid_voxel(ptr %med, float 0.75, float 1.5, float 0.0)
-  %edge = call <4 x float> @check_grid_voxel(ptr %med, float 0.0, float 0.25, float 0.25)
-  %half = fmul <4 x float> %left, splat (float 0.5)
-  %lit = fcmp ogt <4 x float> %left, zeroinitializer
-  %dark = fcmp oeq <4 x float> %right, zeroinitializer
-  %mix = fcmp oeq <4 x float> %mid, %half
-  %pad = fcmp oeq <4 x float> %edge, %half
-  %centers = and <4 x i1> %lit, %dark
-  %interp = and <4 x i1> %mix, %pad
-  %both = and <4 x i1> %centers, %interp
-  %emission = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %both)
-  call void @p6_check(i1 %emission)
-  br i1 %baked, label %done, label %bake
-bake:
-  call void @pbrt_medium_bake(ptr %med)
-  br label %sample
+  ; Parsing already baked the spectra alongside the majorant grid.
+  %gp = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 20
+  %grid = load ptr, ptr %gp, align 8
+  %present = icmp ne ptr %grid, null
+  call void @p6_check(i1 %present)
+  call void @check_grid_samples(ptr %med)
+  ; Borrow the RGB arrays without the cache. Only the scene owns them.
+  %end = getelementptr %struct.PbrtMedium, ptr null, i64 1
+  %bytes = ptrtoint ptr %end to i64
+  call void @llvm.memcpy.p0.p0.i64(ptr %raw, ptr %med, i64 %bytes, i1 false)
+  %rawgp = getelementptr %struct.PbrtMedium, ptr %raw, i64 0, i32 20
+  store ptr null, ptr %rawgp, align 8
+  call void @check_grid_samples(ptr %raw)
+  br label %done
 done:
   call void @pbrt_scene_free(ptr %sc)
   call void @p6_end()

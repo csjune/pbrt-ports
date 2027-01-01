@@ -1,0 +1,2453 @@
+# Lacquer, brushed metals, enamel and ground glass
+MakeNamedMaterial "brass" "string type" "conductor" "spectrum eta" "metal-CuZn-eta" "spectrum k" "metal-CuZn-k" "float uroughness" 0.082 "float vroughness" 0.036
+MakeNamedMaterial "gilt" "string type" "conductor" "spectrum eta" "metal-Au-eta" "spectrum k" "metal-Au-k" "float uroughness" 0.062 "float vroughness" 0.042
+MakeNamedMaterial "copper" "string type" "conductor" "spectrum eta" "metal-Cu-eta" "spectrum k" "metal-Cu-k" "float uroughness" 0.105 "float vroughness" 0.17
+MakeNamedMaterial "silver" "string type" "conductor" "spectrum eta" "metal-Ag-eta" "spectrum k" "metal-Ag-k" "float uroughness" 0.052 "float vroughness" 0.03
+MakeNamedMaterial "bronze" "string type" "coatedconductor" "rgb reflectance" [0.53 0.29 0.075] "float interface.roughness" 0.09 "float conductor.roughness" 0.28
+MakeNamedMaterial "ebony" "string type" "coateddiffuse" "rgb reflectance" [0.021 0.027 0.036] "float roughness" 0.09
+MakeNamedMaterial "indigo" "string type" "coateddiffuse" "rgb reflectance" [0.014 0.071 0.132] "float roughness" 0.11
+MakeNamedMaterial "lacquer" "string type" "coateddiffuse" "rgb reflectance" [0.29 0.027 0.012] "float roughness" 0.17
+MakeNamedMaterial "turquoise" "string type" "coateddiffuse" "rgb reflectance" [0.008 0.28 0.27] "float roughness" 0.08
+MakeNamedMaterial "shadow" "string type" "diffuse" "rgb reflectance" [0.004 0.004 0.006]
+MakeNamedMaterial "plaster" "string type" "diffuse" "rgb reflectance" [0.024 0.051 0.09]
+MakeNamedMaterial "parchment" "string type" "diffuse" "rgb reflectance" [0.75 0.515 0.31]
+MakeNamedMaterial "glass" "string type" "dielectric" "spectrum eta" "glass-BK7"
+MakeNamedMaterial "window" "string type" "thindielectric" "float eta" 1.52
+MakeNamedMaterial "ivory" "string type" "subsurface" "string name" "Apple" "float scale" 0.018
+MakeNamedMaterial "vellum" "string type" "diffusetransmission" "rgb reflectance" [0.55 0.36 0.19] "rgb transmittance" [0.24 0.11 0.032]
+MakeNamedMedium "mist" "string type" "homogeneous" "rgb sigma_a" [0.51 0.16 0.048] "rgb sigma_s" [0.56 0.64 0.81] "float g" 0.44
+
+# Procedural textures and the printed almanac
+Texture "print" "spectrum" "imagemap" "string filename" "atlas.png" "string filter" "ewa" "float maxanisotropy" 8 "string wrap" "clamp"
+MakeNamedMaterial "chart" "string type" "diffuse" "texture reflectance" "print"
+AttributeBegin
+  Scale 1.23 0.13 0.12
+  Texture "grain" "float" "wrinkled" "integer octaves" 5 "float roughness" 0.52
+AttributeEnd
+Texture "stain" "float" "scale" "texture tex" "grain" "float scale" 0.48
+Texture "walnut" "spectrum" "mix" "rgb tex1" [0.093 0.038 0.012] "rgb tex2" [0.91 0.35 0.122] "texture amount" "stain"
+Texture "pores" "float" "scale" "texture tex" "grain" "float scale" 0.00092
+MakeNamedMaterial "wood" "string type" "coateddiffuse" "texture reflectance" "walnut" "texture displacement" "pores" "float roughness" 0.14
+AttributeBegin
+  Scale 0.23 0.16 0.23
+  Texture "sea" "float" "fbm" "integer octaves" 6 "float roughness" 0.47
+  Texture "cloud" "float" "mix" "float tex1" 0.35 "float tex2" 0.53 "texture amount" "sea"
+AttributeEnd
+Texture "earth" "spectrum" "mix" "rgb tex1" [0.009 0.08 0.293] "rgb tex2" [0.421 0.91 0.86] "texture amount" "cloud"
+Texture "relief" "float" "scale" "texture tex" "sea" "float scale" 0.0028
+MakeNamedMaterial "ocean" "string type" "coateddiffuse" "texture reflectance" "earth" "texture displacement" "relief" "float roughness" 0.07
+AttributeBegin
+  Scale 1 0.13 1
+  Texture "bands" "spectrum" "marble" "float scale" 5 "float variation" 0.45
+AttributeEnd
+MakeNamedMaterial "agate" "string type" "coateddiffuse" "texture reflectance" "bands" "float roughness" 0.095
+
+# Book cloth, inlaid brass, scuffed enamel and optical coatings
+AttributeBegin
+  Scale 0.082 0.082 0.082
+  Texture "weave" "spectrum" "checkerboard" "integer dimension" 3 "rgb tex1" [0.146 0.011 0.006] "rgb tex2" [0.29 0.033 0.014]
+AttributeEnd
+Texture "wear" "float" "windy"
+Texture "nap" "float" "scale" "texture tex" "wear" "float scale" 0.006
+MakeNamedMaterial "cloth" "string type" "diffuse" "texture reflectance" "weave" "texture displacement" "nap"
+Texture "rivet" "float" "dots" "string mapping" "uv" "float uscale" 76 "float vscale" 3 "float inside" 0.38 "float outside" 0.075
+Texture "intaglio" "float" "imagemap" "string filename" "atlas.png" "string filter" "trilinear" "float uscale" 28
+MakeNamedMaterial "stipple" "string type" "conductor" "rgb reflectance" [0.56 0.27 0.086] "texture roughness" "rivet"
+MakeNamedMaterial "studs" "string type" "mix" "string materials" ["indigo" "brass"] "texture amount" "intaglio"
+Texture "glaze" "float" "bilerp" "float v00" 0.023 "float v01" 0.14 "float v10" 0.063 "float v11" 0.009
+Texture "iris" "spectrum" "directionmix" "vector3 dir" [-0.2 0 -0.98] "rgb tex1" [0.015 0.23 0.18] "rgb tex2" [0.005 0.009 0.034]
+MakeNamedMaterial "optics" "string type" "coateddiffuse" "texture reflectance" "iris" "texture roughness" "glaze"
+
+# Shared rectangular stock
+ObjectBegin "wood-block"
+  NamedMaterial "wood"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "ebony-block"
+  NamedMaterial "ebony"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "brass-block"
+  NamedMaterial "brass"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "plaster-block"
+  NamedMaterial "plaster"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "parchment-block"
+  NamedMaterial "parchment"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "cloth-block"
+  NamedMaterial "cloth"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "gilt-block"
+  NamedMaterial "gilt"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "bronze-block"
+  NamedMaterial "bronze"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "indigo-block"
+  NamedMaterial "indigo"
+  Shape "trianglemesh" "point3 P" [-0.5 -0.5 -0.5 0.5 -0.5 -0.5 -0.5 0.5 -0.5 0.5 0.5 -0.5 -0.5 -0.5 0.5 0.5 -0.5 0.5 -0.5 0.5 0.5 0.5 0.5 0.5]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+
+# Northern window, moonlit rim and warm lamp above the desk
+AttributeBegin
+  ReverseOrientation
+  NamedMaterial "shadow"
+  AreaLightSource "diffuse" "string filename" "winter.png" "float scale" 0.92
+  Shape "bilinearmesh" "point3 P" [-6.2 -2.28 4.65 6.2 -2.28 4.65 -6.2 4.44 4.65 6.2 4.44 4.65] "integer indices" [0 1 2 3]
+AttributeEnd
+LightSource "distant" "point3 from" [-3 6 3] "point3 to" [0 0 0] "rgb L" [0.18 0.49 1] "float scale" 1.68
+LightSource "infinite" "rgb L" [0.25 0.323 0.47] "float scale" 0.86
+LightSource "spot" "point3 from" [-2.8 4.2 -3] "point3 to" [-0.3 0.7 0] "rgb I" [1 0.69 0.38] "float scale" 58 "float coneangle" 39 "float conedeltaangle" 12
+LightSource "point" "point3 from" [2.64 1.65 -1.7] "rgb I" [1 0.66 0.32] "float scale" 4.7
+AttributeBegin
+  NamedMaterial "shadow"
+  AreaLightSource "diffuse" "blackbody L" [3900] "float scale" 1.25
+  Shape "bilinearmesh" "point3 P" [-8 -1.5 -12.43 2.1 -1.5 -12.43 -8 7.9 -12.43 2.1 7.9 -12.43] "integer indices" [0 1 2 3]
+AttributeEnd
+AttributeBegin
+  NamedMaterial "shadow"
+  AreaLightSource "diffuse" "rgb L" [1 0.712 0.449] "float scale" 3.5
+  Shape "bilinearmesh" "point3 P" [-3 3.9 -2.9 1.8 3.9 -2.9 -3 3.9 -1.7 1.8 3.9 -1.7] "integer indices" [0 1 2 3]
+AttributeEnd
+AttributeBegin
+  NamedMaterial "shadow"
+  AreaLightSource "diffuse" "rgb L" [0.37 0.62 1] "float scale" 3
+  Shape "bilinearmesh" "point3 P" [4.6 0 -3.45 4.6 0 -1.4 4.6 3.55 -3.45 4.6 3.55 -1.4] "integer indices" [0 1 2 3]
+AttributeEnd
+
+# Walnut worktop, carved mullions and the observatory arch
+AttributeBegin
+  Translate 0 -0.165 -0.375
+  Scale 9.8 0.33 5.95
+  ObjectInstance "wood-block"
+AttributeEnd
+AttributeBegin
+  Translate 0 0.085 2.28
+  Scale 9.8 0.17 0.35
+  ObjectInstance "ebony-block"
+AttributeEnd
+AttributeBegin
+  Translate 0 0.18 2.28
+  Scale 9.8 0.032 0.36
+  ObjectInstance "brass-block"
+AttributeEnd
+AttributeBegin
+  Translate -4.13 2.14 2.42
+  Scale 1.14 4.32 0.32
+  ObjectInstance "plaster-block"
+AttributeEnd
+AttributeBegin
+  Translate -3.64 0 2.13
+  Rotate -90 1 0 0
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 0.175 "float zmin" 0 "float zmax" 4.1
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.175
+  ReverseOrientation
+  Shape "disk" "float height" 4.1 "float radius" 0.175
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.207 "float zmin" 0.23 "float zmax" 0.28
+  ReverseOrientation
+  Shape "disk" "float height" 0.23 "float radius" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 0.28 "float radius" 0.207
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.207 "float zmin" 0.42 "float zmax" 0.47
+  ReverseOrientation
+  Shape "disk" "float height" 0.42 "float radius" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 0.47 "float radius" 0.207
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.207 "float zmin" 3.27 "float zmax" 3.32
+  ReverseOrientation
+  Shape "disk" "float height" 3.27 "float radius" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 3.32 "float radius" 0.207
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.207 "float zmin" 3.45 "float zmax" 3.5
+  ReverseOrientation
+  Shape "disk" "float height" 3.45 "float radius" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 3.5 "float radius" 0.207
+  NamedMaterial "bronze"
+  Shape "cylinder" "float radius" 0.19 "float zmin" 0.28 "float zmax" 0.42
+  ReverseOrientation
+  Shape "disk" "float height" 0.28 "float radius" 0.19
+  ReverseOrientation
+  Shape "disk" "float height" 0.42 "float radius" 0.19
+AttributeEnd
+AttributeBegin
+  Translate -3.94 0 2.13
+  Rotate -90 1 0 0
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 0.093 "float zmin" 0 "float zmax" 4.1
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.093
+  ReverseOrientation
+  Shape "disk" "float height" 4.1 "float radius" 0.093
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.125 "float zmin" 0.23 "float zmax" 0.28
+  ReverseOrientation
+  Shape "disk" "float height" 0.23 "float radius" 0.125
+  ReverseOrientation
+  Shape "disk" "float height" 0.28 "float radius" 0.125
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.125 "float zmin" 0.42 "float zmax" 0.47
+  ReverseOrientation
+  Shape "disk" "float height" 0.42 "float radius" 0.125
+  ReverseOrientation
+  Shape "disk" "float height" 0.47 "float radius" 0.125
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.125 "float zmin" 3.27 "float zmax" 3.32
+  ReverseOrientation
+  Shape "disk" "float height" 3.27 "float radius" 0.125
+  ReverseOrientation
+  Shape "disk" "float height" 3.32 "float radius" 0.125
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.125 "float zmin" 3.45 "float zmax" 3.5
+  ReverseOrientation
+  Shape "disk" "float height" 3.45 "float radius" 0.125
+  ReverseOrientation
+  Shape "disk" "float height" 3.5 "float radius" 0.125
+  NamedMaterial "bronze"
+  Shape "cylinder" "float radius" 0.108 "float zmin" 0.28 "float zmax" 0.42
+  ReverseOrientation
+  Shape "disk" "float height" 0.28 "float radius" 0.108
+  ReverseOrientation
+  Shape "disk" "float height" 0.42 "float radius" 0.108
+AttributeEnd
+AttributeBegin
+  Translate -2.148 2.23 2.54
+  Scale 0.075 4.35 0.096
+  ObjectInstance "ebony-block"
+AttributeEnd
+AttributeBegin
+  Translate -2.148 2.23 2.48
+  Scale 0.018 4.35 0.024
+  ObjectInstance "brass-block"
+AttributeEnd
+AttributeBegin
+  Translate 4.13 2.14 2.42
+  Scale 1.14 4.32 0.32
+  ObjectInstance "plaster-block"
+AttributeEnd
+AttributeBegin
+  Translate 3.64 0 2.13
+  Rotate -90 1 0 0
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 0.175 "float zmin" 0 "float zmax" 4.1
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.175
+  ReverseOrientation
+  Shape "disk" "float height" 4.1 "float radius" 0.175
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.207 "float zmin" 0.23 "float zmax" 0.28
+  ReverseOrientation
+  Shape "disk" "float height" 0.23 "float radius" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 0.28 "float radius" 0.207
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.207 "float zmin" 0.42 "float zmax" 0.47
+  ReverseOrientation
+  Shape "disk" "float height" 0.42 "float radius" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 0.47 "float radius" 0.207
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.207 "float zmin" 3.27 "float zmax" 3.32
+  ReverseOrientation
+  Shape "disk" "float height" 3.27 "float radius" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 3.32 "float radius" 0.207
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.207 "float zmin" 3.45 "float zmax" 3.5
+  ReverseOrientation
+  Shape "disk" "float height" 3.45 "float radius" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 3.5 "float radius" 0.207
+  NamedMaterial "bronze"
+  Shape "cylinder" "float radius" 0.19 "float zmin" 0.28 "float zmax" 0.42
+  ReverseOrientation
+  Shape "disk" "float height" 0.28 "float radius" 0.19
+  ReverseOrientation
+  Shape "disk" "float height" 0.42 "float radius" 0.19
+AttributeEnd
+AttributeBegin
+  Translate 3.94 0 2.13
+  Rotate -90 1 0 0
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 0.093 "float zmin" 0 "float zmax" 4.1
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.093
+  ReverseOrientation
+  Shape "disk" "float height" 4.1 "float radius" 0.093
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.125 "float zmin" 0.23 "float zmax" 0.28
+  ReverseOrientation
+  Shape "disk" "float height" 0.23 "float radius" 0.125
+  ReverseOrientation
+  Shape "disk" "float height" 0.28 "float radius" 0.125
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.125 "float zmin" 0.42 "float zmax" 0.47
+  ReverseOrientation
+  Shape "disk" "float height" 0.42 "float radius" 0.125
+  ReverseOrientation
+  Shape "disk" "float height" 0.47 "float radius" 0.125
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.125 "float zmin" 3.27 "float zmax" 3.32
+  ReverseOrientation
+  Shape "disk" "float height" 3.27 "float radius" 0.125
+  ReverseOrientation
+  Shape "disk" "float height" 3.32 "float radius" 0.125
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.125 "float zmin" 3.45 "float zmax" 3.5
+  ReverseOrientation
+  Shape "disk" "float height" 3.45 "float radius" 0.125
+  ReverseOrientation
+  Shape "disk" "float height" 3.5 "float radius" 0.125
+  NamedMaterial "bronze"
+  Shape "cylinder" "float radius" 0.108 "float zmin" 0.28 "float zmax" 0.42
+  ReverseOrientation
+  Shape "disk" "float height" 0.28 "float radius" 0.108
+  ReverseOrientation
+  Shape "disk" "float height" 0.42 "float radius" 0.108
+AttributeEnd
+AttributeBegin
+  Translate 2.148 2.23 2.54
+  Scale 0.075 4.35 0.096
+  ObjectInstance "ebony-block"
+AttributeEnd
+AttributeBegin
+  Translate 2.148 2.23 2.48
+  Scale 0.018 4.35 0.024
+  ObjectInstance "brass-block"
+AttributeEnd
+AttributeBegin
+  Translate 0 0.57 2.5
+  Scale 7.4 0.045 0.065
+  ObjectInstance "ebony-block"
+AttributeEnd
+AttributeBegin
+  Translate 0 0.64 2.5
+  Scale 7.4 0.045 0.065
+  ObjectInstance "ebony-block"
+AttributeEnd
+AttributeBegin
+  Translate 0 0.32 2.3
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 4.55 "float zmin" -0.0775 "float zmax" 0.0775 "float phimax" 180
+  ReverseOrientation
+  Shape "cylinder" "float radius" 4.32 "float zmin" -0.0775 "float zmax" 0.0775 "float phimax" 180
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.0775 "float radius" 4.55 "float innerradius" 4.32 "float phimax" 180
+  ReverseOrientation
+  Shape "disk" "float height" 0.0775 "float radius" 4.55 "float innerradius" 4.32 "float phimax" 180
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 4.34 "float zmin" -0.1 "float zmax" 0.1 "float phimax" 180
+  ReverseOrientation
+  Shape "cylinder" "float radius" 4.314 "float zmin" -0.1 "float zmax" 0.1 "float phimax" 180
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.1 "float radius" 4.34 "float innerradius" 4.314 "float phimax" 180
+  ReverseOrientation
+  Shape "disk" "float height" 0.1 "float radius" 4.34 "float innerradius" 4.314 "float phimax" 180
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 4.504 "float zmin" -0.098 "float zmax" 0.098 "float phimax" 180
+  ReverseOrientation
+  Shape "cylinder" "float radius" 4.476 "float zmin" -0.098 "float zmax" 0.098 "float phimax" 180
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.098 "float radius" 4.504 "float innerradius" 4.476 "float phimax" 180
+  ReverseOrientation
+  Shape "disk" "float height" 0.098 "float radius" 4.504 "float innerradius" 4.476 "float phimax" 180
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 4.238 "float zmin" -0.032 "float zmax" 0.032 "float phimax" 180
+  ReverseOrientation
+  Shape "cylinder" "float radius" 4.212 "float zmin" -0.032 "float zmax" 0.032 "float phimax" 180
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.032 "float radius" 4.238 "float innerradius" 4.212 "float phimax" 180
+  ReverseOrientation
+  Shape "disk" "float height" 0.032 "float radius" 4.238 "float innerradius" 4.212 "float phimax" 180
+AttributeEnd
+
+# Stepped pedestal, winding wheel and meridian pivot
+AttributeBegin
+  Rotate -90 1 0 0
+  NamedMaterial "stipple"
+  Shape "cylinder" "float radius" 1.02 "float zmin" 0.001 "float zmax" 0.067
+  ReverseOrientation
+  Shape "disk" "float height" 0.001 "float radius" 1.02
+  ReverseOrientation
+  Shape "disk" "float height" 0.067 "float radius" 1.02
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 0.963 "float zmin" 0.068 "float zmax" 0.207
+  ReverseOrientation
+  Shape "disk" "float height" 0.068 "float radius" 0.963
+  ReverseOrientation
+  Shape "disk" "float height" 0.207 "float radius" 0.963
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.967 "float zmin" 0.105 "float zmax" 0.128
+  ReverseOrientation
+  Shape "disk" "float height" 0.105 "float radius" 0.967
+  ReverseOrientation
+  Shape "disk" "float height" 0.128 "float radius" 0.967
+  NamedMaterial "gilt"
+  Shape "cylinder" "float radius" 0.985 "float zmin" 0.207 "float zmax" 0.234
+  ReverseOrientation
+  Shape "disk" "float height" 0.207 "float radius" 0.985
+  ReverseOrientation
+  Shape "disk" "float height" 0.234 "float radius" 0.985
+  NamedMaterial "studs"
+  Shape "cylinder" "float radius" 0.87 "float zmin" 0.234 "float zmax" 0.302
+  ReverseOrientation
+  Shape "disk" "float height" 0.234 "float radius" 0.87
+  ReverseOrientation
+  Shape "disk" "float height" 0.302 "float radius" 0.87
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.9 "float zmin" 0.302 "float zmax" 0.325
+  ReverseOrientation
+  Shape "disk" "float height" 0.302 "float radius" 0.9
+  ReverseOrientation
+  Shape "disk" "float height" 0.325 "float radius" 0.9
+  NamedMaterial "copper"
+  Shape "cylinder" "float radius" 0.575 "float zmin" 0.325 "float zmax" 0.392
+  ReverseOrientation
+  Shape "disk" "float height" 0.325 "float radius" 0.575
+  ReverseOrientation
+  Shape "disk" "float height" 0.392 "float radius" 0.575
+  NamedMaterial "gilt"
+  Shape "cylinder" "float radius" 0.61 "float zmin" 0.392 "float zmax" 0.416
+  ReverseOrientation
+  Shape "disk" "float height" 0.392 "float radius" 0.61
+  ReverseOrientation
+  Shape "disk" "float height" 0.416 "float radius" 0.61
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 0.36 "float zmin" 0.416 "float zmax" 0.519
+  ReverseOrientation
+  Shape "disk" "float height" 0.416 "float radius" 0.36
+  ReverseOrientation
+  Shape "disk" "float height" 0.519 "float radius" 0.36
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.422 "float zmin" 0.519 "float zmax" 0.57
+  ReverseOrientation
+  Shape "disk" "float height" 0.519 "float radius" 0.422
+  ReverseOrientation
+  Shape "disk" "float height" 0.57 "float radius" 0.422
+  NamedMaterial "bronze"
+  Shape "cylinder" "float radius" 0.14 "float zmin" 0.57 "float zmax" 0.73
+  ReverseOrientation
+  Shape "disk" "float height" 0.57 "float radius" 0.14
+  ReverseOrientation
+  Shape "disk" "float height" 0.73 "float radius" 0.14
+AttributeEnd
+ObjectBegin "pinion"
+  NamedMaterial "brass"
+  Shape "trianglemesh" "point3 P" [0.522 0.328 -0.0225 0.634 0.328 -0.0225 0.522 0.386 -0.0225 0.634 0.386 -0.0225 0.522 0.328 0.0225 0.634 0.328 0.0225 0.522 0.386 0.0225 0.634 0.386 0.0225]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+AttributeBegin
+  Rotate 0 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 7.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 15 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 22.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 30 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 37.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 45 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 52.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 60 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 67.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 75 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 82.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 90 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 97.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 105 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 112.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 120 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 127.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 135 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 142.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 150 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 157.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 165 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 172.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 180 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 187.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 195 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 202.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 210 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 217.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 225 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 232.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 240 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 247.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 255 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 262.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 270 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 277.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 285 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 292.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 300 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 307.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 315 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 322.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 330 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 337.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 345 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Rotate 352.5 0 1 0
+  ObjectInstance "pinion"
+AttributeEnd
+AttributeBegin
+  Translate 0 0.149 -0.965
+  NamedMaterial "gilt"
+  Shape "cylinder" "float radius" 0.091 "float zmin" -0.055 "float zmax" 0
+  ReverseOrientation
+  Shape "disk" "float height" -0.055 "float radius" 0.091
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.091
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 0.07 "float zmin" -0.07 "float zmax" -0.055
+  ReverseOrientation
+  Shape "disk" "float height" -0.07 "float radius" 0.07
+  ReverseOrientation
+  Shape "disk" "float height" -0.055 "float radius" 0.07
+AttributeEnd
+AttributeBegin
+  Translate 0 0.149 -1.035
+  NamedMaterial "turquoise"
+  Shape "sphere" "float radius" 0.044
+AttributeEnd
+
+# Graduated meridian and three orbital planes
+ObjectBegin "graduation"
+  NamedMaterial "gilt"
+  Shape "trianglemesh" "point3 P" [-0.0075 1.3505 -0.044 0.0075 1.3505 -0.044 -0.0075 1.3975 -0.044 0.0075 1.3975 -0.044 -0.0075 1.3505 -0.03 0.0075 1.3505 -0.03 -0.0075 1.3975 -0.03 0.0075 1.3975 -0.03]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+ObjectEnd
+ObjectBegin "hour"
+  NamedMaterial "gilt"
+  Shape "trianglemesh" "point3 P" [-0.0145 1.337 -0.0455 0.0145 1.337 -0.0455 -0.0145 1.431 -0.0455 0.0145 1.431 -0.0455 -0.0145 1.337 -0.0285 0.0145 1.337 -0.0285 -0.0145 1.431 -0.0285 0.0145 1.431 -0.0285]
+    "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeBegin
+    Translate 0 1.493 0
+    NamedMaterial "brass"
+    Shape "sphere" "float radius" 0.037
+  AttributeEnd
+ObjectEnd
+AttributeBegin
+  Translate 0 2.005 0.045
+  Rotate -9 0 1 0
+  Rotate 10 0 0 1
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 1.49 "float zmin" -0.054 "float zmax" 0.054
+  ReverseOrientation
+  Shape "cylinder" "float radius" 1.455 "float zmin" -0.054 "float zmax" 0.054
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.054 "float radius" 1.49 "float innerradius" 1.455
+  ReverseOrientation
+  Shape "disk" "float height" 0.054 "float radius" 1.49 "float innerradius" 1.455
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 1.455 "float zmin" -0.0325 "float zmax" 0.0325
+  ReverseOrientation
+  Shape "cylinder" "float radius" 1.336 "float zmin" -0.0325 "float zmax" 0.0325
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.0325 "float radius" 1.455 "float innerradius" 1.336
+  ReverseOrientation
+  Shape "disk" "float height" 0.0325 "float radius" 1.455 "float innerradius" 1.336
+  NamedMaterial "gilt"
+  Shape "cylinder" "float radius" 1.336 "float zmin" -0.048 "float zmax" 0.048
+  ReverseOrientation
+  Shape "cylinder" "float radius" 1.307 "float zmin" -0.048 "float zmax" 0.048
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.048 "float radius" 1.336 "float innerradius" 1.307
+  ReverseOrientation
+  Shape "disk" "float height" 0.048 "float radius" 1.336 "float innerradius" 1.307
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 1.28 "float zmin" -0.013 "float zmax" 0.013
+  ReverseOrientation
+  Shape "cylinder" "float radius" 1.271 "float zmin" -0.013 "float zmax" 0.013
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.013 "float radius" 1.28 "float innerradius" 1.271
+  ReverseOrientation
+  Shape "disk" "float height" 0.013 "float radius" 1.28 "float innerradius" 1.271
+  AttributeBegin
+    Rotate 0 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 3.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 7.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 11.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 15 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 18.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 22.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 26.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 30 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 33.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 37.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 41.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 45 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 48.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 52.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 56.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 60 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 63.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 67.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 71.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 78.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 82.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 86.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 90 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 93.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 97.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 101.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 105 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 108.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 112.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 116.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 120 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 123.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 127.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 131.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 135 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 138.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 142.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 146.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 150 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 153.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 157.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 161.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 165 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 168.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 172.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 176.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 180 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 183.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 187.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 191.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 195 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 198.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 202.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 206.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 210 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 213.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 217.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 221.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 225 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 228.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 232.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 236.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 240 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 243.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 247.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 251.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 255 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 258.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 262.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 266.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 270 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 273.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 277.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 281.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 285 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 288.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 292.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 296.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 300 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 303.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 307.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 311.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 315 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 318.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 322.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 326.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 330 0 0 1
+    ObjectInstance "hour"
+  AttributeEnd
+  AttributeBegin
+    Rotate 333.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 337.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 341.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 345 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 348.75 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 352.5 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 356.25 0 0 1
+    ObjectInstance "graduation"
+  AttributeEnd
+  AttributeBegin
+    Rotate 42 0 1 0
+    Rotate -10 1 0 0
+    NamedMaterial "copper"
+    Shape "cylinder" "float radius" 1.298 "float zmin" -0.036 "float zmax" 0.036
+    ReverseOrientation
+    Shape "cylinder" "float radius" 1.263 "float zmin" -0.036 "float zmax" 0.036
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.036 "float radius" 1.298 "float innerradius" 1.263
+    ReverseOrientation
+    Shape "disk" "float height" 0.036 "float radius" 1.298 "float innerradius" 1.263
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 1.236 "float zmin" -0.021 "float zmax" 0.021
+    ReverseOrientation
+    Shape "cylinder" "float radius" 1.227 "float zmin" -0.021 "float zmax" 0.021
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.021 "float radius" 1.236 "float innerradius" 1.227
+    ReverseOrientation
+    Shape "disk" "float height" 0.021 "float radius" 1.236 "float innerradius" 1.227
+  AttributeEnd
+  AttributeBegin
+    Rotate -65 0 1 0
+    Rotate 14 1 0 0
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 1.291 "float zmin" -0.022 "float zmax" 0.022
+    ReverseOrientation
+    Shape "cylinder" "float radius" 1.254 "float zmin" -0.022 "float zmax" 0.022
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.022 "float radius" 1.291 "float innerradius" 1.254
+    ReverseOrientation
+    Shape "disk" "float height" 0.022 "float radius" 1.291 "float innerradius" 1.254
+  AttributeEnd
+  AttributeBegin
+    Translate 0 -1.34 0
+    Rotate 90 -1 0 0
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.029 "float zmin" 0 "float zmax" 2.68
+  AttributeEnd
+  AttributeBegin
+    Translate 0 -1.29 0
+    NamedMaterial "gilt"
+    Shape "sphere" "float radius" 0.078
+  AttributeEnd
+  AttributeBegin
+    Translate 0 -0.42 0
+    NamedMaterial "brass"
+    Shape "sphere" "float radius" 0.069
+  AttributeEnd
+  AttributeBegin
+    Translate 0 1.29 0
+    NamedMaterial "gilt"
+    Shape "sphere" "float radius" 0.078
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.42 0
+    NamedMaterial "brass"
+    Shape "sphere" "float radius" 0.069
+  AttributeEnd
+  AttributeBegin
+    Rotate 13 0 0 1
+    Rotate 69 1 0 0
+    NamedMaterial "gilt"
+    Shape "cylinder" "float radius" 1.604 "float zmin" -0.0175 "float zmax" 0.0175
+    ReverseOrientation
+    Shape "cylinder" "float radius" 1.577 "float zmin" -0.0175 "float zmax" 0.0175
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.0175 "float radius" 1.604 "float innerradius" 1.577
+    ReverseOrientation
+    Shape "disk" "float height" 0.0175 "float radius" 1.604 "float innerradius" 1.577
+    NamedMaterial "copper"
+    Shape "cylinder" "float radius" 1.5 "float zmin" -0.008 "float zmax" 0.008
+    ReverseOrientation
+    Shape "cylinder" "float radius" 1.491 "float zmin" -0.008 "float zmax" 0.008
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.008 "float radius" 1.5 "float innerradius" 1.491
+    ReverseOrientation
+    Shape "disk" "float height" 0.008 "float radius" 1.5 "float innerradius" 1.491
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.856 "float zmin" -0.012 "float zmax" 0.012
+    ReverseOrientation
+    Shape "cylinder" "float radius" 0.839 "float zmin" -0.012 "float zmax" 0.012
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.012 "float radius" 0.856 "float innerradius" 0.839
+    ReverseOrientation
+    Shape "disk" "float height" 0.012 "float radius" 0.856 "float innerradius" 0.839
+    AttributeBegin
+      Translate -1.593 0 0
+      Rotate 90 0 1 0
+      NamedMaterial "brass"
+      Shape "cylinder" "float radius" 0.014 "float zmin" 0 "float zmax" 3.186
+    AttributeEnd
+    AttributeBegin
+      Translate -0.948 0 0
+      NamedMaterial "ocean"
+      Shape "sphere" "float radius" 0.269
+    AttributeEnd
+    AttributeBegin
+      Translate -1.542 0 0
+      NamedMaterial "ivory"
+      Shape "sphere" "float radius" 0.079
+    AttributeEnd
+    AttributeBegin
+      Translate 0.637 0 0
+      NamedMaterial "lacquer"
+      Shape "sphere" "float radius" 0.071
+    AttributeEnd
+    AttributeBegin
+      Translate 1.07 0 0
+      Rotate 39 1 0 0
+      NamedMaterial "agate"
+      Shape "sphere" "float radius" 0.212
+      NamedMaterial "gilt"
+      Shape "cylinder" "float radius" 0.347 "float zmin" -0.007 "float zmax" 0.007
+      ReverseOrientation
+      Shape "cylinder" "float radius" 0.321 "float zmin" -0.007 "float zmax" 0.007
+      ReverseOrientation
+      ReverseOrientation
+      Shape "disk" "float height" -0.007 "float radius" 0.347 "float innerradius" 0.321
+      ReverseOrientation
+      Shape "disk" "float height" 0.007 "float radius" 0.347 "float innerradius" 0.321
+      NamedMaterial "copper"
+      Shape "cylinder" "float radius" 0.303 "float zmin" -0.009 "float zmax" 0.009
+      ReverseOrientation
+      Shape "cylinder" "float radius" 0.271 "float zmin" -0.009 "float zmax" 0.009
+      ReverseOrientation
+      ReverseOrientation
+      Shape "disk" "float height" -0.009 "float radius" 0.303 "float innerradius" 0.271
+      ReverseOrientation
+      Shape "disk" "float height" 0.009 "float radius" 0.303 "float innerradius" 0.271
+    AttributeEnd
+  AttributeEnd
+  AttributeBegin
+    Rotate -39 0 0 1
+    Rotate 107 1 0 0
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 1.153 "float zmin" -0.013 "float zmax" 0.013
+    ReverseOrientation
+    Shape "cylinder" "float radius" 1.141 "float zmin" -0.013 "float zmax" 0.013
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.013 "float radius" 1.153 "float innerradius" 1.141
+    ReverseOrientation
+    Shape "disk" "float height" 0.013 "float radius" 1.153 "float innerradius" 1.141
+    AttributeBegin
+      Translate -0.978 0 0
+      NamedMaterial "lacquer"
+      Shape "sphere" "float radius" 0.115
+    AttributeEnd
+    AttributeBegin
+      Translate 1.04 0 0
+      NamedMaterial "turquoise"
+      Shape "sphere" "float radius" 0.127
+    AttributeEnd
+    AttributeBegin
+      ActiveTransform StartTime
+      Rotate -1.5 0 0 1
+      ActiveTransform EndTime
+      Rotate 1.5 0 0 1
+      ActiveTransform All
+      AttributeBegin
+        Translate 0.72 -0.899 0
+        NamedMaterial "silver"
+        Shape "sphere" "float radius" 0.081
+      AttributeEnd
+    AttributeEnd
+  AttributeEnd
+  AttributeBegin
+    Rotate 90 1 0 0
+    NamedMaterial "shadow"
+    AreaLightSource "diffuse" "string filename" "corona.png" "float scale" 1.59
+    Shape "sphere" "float radius" 0.351
+  AttributeEnd
+  NamedMaterial "gilt"
+  Shape "cylinder" "float radius" 0.375 "float zmin" -0.012 "float zmax" 0.012
+  ReverseOrientation
+  Shape "cylinder" "float radius" 0.366 "float zmin" -0.012 "float zmax" 0.012
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" -0.012 "float radius" 0.375 "float innerradius" 0.366
+  ReverseOrientation
+  Shape "disk" "float height" 0.012 "float radius" 0.375 "float innerradius" 0.366
+  AttributeBegin
+    Rotate 11.25 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.54 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 33.75 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.474 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 56.25 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.54 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 78.75 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.474 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 101.25 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.54 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 123.75 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.474 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 146.25 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.54 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 168.75 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.474 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 191.25 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.54 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 213.75 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.474 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 236.25 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.54 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 258.75 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.474 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 281.25 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.54 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 303.75 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.474 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 326.25 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.54 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+  AttributeBegin
+    Rotate 348.75 0 0 1
+    NamedMaterial "brass"
+    Shape "trianglemesh" "point3 P" [-0.031 0.373 0 0.031 0.373 0 0 0.474 0 0 0.395 -0.032]
+      "integer indices" [0 2 3 3 2 1 0 1 2 0 3 1]
+  AttributeEnd
+AttributeEnd
+
+# Refractor and its adjustable tripod
+AttributeBegin
+  Translate -3.21 0.054 -0.78
+  Rotate 68.42102 -0.86709 0.49815 0
+  NamedMaterial "wood"
+  Shape "cylinder" "float radius" 0.063 "float zmin" 0 "float zmax" 1.78094
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.063
+  ReverseOrientation
+  Shape "disk" "float height" 1.78094 "float radius" 0.063
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0 "float zmax" 0.055
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.055 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0.12 "float zmax" 0.175
+  ReverseOrientation
+  Shape "disk" "float height" 0.12 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.175 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0.71238 "float zmax" 0.76738
+  ReverseOrientation
+  Shape "disk" "float height" 0.71238 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.76738 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 1.57094 "float zmax" 1.62594
+  ReverseOrientation
+  Shape "disk" "float height" 1.57094 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 1.62594 "float radius" 0.072
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 0.069 "float zmin" 0.04 "float zmax" 0.164
+  ReverseOrientation
+  Shape "disk" "float height" 0.04 "float radius" 0.069
+  ReverseOrientation
+  Shape "disk" "float height" 0.164 "float radius" 0.069
+AttributeEnd
+AttributeBegin
+  Translate -3.21 0.054 -0.78
+  NamedMaterial "bronze"
+  Shape "sphere" "float radius" 0.055
+AttributeEnd
+AttributeBegin
+  Translate -1.837 0.054 -0.775
+  Rotate 67.07655 -0.93428 -0.35654 0
+  NamedMaterial "wood"
+  Shape "cylinder" "float radius" 0.063 "float zmin" 0 "float zmax" 1.6688
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.063
+  ReverseOrientation
+  Shape "disk" "float height" 1.6688 "float radius" 0.063
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0 "float zmax" 0.055
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.055 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0.12 "float zmax" 0.175
+  ReverseOrientation
+  Shape "disk" "float height" 0.12 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.175 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0.66752 "float zmax" 0.72252
+  ReverseOrientation
+  Shape "disk" "float height" 0.66752 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.72252 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 1.4588 "float zmax" 1.5138
+  ReverseOrientation
+  Shape "disk" "float height" 1.4588 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 1.5138 "float radius" 0.072
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 0.069 "float zmin" 0.04 "float zmax" 0.164
+  ReverseOrientation
+  Shape "disk" "float height" 0.04 "float radius" 0.069
+  ReverseOrientation
+  Shape "disk" "float height" 0.164 "float radius" 0.069
+AttributeEnd
+AttributeBegin
+  Translate -1.837 0.054 -0.775
+  NamedMaterial "bronze"
+  Shape "sphere" "float radius" 0.055
+AttributeEnd
+AttributeBegin
+  Translate -2.47 0.054 0.95
+  Rotate 126.77073 -0.99825 0.05909 0
+  NamedMaterial "wood"
+  Shape "cylinder" "float radius" 0.063 "float zmin" 0 "float zmax" 1.79581
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.063
+  ReverseOrientation
+  Shape "disk" "float height" 1.79581 "float radius" 0.063
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0 "float zmax" 0.055
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.055 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0.12 "float zmax" 0.175
+  ReverseOrientation
+  Shape "disk" "float height" 0.12 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.175 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 0.71833 "float zmax" 0.77333
+  ReverseOrientation
+  Shape "disk" "float height" 0.71833 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 0.77333 "float radius" 0.072
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.072 "float zmin" 1.58581 "float zmax" 1.64081
+  ReverseOrientation
+  Shape "disk" "float height" 1.58581 "float radius" 0.072
+  ReverseOrientation
+  Shape "disk" "float height" 1.64081 "float radius" 0.072
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 0.069 "float zmin" 0.04 "float zmax" 0.164
+  ReverseOrientation
+  Shape "disk" "float height" 0.04 "float radius" 0.069
+  ReverseOrientation
+  Shape "disk" "float height" 0.164 "float radius" 0.069
+AttributeEnd
+AttributeBegin
+  Translate -2.47 0.054 0.95
+  NamedMaterial "bronze"
+  Shape "sphere" "float radius" 0.055
+AttributeEnd
+AttributeBegin
+  Translate -2.385 1.49 -0.125
+  Rotate -90 1 0 0
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 0.155 "float zmin" -0.093 "float zmax" 0.173
+  ReverseOrientation
+  Shape "disk" "float height" -0.093 "float radius" 0.155
+  ReverseOrientation
+  Shape "disk" "float height" 0.173 "float radius" 0.155
+  NamedMaterial "gilt"
+  Shape "cylinder" "float radius" 0.184 "float zmin" 0.125 "float zmax" 0.193
+  ReverseOrientation
+  Shape "disk" "float height" 0.125 "float radius" 0.184
+  ReverseOrientation
+  Shape "disk" "float height" 0.193 "float radius" 0.184
+AttributeEnd
+AttributeBegin
+  Translate -3.021 2.377 -0.718
+  Rotate 54.6052 0.67809 0.73498 0
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.353 "float zmin" 0 "float zmax" 0.241
+  ReverseOrientation
+  Shape "cylinder" "float radius" 0.315 "float zmin" 0 "float zmax" 0.241
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.353 "float innerradius" 0.315
+  ReverseOrientation
+  Shape "disk" "float height" 0.241 "float radius" 0.353 "float innerradius" 0.315
+  NamedMaterial "bronze"
+  Shape "cylinder" "float radius" 0.35 "float zmin" 0.241 "float zmax" 0.332
+  ReverseOrientation
+  Shape "cylinder" "float radius" 0.312 "float zmin" 0.241 "float zmax" 0.332
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" 0.241 "float radius" 0.35 "float innerradius" 0.312
+  ReverseOrientation
+  Shape "disk" "float height" 0.332 "float radius" 0.35 "float innerradius" 0.312
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 0.303 "float zmin" 0.332 "float zmax" 1.27
+  ReverseOrientation
+  Shape "disk" "float height" 0.332 "float radius" 0.303
+  ReverseOrientation
+  Shape "disk" "float height" 1.27 "float radius" 0.303
+  NamedMaterial "gilt"
+  Shape "cylinder" "float radius" 0.279 "float zmin" 1.27 "float zmax" 1.394
+  ReverseOrientation
+  Shape "disk" "float height" 1.27 "float radius" 0.279
+  ReverseOrientation
+  Shape "disk" "float height" 1.394 "float radius" 0.279
+  NamedMaterial "bronze"
+  Shape "cylinder" "float radius" 0.201 "float zmin" 1.394 "float zmax" 1.88
+  ReverseOrientation
+  Shape "disk" "float height" 1.394 "float radius" 0.201
+  ReverseOrientation
+  Shape "disk" "float height" 1.88 "float radius" 0.201
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 0.165 "float zmin" 1.88 "float zmax" 2
+  ReverseOrientation
+  Shape "disk" "float height" 1.88 "float radius" 0.165
+  ReverseOrientation
+  Shape "disk" "float height" 2 "float radius" 0.165
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.096 "float zmin" 2 "float zmax" 2.45853
+  ReverseOrientation
+  Shape "disk" "float height" 2 "float radius" 0.096
+  ReverseOrientation
+  Shape "disk" "float height" 2.45853 "float radius" 0.096
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 0.138 "float zmin" 2.45853 "float zmax" 2.56553
+  ReverseOrientation
+  Shape "disk" "float height" 2.45853 "float radius" 0.138
+  ReverseOrientation
+  Shape "disk" "float height" 2.56553 "float radius" 0.138
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.36 "float zmin" 0.028 "float zmax" 0.056
+  ReverseOrientation
+  Shape "disk" "float height" 0.028 "float radius" 0.36
+  ReverseOrientation
+  Shape "disk" "float height" 0.056 "float radius" 0.36
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.359 "float zmin" 0.112 "float zmax" 0.14
+  ReverseOrientation
+  Shape "disk" "float height" 0.112 "float radius" 0.359
+  ReverseOrientation
+  Shape "disk" "float height" 0.14 "float radius" 0.359
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.356 "float zmin" 0.328 "float zmax" 0.356
+  ReverseOrientation
+  Shape "disk" "float height" 0.328 "float radius" 0.356
+  ReverseOrientation
+  Shape "disk" "float height" 0.356 "float radius" 0.356
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.31 "float zmin" 0.428 "float zmax" 0.456
+  ReverseOrientation
+  Shape "disk" "float height" 0.428 "float radius" 0.31
+  ReverseOrientation
+  Shape "disk" "float height" 0.456 "float radius" 0.31
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.31 "float zmin" 1.027 "float zmax" 1.055
+  ReverseOrientation
+  Shape "disk" "float height" 1.027 "float radius" 0.31
+  ReverseOrientation
+  Shape "disk" "float height" 1.055 "float radius" 0.31
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.31 "float zmin" 1.18 "float zmax" 1.208
+  ReverseOrientation
+  Shape "disk" "float height" 1.18 "float radius" 0.31
+  ReverseOrientation
+  Shape "disk" "float height" 1.208 "float radius" 0.31
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.211 "float zmin" 1.438 "float zmax" 1.466
+  ReverseOrientation
+  Shape "disk" "float height" 1.438 "float radius" 0.211
+  ReverseOrientation
+  Shape "disk" "float height" 1.466 "float radius" 0.211
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.211 "float zmin" 1.834 "float zmax" 1.862
+  ReverseOrientation
+  Shape "disk" "float height" 1.834 "float radius" 0.211
+  ReverseOrientation
+  Shape "disk" "float height" 1.862 "float radius" 0.211
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.179 "float zmin" 1.972 "float zmax" 2
+  ReverseOrientation
+  Shape "disk" "float height" 1.972 "float radius" 0.179
+  ReverseOrientation
+  Shape "disk" "float height" 2 "float radius" 0.179
+  NamedMaterial "optics"
+  ReverseOrientation
+  Shape "disk" "float height" 0.069 "float radius" 0.32
+  ReverseOrientation
+  AttributeBegin
+    Translate 0 0 0.998
+    NamedMaterial "window"
+    Shape "sphere" "float radius" 0.996 "float zmin" -0.996 "float zmax" -0.944
+  AttributeEnd
+  NamedMaterial "ebony"
+  Shape "cylinder" "float radius" 0.315 "float zmin" 0.054 "float zmax" 0.069
+  ReverseOrientation
+  Shape "cylinder" "float radius" 0.287 "float zmin" 0.054 "float zmax" 0.069
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" 0.054 "float radius" 0.315 "float innerradius" 0.287
+  ReverseOrientation
+  Shape "disk" "float height" 0.069 "float radius" 0.315 "float innerradius" 0.287
+  AttributeBegin
+    Translate 0 0.385 0
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.067 "float zmin" 0.425 "float zmax" 0.474
+    ReverseOrientation
+    Shape "disk" "float height" 0.425 "float radius" 0.067
+    ReverseOrientation
+    Shape "disk" "float height" 0.474 "float radius" 0.067
+    NamedMaterial "ebony"
+    Shape "cylinder" "float radius" 0.059 "float zmin" 0.475 "float zmax" 1.09
+    ReverseOrientation
+    Shape "disk" "float height" 0.475 "float radius" 0.059
+    ReverseOrientation
+    Shape "disk" "float height" 1.09 "float radius" 0.059
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.069 "float zmin" 1.09 "float zmax" 1.161
+    ReverseOrientation
+    Shape "disk" "float height" 1.09 "float radius" 0.069
+    ReverseOrientation
+    Shape "disk" "float height" 1.161 "float radius" 0.069
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.286 0.507
+    Rotate 90 -1 0 0
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.023 "float zmin" 0 "float zmax" 0.069
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.286 1.013
+    Rotate 90 -1 0 0
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.023 "float zmin" 0 "float zmax" 0.069
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0 1.096
+    NamedMaterial "brass"
+    Shape "sphere" "float radius" 0.321
+  AttributeEnd
+AttributeEnd
+
+# Leather bindings and gilt page edges
+AttributeBegin
+  Translate 2.587 0 0.28
+  Rotate 11 0 1 0
+  AttributeBegin
+    Translate 0 0.1315 0
+    Scale 1.905 0.213 1.103
+    ObjectInstance "parchment-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.0125 0
+    Scale 1.934 0.025 1.184
+    ObjectInstance "cloth-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.2505 0
+    Scale 1.934 0.025 1.184
+    ObjectInstance "cloth-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.1315 -0.574
+    Scale 1.934 0.263 0.044
+    ObjectInstance "cloth-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.85096 0.1315 -0.596
+    Scale 0.023 0.263 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.73492 0.1315 -0.596
+    Scale 0.023 0.263 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.73492 0.1315 -0.596
+    Scale 0.023 0.263 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.85096 0.1315 -0.596
+    Scale 0.023 0.263 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.1315 -0.599
+    Scale 0.64789 0.14465 0.013
+    ObjectInstance "bronze-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.1315 -0.612
+    Scale 0.58794 0.11704 0.014
+    ObjectInstance "ebony-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.16439 0.1315 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.1315 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.16439 0.1315 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+AttributeEnd
+AttributeBegin
+  Translate 2.574 0.263 0.385
+  Rotate -9 0 1 0
+  AttributeBegin
+    Translate 0 0.112 0
+    Scale 1.721 0.174 1.103
+    ObjectInstance "parchment-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.0125 0
+    Scale 1.75 0.025 1.184
+    ObjectInstance "indigo-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.2115 0
+    Scale 1.75 0.025 1.184
+    ObjectInstance "indigo-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.112 -0.574
+    Scale 1.75 0.224 0.044
+    ObjectInstance "indigo-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.77 0.112 -0.596
+    Scale 0.023 0.224 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.665 0.112 -0.596
+    Scale 0.023 0.224 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.665 0.112 -0.596
+    Scale 0.023 0.224 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.77 0.112 -0.596
+    Scale 0.023 0.224 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.112 -0.599
+    Scale 0.58625 0.1232 0.013
+    ObjectInstance "bronze-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.112 -0.612
+    Scale 0.532 0.09968 0.014
+    ObjectInstance "ebony-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.14875 0.112 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.112 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.14875 0.112 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+AttributeEnd
+AttributeBegin
+  Translate 2.647 0.487 0.296
+  Rotate 5 0 1 0
+  AttributeBegin
+    Translate 0 0.097 0
+    Scale 1.536 0.144 1.103
+    ObjectInstance "parchment-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.0125 0
+    Scale 1.565 0.025 1.184
+    ObjectInstance "wood-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.1815 0
+    Scale 1.565 0.025 1.184
+    ObjectInstance "wood-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.097 -0.574
+    Scale 1.565 0.194 0.044
+    ObjectInstance "wood-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.6886 0.097 -0.596
+    Scale 0.023 0.194 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.5947 0.097 -0.596
+    Scale 0.023 0.194 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.5947 0.097 -0.596
+    Scale 0.023 0.194 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.6886 0.097 -0.596
+    Scale 0.023 0.194 0.019
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.097 -0.599
+    Scale 0.52428 0.1067 0.013
+    ObjectInstance "bronze-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.097 -0.612
+    Scale 0.47576 0.08633 0.014
+    ObjectInstance "ebony-block"
+  AttributeEnd
+  AttributeBegin
+    Translate -0.13303 0.097 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.097 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+  AttributeBegin
+    Translate 0.13303 0.097 -0.621
+    Rotate 45 0 0 1
+    Scale 0.042 0.042 0.006
+    ObjectInstance "gilt-block"
+  AttributeEnd
+AttributeEnd
+
+# A glass globe filled with scattering vapor
+AttributeBegin
+  Translate 2.443 0.681 0.236
+  AttributeBegin
+    Rotate -90 1 0 0
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.46 "float zmin" 0 "float zmax" 0.029
+    ReverseOrientation
+    Shape "disk" "float height" 0 "float radius" 0.46
+    ReverseOrientation
+    Shape "disk" "float height" 0.029 "float radius" 0.46
+    NamedMaterial "ebony"
+    Shape "cylinder" "float radius" 0.397 "float zmin" 0.029 "float zmax" 0.127
+    ReverseOrientation
+    Shape "disk" "float height" 0.029 "float radius" 0.397
+    ReverseOrientation
+    Shape "disk" "float height" 0.127 "float radius" 0.397
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.354 "float zmin" 0.127 "float zmax" 0.181
+    ReverseOrientation
+    Shape "disk" "float height" 0.127 "float radius" 0.354
+    ReverseOrientation
+    Shape "disk" "float height" 0.181 "float radius" 0.354
+    NamedMaterial "copper"
+    Shape "cylinder" "float radius" 0.223 "float zmin" 0.181 "float zmax" 0.27
+    ReverseOrientation
+    Shape "disk" "float height" 0.181 "float radius" 0.223
+    ReverseOrientation
+    Shape "disk" "float height" 0.27 "float radius" 0.223
+    NamedMaterial "gilt"
+    Shape "cylinder" "float radius" 0.267 "float zmin" 0.265 "float zmax" 0.29
+    ReverseOrientation
+    Shape "disk" "float height" 0.265 "float radius" 0.267
+    ReverseOrientation
+    Shape "disk" "float height" 0.29 "float radius" 0.267
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.751 0
+    NamedMaterial "window"
+    MediumInterface "mist" ""
+    Shape "sphere" "float radius" 0.472
+  AttributeEnd
+  AttributeBegin
+    Translate 0 1.196 0
+    Rotate -90 1 0 0
+    NamedMaterial "bronze"
+    Shape "cylinder" "float radius" 0.164 "float zmin" 0 "float zmax" 0.054
+    ReverseOrientation
+    Shape "disk" "float height" 0 "float radius" 0.164
+    ReverseOrientation
+    Shape "disk" "float height" 0.054 "float radius" 0.164
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.19 "float zmin" 0.054 "float zmax" 0.074
+    ReverseOrientation
+    Shape "disk" "float height" 0.054 "float radius" 0.19
+    ReverseOrientation
+    Shape "disk" "float height" 0.074 "float radius" 0.19
+    NamedMaterial "indigo"
+    Shape "cylinder" "float radius" 0.126 "float zmin" 0.074 "float zmax" 0.125
+    ReverseOrientation
+    Shape "disk" "float height" 0.074 "float radius" 0.126
+    ReverseOrientation
+    Shape "disk" "float height" 0.125 "float radius" 0.126
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.113 "float zmin" 0.124 "float zmax" 0.148
+    ReverseOrientation
+    Shape "disk" "float height" 0.124 "float radius" 0.113
+    ReverseOrientation
+    Shape "disk" "float height" 0.148 "float radius" 0.113
+  AttributeEnd
+  AttributeBegin
+    Translate 0 1.428 0
+    NamedMaterial "gilt"
+    Shape "loopsubdiv" "integer levels" 2
+      "point3 P" [0 -0.24 0   0.16 0 0   0 0 -0.16   -0.16 0 0   0 0 0.16   0 0.31 0]
+      "integer indices" [0 2 1  0 3 2  0 4 3  0 1 4  1 2 5  2 3 5  3 4 5  4 1 5]
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.751 0
+    Rotate 90 1 0 0
+    NamedMaterial "shadow"
+    MediumInterface "mist" "mist"
+    AreaLightSource "diffuse" "string filename" "luna.png" "float scale" 2.1
+    Shape "sphere" "float radius" 0.158
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.751 0
+    Rotate -25 0 0 1
+    Rotate -36 0 1 0
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.553 "float zmin" -0.0195 "float zmax" 0.0195
+    ReverseOrientation
+    Shape "cylinder" "float radius" 0.514 "float zmin" -0.0195 "float zmax" 0.0195
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.0195 "float radius" 0.553 "float innerradius" 0.514
+    ReverseOrientation
+    Shape "disk" "float height" 0.0195 "float radius" 0.553 "float innerradius" 0.514
+    NamedMaterial "copper"
+    Shape "cylinder" "float radius" 0.61 "float zmin" -0.01 "float zmax" 0.01
+    ReverseOrientation
+    Shape "cylinder" "float radius" 0.597 "float zmin" -0.01 "float zmax" 0.01
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.01 "float radius" 0.61 "float innerradius" 0.597
+    ReverseOrientation
+    Shape "disk" "float height" 0.01 "float radius" 0.61 "float innerradius" 0.597
+    AttributeBegin
+      Translate -0.562 0 0
+      NamedMaterial "brass"
+      Shape "sphere" "float radius" 0.062
+    AttributeEnd
+    AttributeBegin
+      Translate 0.562 0 0
+      NamedMaterial "brass"
+      Shape "sphere" "float radius" 0.062
+    AttributeEnd
+  AttributeEnd
+AttributeEnd
+
+# The folded sky chart
+AttributeBegin
+  Translate -0.137 0.017 -1.884
+  Rotate -12 0 1 0
+  NamedMaterial "chart"
+  Shape "bilinearmesh" "point3 P" [-1.15 0.021 -0.695 1.15 0 -0.695 -1.15 0.052 0.695 1.15 0.003 0.695] "integer indices" [0 1 2 3] "point2 uv" [0 0 1 0 0 1 1 1]
+  AttributeBegin
+    Translate -1.164 0.093 0
+    NamedMaterial "vellum"
+    Shape "cylinder" "float radius" 0.093 "float zmin" -0.7 "float zmax" 0.7
+    ReverseOrientation
+    Shape "cylinder" "float radius" 0.061 "float zmin" -0.7 "float zmax" 0.7
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.7 "float radius" 0.093 "float innerradius" 0.061
+    ReverseOrientation
+    Shape "disk" "float height" 0.7 "float radius" 0.093 "float innerradius" 0.061
+    NamedMaterial "wood"
+    Shape "cylinder" "float radius" 0.055 "float zmin" -0.704 "float zmax" 0.705
+    ReverseOrientation
+    Shape "disk" "float height" -0.704 "float radius" 0.055
+    ReverseOrientation
+    Shape "disk" "float height" 0.705 "float radius" 0.055
+    NamedMaterial "bronze"
+    Shape "cylinder" "float radius" 0.089 "float zmin" -0.742 "float zmax" -0.711
+    ReverseOrientation
+    Shape "disk" "float height" -0.742 "float radius" 0.089
+    ReverseOrientation
+    Shape "disk" "float height" -0.711 "float radius" 0.089
+    NamedMaterial "bronze"
+    Shape "cylinder" "float radius" 0.089 "float zmin" 0.709 "float zmax" 0.74
+    ReverseOrientation
+    Shape "disk" "float height" 0.709 "float radius" 0.089
+    ReverseOrientation
+    Shape "disk" "float height" 0.74 "float radius" 0.089
+  AttributeEnd
+  AttributeBegin
+    Translate 1.164 0.093 0
+    NamedMaterial "vellum"
+    Shape "cylinder" "float radius" 0.093 "float zmin" -0.7 "float zmax" 0.7
+    ReverseOrientation
+    Shape "cylinder" "float radius" 0.061 "float zmin" -0.7 "float zmax" 0.7
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.7 "float radius" 0.093 "float innerradius" 0.061
+    ReverseOrientation
+    Shape "disk" "float height" 0.7 "float radius" 0.093 "float innerradius" 0.061
+    NamedMaterial "wood"
+    Shape "cylinder" "float radius" 0.055 "float zmin" -0.704 "float zmax" 0.705
+    ReverseOrientation
+    Shape "disk" "float height" -0.704 "float radius" 0.055
+    ReverseOrientation
+    Shape "disk" "float height" 0.705 "float radius" 0.055
+    NamedMaterial "bronze"
+    Shape "cylinder" "float radius" 0.089 "float zmin" -0.742 "float zmax" -0.711
+    ReverseOrientation
+    Shape "disk" "float height" -0.742 "float radius" 0.089
+    ReverseOrientation
+    Shape "disk" "float height" -0.711 "float radius" 0.089
+    NamedMaterial "bronze"
+    Shape "cylinder" "float radius" 0.089 "float zmin" 0.709 "float zmax" 0.74
+    ReverseOrientation
+    Shape "disk" "float height" 0.709 "float radius" 0.089
+    ReverseOrientation
+    Shape "disk" "float height" 0.74 "float radius" 0.089
+  AttributeEnd
+AttributeEnd
+
+# Pocket compass and its lanyard
+AttributeBegin
+  Translate -2.043 0.005 -1.977
+  Rotate -90 1 0 0
+  Rotate -14 0 0 1
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.458 "float zmin" 0 "float zmax" 0.121
+  ReverseOrientation
+  Shape "disk" "float height" 0 "float radius" 0.458
+  ReverseOrientation
+  Shape "disk" "float height" 0.121 "float radius" 0.458
+  NamedMaterial "indigo"
+  Shape "cylinder" "float radius" 0.45 "float zmin" 0.121 "float zmax" 0.141
+  ReverseOrientation
+  Shape "disk" "float height" 0.121 "float radius" 0.45
+  ReverseOrientation
+  Shape "disk" "float height" 0.141 "float radius" 0.45
+  NamedMaterial "gilt"
+  Shape "cylinder" "float radius" 0.463 "float zmin" 0.112 "float zmax" 0.188
+  ReverseOrientation
+  Shape "cylinder" "float radius" 0.424 "float zmin" 0.112 "float zmax" 0.188
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" 0.112 "float radius" 0.463 "float innerradius" 0.424
+  ReverseOrientation
+  Shape "disk" "float height" 0.188 "float radius" 0.463 "float innerradius" 0.424
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.393 "float zmin" 0.1415 "float zmax" 0.1505
+  ReverseOrientation
+  Shape "cylinder" "float radius" 0.385 "float zmin" 0.1415 "float zmax" 0.1505
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" 0.1415 "float radius" 0.393 "float innerradius" 0.385
+  ReverseOrientation
+  Shape "disk" "float height" 0.1505 "float radius" 0.393 "float innerradius" 0.385
+  NamedMaterial "brass"
+  Shape "cylinder" "float radius" 0.332 "float zmin" 0.141 "float zmax" 0.151
+  ReverseOrientation
+  Shape "cylinder" "float radius" 0.319 "float zmin" 0.141 "float zmax" 0.151
+  ReverseOrientation
+  ReverseOrientation
+  Shape "disk" "float height" 0.141 "float radius" 0.332 "float innerradius" 0.319
+  ReverseOrientation
+  Shape "disk" "float height" 0.151 "float radius" 0.332 "float innerradius" 0.319
+  AttributeBegin
+    Rotate 0 0 0 1
+    NamedMaterial "parchment"
+    Shape "trianglemesh" "point3 P" [-0.074 0 0.148 0.074 0 0.148 0 0.313 0.148]
+      "integer indices" [0 1 2]
+    NamedMaterial "gilt"
+    Shape "trianglemesh" "point3 P" [-0.013 0.336 0.145 0.013 0.336 0.145 -0.013 0.384 0.145 0.013 0.384 0.145 -0.013 0.336 0.157 0.013 0.336 0.157 -0.013 0.384 0.157 0.013 0.384 0.157]
+      "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeEnd
+  AttributeBegin
+    Rotate 45 0 0 1
+    NamedMaterial "copper"
+    Shape "trianglemesh" "point3 P" [-0.074 0 0.148 0.074 0 0.148 0 0.225 0.148]
+      "integer indices" [0 1 2]
+    NamedMaterial "gilt"
+    Shape "trianglemesh" "point3 P" [-0.013 0.336 0.145 0.013 0.336 0.145 -0.013 0.384 0.145 0.013 0.384 0.145 -0.013 0.336 0.157 0.013 0.336 0.157 -0.013 0.384 0.157 0.013 0.384 0.157]
+      "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeEnd
+  AttributeBegin
+    Rotate 90 0 0 1
+    NamedMaterial "parchment"
+    Shape "trianglemesh" "point3 P" [-0.074 0 0.148 0.074 0 0.148 0 0.313 0.148]
+      "integer indices" [0 1 2]
+    NamedMaterial "gilt"
+    Shape "trianglemesh" "point3 P" [-0.013 0.336 0.145 0.013 0.336 0.145 -0.013 0.384 0.145 0.013 0.384 0.145 -0.013 0.336 0.157 0.013 0.336 0.157 -0.013 0.384 0.157 0.013 0.384 0.157]
+      "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeEnd
+  AttributeBegin
+    Rotate 135 0 0 1
+    NamedMaterial "copper"
+    Shape "trianglemesh" "point3 P" [-0.074 0 0.148 0.074 0 0.148 0 0.225 0.148]
+      "integer indices" [0 1 2]
+    NamedMaterial "gilt"
+    Shape "trianglemesh" "point3 P" [-0.013 0.336 0.145 0.013 0.336 0.145 -0.013 0.384 0.145 0.013 0.384 0.145 -0.013 0.336 0.157 0.013 0.336 0.157 -0.013 0.384 0.157 0.013 0.384 0.157]
+      "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeEnd
+  AttributeBegin
+    Rotate 180 0 0 1
+    NamedMaterial "parchment"
+    Shape "trianglemesh" "point3 P" [-0.074 0 0.148 0.074 0 0.148 0 0.313 0.148]
+      "integer indices" [0 1 2]
+    NamedMaterial "gilt"
+    Shape "trianglemesh" "point3 P" [-0.013 0.336 0.145 0.013 0.336 0.145 -0.013 0.384 0.145 0.013 0.384 0.145 -0.013 0.336 0.157 0.013 0.336 0.157 -0.013 0.384 0.157 0.013 0.384 0.157]
+      "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeEnd
+  AttributeBegin
+    Rotate 225 0 0 1
+    NamedMaterial "copper"
+    Shape "trianglemesh" "point3 P" [-0.074 0 0.148 0.074 0 0.148 0 0.225 0.148]
+      "integer indices" [0 1 2]
+    NamedMaterial "gilt"
+    Shape "trianglemesh" "point3 P" [-0.013 0.336 0.145 0.013 0.336 0.145 -0.013 0.384 0.145 0.013 0.384 0.145 -0.013 0.336 0.157 0.013 0.336 0.157 -0.013 0.384 0.157 0.013 0.384 0.157]
+      "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeEnd
+  AttributeBegin
+    Rotate 270 0 0 1
+    NamedMaterial "parchment"
+    Shape "trianglemesh" "point3 P" [-0.074 0 0.148 0.074 0 0.148 0 0.313 0.148]
+      "integer indices" [0 1 2]
+    NamedMaterial "gilt"
+    Shape "trianglemesh" "point3 P" [-0.013 0.336 0.145 0.013 0.336 0.145 -0.013 0.384 0.145 0.013 0.384 0.145 -0.013 0.336 0.157 0.013 0.336 0.157 -0.013 0.384 0.157 0.013 0.384 0.157]
+      "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeEnd
+  AttributeBegin
+    Rotate 315 0 0 1
+    NamedMaterial "copper"
+    Shape "trianglemesh" "point3 P" [-0.074 0 0.148 0.074 0 0.148 0 0.225 0.148]
+      "integer indices" [0 1 2]
+    NamedMaterial "gilt"
+    Shape "trianglemesh" "point3 P" [-0.013 0.336 0.145 0.013 0.336 0.145 -0.013 0.384 0.145 0.013 0.384 0.145 -0.013 0.336 0.157 0.013 0.336 0.157 -0.013 0.384 0.157 0.013 0.384 0.157]
+      "integer indices" [0 2 1 1 2 3 4 5 6 5 7 6 0 1 4 1 5 4 2 6 3 3 6 7 0 4 2 2 4 6 1 3 5 3 7 5]
+  AttributeEnd
+  AttributeBegin
+    Rotate 34 0 0 1
+    AttributeBegin
+      Rotate 0 0 0 1
+      NamedMaterial "lacquer"
+      Shape "trianglemesh" "point3 P" [-0.049 0 0.16 0.049 0 0.16 0 0.343 0.16 0 0 0.194]
+        "integer indices" [0 3 2 3 1 2]
+    AttributeEnd
+    AttributeBegin
+      Rotate 180 0 0 1
+      NamedMaterial "silver"
+      Shape "trianglemesh" "point3 P" [-0.049 0 0.16 0.049 0 0.16 0 0.343 0.16 0 0 0.194]
+        "integer indices" [0 3 2 3 1 2]
+    AttributeEnd
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0 0.181
+    NamedMaterial "gilt"
+    Shape "sphere" "float radius" 0.05
+  AttributeEnd
+  NamedMaterial "window"
+  Shape "disk" "float height" 0.194 "float radius" 0.425
+  AttributeBegin
+    Translate -0.536 0 0.063
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.109 "float zmin" -0.016 "float zmax" 0.016
+    ReverseOrientation
+    Shape "cylinder" "float radius" 0.078 "float zmin" -0.016 "float zmax" 0.016
+    ReverseOrientation
+    ReverseOrientation
+    Shape "disk" "float height" -0.016 "float radius" 0.109 "float innerradius" 0.078
+    ReverseOrientation
+    Shape "disk" "float height" 0.016 "float radius" 0.109 "float innerradius" 0.078
+  AttributeEnd
+  NamedMaterial "copper"
+  Shape "curve" "string type" "cylinder" "point3 P" [-0.57 0 0.069 -0.689 0.72 0.012 -1.45 -0.185 0.012 -0.755 -0.488 0.012] "float width" 0.021
+AttributeEnd
+
+# A faceted fluorite paperweight with a denser core
+AttributeBegin
+  Translate 1.667 0.004 -1.532
+  Rotate 17 0 1 0
+  AttributeBegin
+    Rotate -90 1 0 0
+    NamedMaterial "bronze"
+    Shape "cylinder" "float radius" 0.301 "float zmin" 0 "float zmax" 0.035
+    ReverseOrientation
+    Shape "disk" "float height" 0 "float radius" 0.301
+    ReverseOrientation
+    Shape "disk" "float height" 0.035 "float radius" 0.301
+    NamedMaterial "indigo"
+    Shape "cylinder" "float radius" 0.269 "float zmin" 0.035 "float zmax" 0.07
+    ReverseOrientation
+    Shape "disk" "float height" 0.035 "float radius" 0.269
+    ReverseOrientation
+    Shape "disk" "float height" 0.07 "float radius" 0.269
+    NamedMaterial "gilt"
+    Shape "cylinder" "float radius" 0.275 "float zmin" 0.07 "float zmax" 0.084
+    ReverseOrientation
+    Shape "disk" "float height" 0.07 "float radius" 0.275
+    ReverseOrientation
+    Shape "disk" "float height" 0.084 "float radius" 0.275
+  AttributeEnd
+  AttributeBegin
+    Translate 0 0.084 0
+    NamedMaterial "glass"
+    MakeNamedMedium "fluorite" "string type" "uniformgrid"
+      "point3 p0" [-0.23 -0.01 -0.23] "point3 p1" [0.23 0.73 0.23]
+      "integer nx" 2 "integer ny" 3 "integer nz" 2 "float density" [1.5 0.7 0.4 1 0.15 0.3 1 1.5 1 0.7 0.4 0.3]
+      "rgb sigma_a" [2.81 0.34 0.19] "rgb sigma_s" [0.14 0.21 0.24] "float g" 0.28
+    MediumInterface "fluorite" ""
+    Shape "plymesh" "string filename" "prism.ply"
+  AttributeEnd
+AttributeEnd
+
+# Scroll brackets
+NamedMaterial "brass"
+Shape "curve" "string type" "cylinder" "point3 P" [-0.505 0.414 0 -0.54 1.044 0.01 -1.33 0.559 -0.13 -0.986 0.926 -0.16] "float width" 0.049
+NamedMaterial "copper"
+Shape "curve" "string type" "cylinder" "point3 P" [-0.252 0.549 0 -0.54 0.96 0.021 -0.724 0.209 -0.05 -0.986 0.926 -0.16] "float width" 0.034
+AttributeBegin
+  Translate -0.986 0.926 -0.16
+  NamedMaterial "bronze"
+  Shape "sphere" "float radius" 0.072
+AttributeEnd
+NamedMaterial "brass"
+Shape "curve" "string type" "cylinder" "point3 P" [0.505 0.414 0 0.54 1.044 0.01 1.33 0.559 0.13 0.986 0.926 0.16] "float width" 0.049
+NamedMaterial "copper"
+Shape "curve" "string type" "cylinder" "point3 P" [0.252 0.549 0 0.54 0.96 0.021 0.724 0.209 0.05 0.986 0.926 0.16] "float width" 0.034
+AttributeBegin
+  Translate 0.986 0.926 0.16
+  NamedMaterial "bronze"
+  Shape "sphere" "float radius" 0.072
+AttributeEnd
+
+# A feather quill laid across the table
+MakeNamedMaterial "barbs" "string type" "hair" "rgb reflectance" [0.029 0.39 0.48] "float beta_m" 0.27 "float beta_n" 0.43
+MakeNamedMaterial "down" "string type" "hair" "rgb reflectance" [0.55 0.85 0.79] "float beta_m" 0.34 "float beta_n" 0.48
+AttributeBegin
+  Translate 1.204 0.055 -2.67
+  Rotate -17 0 1 0
+  Rotate 9 0 0 1
+  AttributeBegin
+    Rotate 90 0 1 0
+    NamedMaterial "ebony"
+    Shape "cylinder" "float radius" 0.041 "float zmin" 0.075 "float zmax" 0.326
+    ReverseOrientation
+    Shape "disk" "float height" 0.075 "float radius" 0.041
+    ReverseOrientation
+    Shape "disk" "float height" 0.326 "float radius" 0.041
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.043 "float zmin" 0.157 "float zmax" 0.181
+    ReverseOrientation
+    Shape "disk" "float height" 0.157 "float radius" 0.043
+    ReverseOrientation
+    Shape "disk" "float height" 0.181 "float radius" 0.043
+    NamedMaterial "brass"
+    Shape "cylinder" "float radius" 0.047 "float zmin" 0.279 "float zmax" 0.351
+    ReverseOrientation
+    Shape "disk" "float height" 0.279 "float radius" 0.047
+    ReverseOrientation
+    Shape "disk" "float height" 0.351 "float radius" 0.047
+    NamedMaterial "bronze"
+    Shape "cylinder" "float radius" 0.035 "float zmin" 0.351 "float zmax" 0.407
+    ReverseOrientation
+    Shape "disk" "float height" 0.351 "float radius" 0.035
+    ReverseOrientation
+    Shape "disk" "float height" 0.407 "float radius" 0.035
+  AttributeEnd
+  NamedMaterial "gilt"
+  Shape "trianglemesh" "point3 P" [-0.135 0 0 0.088 0 -0.061 0.088 0 0.061 0.06 0.034 0]
+    "integer indices" [0 1 3 0 3 2 0 2 1 1 2 3]
+  NamedMaterial "ivory"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.355 0 0 0.563 -0.042 -0.01 1.31 0.146 0.043 1.71 0.056 0.05] "float width0" 0.048 "float width1" 0.012
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.52784 0.00217 0.00001 0.60384 0.00072 -0.01201 0.62411 -0.01374 -0.01974 0.6562 -0.01489 -0.0236] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.588 0.01156 0.00023 0.664 0 -0.02155 0.72962 -0.03191 -0.03556 0.77683 -0.0348 -0.04256] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.64817 0.02072 0.00077 0.72417 0.00206 -0.02787 0.82075 -0.04208 -0.04628 0.87827 -0.04619 -0.05548] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.70834 0.02947 0.00161 0.78434 0.0051 -0.03253 0.90264 -0.04887 -0.05448 0.96741 -0.05396 -0.06546] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "down"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.7685 0.03762 0.00276 0.8445 0.00861 -0.03587 0.97682 -0.05338 -0.06071 1.04626 -0.05928 -0.07313] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.82867 0.04505 0.00422 0.90467 0.01231 -0.038 1.04419 -0.05609 -0.06515 1.11603 -0.06263 -0.07872] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.88884 0.0516 0.00599 0.96484 0.01604 -0.03897 1.10551 -0.05724 -0.06787 1.17774 -0.06427 -0.08232] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.949 0.05719 0.00807 1.025 0.01966 -0.03879 1.16157 -0.057 -0.06891 1.23243 -0.06437 -0.08397] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.00917 0.06174 0.01045 1.08517 0.02311 -0.03746 1.21321 -0.05545 -0.06826 1.28122 -0.063 -0.08366] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.06934 0.0652 0.01315 1.14534 0.02634 -0.03499 1.26129 -0.05262 -0.06594 1.32528 -0.06021 -0.08141] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "down"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.1295 0.06757 0.01615 1.20551 0.02934 -0.03138 1.30677 -0.04853 -0.06193 1.36586 -0.05602 -0.07721] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.18967 0.06887 0.01946 1.26567 0.03214 -0.02662 1.3506 -0.04316 -0.05625 1.40424 -0.05039 -0.07106] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.24984 0.06916 0.02308 1.32584 0.03479 -0.02072 1.39374 -0.03644 -0.04888 1.44171 -0.04326 -0.06296] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.31 0.06852 0.02701 1.386 0.03739 -0.01367 1.43716 -0.02825 -0.03982 1.47954 -0.03452 -0.0529] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.37017 0.06708 0.03125 1.44617 0.04008 -0.00544 1.48178 -0.01843 -0.02902 1.51898 -0.02398 -0.04081] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.43034 0.06496 0.0358 1.50634 0.04308 0.00405 1.52847 -0.00661 -0.01636 1.56119 -0.01128 -0.02657] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "down"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.49051 0.06234 0.04065 1.56651 0.04673 0.01496 1.57807 0.00786 -0.00156 1.60726 0.00427 -0.00981] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.55067 0.05939 0.04581 1.62667 0.05183 0.0279 1.63141 0.02685 0.01639 1.65833 0.02465 0.01063] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.52784 0.00217 0.00001 0.60384 0.02562 0.01203 0.62411 0.05409 0.01976 0.6562 0.05724 0.02362] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.588 0.01156 0.00023 0.664 0.04513 0.02202 0.72962 0.09103 0.03603 0.77683 0.09592 0.04303] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.64817 0.02072 0.00077 0.72417 0.06138 0.0294 0.82075 0.11952 0.04781 0.87827 0.12563 0.05702] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.70834 0.02947 0.00161 0.78434 0.07583 0.03575 0.90264 0.1438 0.0577 0.96741 0.15089 0.06868] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "down"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.7685 0.03762 0.00276 0.8445 0.08864 0.04139 0.97682 0.16463 0.06623 1.04626 0.17252 0.07865] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.82867 0.04505 0.00422 0.90467 0.09978 0.04645 1.04419 0.18218 0.07359 1.11603 0.19072 0.08716] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.88884 0.0516 0.00599 0.96484 0.10917 0.05095 1.10551 0.19645 0.07985 1.17774 0.20548 0.0943] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [0.949 0.05719 0.00807 1.025 0.11672 0.05492 1.16157 0.20738 0.08504 1.23243 0.21675 0.1001] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.00917 0.06174 0.01045 1.08517 0.12236 0.05837 1.21321 0.21492 0.08917 1.28122 0.22448 0.10457] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.06934 0.0652 0.01315 1.14534 0.12606 0.06128 1.26129 0.21902 0.09223 1.32528 0.22861 0.1077] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "down"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.1295 0.06757 0.01615 1.20551 0.12779 0.06368 1.30677 0.21967 0.09423 1.36586 0.22916 0.10951] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.18967 0.06887 0.01946 1.26567 0.1276 0.06555 1.3506 0.2169 0.09517 1.40424 0.22613 0.10999] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.24984 0.06916 0.02308 1.32584 0.12553 0.06689 1.39374 0.21075 0.09505 1.44171 0.21957 0.10913] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.31 0.06852 0.02701 1.386 0.12165 0.06769 1.43716 0.2013 0.09384 1.47954 0.20956 0.10692] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.37017 0.06708 0.03125 1.44617 0.11607 0.06793 1.48178 0.18858 0.09152 1.51898 0.19613 0.10331] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.43034 0.06496 0.0358 1.50634 0.10884 0.06754 1.52847 0.17254 0.08795 1.56119 0.17921 0.09816] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "down"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.49051 0.06234 0.04065 1.56651 0.09995 0.06634 1.57807 0.15282 0.08286 1.60726 0.15841 0.09111] "float width0" 0.072 "float width1" 0.013
+  NamedMaterial "barbs"
+  Shape "curve" "string type" "cylinder" "point3 P" [1.55067 0.05939 0.04581 1.62667 0.08894 0.06373 1.63141 0.12792 0.07524 1.65833 0.13212 0.081] "float width0" 0.072 "float width1" 0.013
+AttributeEnd

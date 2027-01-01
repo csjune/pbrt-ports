@@ -1,0 +1,9 @@
+# The Winter Transit
+LookAt 0 3.99 -11.34   0 1.34 0   0 1 0
+Camera "perspective" "float fov" 24.55 "float lensradius" 0.018 "float focaldistance" 11.45
+Film "rgb" "integer xresolution" 1280 "integer yresolution" 800 "bool savefp16" false "string filename" "observatory.exr"
+PixelFilter "gaussian" "float xradius" 1.5 "float yradius" 1.5
+Sampler "zsobol" "integer pixelsamples" 64
+Integrator "volpath" "integer maxdepth" 8
+WorldBegin
+Include "world.pbrt"

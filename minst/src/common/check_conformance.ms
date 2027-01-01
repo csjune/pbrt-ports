@@ -5,7 +5,9 @@ use abi.layout
 use abi.records as rec
 use checks.scene_files
 use common.check_instance_frame
+use common.check_lanes
 use common.check_parameters
+use common.check_wide_film
 use formats.image
 use formats.ptex
 use integrators.bdpt
@@ -194,6 +196,7 @@ fn star_stop() -> bool {
 pub fn run() {
     rgb2spec_init.colorspace_init_builtins()
     check_parameters.run()
+    check_lanes.run()
     ffi.lml_test_record(mem.literal("lights/deep_bit_trail"), deep_light_tree() as i32)
     ffi.lml_test_record(mem.literal("intersection/instance_frame_round_trip"), check_instance_frame.round_trip() as i32)
     ffi.lml_test_record(mem.literal("intersection/curve_instances"), scene.check_curve_instances() as i32)
@@ -208,6 +211,7 @@ pub fn run() {
     ffi.lml_test_record(mem.literal("math/projection"), lin.check_projection() as i32)
     ffi.lml_test_record(mem.literal("camera/star_stop"), star_stop() as i32)
     ffi.lml_test_record(mem.literal("film/box_sensor_splats"), film_camera.check_box_sensor_splats() as i32)
+    ffi.lml_test_record(mem.literal("film/wide_color_output"), check_wide_film.wide_film() as i32)
     ffi.lml_test_record(mem.literal("math/absolute_dot"), abs_dot() as i32)
     ffi.lml_test_record(mem.literal("sampling/fast_owen"), sampling.check_fast_owen() as i32)
     ffi.lml_test_record(mem.literal("spectrum/clamped_pairs"), clamped_spectrum() as i32)

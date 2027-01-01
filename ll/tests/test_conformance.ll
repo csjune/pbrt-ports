@@ -247,6 +247,13 @@ declare i32 @pbrt_parse_scene_file(ptr, ptr)
 declare i32 @pbrt_parse_scene_in_space(ptr, ptr, i32)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 
+declare void @lml_parallel_init(i32)
+declare void @lml_parallel_cleanup()
+declare void @pbrt_film_add_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
+declare i32 @pbrt_scene_write_film(ptr, ptr, float)
+declare i32 @pbrt_image_read_meta(ptr, ptr, ptr)
+declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32)
+
 ; At 8:1 spacing the first 30 splits peel off one point at a time.
 ; The balanced fallback divides the last 16 points at depths 30..33.
 ; Check every CDF midpoint, including right turns above bit 31.
@@ -2156,6 +2163,156 @@ entry:
   ret i1 %ok2
 }
 
+@wide_exr = private unnamed_addr constant [24 x i8] c"build/test_tmp/wide.exr\00"
+@wide_pfm = private unnamed_addr constant [24 x i8] c"build/test_tmp/wide.pfm\00"
+; EXR metadata always uses binary32 chromaticities. Compare the raw
+; words independently of the renderer precision.
+define internal i1 @wide_metadata(ptr %raw) nounwind {
+entry:
+  %mask = load i32, ptr %raw, align 4
+  %flags = and i32 %mask, 23
+  %present = icmp eq i32 %flags, 23
+  %spp.ptr = getelementptr i32, ptr %raw, i64 19
+  %spp = load i32, ptr %spp.ptr, align 4
+  %count = icmp eq i32 %spp, 16
+  %data.ptr = getelementptr i32, ptr %raw, i64 2
+  %display.ptr = getelementptr i32, ptr %raw, i64 6
+  %data = load <4 x i32>, ptr %data.ptr, align 4
+  %display = load <4 x i32>, ptr %display.ptr, align 4
+  %crop.test = icmp eq <4 x i32> %data, <i32 1, i32 1, i32 128, i32 128>
+  %full.test = icmp eq <4 x i32> %display, <i32 0, i32 0, i32 129, i32 129>
+  %crop = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %crop.test)
+  %full = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %full.test)
+  %c0.ptr = getelementptr i32, ptr %raw, i64 10
+  %c0 = load i32, ptr %c0.ptr, align 4
+  %primary0 = icmp eq i32 %c0, 1060454269 ; 0.708
+  %c1.ptr = getelementptr i32, ptr %raw, i64 11
+  %c1 = load i32, ptr %c1.ptr, align 4
+  %primary1 = icmp eq i32 %c1, 1049985286 ; 0.292
+  %c2.ptr = getelementptr i32, ptr %raw, i64 12
+  %c2 = load i32, ptr %c2.ptr, align 4
+  %primary2 = icmp eq i32 %c2, 1043207291 ; 0.17
+  %c3.ptr = getelementptr i32, ptr %raw, i64 13
+  %c3 = load i32, ptr %c3.ptr, align 4
+  %primary3 = icmp eq i32 %c3, 1061947441 ; 0.797
+  %c4.ptr = getelementptr i32, ptr %raw, i64 14
+  %c4 = load i32, ptr %c4.ptr, align 4
+  %primary4 = icmp eq i32 %c4, 1040590045 ; 0.131
+  %c5.ptr = getelementptr i32, ptr %raw, i64 15
+  %c5 = load i32, ptr %c5.ptr, align 4
+  %primary5 = icmp eq i32 %c5, 1027369599 ; 0.046
+  %ok1 = and i1 %present, %count
+  %ok2 = and i1 %ok1, %crop
+  %ok3 = and i1 %ok2, %full
+  %ok4 = and i1 %ok3, %primary0
+  %ok5 = and i1 %ok4, %primary1
+  %ok6 = and i1 %ok5, %primary2
+  %ok7 = and i1 %ok6, %primary3
+  %ok8 = and i1 %ok7, %primary4
+  %ok9 = and i1 %ok8, %primary5
+  ret i1 %ok9
+}
+
+; The CIE XYZ triplet at 555 nm, in linear Rec.2020 (EXR) or sRGB (PFM).
+define internal i1 @wide_pixel(ptr %img, i32 %x, i32 %y, i1 %exr, float %scale) nounwind {
+entry:
+  %v0 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 0)
+  %unit0 = select i1 %exr, float f0x3F059A95, float f0x3DF44F5D
+  %ref0 = fmul float %unit0, %scale
+  %d0 = fsub float %v0, %ref0
+  %err0 = call float @llvm.fabs.f32(float %d0)
+  %ch0 = fcmp olt float %err0, f0x3A83126F
+  %v1 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 0)
+  %unit1 = select i1 %exr, float f0x3FA33919, float f0x3FB0A0E4
+  %ref1 = fmul float %unit1, %scale
+  %d1 = fsub float %v1, %ref1
+  %err1 = call float @llvm.fabs.f32(float %d1)
+  %ch1 = fcmp olt float %err1, f0x3A83126F
+  %v2 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 0)
+  %unit2 = select i1 %exr, float f0xBCE7FF58, float f0xBE2D7BA6
+  %ref2 = fmul float %unit2, %scale
+  %d2 = fsub float %v2, %ref2
+  %err2 = call float @llvm.fabs.f32(float %d2)
+  %ch2 = fcmp olt float %err2, f0x3A83126F
+  %ok1 = and i1 %ch0, %ch1
+  %ok2 = and i1 %ok1, %ch2
+  ret i1 %ok2
+}
+
+define internal i1 @wide_file(ptr %sc, ptr %path, i1 %exr) nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 16
+  %raw = alloca [21 x i32], align 8
+  %saved = call i32 @pbrt_scene_write_film(ptr %sc, ptr %path, float 1.0)
+  %ok = icmp ne i32 %saved, 0
+  br i1 %ok, label %read, label %remove
+read:
+  %loaded = call i32 @pbrt_image_read_meta(ptr %path, ptr %img, ptr %raw)
+  %ready = icmp ne i32 %loaded, 0
+  br i1 %ready, label %size, label %remove
+size:
+  %picture = load %struct.PbrtImage, ptr %img, align 16
+  %w = extractvalue %struct.PbrtImage %picture, 0
+  %h = extractvalue %struct.PbrtImage %picture, 1
+  %c = extractvalue %struct.PbrtImage %picture, 2
+  %width = icmp eq i32 %w, 128
+  %height = icmp eq i32 %h, 128
+  %rgb = icmp eq i32 %c, 3
+  %dims = and i1 %width, %height
+  %shape = and i1 %dims, %rgb
+  br i1 %shape, label %check, label %free
+check:
+  %a = call i1 @wide_pixel(ptr %img, i32 0, i32 0, i1 %exr, float 1.0)
+  %b = call i1 @wide_pixel(ptr %img, i32 127, i32 127, i1 %exr, float 0.5)
+  %dark = call i1 @wide_pixel(ptr %img, i32 0, i32 127, i1 %exr, float 0.0)
+  %corners = and i1 %a, %b
+  %pixels = and i1 %corners, %dark
+  br i1 %exr, label %metadata, label %free
+metadata:
+  %md = call i1 @wide_metadata(ptr %raw)
+  %matches = and i1 %pixels, %md
+  br label %free
+free:
+  %valid = phi i1 [ false, %size ], [ %pixels, %check ], [ %matches, %metadata ]
+  call void @pbrt_image_free(ptr %img)
+  br label %remove
+remove:
+  %result = phi i1 [ false, %entry ], [ false, %read ], [ %valid, %free ]
+  call i32 @lml_fs_remove(ptr %path)
+  ret i1 %result
+}
+
+define internal i1 @wide_color_output() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %filter = alloca %struct.PbrtFilter, align 8
+  call void @pbrt_scene_init(ptr %sc)
+  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  store %struct.PbrtFilter { i32 0, float 0.5, float 0.5, float 0.0, float 0.0 }, ptr %filter, align 8
+  %rc = call i32 @pbrt_film_init(ptr %film, i32 130, i32 130, i32 1, i32 1, i32 129, i32 129, float 4.0, ptr %filter)
+  %ready = icmp ne i32 %rc, 0
+  br i1 %ready, label %samples, label %free
+samples:
+  %space = call ptr @pbrt_colorspace_for_image(i32 3)
+  %slot = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 1
+  store ptr %space, ptr %slot, align 8
+  %swl = insertvalue %struct.SampledWavelengths { <4 x float> splat (float 555.0), <4 x float> poison }, <4 x float> splat (float 1.0), 1
+  call void @pbrt_film_add_sample(ptr %film, i32 1, i32 1, <4 x float> splat (float 1.0), %struct.SampledWavelengths %swl, float 2.0)
+  call void @pbrt_film_add_sample(ptr %film, i32 128, i32 128, <4 x float> splat (float 1.0), %struct.SampledWavelengths %swl, float 1.0)
+  call void @pbrt_film_add_sample(ptr %film, i32 128, i32 128, <4 x float> zeroinitializer, %struct.SampledWavelengths %swl, float 1.0)
+  ; A 128 x 128 crop reaches the parallel row conversion threshold.
+  call void @lml_parallel_init(i32 2)
+  %pfm = call i1 @wide_file(ptr %sc, ptr @wide_pfm, i1 false)
+  %exr = call i1 @wide_file(ptr %sc, ptr @wide_exr, i1 true)
+  call void @lml_parallel_cleanup()
+  %both = and i1 %pfm, %exr
+  br label %free
+free:
+  %result = phi i1 [ false, %entry ], [ %both, %samples ]
+  call void @pbrt_scene_free(ptr %sc)
+  ret i1 %result
+}
+
 @name_deep_bit_trail = private unnamed_addr constant [22 x i8] c"lights/deep_bit_trail\00"
 @name_delta_lights = private unnamed_addr constant [25 x i8] c"integrators/delta_lights\00"
 @name_delta_intervals = private unnamed_addr constant [28 x i8] c"integrators/delta_intervals\00"
@@ -2188,6 +2345,7 @@ entry:
 @name_render_coordinate_system = private unnamed_addr constant [30 x i8] c"core/render_coordinate_system\00"
 @name_render_coordinate_declarations = private unnamed_addr constant [36 x i8] c"core/render_coordinate_declarations\00"
 @name_option_precedence = private unnamed_addr constant [30 x i8] c"integrators/option_precedence\00"
+@name_wide_color_output = private unnamed_addr constant [23 x i8] c"film/wide_color_output\00"
 
 define dso_local void @test_conformance() nounwind {
 entry:
@@ -2288,5 +2446,8 @@ entry:
   %option_precedence = call i1 @option_precedence()
   %option_precedence.ok = zext i1 %option_precedence to i32
   call void @lml_test_record(ptr @name_option_precedence, i32 %option_precedence.ok)
+  %wide_color_output = call i1 @wide_color_output()
+  %wide_color_output.ok = zext i1 %wide_color_output to i32
+  call void @lml_test_record(ptr @name_wide_color_output, i32 %wide_color_output.ok)
   ret void
 }

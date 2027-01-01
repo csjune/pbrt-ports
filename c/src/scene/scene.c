@@ -459,6 +459,7 @@ typedef struct RawImgEntry {
     Float          gamma;
     bool         is_exr;
     bool         keep_for_light;
+    PbrtFileLoc  emission_loc; /* first Shape requiring this image as a distribution */
     CImage       img;
     bool         loaded;
     i32          scene_img_idx; /* index in PbrtScene::owned_light_images, or -1 */
@@ -2030,6 +2031,12 @@ static void cb_shape(void *user, const char *name, const PbrtParamList *params, 
         const char *efn = pbrt_param_get_one_string(pl, "emissionfilename", "");
         if (efn && efn[0] && !m->uv) {
             sh.u.blp.emiss_raw_img_id = cache_reg_raw_img(b, efn, loc, CIMG_ENC_AUTO, PBRT_F(1.0), true);
+            if (sh.u.blp.emiss_raw_img_id < 0) {
+                builder_set_err(b, loc, "Could not register emissionfilename \"%s\".", efn);
+            } else {
+                RawImgEntry *img = &b->raw_imgs[sh.u.blp.emiss_raw_img_id];
+                if (!img->emission_loc.line) img->emission_loc = sh.loc;
+            }
         }
         pushed = true;
     } else if (c_streq(name, "loopsubdiv")) {
@@ -2221,7 +2228,7 @@ static void stream_img_mip_one(i64 idx, StreamImgMipCtx *c) {
     RawImgEntry *ent = &c->raw_imgs[idx];
     ent->loaded = c_image_read_compact(ent->path, ent->enc, ent->gamma, &ent->img);
     if (!ent->loaded) {
-        if (!c->quiet)
+        if (!c->quiet && !ent->emission_loc.line)
             c_eprintf("warning: failed to load image \"%s\"\n", ent->path);
         return;
     }
@@ -3692,6 +3699,23 @@ static bool build_camera(SceneBuilder *b, PbrtScene *s) {
  * 12. Phase 2: Scene Light Storage, Area Lights & Non-Area Lights
  * ============================================================================ */
 
+/* Prepare explicit guides while the builder still owns the images and meshes.
+ * A failure then follows normal scene cleanup, before any BVH is built. */
+static bool prepare_blp_distributions(SceneBuilder *b, const PendingShape *shapes, i32 n) {
+    for (i32 i = 0; i < n; ++i) {
+        const PendingShape *sh = &shapes[i];
+        if (sh->kind != PSHAPE_BLPMESH || sh->u.blp.emiss_raw_img_id < 0) continue;
+        const RawImgEntry *img = &b->raw_imgs[sh->u.blp.emiss_raw_img_id];
+        PbrtBilinearPatchMesh *mesh = sh->u.blp.mesh;
+        mesh->image_dist = pbrt_blp_emission_distribution(&img->img);
+        if (!mesh->image_dist) {
+            builder_set_err(b, sh->loc, "Could not build distribution for emissionfilename \"%s\".", img->path);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void transfer_light_images_to_scene(SceneBuilder *b, PbrtScene *s) {
     i32 n_keep = 0;
     for (i32 i = 0; i < b->n_raw_imgs; ++i)
@@ -3765,10 +3789,7 @@ static i32 emit_diffuse_area_light(const SceneBuilder *b, const PbrtScene *s, Li
                                    const PendingAreaLight *pal, Transform render_from_light,
                                    PbrtLightShape lshape, i32 alpha_tex_id, bool alpha_const_zero,
                                    i32 outside_med) {
-    if (lshape.area <= PBRT_F(0.0)) {
-        pbrt_lshape_destroy(&lshape);
-        return -1;
-    }
+    if (lshape.area <= PBRT_F(0.0)) return -1;
     const PbrtParamList *pl = &pal->params;
     const RGBColorSpace *cs = pal->cs ? pal->cs : pbrt_colorspace_get(PBRT_CS_SRGB);
     bool two_sided = pbrt_param_get_one_bool(pl, "twosided", false);
@@ -4173,25 +4194,6 @@ static i32 resolve_shape_alpha(const SceneBuilder *b, PbrtTextureStore *ts, cons
     return -1;
 }
 
-static PiecewiseConstant2D *build_blp_emission_distrib(const CImage *img) {
-    if (!img || img->width <= 0 || img->height <= 0 || (!img->pixels_f32 && !img->pixels_u8)) return nullptr;
-    i32 w = img->width, h = img->height;
-    Float *vals = (Float *)sys_alloc((usize)w * (usize)h * sizeof(Float));
-    if (!vals) return nullptr;
-    for (i32 y = 0; y < h; ++y) {
-        /* Flip Y to match DiffuseAreaLight lookup */
-        i32 sy = h - 1 - y;
-        for (i32 x = 0; x < w; ++x) {
-            Float v = pbrt_light_image_average(img, (usize)sy * (usize)w + (usize)x);
-            vals[(usize)y * (usize)w + (usize)x] = cf_max(PBRT_F(0.0), v);
-        }
-    }
-    PiecewiseConstant2D *dist = (PiecewiseConstant2D *)sys_alloc_zero(sizeof(PiecewiseConstant2D));
-    if (dist) pbrt_pc2d_init(dist, vals, w, h, (Bounds2f){ { PBRT_F(0.0), PBRT_F(0.0) }, { PBRT_F(1.0), PBRT_F(1.0) } });
-    sys_free(vals);
-    return dist;
-}
-
 static void materialize_trimesh_into_bvh(const SceneBuilder *b, PbrtScene *s,
                                          PbrtBVHBuilder *bvh_b, MeshStoreVec *ms,
                                          LightVec *lv, PbrtTriangleMesh *mesh,
@@ -4273,6 +4275,7 @@ static void materialize_blpmesh_into_bvh(const SceneBuilder *b, PbrtScene *s,
             PbrtLightShape ls = pbrt_lshape_blp(mesh->p[i00], mesh->p[i10],
                                                 mesh->p[i01], mesh->p[i11],
                                                 uvp, np, fi, flip);
+            ls.blp.emission_distrib = mesh->image_dist;
             i32 lid = emit_diffuse_area_light(b, s, lv, pal, xf, ls, alpha_id,
                                               alpha_const_zero, med_out);
             if (lid >= 0) pbrt_bvh_builder_set_prim_area_light(bvh_b, first_prim + (u32)p, lid);
@@ -4481,10 +4484,6 @@ static void materialize_shape(SceneBuilder *b, PbrtScene *s, PendingShape *sh,
     case PSHAPE_BLPMESH: {
         PbrtBilinearPatchMesh *bm = sh->u.blp.mesh;
         sh->u.blp.mesh = nullptr; /* transfer ownership to scene */
-        if (bm && sh->u.blp.emiss_raw_img_id >= 0) {
-            const CImage *eimg = get_scene_light_image(b, s, sh->u.blp.emiss_raw_img_id);
-            if (eimg) bm->image_dist = build_blp_emission_distrib(eimg);
-        }
         materialize_blpmesh_into_bvh(b, s, bvh_b, ms, lv, bm, mat_id, sh->area_light_idx,
                                      med_in, med_out, alpha_id, alpha_zero,
                                      sh->render_from_obj, is_in_proto);
@@ -5027,6 +5026,21 @@ static bool finalize_builder_into_scene(SceneBuilder *b, f64 parse_sec,
     }
 
     load_all_assets_parallel(b, s);
+    bool has_emission_maps = false;
+    for (i32 i = 0; i < b->n_raw_imgs; ++i) {
+        const RawImgEntry *img = &b->raw_imgs[i];
+        if (!img->emission_loc.line) continue;
+        has_emission_maps = true;
+        if (!img->loaded) {
+            builder_set_err(b, img->emission_loc, "Could not read emissionfilename \"%s\".", img->path);
+            goto fail;
+        }
+    }
+    if (has_emission_maps) {
+        if (!prepare_blp_distributions(b, b->world_shapes, b->n_world_shapes)) goto fail;
+        for (i32 i = 0; i < b->n_protos; ++i)
+            if (!prepare_blp_distributions(b, b->protos[i].shapes, b->protos[i].n_shapes)) goto fail;
+    }
     transfer_light_images_to_scene(b, s);
     build_all_textures(b, s);
     build_all_materials(b, s);

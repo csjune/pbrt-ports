@@ -731,6 +731,7 @@ static bool tga_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, f32 g
     out->colorspace   = CIMG_CS_SRGB;
     out->has_alpha    = has_alpha;
     out->alpha_linear = has_alpha;
+    out->texture_only_alpha = has_alpha;
     out->u8_encoding  = enc;
     out->u8_gamma     = gamma;
     out->pixels_f32   = compact ? nullptr : pixels;

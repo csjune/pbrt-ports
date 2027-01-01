@@ -702,6 +702,7 @@ pub fn readTgaMemImpl(allocator: std.mem.Allocator, data: []const u8, enc: ctype
         .colorspace = .srgb,
         .has_alpha = has_alpha,
         .alpha_linear = has_alpha,
+        .texture_only_alpha = has_alpha,
         .u8_encoding = encoding,
         .u8_gamma = gamma,
         .pixels_f32 = if (compact) null else pixels,
@@ -1017,6 +1018,11 @@ test "tga and hdr in-memory decode" {
     try std.testing.expectEqual(@as(f32, 1.0), tga.pixels_f32.?[0]);
     try std.testing.expectEqual(@as(f32, 0.0), tga.pixels_f32.?[1]);
     try std.testing.expectEqual(@as(f32, 1.0), tga.pixels_f32.?[4]);
+
+    const bgra = [_]u8{ 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 0x28, 0, 0, 255, 128 };
+    var rgba = try readTgaMemImpl(alloc, &bgra, .auto, 1, true);
+    defer rgba.deinit(alloc);
+    try std.testing.expect(rgba.texture_only_alpha and rgba.pixels_u8.?[3] == 128);
 
     // Minimal 2x1 flat Radiance RGBE HDR
     const hdr_hdr = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n";

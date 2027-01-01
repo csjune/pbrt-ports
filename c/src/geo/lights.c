@@ -775,29 +775,33 @@ PbrtLightShape pbrt_lshape_blp(Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
     return sh;
 }
 
-void pbrt_lshape_blp_set_image_distrib(PbrtLightShape *sh, const CImage *img) {
-    if (!sh || sh->kind != PBRT_LSHAPE_BLP || !img || img->width <= 0 || img->height <= 0)
-        return;
-    if (sh->blp.owns_distrib && sh->blp.emission_distrib) {
-        pbrt_pc2d_destroy(sh->blp.emission_distrib);
-        sys_free(sh->blp.emission_distrib);
-        sh->blp.emission_distrib = nullptr;
-        sh->blp.owns_distrib = false;
-    }
+PiecewiseConstant2D *pbrt_blp_emission_distribution(const CImage *img) {
+    if (!img || img->width <= 0 || img->height <= 0 || img->n_channels <= 0 ||
+        (!img->pixels_f32 && !img->pixels_u8))
+        return nullptr;
     i32 w = img->width, h = img->height;
-    Float *vals = (Float *)sys_alloc((usize)w * (usize)h * sizeof(Float));
-    /* DiffuseAreaLight::L flips uv.y -> 1 - uv.y, so row y in parametric space maps to h-1-y in image */
+    i32 nc = img->n_channels - (img->texture_only_alpha ? 1 : 0);
+    if (nc <= 0) return nullptr;
+    usize count, bytes;
+    if (ckd_mul(&count, w, h) || ckd_mul(&bytes, count, sizeof(Float)) || bytes > PTRDIFF_MAX)
+        return nullptr;
+    Float *vals = (Float *)sys_alloc(bytes);
+    if (!vals) return nullptr;
+    /* Match Image::FlipY and GetSamplingDistribution. PiecewiseConstant1D
+     * takes the absolute value after averaging all image channels. */
     for (i32 y = 0; y < h; ++y) {
         i32 iy = h - 1 - y;
         for (i32 x = 0; x < w; ++x) {
-            vals[(usize)y * (usize)w + (usize)x] = cimg_pixel_avg(img, x, iy);
+            usize pixel = (usize)iy * (usize)w + (usize)x;
+            Float sum = 0;
+            for (i32 c = 0; c < nc; ++c) sum += light_image_channel(img, pixel, c);
+            vals[(usize)y * (usize)w + (usize)x] = sum / (Float)nc;
         }
     }
     PiecewiseConstant2D *pc = (PiecewiseConstant2D *)sys_alloc_zero(sizeof(PiecewiseConstant2D));
-    pbrt_pc2d_init(pc, vals, w, h, (Bounds2f){ { PBRT_F(0.0), PBRT_F(0.0) }, { PBRT_F(1.0), PBRT_F(1.0) } });
+    if (pc) pbrt_pc2d_init(pc, vals, w, h, (Bounds2f){ { 0, 0 }, { 1, 1 } });
     sys_free(vals);
-    sh->blp.emission_distrib = pc;
-    sh->blp.owns_distrib = true;
+    return pc;
 }
 
 PbrtLightShape pbrt_lshape_sphere(Transform render_from_obj, Float radius,
@@ -847,16 +851,6 @@ PbrtLightShape pbrt_lshape_cylinder(Transform render_from_obj, Float radius,
     sh.cylinder.phimax = pbrt_radians(cf_clamp(phimax_deg, PBRT_F(0.0), PBRT_F(360.0)));
     sh.area = (sh.cylinder.zmax - sh.cylinder.zmin) * radius * sh.cylinder.phimax;
     return sh;
-}
-
-void pbrt_lshape_destroy(PbrtLightShape *sh) {
-    if (!sh) return;
-    if (sh->kind == PBRT_LSHAPE_BLP && sh->blp.owns_distrib && sh->blp.emission_distrib) {
-        pbrt_pc2d_destroy(sh->blp.emission_distrib);
-        sys_free(sh->blp.emission_distrib);
-        sh->blp.emission_distrib = nullptr;
-        sh->blp.owns_distrib = false;
-    }
 }
 
 Bounds3f pbrt_lshape_bounds(const PbrtLightShape *sh) {
@@ -2203,8 +2197,6 @@ void pbrt_light_init_diffuse_area(PbrtLight *l, Transform render_from_light,
         l->has_image = true;
         l->owns_image = take_image_ownership;
         l->image_cs = image_cs ? image_cs : pbrt_colorspace_get(PBRT_CS_SRGB);
-        if (l->shape.kind == PBRT_LSHAPE_BLP && !l->shape.blp.emission_distrib)
-            pbrt_lshape_blp_set_image_distrib(&l->shape, &l->image);
     }
 }
 
@@ -2219,8 +2211,6 @@ void pbrt_light_destroy(PbrtLight *l) {
         pbrt_pc2d_destroy(&l->compensated_distrib);
     if (l->has_portal_distrib)
         pbrt_wpc2d_destroy(&l->portal_distrib);
-    if (l->kind == PBRT_LIGHT_DIFFUSE_AREA)
-        pbrt_lshape_destroy(&l->shape);
     memset(l, 0, sizeof(*l));
 }
 

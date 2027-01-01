@@ -1072,6 +1072,7 @@ const RawImgEntry = struct {
     gamma: Float = 1.0,
     is_exr: bool = false,
     keep_for_light: bool = false,
+    emission_loc: ?FileLoc = null, // first Shape requiring this image as a distribution
     img: codec.Image = .{},
     loaded: bool = false,
     scene_img_idx: i32 = -1,
@@ -2668,6 +2669,12 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
         const efn = pl.getOneString("emissionfilename", "");
         if (efn.len > 0 and mesh.uv == null) {
             emiss_id = b.cacheRegRawImg(efn, loc, .auto, 1.0, true) catch -1;
+            if (emiss_id < 0) {
+                b.setError(loc, "Could not register emissionfilename \"{s}\".", .{efn});
+            } else {
+                const img = &b.raw_imgs.items[@intCast(emiss_id)];
+                if (img.emission_loc == null) img.emission_loc = b.internLoc(loc);
+            }
         }
         payload = .{ .blpmesh = .{ .mesh = mesh, .emiss_raw_img_id = emiss_id } };
     } else if (std.mem.eql(u8, name, "loopsubdiv")) {
@@ -2871,7 +2878,7 @@ fn streamImgMipOne(idx: usize, c: *const StreamImgMipCtx) void {
     const img_res = codec.readImageCompact(c.allocator, ent.path, ent.enc, ent.gamma);
     ent.img = img_res catch {
         ent.loaded = false;
-        if (!c.quiet) {
+        if (!c.quiet and ent.emission_loc == null) {
             var buf: [512]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "warning: failed to load image \"{s}\"\n", .{ent.path}) catch return;
             fs.writeStderr(msg);
@@ -4588,18 +4595,14 @@ fn emitDiffuseAreaLight(
     lv: *std.ArrayList(lights.Light),
     pal: *const PendingAreaLight,
     render_from_light: Transform,
-    lshape_in: lights.LightShape,
+    lshape: lights.LightShape,
     alpha_tex_id: i32,
     alpha_const_zero: bool,
     outside_med: i32,
 ) !i32 {
     const alloc = b.allocator;
-    var lshape = lshape_in;
-    if (!(lshape.area > 0.0)) {
-        lshape.deinit(alloc);
-        return -1;
-    }
-    errdefer lshape.deinit(alloc);
+    if (!(lshape.area > 0.0)) return -1;
+    try lv.ensureUnusedCapacity(alloc, 1);
 
     const pl = &pal.params;
     const cs = pal.cs;
@@ -4622,7 +4625,7 @@ fn emitDiffuseAreaLight(
 
     const scale = computeAreaLightScale(pal, img, img_cs, &L_spec, extra_scale, two_sided, lshape.area);
 
-    var light = try lights.Light.initDiffuseArea(
+    const light = try lights.Light.initDiffuseArea(
         alloc,
         render_from_light,
         lshape,
@@ -4636,12 +4639,8 @@ fn emitDiffuseAreaLight(
         alpha_const_zero,
         outside_med,
     );
-    // Ownership of lshape and L_spec has moved into `light`
     const lid: i32 = @intCast(lv.items.len);
-    lv.append(alloc, light) catch |err| {
-        light.deinit(alloc);
-        return err;
-    };
+    lv.appendAssumeCapacity(light);
     return lid;
 }
 
@@ -5083,33 +5082,6 @@ fn resolveShapeAlpha(b: *const SceneBuilder, ts: *tex.TextureStore, sh: *const P
     return .{};
 }
 
-fn buildBlpEmissionDistrib(allocator: std.mem.Allocator, img: *const codec.Image) !?*const sampling.PiecewiseConstant2D {
-    if (img.width <= 0 or img.height <= 0) return null;
-    if (img.pixels_f32 == null and img.pixels_u8 == null) return null;
-    const w: usize = @intCast(img.width);
-    const h: usize = @intCast(img.height);
-    const vals = try allocator.alloc(Float, w * h);
-    defer allocator.free(vals);
-    for (0..h) |y| {
-        // Flip Y to match DiffuseAreaLight lookup
-        const sy = h - 1 - y;
-        for (0..w) |x| {
-            const v = lights.lightImageAverage(img, sy * w + x);
-            vals[y * w + x] = types.fmax(0.0, v);
-        }
-    }
-    const dist = try allocator.create(sampling.PiecewiseConstant2D);
-    errdefer allocator.destroy(dist);
-    dist.* = try sampling.PiecewiseConstant2D.init(
-        allocator,
-        vals,
-        w,
-        h,
-        .{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) },
-    );
-    return dist;
-}
-
 const TriXformParCtx = struct {
     src_p: []const Float,
     src_n: ?[]const Float,
@@ -5295,7 +5267,8 @@ fn materializeBlpmeshIntoBvh(
             const uv4: ?[4]Vec2 = if (mesh.uv) |uvs| .{ uvs[idx00], uvs[idx10], uvs[idx01], uvs[idx11] } else null;
             const n4: ?[4]Vec3 = if (mesh.n) |ns| .{ ns[idx00], ns[idx10], ns[idx01], ns[idx11] } else null;
             const fi: i32 = if (mesh.face_indices) |fis| fis[p_idx] else 0;
-            const ls = lights.LightShape.blp(mesh.p[idx00], mesh.p[idx10], mesh.p[idx01], mesh.p[idx11], uv4, n4, fi, flip);
+            var ls = lights.LightShape.blp(mesh.p[idx00], mesh.p[idx10], mesh.p[idx01], mesh.p[idx11], uv4, n4, fi, flip);
+            ls.data.blp.emission_distrib = mesh.image_dist;
             const lid = try emitDiffuseAreaLight(b, s, lv, pal, xf, ls, alpha_id, alpha_const_zero, med_out);
             if (lid >= 0) try bvh_b.setPrimAreaLight(alloc, first_prim + @as(u32, @intCast(p_idx)), lid);
         }
@@ -5431,12 +5404,12 @@ fn materializeShape(
         },
         .blpmesh => |*bp| {
             const bm = bp.mesh orelse return;
-            bp.mesh = null; // transfer ownership
             if (bp.emiss_raw_img_id >= 0) {
                 if (getSceneLightImage(b, s, bp.emiss_raw_img_id)) |eimg| {
-                    bm.image_dist = try buildBlpEmissionDistrib(alloc, eimg);
+                    bm.image_dist = try lights.blpEmissionDistribution(alloc, eimg);
                 }
             }
+            bp.mesh = null; // transfer ownership
             try materializeBlpmeshIntoBvh(
                 b,
                 s,
@@ -6057,6 +6030,14 @@ fn finalizeBuilderIntoScene(
         if (out_err) |oe| oe.setError(.{}, "failed to load scene assets ({s})", .{@errorName(err)});
         return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
     };
+    for (b.raw_imgs.items) |img| {
+        if (img.emission_loc) |loc| {
+            if (!img.loaded) {
+                if (out_err) |oe| oe.setError(loc, "Could not read emissionfilename \"{s}\".", .{img.path});
+                return LoadError.InvalidScene;
+            }
+        }
+    }
     transferLightImagesToScene(b, &s) catch return LoadError.OutOfMemory;
     buildAllTextures(b, &s) catch return LoadError.OutOfMemory;
     buildAllMaterials(b, &s) catch return LoadError.OutOfMemory;
@@ -6346,6 +6327,98 @@ test "constant zero alpha removes the area light mask but keeps the primitive ma
         const li = light.sampleLi(lights.LightSampleContext.point(from, 0), Vec2.init(0.25, 0.75), &swl, false, tex.evalAlphaCallback, @ptrCast(&s.textures));
         try t.expectEqual(invisible or visible, li.valid);
         if (li.valid) try t.expect(li.pdf > 0 and li.L[0] > 0);
+    }
+}
+
+test "bilinear emission is independent of the shared shape sampling distribution" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const file = try std.fs.path.join(t.allocator, &.{ dir, "lamp.pbrt" });
+    defer t.allocator.free(file);
+    // Emission varies left to right. The independent shape image has row
+    // averages 3 and -1, so after FlipY the bottom gets 1/4 of the mass.
+    var radiance = [_]f32{ 1, 1, 1, 3, 3, 3 };
+    var guide = [_]f32{ -3, 3, 9, -5, 1, 1 };
+    const names = [_][]const u8{ "lamp.pfm", "guide.pfm" };
+    for (names, 0..) |name, i| {
+        const bytes = try codec.img_pfm.encodePfmMem(t.allocator, &.{
+            .width = if (i == 0) 2 else 1,
+            .height = if (i == 0) 1 else 2,
+            .n_channels = 3,
+            .fmt = .float,
+            .pixels_f32 = if (i == 0) &radiance else &guide,
+        });
+        defer t.allocator.free(bytes);
+        try tmp.dir.writeFile(fs.defaultIo(), .{ .sub_path = name, .data = bytes });
+    }
+    const src =
+        \\WorldBegin
+        \\ReverseOrientation
+        \\AreaLightSource "diffuse" "string filename" "lamp.pfm"
+        \\Shape "bilinearmesh" "point3 P" [0 0 2 2 0 2 0 2 2 2 2 2]
+        \\Shape "bilinearmesh" "point3 P" [0 0 2 2 0 2 0 2 2 2 2 2 4 0 2 4 2 2]
+        \\  "integer indices" [0 1 2 3 1 4 3 5] "string emissionfilename" "guide.pfm"
+        \\Shape "bilinearmesh" "point3 P" [0 0 2 2 0 2 0 2 2 2 2 2]
+        \\  "point2 uv" [1 0 0 0 1 1 0 1] "string emissionfilename" "unused.pfm"
+    ;
+    var perr: ParseError = .{};
+    var s = try loadSceneString(t.allocator, src, file, SceneOverrides.default(), &perr);
+    defer s.deinit();
+    try t.expectEqual(@as(usize, 3), s.blp_meshes.len);
+    try t.expectEqual(@as(usize, 4), s.lights.len);
+    const dist = s.blp_meshes[1].image_dist;
+    try t.expect(dist != null);
+    const swl = SampledWavelengths{ .lambda = .{ 460, 550, 625, 730 } };
+    for (s.lights, 0..) |*light, i| {
+        const guided = i == 1 or i == 2;
+        try t.expect(light.diffuse_area.shape.data.blp.emission_distrib == (if (guided) dist else null));
+        const u = Vec2.init(0.25, if (i == 2) 0.125 else 0.625);
+        const area_pdf: Float = if (i == 1) 0.375 else if (i == 2) 0.125 else 0.25;
+        const le = light.sampleLe(u, Vec2.init(0.5, 0.5), &swl, 0, null, null);
+        try t.expect(le.valid and le.L[0] > 0);
+        try t.expectEqual(@as(Float, if (i == 3) 0.75 else u.x), le.uv_light.x);
+        try t.expectEqual(@as(Float, if (guided) (if (i == 1) 0.75 else 0.25) else u.y), le.uv_light.y);
+        try t.expectEqual(area_pdf, le.pdf_pos);
+        const reverse = light.pdfLePos(le.p_light, le.n_light, le.uv_light, le.ray.d);
+        try t.expectEqual(area_pdf, reverse.pdf_pos);
+
+        const ctx = lights.LightSampleContext.point(Vec3.init(if (i == 2) 3 else 1, 1, 0), 0);
+        const li = light.sampleLi(ctx, u, &swl, false, null, null);
+        try t.expect(li.valid and li.L[0] > 0);
+        // The guided samples have squared distance 4.5. Without a guide,
+        // the density is the reciprocal solid angle of the square.
+        const pdf = if (guided) area_pdf * 4.5 * m.cfSqrt(4.5) / 2 else 1 / (4 * m.cfAtan2(1, 2 * m.cfSqrt(6)));
+        try t.expectApproxEqAbs(pdf, li.pdf, 1e-5);
+        try t.expectApproxEqAbs(pdf, light.pdfLi(ctx, li.wi, false), 1e-5);
+    }
+}
+
+test "missing or damaged emissionfilename reports the shape even for a shared image and discarded UVs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const file = try std.fs.path.join(t.allocator, &.{ dir, "required.pbrt" });
+    defer t.allocator.free(file);
+    const src =
+        \\WorldBegin
+        \\AreaLightSource "diffuse" "string filename" "broken-guide.pfm"
+        \\  Shape "bilinearmesh" "point3 P" [0 0 2 2 0 2 0 2 2 2 2 2]
+        \\    "point2 uv" [0 0 1 0] "string emissionfilename" "broken-guide.pfm"
+    ;
+    for (0..2) |i| {
+        if (i == 1) try tmp.dir.writeFile(fs.defaultIo(), .{ .sub_path = "broken-guide.pfm", .data = "PF\n" });
+        var perr: ParseError = .{};
+        try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, src, file, .{ .quiet = true }, &perr));
+        try t.expectEqualStrings(file, perr.filename());
+        try t.expectEqual(@as(u32, 3), perr.line);
+        try t.expectEqual(@as(u32, 3), perr.column);
+        try t.expect(std.mem.indexOf(u8, perr.message(), "emissionfilename") != null);
+        try t.expect(std.mem.indexOf(u8, perr.message(), "broken-guide.pfm") != null);
     }
 }
 

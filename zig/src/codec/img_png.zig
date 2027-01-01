@@ -1172,6 +1172,7 @@ fn readMemImpl(
         .has_alpha = has_alpha,
         .source_nonopaque_alpha = source_nonopaque_alpha,
         .alpha_linear = has_alpha,
+        .texture_only_alpha = has_alpha and color_type != 6,
         .u8_encoding = if (enc == .auto) .srgb else enc,
         .u8_gamma = @floatCast(gamma),
         .pixels_f32 = pixels_f32,
@@ -1338,7 +1339,7 @@ test "png in-memory round-trip RGBA f32 and compact u8" {
     try std.testing.expectEqual(w, dec_u8.width);
     try std.testing.expectEqual(h, dec_u8.height);
     try std.testing.expectEqual(nc, dec_u8.n_channels);
-    try std.testing.expect(dec_u8.has_alpha);
+    try std.testing.expect(dec_u8.has_alpha and !dec_u8.texture_only_alpha);
     try std.testing.expect(dec_u8.alpha_linear);
     try std.testing.expectEqualSlices(u8, pix, dec_u8.pixels_u8.?);
 
@@ -1418,7 +1419,7 @@ test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     var pal_img = try readMem(alloc, png_buf.items, .srgb, 2.2);
     defer pal_img.deinit(alloc);
     try std.testing.expectEqual(@as(i32, 4), pal_img.n_channels);
-    try std.testing.expect(pal_img.has_alpha);
+    try std.testing.expect(pal_img.has_alpha and pal_img.texture_only_alpha);
     try std.testing.expectEqual(@as(f32, 1.0), pal_img.pixels_f32.?[0]);
     try std.testing.expectEqual(@as(f32, 0.0), pal_img.pixels_f32.?[1]);
     try std.testing.expectEqual(@as(f32, 1.0), pal_img.pixels_f32.?[3]);
@@ -1455,6 +1456,7 @@ test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     var near = try readMemU8(alloc, png_buf.items, .linear, 1.0);
     defer near.deinit(alloc);
     try std.testing.expect(near.source_nonopaque_alpha and near.pixels_f32.?[1] == 1);
+    try std.testing.expect(near.texture_only_alpha);
     // The f32 minimax sRGB curve puts 4029 on the low side of a half-ULP tie.
     var srgb = try readMemU8(alloc, png_buf.items, .srgb, 1.0);
     defer srgb.deinit(alloc);

@@ -65,6 +65,7 @@ typedef struct {
     bool           has_alpha;
     bool           source_nonopaque_alpha; // retained before rounding PNG16 to half
     bool           alpha_linear; // true: channel 3 is linear (e.g. PNG RGBA alpha, matches v4)
+    bool           texture_only_alpha; // v4 ReadTexture keeps this channel, Image::Read drops it
     CImgEncoding   u8_encoding;  // encoding of pixels_u8 color channels when pixels_f32 == nullptr
     f32            u8_gamma;     // gamma exponent when u8_encoding == CIMG_ENC_GAMMA
     f32           *pixels_f32;   // interleaved [y * width * n_channels + x * n_channels + c]

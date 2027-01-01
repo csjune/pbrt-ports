@@ -38,6 +38,7 @@ pub const Image = struct {
     has_alpha: bool = false,
     source_nonopaque_alpha: bool = false, // retained before PNG16 half rounding
     alpha_linear: bool = false, // true: channel 3 is linear (e.g. PNG RGBA alpha, matches v4)
+    texture_only_alpha: bool = false, // v4 ReadTexture keeps this channel, Image::Read drops it
     u8_encoding: ImgEncoding = .auto, // encoding of pixels_u8 color channels when pixels_f32 is null
     u8_gamma: f32 = 1.0,
     pixels_f32: ?[]f32 = null, // interleaved [y * width * n_channels + x * n_channels + c]

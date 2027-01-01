@@ -1059,6 +1059,7 @@ static bool png_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, Float
     out->colorspace   = CIMG_CS_SRGB;
     out->has_alpha    = has_alpha;
     out->alpha_linear = has_alpha;
+    out->texture_only_alpha = has_alpha && color_type != 6;
     out->u8_encoding  = (enc == CIMG_ENC_AUTO) ? CIMG_ENC_SRGB : enc;
     out->u8_gamma     = gamma;
     out->pixels_f32   = pixels;

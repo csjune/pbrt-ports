@@ -115,8 +115,8 @@ typedef struct PbrtLightShape {
             bool                 has_n;
             bool                 has_uv;
             bool                 is_rectangle;
-            PiecewiseConstant2D *emission_distrib; /* optional, for textured BLP lights */
-            bool                 owns_distrib;
+            /* Borrowed from the mesh. Only Shape's emissionfilename sets this. */
+            const PiecewiseConstant2D *emission_distrib;
         } blp;
         struct {
             Transform render_from_obj;
@@ -150,7 +150,7 @@ PbrtLightShape pbrt_lshape_blp(Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
                                const Vec2f *uv4, const Vec3f *n4,
                                i32 face_index, bool reverse_orientation);
 
-void pbrt_lshape_blp_set_image_distrib(PbrtLightShape *sh, const CImage *img);
+PiecewiseConstant2D *pbrt_blp_emission_distribution(const CImage *img);
 
 PbrtLightShape pbrt_lshape_sphere(Transform render_from_obj, Float radius,
                                   Float zmin, Float zmax, Float phimax_deg,
@@ -164,7 +164,6 @@ PbrtLightShape pbrt_lshape_cylinder(Transform render_from_obj, Float radius,
                                     Float zmin, Float zmax, Float phimax_deg,
                                     bool reverse_orientation);
 
-void        pbrt_lshape_destroy(PbrtLightShape *sh);
 Bounds3f    pbrt_lshape_bounds(const PbrtLightShape *sh);
 PbrtDirCone pbrt_lshape_normal_bounds(const PbrtLightShape *sh);
 

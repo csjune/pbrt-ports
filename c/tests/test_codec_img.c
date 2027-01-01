@@ -195,7 +195,7 @@ static void test_png_synthetic_and_encodings(void) {
     CImage img = {};
     EXPECT_TRUE(c_png_read_mem(png, plen, CIMG_ENC_AUTO, 0.0f, &img));
     EXPECT_EQ_I64(img.n_channels, 4);
-    EXPECT_TRUE(img.has_alpha && img.alpha_linear);
+    EXPECT_TRUE(img.has_alpha && img.alpha_linear && !img.texture_only_alpha);
     EXPECT_NEAR_F32(img.pixels_f32[0], 0.2158605f, 1e-5f); // sRGB 128/255 -> linear
     EXPECT_NEAR_F32(img.pixels_f32[3], 128.0f / 255.0f, 1e-6f); // alpha ALWAYS linear!
     c_image_free(&img);
@@ -244,7 +244,7 @@ static void test_png_synthetic_and_encodings(void) {
     png = build_test_png(1, 1, 8, 4, 0, raw_ga, sizeof(raw_ga), nullptr, 0, nullptr, 0, &plen);
     EXPECT_TRUE(c_png_read_mem(png, plen, CIMG_ENC_SRGB, 0.0f, &img));
     EXPECT_EQ_I64(img.n_channels, 2);
-    EXPECT_TRUE(img.has_alpha && img.alpha_linear);
+    EXPECT_TRUE(img.has_alpha && img.alpha_linear && img.texture_only_alpha);
     EXPECT_NEAR_F32(img.pixels_f32[0], 0.2158605f, 1e-5f);
     EXPECT_NEAR_F32(img.pixels_f32[1], 64.0f / 255.0f, 1e-6f);
     c_image_free(&img);
@@ -257,6 +257,7 @@ static void test_png_synthetic_and_encodings(void) {
     png = build_test_png(4, 1, 4, 3, 0, raw_pal, sizeof(raw_pal), plte, 12, trns, 4, &plen);
     EXPECT_TRUE(c_png_read_mem(png, plen, CIMG_ENC_AUTO, 0.0f, &img));
     EXPECT_EQ_I64(img.n_channels, 4);
+    EXPECT_TRUE(img.texture_only_alpha);
     EXPECT_NEAR_F32(img.pixels_f32[0], 1.0f, 1e-6f);
     EXPECT_NEAR_F32(img.pixels_f32[3], 1.0f, 1e-6f);
     EXPECT_NEAR_F32(img.pixels_f32[4 + 1], 1.0f, 1e-6f);
@@ -504,6 +505,7 @@ static void test_pfm_qoi_tga_hdr(void) {
     const char *tmp_tga = "build/test_tmp/pbrt_c_test_out.tga";
     EXPECT_TRUE(sys_write_entire_file(tmp_tga, tga, sizeof(tga)));
     EXPECT_TRUE(c_image_read_compact(tmp_tga, CIMG_ENC_AUTO, 0, &dst));
+    EXPECT_TRUE(dst.texture_only_alpha);
     EXPECT_TRUE(dst.pixels_u8 && !dst.pixels_f32 && dst.pixels_u8[3] == 128 && dst.pixels_u8[15] == 64);
     c_image_free(&dst);
     sys_unlink(tmp_tga);

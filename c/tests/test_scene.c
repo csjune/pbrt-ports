@@ -545,6 +545,92 @@ static void test_area_light_zero_alpha(void) {
     pbrt_scene_destroy(&s);
 }
 
+static void test_bilinear_emission_distribution(void) {
+    /* Emission varies left to right. The independent shape image has row
+     * averages 3 and -1, so after FlipY the bottom gets 1/4 of the mass. */
+    f32 radiance[] = {1, 1, 1, 3, 3, 3}, guide[] = {-3, 3, 9, -5, 1, 1};
+    CImage img = { .width = 2, .height = 1, .n_channels = 3, .fmt = CIMG_FMT_FLOAT, .pixels_f32 = radiance };
+    EXPECT_TRUE(c_pfm_write("build/test_tmp/lamp.pfm", &img));
+    img.width = 1;
+    img.height = 2;
+    img.pixels_f32 = guide;
+    EXPECT_TRUE(c_pfm_write("build/test_tmp/guide.pfm", &img));
+    const char *src =
+        "WorldBegin\nReverseOrientation\n"
+        "AreaLightSource \"diffuse\" \"string filename\" \"lamp.pfm\"\n"
+        "Shape \"bilinearmesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2 2 2 2]\n"
+        "Shape \"bilinearmesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2 2 2 2 4 0 2 4 2 2]\n"
+        "  \"integer indices\" [0 1 2 3 1 4 3 5] \"string emissionfilename\" \"guide.pfm\"\n"
+        "Shape \"bilinearmesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2 2 2 2]\n"
+        "  \"point2 uv\" [1 0 0 0 1 1 0 1] \"string emissionfilename\" \"unused.pfm\"\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene s = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "build/test_tmp/lamp.pbrt", &opts, &s, &err);
+    (void)sys_unlink("build/test_tmp/lamp.pfm");
+    (void)sys_unlink("build/test_tmp/guide.pfm");
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(s.n_blp_meshes, 3);
+    EXPECT_EQ_I64(s.n_lights, 4);
+    if (s.n_blp_meshes != 3 || s.n_lights != 4) { pbrt_scene_destroy(&s); return; }
+
+    const PiecewiseConstant2D *dist = s.blp_meshes[1]->image_dist;
+    EXPECT_TRUE(dist != nullptr);
+    SampledWavelengths swl = { .lambda = {460, 550, 625, 730} };
+    for (i32 i = 0; i < 4; ++i) {
+        const PbrtLight *l = &s.lights[i];
+        bool guided = i == 1 || i == 2;
+        EXPECT_TRUE(l->shape.blp.emission_distrib == (guided ? dist : nullptr));
+        Vec2f u = vec2(PBRT_F(0.25), i == 2 ? PBRT_F(0.125) : PBRT_F(0.625));
+        Float area_pdf = i == 1 ? PBRT_F(0.375) : i == 2 ? PBRT_F(0.125) : PBRT_F(0.25);
+        PbrtLightLeSample le = pbrt_light_sample_le(l, u, vec2(.5f, .5f), &swl, 0, nullptr, nullptr);
+        EXPECT_TRUE(le.valid && le.L[0] > 0);
+        EXPECT_TRUE(le.uv_light.x == (i == 3 ? PBRT_F(0.75) : u.x));
+        EXPECT_TRUE(le.uv_light.y == (guided ? (i == 1 ? PBRT_F(0.75) : PBRT_F(0.25)) : u.y));
+        EXPECT_TRUE(le.pdf_pos == area_pdf);
+        Float pos, dir;
+        pbrt_light_pdf_le_pos(l, le.p_light, le.n_light, le.uv_light, le.ray.d, &pos, &dir);
+        EXPECT_TRUE(pos == area_pdf);
+
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(i == 2 ? 3 : 1, 1, 0), 0);
+        PbrtLightLiSample li = pbrt_light_sample_li(l, ctx, u, &swl, false, nullptr, nullptr);
+        EXPECT_TRUE(li.valid && li.L[0] > 0);
+        /* The guided samples have squared distance 4.5. Without a guide,
+         * the density is the reciprocal solid angle of the square. */
+        Float pdf = guided ? area_pdf * PBRT_F(4.5) * cf_sqrt(PBRT_F(4.5)) / 2
+                           : 1 / (4 * cf_atan2(1, 2 * cf_sqrt(6)));
+        EXPECT_NEAR_F32(li.pdf, pdf, 1e-5f);
+        EXPECT_NEAR_F32(pbrt_light_pdf_li(l, ctx, li.wi, false), pdf, 1e-5f);
+    }
+    pbrt_scene_destroy(&s);
+}
+
+static void test_bilinear_emission_errors(void) {
+    const char *name = "build/test_tmp/required.pbrt";
+    const char *src =
+        "WorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"broken-guide.pfm\"\n"
+        "  Shape \"bilinearmesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2 2 2 2]\n"
+        "    \"point2 uv\" [0 0 1 0] \"string emissionfilename\" \"broken-guide.pfm\"\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    const char *path = "build/test_tmp/broken-guide.pfm";
+    (void)sys_unlink(path);
+    for (int i = 0; i < 2; ++i) {
+        if (i) EXPECT_TRUE(sys_write_entire_file(path, "PF\n", 3));
+        PbrtScene s = {};
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, strlen(src), name, &opts, &s, &err);
+        EXPECT_TRUE(!ok);
+        if (ok) pbrt_scene_destroy(&s);
+        EXPECT_TRUE(err.has_error && err.loc.filename && c_streq(err.loc.filename, name));
+        EXPECT_EQ_I64(err.loc.line, 3);
+        EXPECT_EQ_I64(err.loc.column, 3);
+        EXPECT_TRUE(c_strstr(err.message, "emissionfilename") && c_strstr(err.message, "broken-guide.pfm"));
+    }
+    (void)sys_unlink(path);
+}
+
 /* CPU Disk::Sample and PDF at an oblique point, with the same position
    used for a spot near its penumbra. The reverse PDF retraces a shape. */
 static void test_oblique_disk_and_spot(void) {
@@ -2050,6 +2136,8 @@ int c_main(int argc, char **argv) {
     if (!filter || c_streq(filter, "synth")) {
         TEST_RUN(synthetic_cornell_and_queries);
         TEST_RUN(area_light_zero_alpha);
+        TEST_RUN(bilinear_emission_distribution);
+        TEST_RUN(bilinear_emission_errors);
         TEST_RUN(oblique_disk_and_spot);
         TEST_RUN(connection_transmittance);
         TEST_RUN(camera_matrix_order);

@@ -725,6 +725,31 @@ pub const LightShapeTriangle = struct {
     has_uv: bool = false,
 };
 
+pub fn blpEmissionDistribution(allocator: std.mem.Allocator, img: *const Image) !?*PiecewiseConstant2D {
+    if (img.width <= 0 or img.height <= 0 or img.n_channels <= 0) return null;
+    if (img.pixels_f32 == null and img.pixels_u8 == null) return null;
+    const w: usize = @intCast(img.width);
+    const h: usize = @intCast(img.height);
+    const nc: usize = @intCast(img.n_channels - @as(i32, @intFromBool(img.texture_only_alpha)));
+    if (nc == 0) return null;
+    const vals = try allocator.alloc(Float, w * h);
+    defer allocator.free(vals);
+    // Match Image::FlipY and GetSamplingDistribution. PiecewiseConstant1D
+    // takes the absolute value after averaging all image channels.
+    for (0..h) |y| {
+        const iy = h - 1 - y;
+        for (0..w) |x| {
+            var sum: Float = 0;
+            for (0..nc) |c| sum += lightImageChannel(img, iy * w + x, c);
+            vals[y * w + x] = sum / @as(Float, @floatFromInt(nc));
+        }
+    }
+    const pc = try allocator.create(PiecewiseConstant2D);
+    errdefer allocator.destroy(pc);
+    pc.* = try PiecewiseConstant2D.init(allocator, vals, w, h, .{ .pmin = Vec2.init(0, 0), .pmax = Vec2.init(1, 1) });
+    return pc;
+}
+
 pub const LightShapeBlp = struct {
     p00: Vec3 = .{},
     p10: Vec3 = .{},
@@ -735,8 +760,8 @@ pub const LightShapeBlp = struct {
     has_n: bool = false,
     has_uv: bool = false,
     is_rectangle: bool = false,
+    // Borrowed from the mesh. Only Shape's emissionfilename sets this.
     emission_distrib: ?*const PiecewiseConstant2D = null,
-    owned_distrib: ?*PiecewiseConstant2D = null,
 };
 
 pub const LightShapeSphere = struct {
@@ -946,39 +971,6 @@ pub const LightShape = struct {
         };
     }
 
-    pub fn blpSetImageDistrib(self: *LightShape, allocator: std.mem.Allocator, img: *const Image) !void {
-        if (self.data != .blp or img.width <= 0 or img.height <= 0) return;
-        const b = &self.data.blp;
-        if (b.owned_distrib) |old| {
-            old.deinit(allocator);
-            allocator.destroy(old);
-            b.owned_distrib = null;
-            b.emission_distrib = null;
-        }
-        const w: usize = @intCast(img.width);
-        const h: usize = @intCast(img.height);
-        const vals = try allocator.alloc(Float, w * h);
-        defer allocator.free(vals);
-        // DiffuseAreaLight::L flips uv.y -> 1 - uv.y, so row y in parametric space maps to h-1-y in image.
-        for (0..h) |y| {
-            const iy: i32 = img.height - 1 - @as(i32, @intCast(y));
-            for (0..w) |x| {
-                vals[y * w + x] = imgPixelAvg(img, @intCast(x), iy);
-            }
-        }
-        const pc = try allocator.create(PiecewiseConstant2D);
-        errdefer allocator.destroy(pc);
-        pc.* = try PiecewiseConstant2D.init(
-            allocator,
-            vals,
-            w,
-            h,
-            Bounds2{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) },
-        );
-        b.owned_distrib = pc;
-        b.emission_distrib = pc;
-    }
-
     pub fn sphere(
         render_from_obj: Transform,
         radius: Float,
@@ -1053,18 +1045,6 @@ pub const LightShape = struct {
                 .phimax = phimax,
             } },
         };
-    }
-
-    pub fn deinit(self: *LightShape, allocator: std.mem.Allocator) void {
-        if (self.data == .blp) {
-            if (self.data.blp.owned_distrib) |pc| {
-                pc.deinit(allocator);
-                allocator.destroy(pc);
-                self.data.blp.owned_distrib = null;
-                self.data.blp.emission_distrib = null;
-            }
-        }
-        self.* = .{};
     }
 
     pub fn bounds(self: *const LightShape) Bounds3 {
@@ -3443,9 +3423,9 @@ pub const DiffuseAreaLight = struct {
     medium_id: i32 = -1,
 
     pub fn init(
-        allocator: std.mem.Allocator,
+        _: std.mem.Allocator,
         render_from_light: Transform,
-        shape_in: LightShape,
+        shape: LightShape,
         L_in: SpecParam,
         opt_image: ?*const Image,
         take_image_ownership: bool,
@@ -3458,7 +3438,6 @@ pub const DiffuseAreaLight = struct {
     ) !DiffuseAreaLight {
         var L_emit = L_in;
         L_emit.bake();
-        var shape = shape_in;
         var img_opt: ?Image = null;
         var owns_img = false;
         const resolved_cs = image_cs orelse spec.getColorSpace(.srgb);
@@ -3467,9 +3446,6 @@ pub const DiffuseAreaLight = struct {
             if (img.width > 0 and img.height > 0) {
                 img_opt = img.*;
                 owns_img = take_image_ownership;
-                if (shape.data == .blp and shape.data.blp.emission_distrib == null) {
-                    try shape.blpSetImageDistrib(allocator, img);
-                }
             }
         }
         return .{
@@ -3492,7 +3468,6 @@ pub const DiffuseAreaLight = struct {
         if (self.owns_image) {
             if (self.image) |*im| im.deinit(allocator);
         }
-        self.shape.deinit(allocator);
         self.* = .{};
     }
 
@@ -5597,6 +5572,31 @@ test "UniformInfinite, ImageInfinite (rounded UV + compensated) & PortalImageInf
     try t.expect(pinf.phi(&swl)[0] > 0.0);
 }
 
+test "bilinear sampling averages only the channels returned by Image::Read" {
+    const t = std.testing;
+    var pixels = [_]u8{ 85, 85, 85, 255, 85, 85, 85, 0 };
+    var img = Image{
+        .width = 2,
+        .height = 1,
+        .n_channels = 4,
+        .fmt = .u8,
+        .has_alpha = true,
+        .alpha_linear = true,
+        .u8_encoding = .linear,
+        .pixels_u8 = &pixels,
+    };
+    for ([_]bool{ false, true }) |texture_only| {
+        img.texture_only_alpha = texture_only;
+        const d = (try blpEmissionDistribution(t.allocator, &img)).?;
+        defer {
+            d.deinit(t.allocator);
+            t.allocator.destroy(d);
+        }
+        try t.expectApproxEqAbs(@as(Float, if (texture_only) 1 else 4.0 / 3.0), d.pdf(Vec2.init(0.25, 0.5)), 1e-6);
+        try t.expectApproxEqAbs(@as(Float, if (texture_only) 1 else 2.0 / 3.0), d.pdf(Vec2.init(0.75, 0.5)), 1e-6);
+    }
+}
+
 test "DiffuseAreaLight PDF_Le keeps position density on the back side" {
     const alloc = std.testing.allocator;
     const shape = LightShape.triangle(Vec3.zero(), Vec3.init(2, 0, 0), Vec3.init(0, 2, 0), null, null, 0, false);
@@ -5686,7 +5686,7 @@ test "DiffuseAreaLight: Triangle, Textured BLP, Sphere, Disk, Cylinder, alpha & 
         .colorspace = .srgb,
         .pixels_f32 = &blp_pix,
     };
-    const blp_sh = LightShape.blp(
+    var blp_sh = LightShape.blp(
         Vec3.init(-1, -1, 3),
         Vec3.init(1, -1, 3),
         Vec3.init(-1, 1, 3),
@@ -5696,6 +5696,12 @@ test "DiffuseAreaLight: Triangle, Textured BLP, Sphere, Disk, Cylinder, alpha & 
         0,
         true,
     );
+    const dist = (try blpEmissionDistribution(alloc, &blp_img)).?;
+    defer {
+        dist.deinit(alloc);
+        alloc.destroy(dist);
+    }
+    blp_sh.data.blp.emission_distrib = dist;
     var blp_light = try Light.initDiffuseArea(alloc, Transform.identity(), blp_sh, SpecParam.constant(1.0), &blp_img, false, null, 1.0, true, -1, false, -1);
     defer blp_light.deinit(alloc);
     for (0..32) |_| {

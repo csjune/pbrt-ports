@@ -2544,6 +2544,25 @@ static void test_patch_light_rounding(void) {
     }
 }
 
+static void test_bilinear_emission_channels(void) {
+    u8 pixels[] = {85, 85, 85, 255, 85, 85, 85, 0};
+    CImage img = { .width = 2, .height = 1, .n_channels = 4, .fmt = CIMG_FMT_U8,
+                   .has_alpha = true, .alpha_linear = true, .u8_encoding = CIMG_ENC_LINEAR,
+                   .pixels_u8 = pixels };
+    for (int i = 0; i < 2; ++i) {
+        img.texture_only_alpha = i != 0;
+        PiecewiseConstant2D *d = pbrt_blp_emission_distribution(&img);
+        EXPECT_TRUE(d != nullptr);
+        if (!d) return;
+        EXPECT_NEAR_F32(pbrt_pc2d_pdf(d, vec2(.25f, .5f)), i ? 1 : 4.f / 3, 1e-6f);
+        EXPECT_NEAR_F32(pbrt_pc2d_pdf(d, vec2(.75f, .5f)), i ? 1 : 2.f / 3, 1e-6f);
+        pbrt_pc2d_destroy(d);
+        sys_free(d);
+    }
+    img.width = img.height = INT32_MAX;
+    EXPECT_TRUE(pbrt_blp_emission_distribution(&img) == nullptr);
+}
+
 static void test_area_emission_pdf(void) {
     PbrtLightShape shape = pbrt_lshape_triangle(vec3(0, 0, 0), vec3(2, 0, 0), vec3(0, 2, 0),
                                                 nullptr, nullptr, 0, false);
@@ -2641,8 +2660,8 @@ static void test_diffuse_area_lights(void) {
         pbrt_light_destroy(&l);
     }
 
-    /* B. Bilinear Patch (Rectangle + Textured BLP with PiecewiseConstant2D emission_distrib) */
-    for (i32 textured = 0; textured < 2; ++textured) {
+    /* B. Rectangle with constant, textured, and explicitly importance-sampled emission. */
+    for (i32 textured = 0; textured < 3; ++textured) {
         PbrtLightShape blp = pbrt_lshape_blp(
             vec3(-PBRT_F(1.0), -PBRT_F(0.5), PBRT_F(2.5)),
             vec3( PBRT_F(1.0), -PBRT_F(0.5), PBRT_F(2.5)),
@@ -2655,6 +2674,8 @@ static void test_diffuse_area_lights(void) {
         CImage tex = {};
         if (textured)
             tex = make_synth_image(16, 16, synth_quadrant_img);
+        PiecewiseConstant2D *dist = textured == 2 ? pbrt_blp_emission_distribution(&tex) : nullptr;
+        blp.blp.emission_distrib = dist;
 
         PbrtLight l;
         pbrt_light_init_diffuse_area(&l, xf_identity(), blp, pbrt_spec_param_const(PBRT_F(3.0)),
@@ -2683,6 +2704,10 @@ static void test_diffuse_area_lights(void) {
 
         verify_area_light_le(&l, &swl, 0xD200ULL + (u64)textured);
         pbrt_light_destroy(&l);
+        if (dist) {
+            pbrt_pc2d_destroy(dist);
+            sys_free(dist);
+        }
     }
 
     /* v4 samples the complete unit sphere / concentric disk even on cuts.
@@ -3952,6 +3977,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(triangle_medium_vertex);
     TEST_RUN(curved_area_light_rounding);
     TEST_RUN(patch_light_rounding);
+    TEST_RUN(bilinear_emission_channels);
     TEST_RUN(area_emission_pdf);
     TEST_RUN(diffuse_area_lights);
     TEST_RUN(light_tree_directional_pdf);

@@ -288,6 +288,8 @@ declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32)
 declare <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, ptr)
 declare void @pbrt_sort_edges(ptr, i32)
 
+declare float @pbrt_tri_area(ptr, i32)
+
 ; At 8:1 spacing the first 30 splits peel off one point at a time.
 ; The balanced fallback divides the last 16 points at depths 30..33.
 ; Check every CDF midpoint, including right turns above bit 31.
@@ -3097,6 +3099,134 @@ failed:
   ret i1 false
 }
 
+@emissive_curve_source = private unnamed_addr constant [263 x i8] c"WorldBegin\0AAreaLightSource \22diffuse\22 \22rgb L\22 [1 2 3]\0AShape \22trianglemesh\22 \22point3 P\22 [0 2 0 1 2 0 0 3 0] \22integer indices\22 [0 1 2]\0AShape \22curve\22 \22string type\22 \22flat\22 \22point3 P\22 [0 0 0 1 0 0 2 0 0 3 0 0] \22float width0\22 0.5 \22float width1\22 1 \22integer splitdepth\22 2\0A\00"
+
+; A separate emitter occupies mesh and light zero. Four equal-length
+; segments of the tapered curve must become eight individually lit faces.
+define internal i1 @curve_faces(ptr %sc) nounwind {
+entry:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 9
+  %nmp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 10
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 18
+  %nlp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 19
+  %ncp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 27
+  %meshes = load ptr, ptr %mp, align 8
+  %lights = load ptr, ptr %lp, align 8
+  %nm = load i32, ptr %nmp, align 4
+  %nl = load i32, ptr %nlp, align 4
+  %nc = load i32, ptr %ncp, align 4
+  %m = icmp ne ptr %meshes, null
+  %l = icmp ne ptr %lights, null
+  %two = icmp eq i32 %nm, 2
+  %nine = icmp eq i32 %nl, 9
+  %none = icmp eq i32 %nc, 0
+  %storage = and i1 %m, %l
+  %counts = and i1 %two, %nine
+  %tessellated = and i1 %counts, %none
+  %ready = and i1 %storage, %tessellated
+  br i1 %ready, label %strip, label %failed
+strip:
+  %mesh = getelementptr %struct.PbrtTriMesh, ptr %meshes, i32 1
+  %ntp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i32 0, i32 1
+  %pp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i32 0, i32 2
+  %ip = getelementptr %struct.PbrtTriMesh, ptr %mesh, i32 0, i32 5
+  %bp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i32 0, i32 7
+  %nv = load i32, ptr %mesh, align 4
+  %nt = load i32, ptr %ntp, align 4
+  %points = load ptr, ptr %pp, align 8
+  %indices = load ptr, ptr %ip, align 8
+  %base = load i32, ptr %bp, align 4
+  %ten = icmp eq i32 %nv, 10
+  %eight = icmp eq i32 %nt, 8
+  %first = icmp eq i32 %base, 1
+  %positions = icmp ne ptr %points, null
+  %indexed = icmp ne ptr %indices, null
+  %size = and i1 %ten, %eight
+  %bound = and i1 %size, %first
+  %buffers = and i1 %positions, %indexed
+  %valid = and i1 %buffers, %bound
+  br i1 %valid, label %vertex, label %failed
+vertex:
+  %v = phi i32 [ 0, %strip ], [ %next, %step ]
+  %pair = lshr i32 %v, 1
+  %k = uitofp i32 %pair to float
+  %x = fmul float %k, 0.75
+  %growth = fmul float %k, 0.0625
+  %r = fadd float %growth, 0.25
+  %minus = fneg float %r
+  %right = trunc i32 %v to i1
+  %z = select i1 %right, float %r, float %minus
+  %axis = insertvalue %struct.Vec3f zeroinitializer, float %x, 0
+  %target = insertvalue %struct.Vec3f %axis, float %z, 2
+  %addr = getelementptr %struct.Vec3f, ptr %points, i32 %v
+  %p = load %struct.Vec3f, ptr %addr, align 4
+  %point = call i1 @near3(%struct.Vec3f %p, %struct.Vec3f %target)
+  br i1 %point, label %step, label %failed
+step:
+  %next = add nuw nsw i32 %v, 1
+  %end = icmp eq i32 %next, 10
+  br i1 %end, label %index, label %vertex
+index:
+  %j = phi i32 [ 0, %step ], [ %more, %advance ]
+  %at = getelementptr i32, ptr %indices, i32 %j
+  %idx = load i32, ptr %at, align 4
+  %inside = icmp ult i32 %idx, %nv
+  br i1 %inside, label %advance, label %failed
+advance:
+  %more = add nuw nsw i32 %j, 1
+  %done = icmp eq i32 %more, 24
+  br i1 %done, label %face, label %index
+face:
+  %i = phi i32 [ 0, %advance ], [ %after, %continue ]
+  %slot = add i32 %base, %i
+  %light = getelementptr %struct.PbrtLight, ptr %lights, i32 %slot
+  ; Triangle lights use the integer face index in the p1 slot.
+  %fp = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 7
+  %idp = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 8
+  %type = load i32, ptr %light, align 4
+  %tri = load i32, ptr %fp, align 4
+  %id = load i32, ptr %idp, align 4
+  %area = icmp eq i32 %type, 3
+  %mesh_ok = icmp eq i32 %id, 1
+  %face_ok = icmp eq i32 %tri, %i
+  %after = add nuw nsw i32 %i, 1
+  %edge = lshr i32 %after, 1
+  %side = uitofp i32 %edge to float
+  %delta = fmul float %side, 0.125
+  %width = fadd float %delta, 0.5
+  %expected = fmul float %width, 0.375
+  %actual = call float @pbrt_tri_area(ptr %mesh, i32 %i)
+  %diff = fsub float %actual, %expected
+  %err = call float @llvm.fabs.f32(float %diff)
+  %close = fcmp olt float %err, f0x358637BD
+  %binding = and i1 %mesh_ok, %face_ok
+  %lit = and i1 %area, %close
+  %match = and i1 %binding, %lit
+  br i1 %match, label %continue, label %failed
+continue:
+  %last = icmp eq i32 %after, 8
+  br i1 %last, label %pass, label %face
+pass:
+  ret i1 true
+failed:
+  ret i1 false
+}
+
+define internal i1 @emissive_curve() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i1 @read_scene(ptr %sc, ptr @emissive_curve_source, i32 -1)
+  br i1 %parsed, label %check, label %cleanup
+check:
+  %valid = call i1 @curve_faces(ptr %sc)
+  br label %cleanup
+cleanup:
+  %ok = phi i1 [ false, %entry ], [ %valid, %check ]
+  call void @pbrt_scene_free(ptr %sc)
+  ret i1 %ok
+}
+
 @name_deep_bit_trail = private unnamed_addr constant [22 x i8] c"lights/deep_bit_trail\00"
 @name_delta_lights = private unnamed_addr constant [25 x i8] c"integrators/delta_lights\00"
 @name_delta_intervals = private unnamed_addr constant [28 x i8] c"integrators/delta_intervals\00"
@@ -3142,6 +3272,7 @@ failed:
 @name_measured_azimuth = private unnamed_addr constant [26 x i8] c"material/measured_azimuth\00"
 @name_ordered_edges = private unnamed_addr constant [18 x i8] c"bvh/ordered_edges\00"
 @name_coincident_edges = private unnamed_addr constant [21 x i8] c"bvh/coincident_edges\00"
+@name_emissive_curve = private unnamed_addr constant [22 x i8] c"lights/emissive_curve\00"
 
 define dso_local void @test_conformance() nounwind {
 entry:
@@ -3281,5 +3412,8 @@ entry:
   %coincident_edges = call i1 @ordered_edges(i1 true)
   %coincident_edges.ok = zext i1 %coincident_edges to i32
   call void @lml_test_record(ptr @name_coincident_edges, i32 %coincident_edges.ok)
+  %emissive_curve = call i1 @emissive_curve()
+  %emissive_curve.ok = zext i1 %emissive_curve to i32
+  call void @lml_test_record(ptr @name_emissive_curve, i32 %emissive_curve.ok)
   ret void
 }

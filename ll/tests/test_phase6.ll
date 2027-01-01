@@ -288,9 +288,18 @@ declare void @pbrt_render_wavefront_film(ptr)
 @s_rc_wf_src = private unnamed_addr constant [419 x i8] c"Camera \22realistic\22 \22string lensfile\22 \22test_p6_lens.dat\22 \22float aperturediameter\22 10 \22float focusdistance\22 10\0ASampler \22independent\22 \22integer pixelsamples\22 16\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [ 1.0 1.0 1.0 ]\0AMaterial \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.5 0.3 ]\0ATranslate 0 0 4\0AShape \22sphere\22 \22float radius\22 1.0\0A\00", align 1
 @s_fmt_path = private unnamed_addr constant [23 x i8] c"build/test_p6_fmt.pbrt\00", align 1
 @s_fmt_ply = private unnamed_addr constant [17 x i8] c"build/mesh_1.ply\00", align 1
-@s_fmt_src = private unnamed_addr constant [199 x i8] c"WorldBegin\0AAttributeBegin\0AMaterial \22matte\22 \22rgb reflectance\22 [ 0.5 0.5 0.5 ]\0AMaterial \22glass\22\0AShape \22trianglemesh\22 \22point3 P\22 [ 0 0 0 1 0 0 0 1 0 ] \22integer indices\22 [ 0 1 2 ]\0AAttributeEnd\0AWorldEnd\0A\00", align 1
-@s_diffuse = private unnamed_addr constant [8 x i8] c"diffuse\00", align 1
-@s_dielectric = private unnamed_addr constant [11 x i8] c"dielectric\00", align 1
+@s_fmt_src = private unnamed_addr constant [337 x i8] c"Film \22image\22 \22integer xresolution\22 [ 320 ] \22string filename\22 \22area\22\0AWorldBegin\0AAttributeBegin\0AMaterial \22matte\22 \22rgb reflectance\22 [ 0.5 0.5 0.5 ]\0AMaterial \22glass\22\0AAreaLightSource \22area\22 \22rgb L\22 [ 1 1 1 ]\0AShape \22trianglemesh\22 \22point3 P\22 [ 0 0 0 1 0 0 0 1 0 ] \22integer indices\22 [ 0 1 2 ] \22integer faceIndices\22 [ 17 ]\0AAttributeEnd\0AWorldEnd\0A\00"
+@s_fmt_other = private unnamed_addr constant [64 x i8] c"Film \22image-preview\22\0AWorldBegin\0AAreaLightSource \22area-preview\22\0A\00"
+@s_v3_film = private unnamed_addr constant [13 x i8] c"Film \22image\22\00"
+@s_v3_area = private unnamed_addr constant [23 x i8] c"AreaLightSource \22area\22\00"
+@s_rgb_film = private unnamed_addr constant [11 x i8] c"Film \22rgb\22\00"
+@s_diffuse_area = private unnamed_addr constant [26 x i8] c"AreaLightSource \22diffuse\22\00"
+@s_filename = private unnamed_addr constant [25 x i8] c"\22string filename\22 \22area\22\00"
+@s_face_indices = private unnamed_addr constant [29 x i8] c"\22integer faceIndices\22 [ 17 ]\00"
+@s_other_film = private unnamed_addr constant [21 x i8] c"Film \22image-preview\22\00"
+@s_other_area = private unnamed_addr constant [31 x i8] c"AreaLightSource \22area-preview\22\00"
+@s_diffuse = private unnamed_addr constant [19 x i8] c"Material \22diffuse\22\00"
+@s_dielectric = private unnamed_addr constant [22 x i8] c"Material \22dielectric\22\00"
 @s_worldend = private unnamed_addr constant [9 x i8] c"WorldEnd\00", align 1
 @s_plymesh = private unnamed_addr constant [8 x i8] c"plymesh\00", align 1
 @s_nvdb_path = private unnamed_addr constant [19 x i8] c"build/test_p6.nvdb\00", align 1
@@ -2351,6 +2360,13 @@ entry:
   %r1 = call i32 @pbrt_scene_format_to_buf(ptr @s_fmt_path, i32 1, ptr %buf)
   %kf1 = icmp ne i32 %r1, 0
   call void @p6_check(i1 %kf1)
+  %b1_d = load ptr, ptr %buf, align 8
+  %b1_lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
+  %b1_l = load i32, ptr %b1_lp, align 4
+  %b1_v3_film = call i1 @p6_buf_contains(ptr %b1_d, i32 %b1_l, ptr @s_v3_film)
+  call void @p6_check(i1 %b1_v3_film)
+  %b1_v3_area = call i1 @p6_buf_contains(ptr %b1_d, i32 %b1_l, ptr @s_v3_area)
+  call void @p6_check(i1 %b1_v3_area)
   call void @lml_buf_free(ptr %buf)
 
   %r2 = call i32 @pbrt_scene_format_to_buf(ptr @s_fmt_path, i32 2, ptr %buf)
@@ -2366,6 +2382,18 @@ entry:
   call void @p6_check(i1 %has_dif)
   call void @p6_check(i1 %has_die)
   call void @p6_check(i1 %no_we)
+  %b2_rgb_film = call i1 @p6_buf_contains(ptr %b2_d, i32 %b2_l, ptr @s_rgb_film)
+  call void @p6_check(i1 %b2_rgb_film)
+  %b2_diffuse_area = call i1 @p6_buf_contains(ptr %b2_d, i32 %b2_l, ptr @s_diffuse_area)
+  call void @p6_check(i1 %b2_diffuse_area)
+  %b2_filename = call i1 @p6_buf_contains(ptr %b2_d, i32 %b2_l, ptr @s_filename)
+  call void @p6_check(i1 %b2_filename)
+  %b2_v3_film = call i1 @p6_buf_contains(ptr %b2_d, i32 %b2_l, ptr @s_v3_film)
+  %b2_v3_film_absent = xor i1 %b2_v3_film, true
+  call void @p6_check(i1 %b2_v3_film_absent)
+  %b2_v3_area = call i1 @p6_buf_contains(ptr %b2_d, i32 %b2_l, ptr @s_v3_area)
+  %b2_v3_area_absent = xor i1 %b2_v3_area, true
+  call void @p6_check(i1 %b2_v3_area_absent)
   call void @lml_buf_free(ptr %buf)
 
   %r3 = call i32 @pbrt_scene_format_to_buf(ptr @s_fmt_path, i32 3, ptr %buf)
@@ -2376,6 +2404,8 @@ entry:
   %b3_l = load i32, ptr %b3_lp, align 4
   %has_ply = call i1 @p6_buf_contains(ptr %b3_d, i32 %b3_l, ptr @s_plymesh)
   call void @p6_check(i1 %has_ply)
+  %b3_face_indices = call i1 @p6_buf_contains(ptr %b3_d, i32 %b3_l, ptr @s_face_indices)
+  call void @p6_check(i1 %b3_face_indices)
   call void @lml_buf_free(ptr %buf)
 
   ; Verify --toply actually wrote valid readable build/mesh_0.ply with 1 triangle
@@ -2402,6 +2432,21 @@ entry:
   call void @lml_free(ptr %fUV)
   call void @lml_free(ptr %fI)
 
+  ; Upgrade exact v3 names, preserving unrelated types with the same prefix.
+  %other = call i32 @test_write_scene(ptr @s_fmt_path, ptr @s_fmt_other)
+  %other_ok = icmp ne i32 %other, 0
+  call void @p6_check(i1 %other_ok)
+  %r4 = call i32 @pbrt_scene_format_to_buf(ptr @s_fmt_path, i32 2, ptr %buf)
+  %kf4 = icmp ne i32 %r4, 0
+  call void @p6_check(i1 %kf4)
+  %b4_d = load ptr, ptr %buf, align 8
+  %b4_lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
+  %b4_l = load i32, ptr %b4_lp, align 4
+  %b4_other_film = call i1 @p6_buf_contains(ptr %b4_d, i32 %b4_l, ptr @s_other_film)
+  call void @p6_check(i1 %b4_other_film)
+  %b4_other_area = call i1 @p6_buf_contains(ptr %b4_d, i32 %b4_l, ptr @s_other_area)
+  call void @p6_check(i1 %b4_other_area)
+  call void @lml_buf_free(ptr %buf)
   call void @p6_end()
   ret void
 }

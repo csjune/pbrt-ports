@@ -3,8 +3,12 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use checks.scene_files
 use render.bssrdf
 use render.order
+use render.shapes
+use scene.parser
+use scene.scene
 use std.native as mem
 
 fn close(value: f64, expected: f64) -> bool {
@@ -77,7 +81,58 @@ fn ordered_edges(paired: bool) -> bool {
     return true
 }
 
+// A separate emitter occupies mesh and light zero. Four equal-length
+// segments of the tapered curve must become eight individually lit faces.
+fn curve_faces(sc: rec.PbrtScene) -> bool {
+    if sc.n_meshes != 2 || sc.n_lights != 9 || sc.n_curves != 0 || sc.meshes == 0 || sc.lights == 0 {
+        return false
+    }
+    let mesh = sc.meshes + layout.PBRT_TRI_MESH_SIZE
+    let strip = codec.read_pbrt_tri_mesh(mesh)
+    if strip.n_verts != 10 || strip.n_tris != 8 || strip.area_light_base != 1 || strip.positions == 0 || strip.indices == 0 {
+        return false
+    }
+    var i: i32 = 0
+    while i < 10 {
+        let p = codec.read_vec3f(strip.positions + i as usize * layout.VEC3F_SIZE)
+        let k = (i / 2) as f64
+        let radius = 0.25 + k * 0.0625
+        let z = if (i & 1) == 0 { -radius } else { radius }
+        if !close(p.x as f64, k * 0.75) || p.y != 0.0 || !close(p.z as f64, z) { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < 24 {
+        let vertex = mem.load_i32(strip.indices + i as usize * 4)
+        if vertex < 0 || vertex >= strip.n_verts { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        let light = sc.lights + (strip.area_light_base + i) as usize * layout.PBRT_LIGHT_SIZE
+        // Triangle lights use the integer face index in the p1 slot.
+        if mem.load_i32(light) != 3 || mem.load_i32(light + layout.PBRT_LIGHT_MESH_ID) != 1 ||
+        mem.load_i32(light + layout.PBRT_LIGHT_P1) != i { return false }
+        let width = 0.5 + ((i + 1) / 2) as f64 * 0.125
+        if !close(shapes.tri_area(mesh, i) as f64, width * 0.375) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn emissive_curve() -> bool {
+    let path = mem.literal("build/test_tmp/emissive-curve.pbrt")
+    let input = mem.literal("WorldBegin\nAreaLightSource \"diffuse\" \"rgb L\" [1 2 3]\nShape \"trianglemesh\" \"point3 P\" [0 2 0 1 2 0 0 3 0] \"integer indices\" [0 1 2]\nShape \"curve\" \"string type\" \"flat\" \"point3 P\" [0 0 0 1 0 0 2 0 0 3 0 0] \"float width0\" 0.5 \"float width1\" 1 \"integer splitdepth\" 2\n")
+    if scene_files.write_text(path, input) == 0 { return false }
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let valid = parser.parse_scene_file(path, sc) != 0 && curve_faces(codec.read_pbrt_scene(sc))
+    scene.scene_free(sc)
+    return valid
+}
+
 pub fn run() {
+    ffi.lml_test_record(mem.literal("lights/emissive_curve"), emissive_curve() as i32)
     ffi.lml_test_record(mem.literal("material/measured_azimuth"), measured_azimuth() as i32)
     ffi.lml_test_record(mem.literal("bvh/ordered_edges"), ordered_edges(false) as i32)
     ffi.lml_test_record(mem.literal("bvh/coincident_edges"), ordered_edges(true) as i32)

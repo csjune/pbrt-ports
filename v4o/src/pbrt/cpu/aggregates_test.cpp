@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/colorspace.h>
 #include <pbrt/cpu/aggregates.h>
 #include <pbrt/cpu/bvh_internal.h>
 #include <pbrt/materials.h>
@@ -1076,5 +1077,148 @@ TEST(BVHAggregate, SharedEdgeSplitOrder) {
         };
         check(&bvh, bvhFace);
         check(&kd, kdFace);
+    }
+}
+
+TEST(BVHAggregate, HLBVHUpperSplitOrdersTwoTreelets) {
+    // The highest differing Morton bit orders these triangles by y. The
+    // treelet centroids span more in x, so the upper SAH must split by x.
+    TriangleMesh mesh(Transform(), false, {0, 1, 2, 3, 4, 5},
+                      {{-2, -1, 4}, {1, -1, 4}, {-.5f, 1.5f, 4},
+                       {-1, -1.5f, 4}, {2, -1.5f, 4}, {.5f, 1, 4}},
+                      {}, {}, {}, {31, 41}, Allocator());
+    auto faces = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive left(faces[0], nullptr), right(faces[1], nullptr);
+    for (int limit : {1, 255})
+        for (bool reverse : {false, true}) {
+            std::vector<Primitive> prims = {&left, &right};
+            if (reverse)
+                std::swap(prims[0], prims[1]);
+            BVHAggregate tree(prims, limit, BVHAggregate::SplitMethod::HLBVH);
+            for (Float dx : {0.f, 1.f, -1.f}) {
+                Ray ray({-dx, 0, 0}, {.25f * dx, 0, 1});
+                auto hit = tree.Intersect(ray, Infinity);
+                ASSERT_TRUE(hit.has_value());
+                EXPECT_EQ(4, hit->tHit);
+                EXPECT_EQ(dx < 0 ? 41 : 31, hit->intr.faceIndex);
+                EXPECT_FALSE(tree.IntersectP(ray, NextFloatDown(Float(4))));
+            }
+        }
+}
+
+TEST(BVHAggregate, HLBVHUpperSplitComparesNormalizedCosts) {
+    // The two raw costs differ by one binary32 ULP. Normalization ties
+    // them in binary32 (the first split wins) but keeps them apart in binary64.
+    TriangleMesh mesh(Transform(), false, {0, 1, 2, 3, 4, 5, 6, 7, 8},
+                      {{-2.375f, -2, 4}, {1.625f, -2, 4}, {-.375f, 2, 4},
+                       {-2, -2.625f, 4}, {2, -2.625f, 4}, {0, 1.375f, 4},
+                       {-1.625f, -2, 4}, {2.3750005f, -2, 4}, {.375f, 2, 4}},
+                      {}, {}, {}, {31, 41, 51}, Allocator());
+    auto faces = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive a(faces[0], nullptr), b(faces[1], nullptr), c(faces[2], nullptr);
+    BVHAggregate tree({&a, &b, &c}, 1, BVHAggregate::SplitMethod::HLBVH);
+    auto hit = tree.Intersect(Ray({0, 0, 0}, {0, 0, 1}), Infinity);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(4, hit->tHit);
+    EXPECT_EQ(sizeof(Float) == 4 ? 31 : 41, hit->intr.faceIndex);
+}
+
+TEST(BVHAggregate, LargeShuffledGridPreservesEveryFace) {
+    // A permutation of the grid crosses both Morton treelet boundaries
+    // and the quantized cells of the lower treelets.
+    constexpr int width = 128, count = width * 64;
+    std::vector<Point3f> points;
+    std::vector<int> indices, faces;
+    for (int i = 0; i < count; ++i) {
+        int cell = (i * 4051 + 17) % count;
+        Float x = cell % width, y = cell / width;
+        points.emplace_back(x, y, 4);
+        points.emplace_back(x + .5f, y, 4);
+        points.emplace_back(x, y + .5f, 4);
+        for (int j = 0; j < 3; ++j)
+            indices.push_back(3 * i + j);
+        faces.push_back(cell + 1);
+    }
+    TriangleMesh mesh(Transform(), false, indices, points, {}, {}, {}, faces, Allocator());
+    auto triangles = Triangle::CreateTriangles(&mesh, Allocator());
+    std::vector<SimplePrimitive> storage;
+    for (Shape s : triangles)
+        storage.emplace_back(s, nullptr);
+    std::vector<Primitive> prims;
+    for (auto &p : storage)
+        prims.push_back(&p);
+    for (auto method : {BVHAggregate::SplitMethod::SAH, BVHAggregate::SplitMethod::HLBVH}) {
+        BVHAggregate tree(prims, 4, method);
+        EXPECT_EQ(Bounds3f({0, 0, 4}, {127.5f, 63.5f, 4}), tree.Bounds());
+        for (int i = 0; i < count; ++i) {
+            Ray ray({i % width + .125f, i / width + .125f, 0}, {0, 0, 1});
+            auto hit = tree.Intersect(ray, 4);
+            ASSERT_TRUE(hit.has_value()) << i;
+            ASSERT_EQ(i + 1, hit->intr.faceIndex);
+            ASSERT_EQ(4, hit->tHit);
+            ASSERT_FALSE(tree.IntersectP(ray, NextFloatDown(Float(4))));
+        }
+    }
+}
+
+TEST(Accelerator, FactoriesMatchBruteForce) {
+    // Three depths overlap in projection. Vary both the split method and
+    // the direction of traversal through the overlapping bounding boxes.
+    std::vector<Transform> forward, inverse;
+    for (Float z : {7.f, 3.f, 11.f})
+        for (Float x : {-4.f, 4.f, 0.f}) {
+            forward.push_back(Translate({x, 0, z}));
+            inverse.push_back(Inverse(forward.back()));
+        }
+    std::vector<Sphere> spheres;
+    for (size_t i = 0; i < forward.size(); ++i)
+        spheres.emplace_back(&forward[i], &inverse[i], false, 1, -1, 1, 360);
+    std::vector<SimplePrimitive> storage;
+    for (Sphere &s : spheres)
+        storage.emplace_back(&s, nullptr);
+    std::vector<Primitive> prims;
+    for (auto &p : storage)
+        prims.push_back(&p);
+    for (std::string method : {"sah", "hlbvh", "middle", "equal", "kdtree"}) {
+        bool kd = method == "kdtree";
+        ParsedParameter split(FileLoc{}), limit(FileLoc{});
+        split.type = "string";
+        split.name = "splitmethod";
+        split.AddString(method);
+        limit.type = "integer";
+        limit.name = kd ? "maxprims" : "maxnodeprims";
+        limit.AddInt(1);
+        ParsedParameterVector params;
+        if (!kd)
+            params.push_back(&split);
+        params.push_back(&limit);
+        ParameterDictionary dict(params, RGBColorSpace::sRGB);
+        Primitive tree = CreateAccelerator(kd ? "kdtree" : "bvh", prims, dict);
+        EXPECT_EQ(kd, tree.Is<KdTreeAggregate>());
+        EXPECT_EQ(!kd, tree.Is<BVHAggregate>());
+        EXPECT_TRUE(limit.lookedUp);
+        EXPECT_EQ(!kd, split.lookedUp);
+        EXPECT_EQ(Bounds3f({-5, -1, 2}, {5, 1, 12}), tree.Bounds());
+        for (Float z : {0.f, 5.f, 14.f})
+            for (Float dz : {1.f, -1.f})
+                for (int i = -11; i <= 11; ++i) {
+                    Ray ray({i * .5f, .25f, z}, {0, 0, dz});
+                    Float nearest = Infinity;
+                    for (Primitive p : prims)
+                        if (auto hit = p.Intersect(ray, Infinity))
+                            nearest = std::min(nearest, hit->tHit);
+                    for (Float tMax : {Float(1), Float(4), Infinity}) {
+                        bool expected = nearest != Infinity && nearest <= tMax;
+                        EXPECT_EQ(expected, tree.IntersectP(ray, tMax)) << method;
+                        auto hit = tree.Intersect(ray, tMax);
+                        EXPECT_EQ(expected, hit.has_value()) << method;
+                        if (hit)
+                            EXPECT_EQ(nearest, hit->tHit) << method;
+                    }
+                }
+        if (kd)
+            delete tree.Cast<KdTreeAggregate>();
+        else
+            delete tree.Cast<BVHAggregate>();
     }
 }

@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/colorspace.h>
 #include <pbrt/filters.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/pbrt.h>
@@ -133,4 +134,68 @@ TEST(Filter, Integral) {
 
     for (Filter f : makeFilters(Vector2f(3.4, 2.5)))
         EXPECT_TRUE(approxEqual(f.Integral(), integrateFilter(f))) << f;
+}
+
+TEST(Filter, FactorySupportAndTentQuantiles) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    auto create = [&](const char *name) {
+        return Filter::Create(name, {}, nullptr, Allocator(&arena));
+    };
+    EXPECT_EQ(Vector2f(.5f, .5f), create("box").Radius());
+    EXPECT_EQ(Vector2f(1.5f, 1.5f), create("gaussian").Radius());
+    EXPECT_EQ(Vector2f(2, 2), create("mitchell").Radius());
+    EXPECT_EQ(Vector2f(4, 4), create("sinc").Radius());
+    EXPECT_EQ(Vector2f(2, 2), create("triangle").Radius());
+
+    ParsedParameter x(FileLoc{}), y(FileLoc{});
+    x.type = y.type = "float";
+    x.name = "xradius";
+    x.AddFloat(1.5f);
+    y.name = "yradius";
+    y.AddFloat(2);
+    ParsedParameterVector params;
+    params.push_back(&x);
+    params.push_back(&y);
+    ParameterDictionary dict(params, RGBColorSpace::sRGB);
+    Filter tent = Filter::Create("triangle", dict, nullptr, Allocator(&arena));
+    EXPECT_EQ(Vector2f(1.5f, 2), tent.Radius());
+    EXPECT_EQ(9, tent.Integral());
+    EXPECT_EQ(.75f, tent.Evaluate({.75f, -1}));
+    // Each tail beyond half of the radius has mass 1/8.
+    auto sample = tent.Sample({.125f, .875f});
+    EXPECT_EQ(Point2f(-.75f, 1), sample.p);
+    EXPECT_EQ(1, sample.weight);
+    EXPECT_EQ(Point2f(0, 0), tent.Sample({.5f, .5f}).p);
+}
+
+TEST(Filter, TabulatedWeightsRetainNegativeLobes) {
+    // The proposal density is proportional to the magnitude at each cell
+    // center. Accordingly f / pdf is the signed integral of that magnitude.
+    Vector2f radius(1.5f, 2);
+    MitchellFilter mitchell(radius);
+    LanczosSincFilter sinc(radius);
+    GaussianFilter gaussian(radius);
+    for (Filter filter : {Filter(&mitchell), Filter(&sinc), Filter(&gaussian)}) {
+        auto center = [&](int x, int y) {
+            return Point2f((x + .5f) / 16 - radius.x, (y + .5f) / 16 - radius.y);
+        };
+        double magnitude = 0;
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 48; ++x)
+                magnitude += std::abs(filter.Evaluate(center(x, y))) / 256.;
+        int negative = 0;
+        for (int i = 0; i < 256; ++i) {
+            Point2f u((i + .375f) / 256, ((73 * i) % 256 + .625f) / 256);
+            FilterSample s = filter.Sample(u);
+            ASSERT_LT(std::abs(s.p.x), radius.x);
+            ASSERT_LT(std::abs(s.p.y), radius.y);
+            int x = int((s.p.x + radius.x) * 16);
+            int y = int((s.p.y + radius.y) * 16);
+            Float f = filter.Evaluate(center(x, y));
+            EXPECT_NEAR(f < 0 ? -magnitude : magnitude, s.weight, 3e-6);
+            if (s.weight < 0)
+                ++negative;
+        }
+        EXPECT_EQ(!filter.Is<GaussianFilter>(), negative > 0);
+    }
 }

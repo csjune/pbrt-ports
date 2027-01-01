@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/filters.h>
 #include <pbrt/util/colorspace.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/options.h>
@@ -468,4 +469,148 @@ TEST(ZSobolSampler, EffectiveSampleCountAndOverrides) {
     check(33, 8, false, 8);
     check(33, 0, true, 1);
     check(17, 33, true, 1);
+}
+
+TEST(Sampler, FactoryDefaultsAndIndependentClones) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    for (std::string name : {"halton", "independent", "pmj02bn", "paddedsobol", "sobol",
+                             "stratified", "zsobol"}) {
+        Sampler sampler = Sampler::Create(name, {}, {64, 32}, nullptr, Allocator(&arena));
+        EXPECT_EQ(name == "independent" ? 4 : 16, sampler.SamplesPerPixel()) << name;
+        sampler.StartPixelSample({7, 12}, 3);
+        Point2f pixel = sampler.GetPixel2D();
+        EXPECT_TRUE(pixel.x >= 0 && pixel.x < 1 && pixel.y >= 0 && pixel.y < 1);
+        Float time = sampler.Get1D();
+        EXPECT_TRUE(time >= 0 && time < 1);
+        Sampler clone = sampler.Clone(Allocator(&arena));
+        auto pair = sampler.Get2D();
+        auto one = sampler.Get1D();
+        sampler.StartPixelSample({11, 5}, 1);
+        EXPECT_EQ(pair, clone.Get2D()) << name;
+        EXPECT_EQ(one, clone.Get1D()) << name;
+        clone.StartPixelSample({7, 12}, 3);
+        EXPECT_EQ(pixel, clone.GetPixel2D()) << name;
+        EXPECT_EQ(time, clone.Get1D()) << name;
+    }
+}
+
+TEST(Sampler, StratifiedFactoryCentersEveryCell) {
+    struct RestoreOptions {
+        PBRTOptions saved = *Options;
+        ~RestoreOptions() { *Options = saved; }
+    } restore;
+    pstd::pmr::monotonic_buffer_resource arena;
+    ParsedParameter jitter(FileLoc{});
+    jitter.name = "jitter";
+    jitter.type = "bool";
+    jitter.AddBool(false);
+    ParsedParameterVector params;
+    params.push_back(&jitter);
+    ParameterDictionary dict(params, RGBColorSpace::sRGB);
+    // The sample-count override is factored starting at floor(sqrt(n)).
+    for (Point2i size : {Point2i(5, 3), Point2i(7, 1), Point2i(4, 4)}) {
+        int count = size.x * size.y;
+        Options->pixelSamples = count;
+        Sampler sampler = Sampler::Create("stratified", dict, {64, 32}, nullptr,
+                                          Allocator(&arena));
+        ASSERT_EQ(count, sampler.SamplesPerPixel());
+        std::vector<int> histogram(count);
+        for (int i = 0; i < count; ++i) {
+            sampler.StartPixelSample({7, 9}, i);
+            Point2f p = sampler.GetPixel2D();
+            int x = int(p.x * size.x), y = int(p.y * size.y);
+            ASSERT_TRUE(x >= 0 && x < size.x && y >= 0 && y < size.y);
+            EXPECT_EQ(Point2f((x + Float(.5)) / size.x, (y + Float(.5)) / size.y), p);
+            ++histogram[y * size.x + x];
+        }
+        for (int hits : histogram)
+            EXPECT_EQ(1, hits);
+    }
+}
+
+TEST(Sampler, PaddedSobolFactoryRandomizers) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    struct Mode {
+        const char *name;
+        RandomizeStrategy strategy;
+    };
+    for (Mode mode : {Mode{"none", RandomizeStrategy::None},
+                      Mode{"permutedigits", RandomizeStrategy::PermuteDigits},
+                      Mode{"fastowen", RandomizeStrategy::FastOwen},
+                      Mode{"owen", RandomizeStrategy::Owen}}) {
+        ParsedParameter randomizer(FileLoc{}), seed(FileLoc{});
+        randomizer.type = "string";
+        randomizer.name = "randomization";
+        randomizer.AddString(mode.name);
+        seed.type = "integer";
+        seed.name = "seed";
+        seed.AddInt(71);
+        ParsedParameterVector params;
+        params.push_back(&randomizer);
+        params.push_back(&seed);
+        ParameterDictionary dict(params, RGBColorSpace::sRGB);
+        Sampler sampler = Sampler::Create("paddedsobol", dict, {16, 16}, nullptr,
+                                          Allocator(&arena));
+        PaddedSobolSampler reference(16, mode.strategy, 71);
+        for (int i = 0; i < 16; ++i) {
+            sampler.StartPixelSample({4, 9}, i, 3);
+            reference.StartPixelSample({4, 9}, i, 3);
+            EXPECT_EQ(reference.Get1D(), sampler.Get1D());
+            EXPECT_EQ(reference.Get2D(), sampler.Get2D());
+        }
+    }
+}
+
+TEST(MLTSampler, RejectRestoresEveryStream) {
+    MLTSampler sampler(16, 3, Float(.01), Float(.3), 2);
+    sampler.StartPixelSample({7, 9}, 2, 5);
+    for (int iteration = 0; iteration < 100; ++iteration) {
+        auto before = sampler.DumpState();
+        sampler.StartIteration();
+        for (int stream : {0, 1}) {
+            sampler.StartStream(stream);
+            auto p = sampler.GetPixel2D();
+            Float v = sampler.Get1D();
+            auto u = sampler.Get2D();
+            for (Float x : {p.x, p.y, v, u.x, u.y})
+                ASSERT_TRUE(x >= 0 && x < 1);
+        }
+        EXPECT_NE(before, sampler.DumpState());
+        if (iteration > 0 && iteration % 3 == 0) {
+            sampler.Reject();
+            EXPECT_EQ(before, sampler.DumpState());
+        } else
+            sampler.Accept();
+    }
+}
+
+TEST(MLTSampler, DebugReplayAndCameraDimensionOrder) {
+    struct RestoreOptions {
+        PBRTOptions saved = *Options;
+        ~RestoreOptions() { *Options = saved; }
+    } restore;
+    const std::string state[] = {".125", ".5", ".75", ".25", ".625",
+                                 ".25", ".375", ".875", ".5", ".125"};
+    DebugMLTSampler replay = DebugMLTSampler::Create({state, 10}, 2);
+    Sampler sampler = &replay;
+    BoxFilter filter;
+    Options->disablePixelJitter = false;
+    replay.StartStream(0);
+    auto a = GetCameraSample(sampler, {7, 9}, &filter);
+    EXPECT_EQ(Point2f(7.125, 9.75), a.pFilm);
+    EXPECT_EQ(.625, a.time);
+    EXPECT_EQ(Point2f(.375, .5), a.pLens);
+    EXPECT_EQ(1, a.filterWeight);
+    replay.StartStream(1);
+    EXPECT_EQ(Point2f(.5, .25), sampler.GetPixel2D());
+    EXPECT_EQ(.25, sampler.Get1D());
+    EXPECT_EQ(Point2f(.875, .125), sampler.Get2D());
+    Options->disablePixelJitter = true;
+    replay.StartStream(0);
+    auto b = GetCameraSample(sampler, {7, 9}, &filter);
+    EXPECT_EQ(Point2f(7.5, 9.5), b.pFilm);
+    EXPECT_EQ(.5, b.time);
+    EXPECT_EQ(Point2f(.5, .5), b.pLens);
+    EXPECT_EQ(1, b.filterWeight);
+    EXPECT_EQ(10, replay.GetNextIndex());
 }

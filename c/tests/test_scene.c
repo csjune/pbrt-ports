@@ -2644,6 +2644,47 @@ static void test_portal_default_illuminant(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_curve_prototype_and_translated_instances(void) {
+    static const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n"
+        "WorldBegin\n"
+        "Shape \"curve\" \"string type\" \"cylinder\" \"integer splitdepth\" 0 \"float width\" 0.25 \"point3 P\" [-0.75 0 2 -0.25 0 2 0.25 0 2 0.75 0 2]\n"
+        "ObjectBegin \"strand\"\n"
+        "Shape \"curve\" \"string type\" \"cylinder\" \"integer splitdepth\" 0 \"float width\" 0.25 \"point3 P\" [-0.75 0 2 -0.25 0 2 0.25 0 2 0.75 0 2]\n"
+        "ObjectEnd\n"
+        "AttributeBegin\n"
+        "Translate 4 0 3\n"
+        "ObjectInstance \"strand\"\n"
+        "AttributeEnd\n"
+        "Translate -4 0 1\n"
+        "ObjectInstance \"strand\"\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "strand.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok && !err.has_error);
+    if (!ok) return;
+    EXPECT_TRUE(scene.n_blas == 1 && scene.n_instances == 2);
+    const Vec3f centers[] = {{0, 0, 2}, {4, 0, 5}, {-4, 0, 3}};
+    for (usize i = 0; i < ARRAY_LEN(centers); ++i) {
+        Vec3f p = centers[i];
+        Ray ray = ray_make(vec3(p.x, 0, 0), vec3(0, 0, 1), 0, -1);
+        SurfaceInteraction si;
+        Float t;
+        EXPECT_TRUE(!pbrt_scene_intersect_p(&scene, ray, p.z - PBRT_F(0.25), 0));
+        bool hit = pbrt_scene_intersect(&scene, ray, p.z + PBRT_F(0.25), 0, &si, &t);
+        EXPECT_TRUE(hit);
+        if (hit) {
+            EXPECT_TRUE(t == p.z && si.p.x == p.x && si.p.y == p.y && si.p.z == p.z);
+            EXPECT_TRUE(si.uv.x == PBRT_F(0.5) && si.uv.y == PBRT_F(0.5));
+        }
+        ray.o.y = PBRT_F(0.25);
+        EXPECT_TRUE(!pbrt_scene_intersect_p(&scene, ray, 10, 0));
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
@@ -2651,6 +2692,7 @@ int c_main(int argc, char **argv) {
     c_printf("=== P4-B C23 Scene Builder, Asset Loader & Real-Scene Test Suite ===\n");
 
     if (!filter || c_streq(filter, "synth")) {
+        TEST_RUN(curve_prototype_and_translated_instances);
         TEST_RUN(portal_default_illuminant);
         TEST_RUN(zsobol_integer_sample_count);
         TEST_RUN(sampler_quick_override_order);

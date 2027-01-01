@@ -1233,6 +1233,53 @@ static void test_upgrade_uber_specular(void) {
     pbrt_format_target_destroy(st);
 }
 
+static void large_string_array_cb(void *user, const char *name, const PbrtParamList *pl, PbrtFileLoc loc) {
+    u32 *calls = user;
+    ++*calls;
+    EXPECT_TRUE(c_streq(name, "sphere") && loc.line == *calls);
+    u32 count = 0;
+    const char *const *tags = pbrt_param_get_strings(pl, "tags", &count);
+    if (*calls == 1) {
+        EXPECT_TRUE(tags && count == 17);
+        if (!tags || count != 17) return;
+        char expected[16384];
+        for (int i = 0; i < 17; ++i) {
+            memset(expected, 'A' + i, sizeof(expected));
+            EXPECT_TRUE(strlen(tags[i]) == sizeof(expected) && memcmp(tags[i], expected, sizeof(expected)) == 0);
+        }
+        EXPECT_TRUE(pbrt_param_get_one_float(pl, "radius", -1) == 2);
+    } else {
+        EXPECT_TRUE(tags && count == 1 && c_streq(tags[0], "after"));
+        EXPECT_TRUE(pbrt_param_get_one_float(pl, "radius", -1) == 3);
+    }
+    EXPECT_TRUE(!pbrt_param_has_unused(pl, nullptr));
+}
+
+static void test_large_string_array_and_following_directive(void) {
+    static const char prefix[] = "Shape \"sphere\" \"string tags\" [";
+    static const char suffix[] = "] \"float radius\" 2\nShape \"sphere\" \"string tags\" \"after\" \"float radius\" 3\n";
+    const usize len = sizeof(prefix) - 1 + 17 * (16384 + 3) + sizeof(suffix) - 1;
+    char *src = sys_alloc(len + 1);
+    EXPECT_TRUE(src != nullptr);
+    if (!src) return;
+    memcpy(src, prefix, sizeof(prefix) - 1);
+    char *p = src + sizeof(prefix) - 1;
+    for (int i = 0; i < 17; ++i) {
+        *p++ = ' ';
+        *p++ = '"';
+        memset(p, 'A' + i, 16384);
+        p += 16384;
+        *p++ = '"';
+    }
+    memcpy(p, suffix, sizeof(suffix));
+    u32 calls = 0;
+    PbrtParserTarget target = { .user = &calls, .on_shape = large_string_array_cb };
+    PbrtParseError err = {};
+    EXPECT_TRUE(pbrt_parse_string(src, len, "tags.pbrt", &target, &err));
+    EXPECT_TRUE(!err.has_error && calls == 2);
+    sys_free(src);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     if (argc > 1 && c_streq(argv[1], "--stdin")) {
@@ -1252,6 +1299,7 @@ int c_main(int argc, char **argv) {
     }
     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT PBRT-v4 Lexer & Parser Tests ===\n");
+    TEST_RUN(large_string_array_and_following_directive);
     TEST_RUN(lexer_lookahead_and_empty_input);
     TEST_RUN(cli_hex_float_and_range);
     TEST_RUN(vector2_typed_pairs);

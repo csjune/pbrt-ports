@@ -4322,3 +4322,57 @@ test "upgrading uber removes a zero specular lobe and retains roughness otherwis
     try std.testing.expect(parseString(std.testing.allocator, src, "upgrade.pbrt", &target, &err));
     try std.testing.expectEqualStrings(expected, fmt.output());
 }
+
+test "seventeen large strings survive parameter growth, the following directive and release of the input" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const Capture = struct {
+        allocator: std.mem.Allocator,
+        saved: [2]ParamList = .{ .{}, .{} },
+        calls: usize = 0,
+        failed: bool = false,
+
+        fn onShape(u: ?*anyopaque, name: []const u8, pl: *const ParamList, loc: FileLoc) void {
+            const c: *@This() = @ptrCast(@alignCast(u.?));
+            if (c.calls >= 2 or !std.mem.eql(u8, "sphere", name) or loc.line != c.calls + 1) {
+                c.failed = true;
+                return;
+            }
+            c.saved[c.calls] = pl.cloneToArena(c.allocator) catch {
+                c.failed = true;
+                return;
+            };
+            c.calls += 1;
+        }
+    };
+    var cap = Capture{ .allocator = arena.allocator() };
+    var target = ParserTarget{ .user = &cap, .on_shape = Capture.onShape };
+    var err = ParseError{};
+    {
+        var src: std.ArrayList(u8) = .empty;
+        defer src.deinit(alloc);
+        try src.appendSlice(alloc, "Shape \"sphere\" \"string tags\" [");
+        for (0..17) |i| {
+            try src.appendSlice(alloc, " \"");
+            try src.appendNTimes(alloc, @intCast('A' + i), 16384);
+            try src.append(alloc, '"');
+        }
+        try src.appendSlice(alloc, "] \"float radius\" 2\nShape \"sphere\" \"string tags\" \"after\" \"float radius\" 3\n");
+        try t.expect(parseString(alloc, src.items, "tags.pbrt", &target, &err));
+        @memset(src.items, 0);
+    }
+    try t.expect(!err.has_error and !cap.failed);
+    try t.expectEqual(2, cap.calls);
+    const tags = cap.saved[0].getStrings("tags") orelse return error.TestUnexpectedResult;
+    try t.expectEqual(17, tags.len);
+    for (tags, 0..) |tag, i| {
+        try t.expectEqual(16384, tag.len);
+        try t.expect(std.mem.allEqual(u8, tag, @intCast('A' + i)));
+    }
+    try t.expectEqual(@as(Float, 2), cap.saved[0].getOneFloat("radius", -1));
+    try t.expectEqualStrings("after", cap.saved[1].getOneString("tags", ""));
+    try t.expectEqual(@as(Float, 3), cap.saved[1].getOneFloat("radius", -1));
+    for (&cap.saved) |*pl| try t.expect(pl.firstUnused() == null);
+}

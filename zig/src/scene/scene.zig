@@ -8006,3 +8006,37 @@ test "portal without an image or L uses the active color space illuminant" {
         }
     }
 }
+
+test "a curve and its translated instances share one prototype and keep midpoint coordinates" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+        \\WorldBegin
+        \\Shape "curve" "string type" "cylinder" "integer splitdepth" 0 "float width" 0.25 "point3 P" [-0.75 0 2 -0.25 0 2 0.25 0 2 0.75 0 2]
+        \\ObjectBegin "strand"
+        \\Shape "curve" "string type" "cylinder" "integer splitdepth" 0 "float width" 0.25 "point3 P" [-0.75 0 2 -0.25 0 2 0.25 0 2 0.75 0 2]
+        \\ObjectEnd
+        \\AttributeBegin
+        \\Translate 4 0 3
+        \\ObjectInstance "strand"
+        \\AttributeEnd
+        \\Translate -4 0 1
+        \\ObjectInstance "strand"
+    ;
+    var scene = try loadSceneString(t.allocator, src, "strand.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expectEqual(1, scene.blas_list.len);
+    try t.expectEqual(2, scene.n_instances);
+    const centers = [_]Vec3{ Vec3.init(0, 0, 2), Vec3.init(4, 0, 5), Vec3.init(-4, 0, 3) };
+    for (centers) |p| {
+        var ray = Ray.init(Vec3.init(p.x, 0, 0), Vec3.init(0, 0, 1), 0, -1);
+        try t.expect(!scene.intersectP(ray, p.z - 0.25));
+        const hit = scene.intersect(ray, p.z + 0.25) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(p.z, hit.t_hit);
+        try t.expectEqual(p, hit.si.p);
+        try t.expectEqual(@as(Float, 0.5), hit.si.uv.x);
+        try t.expectEqual(@as(Float, 0.5), hit.si.uv.y);
+        ray.o.y = 0.25;
+        try t.expect(!scene.intersectP(ray, 10));
+    }
+}

@@ -3015,3 +3015,51 @@ test "EXR float and half ZIP round-trip with metadata and chromaticities" {
     defer dec_custom.deinit(alloc);
     try t.expectEqual(ctypes.ImgColorSpace.dci_p3, dec_custom.colorspace);
 }
+
+test "EXR PXR24 resets deltas across channels and subsampled scanlines" {
+    const t = std.testing;
+    const channels = [_]ExrChannel{
+        .{ .pixel_type = EXR_PT_HALF, .x_sampling = 2, .y_sampling = 2 },
+        .{ .pixel_type = EXR_PT_FLOAT, .x_sampling = 2 },
+        .{ .pixel_type = EXR_PT_UINT, .x_sampling = 2, .y_sampling = 2 },
+    };
+    // Each pair is a byte plane of two successive deltas, most significant first.
+    // Only FLOAT is sampled on row -1. Row 0 starts a new predictor per channel.
+    const planes = [_]u8{
+        0xbf, 0x80, 0x12, 0x6e, 0x34, 0x22, // FLOAT, row -1
+        0x3c, 0xfc, 0x00, 0x01, // HALF
+        0x3f, 0xff, 0x80, 0xc0, 0x00, 0x00, // FLOAT
+        0xff, 0x12, 0xff, 0x34, 0xff, 0x56, 0xfe, 0x7a, // UINT
+    };
+    const compressed = try deflate.zlibCompress(t.allocator, &planes, 6);
+    defer t.allocator.free(compressed);
+    var pixels: [28]u8 = undefined;
+    try t.expect(exrPxr24Decompress(t.allocator, compressed, &pixels, &channels, -2, 4, -1, 2));
+    try t.expectEqual(@as(u32, 0xbf123400), rdU32(&pixels));
+    try t.expectEqual(@as(u32, 0x3f805600), rdU32(pixels[4..]));
+    try t.expectEqual(@as(u16, 0x3c00), rdU16(pixels[8..]));
+    try t.expectEqual(@as(u16, 0x3801), rdU16(pixels[10..]));
+    try t.expectEqual(@as(f32, 1), rdF32(pixels[12..]));
+    try t.expectEqual(@as(f32, 0.75), rdF32(pixels[16..]));
+    try t.expectEqual(@as(u32, 0xfffffffe), rdU32(pixels[20..]));
+    try t.expectEqual(@as(u32, 0x12345678), rdU32(pixels[24..]));
+}
+
+test "EXR chroma impulse reconstructs both axes at an odd data window origin" {
+    const t = std.testing;
+    var samples: [15 * 15]f32 = @splat(0);
+    samples[7 * 15 + 7] = 1;
+    var plane: [31 * 31]f32 = undefined;
+    try exrUpsampleChromaPlane(t.allocator, &samples, 15, 15, 31, 31, 2, 2, -15, 3, &plane);
+    // The original even samples survive. The intervening pixels have the
+    // separable OpenEXR reconstruction kernel out to distance 13.
+    const response = [_]f32{
+        1, 0.627123, 0, -0.186077, 0, 0.087929, 0, -0.043159,
+        0, 0.019597, 0, -0.007540, 0, 0.002128, 0, 0,
+    };
+    for (plane, 0..) |actual, i| {
+        const dx = @abs(@as(i32, @intCast(i % 31)) - 15);
+        const dy = @abs(@as(i32, @intCast(i / 31)) - 15);
+        try t.expectApproxEqAbs(response[dx] * response[dy], actual, 1e-7);
+    }
+}

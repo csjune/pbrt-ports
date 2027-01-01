@@ -6118,3 +6118,24 @@ test "point sources scale intensity before inverse-square falloff" {
         }
     }
 }
+
+test "clipped sphere light skips the nearer root and rejects missing directions" {
+    const t = std.testing;
+    const center = Vec3.init(2, -3, 4);
+    const shape = LightShape.sphere(Transform.translate(center), 1, -0.5, 0.5, 90, true);
+    const x = Vec3.init(1, 0, 0);
+    const hit = shape.intersect(Ray.init(center.sub(x.scale(3)), x, 0, -1));
+    try t.expect(hit.hit);
+    try t.expectApproxEqAbs(@as(Float, 4), hit.t, 2e-6);
+    try t.expectEqual(center.add(x), hit.p);
+    try t.expectEqual(x.neg(), hit.n);
+    try t.expectEqual(@as(Float, 0), hit.uv.x);
+    try t.expectApproxEqAbs(@as(Float, 0.5), hit.uv.y, 1e-6);
+
+    // At the center, distance and absolute cosine are both one. This band
+    // covers a quarter turn and has unit height, so its area is pi / 2.
+    const ctx = LightSampleContext.point(center, 0);
+    try t.expectApproxEqAbs(@as(Float, 2 / types.pi), shape.pdfFromCtx(ctx, x), 1e-6);
+    try t.expectEqual(@as(Float, 0), shape.pdfFromCtx(ctx, x.neg()));
+    try t.expectEqual(@as(Float, 0), shape.pdfFromCtx(ctx, Vec3.init(0, 0, 1)));
+}

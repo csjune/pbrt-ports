@@ -10,32 +10,41 @@ from unittest.mock import patch
 import zlib
 
 import outputs
+from check_film_cli import check_bdpt_films
 
 
-def exr(kind='rgb', bits=32, *, compressed=True, scale=1, missing='', empty=''):
-    """Encode a minimal one-block EXR with a different ramp in each channel."""
+def exr(kind='rgb', bits=32, *, compressed=True, scale=1, missing='', empty='', crop=None):
+    """Encode a single ZIP block with channel ramps or a cropped RGB scanline."""
     def attr(key, type_name, data):
         return key + b'\0' + type_name + b'\0' + struct.pack('<I', len(data)) + data
 
     names = [c for c in outputs.CHANNELS[kind] if c != missing]
     entry = struct.pack('<iiii', 1 if bits == 16 else 2, 0, 1, 1)
     channels = b''.join(name.encode() + b'\0' + entry for name in names) + b'\0'
-    window = struct.pack('<4i', 0, 0, 15, 7)
+    window = (0, 0, 15, 7) if crop is None else (1, 2, 4, 2)
+    display = window if crop is None else (0, 0, 5, 5)
     header = (struct.pack('<II', 20000630, 2) + attr(b'channels', b'chlist', channels)
               + attr(b'compression', b'compression', b'\x03')
-              + attr(b'dataWindow', b'box2i', window) + attr(b'displayWindow', b'box2i', window))
+              + attr(b'dataWindow', b'box2i', struct.pack('<4i', *window))
+              + attr(b'displayWindow', b'box2i', struct.pack('<4i', *display)))
+    if crop is not None and bits == 32:
+        header += attr(b'chromaticities', b'chromaticities', struct.pack(
+            '<8f', .708, .292, .170, .797, .131, .046, .31273, .32902))
     if kind == 'spectral':
         header += (attr(b'spectralLayoutVersion', b'string', b'1.0')
                    + attr(b'emissiveUnits', b'string', b'W.m^-2.sr^-1'))
     header += b'\0'
     fmt = '<e' if bits == 16 else '<f'
-    raw = b''.join(struct.pack(fmt, 0 if name == empty else (i + 1 + y + x / 100) * scale)
-                   for y in range(8) for i, name in enumerate(names) for x in range(16))
+    if crop is None:
+        raw = b''.join(struct.pack(fmt, 0 if name == empty else (i + 1 + y + x / 100) * scale)
+                       for y in range(8) for i, name in enumerate(names) for x in range(16))
+    else:
+        raw = b''.join(struct.pack(fmt, v) for v in crop)
     payload = raw
     if compressed:
         planes = raw[::2] + raw[1::2]
         payload = zlib.compress(planes[:1] + bytes((b - a + 128) & 255 for a, b in zip(planes, planes[1:])))
-    return header + struct.pack('<Qii', len(header) + 8, 0, len(payload)) + payload
+    return header + struct.pack('<Qii', len(header) + 8, window[1], len(payload)) + payload
 
 
 def report(name, fp64):
@@ -75,6 +84,41 @@ class OutputTests(unittest.TestCase):
                 self.file.write_bytes(data)
                 with self.assertRaisesRegex(ValueError, message):
                     outputs.read_exr(self.file, kind, 32)
+
+    def test_bdpt_crop_and_strategy_reconstruction(self):
+        def render(argv, *, cwd, timeout, capture_output):
+            scene = argv[-1].read_text()
+            if '"integer maxdepth" 0' in scene:
+                edge = '"bool visualizestrategies" true' in scene
+                row = [4, 4, 2, 0] if edge else [4] * 4
+                argv[-2].write_bytes(exr(bits=16, crop=row * 3, compressed=False))
+                if fault == 'miss' and edge:
+                    row[2] = 4
+                (cwd / 'bdpt_d00_s00_t02.exr').write_bytes(exr(bits=16, crop=row * 3))
+            else:
+                argv[-2].write_bytes(exr(crop=[3] * 12))
+                direct = 3 if fault == 'empty' else 1
+                splats = [3 - direct] * 12
+                if fault == 'sum':
+                    splats[-1] += .01
+                if fault == 'nan':
+                    splats[0] = float('nan')
+                (cwd / 'bdpt_d01_s01_t02.exr').write_bytes(exr(crop=[direct] * 12))
+                image = exr(crop=splats)
+                if fault == 'space':
+                    image = image.replace(struct.pack('<f', .708), struct.pack('<f', .64), 1)
+                (cwd / 'bdpt_d01_s02_t01.exr').write_bytes(image)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch('check_film_cli.subprocess.run', side_effect=render):
+            fault = None
+            check_bdpt_films('pbrt', self.file.parent)
+            for fault, error in [('miss', 'single strategy'), ('sum', 'channel value'),
+                                 ('empty', 'camera splats'), ('nan', 'non-finite'),
+                                 ('space', 'color spaces differ')]:
+                with self.subTest(fault=fault), TemporaryDirectory() as tmp:
+                    with self.assertRaisesRegex(ValueError, error):
+                        check_bdpt_films('pbrt', Path(tmp))
 
     def test_mse_counts_values_and_precision(self):
         for fp64 in (False, True):

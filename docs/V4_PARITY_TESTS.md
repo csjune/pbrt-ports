@@ -279,9 +279,16 @@ for C, Zig, LL and Minst to check one-based columns and the shutter and lens
 diagnostics. The [Minst motion checks](../tools/check_minst_motion.py) also
 test shutter timing, wavefront rendering and the EXR projection matrices.
 
-The `BDPT.VisualizationMatchesFilm` unit test in [v4o](../v4o/src/pbrt/cpu/integrators_test.cpp)
-and the reference fork renders a cropped image at depth zero. The single
-strategy must reproduce the main image in both `visualizeweights` and
+The [shared film check](../tools/check_film_cli.py) exercises BDPT strategy
+images on all eight CPU implementations. It reads the EXR pixels independently
+of the renderer, using a separate directory for each set of diagnostic files.
+It covers the same cases as `BDPT.VisualizationMatchesFilm` in the reference
+fork, [v4o](../v4o/src/pbrt/cpu/integrators_test.cpp) and
+[cpp](../cpp/src/pbrt/cpu/integrators_test.cpp), as well as the
+[C# tests](../cs/tests/Pbrt.Tests/BdptVisualizationTests.cs).
+
+At depth zero, the only contributing strategy must reproduce the cropped
+main image in both `visualizeweights` and
 `visualizestrategies` mode. A partially covered emitter checks that misses
 still count toward the filter weight. A point light and diffuse receiver
 exercise the two strategies at depth one. Their weighted images must sum

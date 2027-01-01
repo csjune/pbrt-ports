@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Film precision, EXR metadata and SPPM output checks shared across ports."""
+"""Film precision, EXR metadata, BDPT and SPPM output checks shared across ports."""
 
 import argparse
 import math
@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import zlib
 
 from check_sppm import command, decode_pfm, render
 
@@ -39,6 +40,130 @@ def attributes(image):
         offset = size_at + 4 + size
         attrs[name] = data[size_at+4:offset]
     return attrs
+
+
+def scanlines(image, attrs, size):
+    """Read the one ZIP scanline block used by these fixtures, including the raw fallback."""
+    data = image.read_bytes()
+    pos = 8
+    for key, value in attrs.items():
+        # Skip each name, type, size and value in header order.
+        pos = data.index(0, pos + len(key) + 1) + 5 + len(value)
+    offset, y, count = struct.unpack_from('<Qii', data, pos + 1)
+    y0 = struct.unpack('<4i', attrs[b'dataWindow'])[1]
+    if (data[pos] or offset != pos + 9 or y != y0 or count != len(data) - offset - 8
+            or not 0 < count <= size):
+        raise ValueError(f'{image.name}: invalid EXR chunk')
+    payload = data[offset + 8:]
+    if count == size:
+        return payload
+    decoder = zlib.decompressobj()
+    decoded = bytearray(decoder.decompress(payload, size + 1))
+    if not decoder.eof or decoder.unused_data or len(decoded) != size:
+        raise ValueError(f'{image.name}: invalid EXR ZIP size')
+    # Undo the biased delta predictor, then interleave the even and odd bytes.
+    for i in range(1, size):
+        decoded[i] = (decoded[i] + decoded[i - 1] - 128) & 255
+    raw = bytearray(size)
+    raw[::2], raw[1::2] = decoded[:size // 2], decoded[size // 2:]
+    return raw
+
+
+def check_rec2020(chromaticities):
+    xy = struct.unpack('<8f', chromaticities)
+    ref = (0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.31273, 0.32902)
+    if not all(abs(x - y) < 6e-6 for x, y in zip(xy, ref)):
+        raise ValueError(f'Wrong Rec. 2020 chromaticities: {xy}')
+
+
+def bdpt_pixels(image, half):
+    """Decode the 4-by-1 crop as planar B, G, R without a color conversion."""
+    attrs = attributes(image)
+    entry = struct.pack('<i4xii', 1 if half else 2, 1, 1)
+    channels = b''.join(c + b'\0' + entry for c in (b'B', b'G', b'R')) + b'\0'
+    expected = {b'channels': channels, b'compression': b'\x03',
+                b'dataWindow': struct.pack('<4i', 1, 2, 4, 2),
+                b'displayWindow': struct.pack('<4i', 0, 0, 5, 5)}
+    for key, value in expected.items():
+        if attrs.get(key) != value:
+            raise ValueError(f'{image.name}: wrong {key.decode()}')
+    fmt = struct.Struct('<12e' if half else '<12f')
+    values = fmt.unpack(scanlines(image, attrs, fmt.size))
+    if not all(map(math.isfinite, values)):
+        raise ValueError(f'{image.name}: non-finite BDPT contribution')
+    # The reference omits the optional attribute for the default sRGB space.
+    return values, attrs.get(b'chromaticities')
+
+
+def check_bdpt_films(renderer, root):
+    """Each strategy writes a fixed filename, so isolate every invocation."""
+    def run(name, source, half):
+        work = root / name
+        work.mkdir()
+        src, dst = work / 'scene.pbrt', work / 'main.exr'
+        src.write_text(source, encoding='ascii')
+        result = subprocess.run([*command(renderer), '--nthreads', '1', '--outfile', dst, src],
+                                cwd=work, capture_output=True, timeout=30)
+        if result.returncode:
+            raise ValueError(f'{name}: exit {result.returncode}, stderr={result.stderr[-512:]!r}')
+        main, chroma = bdpt_pixels(dst, half)
+        if not half:
+            if chroma is None:
+                raise ValueError('No chromaticities for the Rec. 2020 film')
+            check_rec2020(chroma)
+
+        def strategy(path):
+            pixels, space = bdpt_pixels(work / path, half)
+            if space != chroma:
+                raise ValueError(f'{path}: strategy and main film color spaces differ')
+            return pixels
+
+        return main, strategy
+
+    # At depth zero the only strategy has unit MIS weight. Camera samples
+    # that miss the emitter still count towards the filter denominator.
+    for option, kernel, edge in [('visualizeweights', 'box', 10),
+                                 ('visualizestrategies', 'gaussian', 0)]:
+        main, strategy = run(option, f'''
+Film "rgb" "integer xresolution" 6 "integer yresolution" 6 "integer pixelbounds" [1 5 2 3]
+PixelFilter "{kernel}" "float xradius" 1.25 "float yradius" 1.25
+Camera "orthographic"
+Sampler "sobol" "integer pixelsamples" 128
+Integrator "bdpt" "integer maxdepth" 0 "bool {option}" true
+WorldBegin
+AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
+Shape "trianglemesh" "point3 P" [-10 -10 2  {edge} -10 2  {edge} 10 2  -10 10 2]
+    "integer indices" [0 2 1 0 3 2]
+''', half=True)
+        white, _, gray, black = main[4:8]  # green channel
+        if white <= 0 or (edge == 0 and not (0 < gray < white and black == 0)):
+            raise ValueError(f'{option}: unexpected emitter coverage {main[4:8]}')
+        if strategy('bdpt_d00_s00_t02.exr') != main:
+            raise ValueError(f'{option}: the single strategy differs from the main film')
+
+    # At depth one, camera samples and light-to-camera splats reconstruct
+    # the same weighted image even with a different ISO and color space.
+    main, strategy = run('weighted', '''
+ColorSpace "rec2020"
+Film "rgb" "integer xresolution" 6 "integer yresolution" 6 "integer pixelbounds" [1 5 2 3]
+    "bool savefp16" false "float iso" 240
+PixelFilter "gaussian"
+Camera "orthographic"
+Sampler "sobol" "integer pixelsamples" 256
+Integrator "bdpt" "integer maxdepth" 1 "bool visualizeweights" true
+WorldBegin
+LightSource "point" "point3 from" [0 0 0.5] "rgb I" [1 0.7 0.4]
+Material "diffuse"
+Shape "trianglemesh" "point3 P" [-1 -1 1  1 -1 1  1 1 1  -1 1 1]
+    "integer indices" [0 2 1 0 3 2]
+''', half=False)
+    direct = strategy('bdpt_d01_s01_t02.exr')
+    splats = strategy('bdpt_d01_s02_t01.exr')
+    if direct[5] <= 0 or splats[5] <= 0:  # second pixel, green channel
+        raise ValueError('BDPT needs both direct lighting and camera splats')
+    for i, value in enumerate(main):
+        if abs(direct[i] + splats[i] - value) > 1e-6 * max(1, abs(value)):
+            raise ValueError(f'BDPT channel value {i}: {direct[i]} + {splats[i]} != {value}')
 
 
 def check_camera_failures(renderer, root, cases, column):
@@ -232,6 +357,7 @@ def check_spectral_sppm(renderer, tmp, require_location=False, timeout=30):
 
 def check(renderer, tmp, imgtool=None, *, require_location=False):
     check_pfm_precision(renderer, tmp)
+    check_bdpt_films(renderer, tmp)
     check_spectral_sppm(renderer, tmp, require_location)
     scene = tmp / 'in.pbrt'
     expected = b''.join(c + b'\0' + struct.pack('<i4xii', 2, 1, 1)
@@ -254,9 +380,7 @@ def check(renderer, tmp, imgtool=None, *, require_location=False):
     attrs = attributes(out)
     assert struct.unpack('<4i', attrs[b'dataWindow']) == (2, 1, 10, 6)
     assert struct.unpack('<4i', attrs[b'displayWindow']) == (0, 0, 15, 11)
-    xy = struct.unpack('<8f', attrs[b'chromaticities'])
-    ref = (0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.31273, 0.32902)
-    assert all(abs(x-y) < 6e-6 for x, y in zip(xy, ref)), xy
+    check_rec2020(attrs[b'chromaticities'])
     seconds, = struct.unpack('<f', attrs[b'renderTimeSeconds'])
     assert math.isfinite(seconds) and seconds >= 0
     assert struct.unpack('<i', attrs[b'samplesPerPixel']) == (2,)
@@ -287,4 +411,4 @@ if __name__ == '__main__':
                 continue
             check(exe.resolve(), Path(root), args.imgtool.resolve() if args.imgtool else None,
                   require_location=args.require_sppm_location)
-        print('PASS: PFM precision, SPPM output and RGB EXR metadata:', exe)
+        print('PASS: PFM precision, BDPT films, SPPM output and RGB EXR metadata:', exe)

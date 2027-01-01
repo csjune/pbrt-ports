@@ -7,10 +7,9 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_film_cli import SCENE, attributes
+from check_film_cli import SCENE, attributes, scanlines
 from check_function import CASES, FILM
 from check_render_parity import check_feature_response
 from check_sppm import command
@@ -26,32 +25,6 @@ CHANNELS = {
         RelativeVariance.R RelativeVariance.G RelativeVariance.B'''.split()),
     'spectral': sorted('R G B S0.440,000nm S0.520,000nm S0.600,000nm S0.680,000nm'.split()),
 }
-
-
-def scanlines(image, attrs, size):
-    """Read the one ZIP scanline block used by these fixtures, including the raw fallback."""
-    data = image.read_bytes()
-    pos = 8
-    for key, value in attrs.items():
-        # Skip each name, type, size and value in header order.
-        pos = data.index(0, pos + len(key) + 1) + 5 + len(value)
-    offset, y, count = struct.unpack_from('<Qii', data, pos + 1)
-    if (data[pos] or offset != pos + 9 or y != 0 or count != len(data) - offset - 8
-            or not 0 < count <= size):
-        raise ValueError(f'{image.name}: invalid EXR chunk')
-    payload = data[offset + 8:]
-    if count == size:
-        return payload
-    decoder = zlib.decompressobj()
-    decoded = bytearray(decoder.decompress(payload, size + 1))
-    if not decoder.eof or decoder.unused_data or len(decoded) != size:
-        raise ValueError(f'{image.name}: invalid EXR ZIP size')
-    # Undo the biased delta predictor, then interleave the even and odd bytes.
-    for i in range(1, size):
-        decoded[i] = (decoded[i] + decoded[i - 1] - 128) & 255
-    raw = bytearray(size)
-    raw[::2], raw[1::2] = decoded[:size // 2], decoded[size // 2:]
-    return raw
 
 
 def read_exr(image, kind, bits):

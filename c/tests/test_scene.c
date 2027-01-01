@@ -2227,6 +2227,41 @@ static void test_iss37_illuminance_and_area_illuminant(void) {
  * Main Entry Point (Zero-CRT c_main)
  * ============================================================================ */
 
+static void test_unknown_color_space_preserves_selection(void) {
+    static const struct { const char *directives; PbrtColorSpaceId id; } cases[] = {
+        { "ColorSpace \"no-such-space\"", PBRT_CS_SRGB },
+        { "ColorSpace \"rec2020\"\nColorSpace \"no-such-space\"", PBRT_CS_REC2020 },
+        { "ColorSpace \"DCI-P3\"\nColorSpace \"no-such-space\"", PBRT_CS_DCI_P3 },
+        { "ColorSpace \"DCIP3\"\nColorSpace \"no-such-space\"", PBRT_CS_DCI_P3 },
+        { "ColorSpace \"no-such-space\"\nColorSpace \"ACES2065-1\"", PBRT_CS_ACES2065_1 },
+        { "ColorSpace \"Rec2020\"\nColorSpace \"no-such-space\"\nColorSpace \"sRGB\"", PBRT_CS_SRGB },
+    };
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        char src[256];
+        c_snprintf(src, sizeof(src),
+            "%s\nFilm \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+            "ColorSpace \"srgb\"\nWorldBegin\n", cases[i].directives);
+        PbrtScene scene = {};
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, strlen(src), "colors.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(ok && !err.has_error);
+        if (!ok) continue;
+        EXPECT_EQ_I64(scene.color_space->id, cases[i].id);
+        pbrt_scene_destroy(&scene);
+    }
+
+    // A malformed directive is still a syntax error.
+    const char bad[] = "ColorSpace \"rec2020\"\nColorSpace unquoted\nWorldBegin\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    EXPECT_TRUE(!pbrt_scene_build_string(bad, sizeof(bad) - 1, "bad.pbrt", &opts, &scene, &err));
+    EXPECT_TRUE(err.has_error && c_strstr(err.message, "expected quoted string"));
+    EXPECT_EQ_I64(err.loc.line, 2);
+    pbrt_scene_destroy(&scene);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
@@ -2234,6 +2269,7 @@ int c_main(int argc, char **argv) {
     c_printf("=== P4-B C23 Scene Builder, Asset Loader & Real-Scene Test Suite ===\n");
 
     if (!filter || c_streq(filter, "synth")) {
+        TEST_RUN(unknown_color_space_preserves_selection);
         TEST_RUN(synthetic_cornell_and_queries);
         TEST_RUN(area_light_zero_alpha);
         TEST_RUN(bilinear_emission_distribution);

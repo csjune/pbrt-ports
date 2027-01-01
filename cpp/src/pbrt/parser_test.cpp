@@ -4,10 +4,14 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/cameras.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/parser.h>
+#include <pbrt/samplers.h>
+#include <pbrt/scene.h>
 #include <pbrt/textures.h>
 #include <pbrt/pbrt.h>
+#include <pbrt/util/colorspace.h>
 #include <pbrt/util/mesh.h>
 #include <pbrt/util/pstd.h>
 
@@ -427,3 +431,51 @@ TEST(PLY, WriteReadMixedTriQuadFaceIndices) {
     EXPECT_EQ((std::vector<int>{7, 8, 9, 9}), mesh.triFaceIndices);
 }
 
+
+TEST(Parser, UnknownColorSpaceKeepsTheActiveSpace) {
+    BasicScene scene;
+    BasicSceneBuilder builder(&scene);
+    ParseString(&builder, R"(
+        ColorSpace "unknown-before-film"
+        Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        WorldBegin
+        ColorSpace "ReC2020"
+        Attribute "shape" "rgb Kd" [.5 .5 .5]
+        ColorSpace "unknown-after-rec2020"
+        Shape "sphere"
+        AttributeBegin
+            ColorSpace "dci-p3"
+            ColorSpace "unknown-after-dci-p3"
+            Shape "sphere"
+        AttributeEnd
+        Shape "sphere"
+        ColorSpace "srgb"
+        Shape "sphere" "rgb c" [.5 .5 .5]
+    )");
+    scene.GetCamera();
+    scene.GetSampler();
+    EXPECT_EQ(RGBColorSpace::sRGB, scene.filmColorSpace);
+    ASSERT_EQ(4u, scene.shapes.size());
+    const RGBColorSpace *expected[] = {RGBColorSpace::Rec2020, RGBColorSpace::DCI_P3,
+                                       RGBColorSpace::Rec2020, RGBColorSpace::sRGB};
+    for (int i = 0; i < 4; ++i) {
+        const auto &dict = scene.shapes[i].parameters;
+        EXPECT_EQ(expected[i], dict.ColorSpace());
+        // The inherited attribute keeps its own color space even when a
+        // later directive changes the space for explicit shape parameters.
+        int inherited = 0, local = 0;
+        for (const ParsedParameter *p : dict.GetParameterVector()) {
+            if (p->name == "Kd") {
+                ++inherited;
+                EXPECT_TRUE(p->mayBeUnused);
+                EXPECT_EQ(RGBColorSpace::Rec2020, p->colorSpace);
+            } else if (p->name == "c") {
+                ++local;
+                EXPECT_FALSE(p->mayBeUnused);
+                EXPECT_EQ(nullptr, p->colorSpace);
+            }
+        }
+        EXPECT_EQ(1, inherited);
+        EXPECT_EQ(i == 3 ? 1 : 0, local);
+    }
+}

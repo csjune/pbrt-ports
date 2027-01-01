@@ -461,7 +461,7 @@ const RGBColorSpace *pbrt_colorspace_find(const char *name) {
     if (streq_ci(name, "dci-p3") || streq_ci(name, "dcip3")) return &g_colorspaces[PBRT_CS_DCI_P3];
     if (streq_ci(name, "rec2020")) return &g_colorspaces[PBRT_CS_REC2020];
     if (streq_ci(name, "aces2065-1")) return &g_colorspaces[PBRT_CS_ACES2065_1];
-    return &g_colorspaces[PBRT_CS_SRGB];
+    return nullptr;
 }
 
 RGBSigmoidPoly pbrt_rgb2spec_lookup(const RGBColorSpace *cs, Vec3f rgb) {

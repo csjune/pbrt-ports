@@ -710,6 +710,7 @@ done:
 @k_hlbvh = private unnamed_addr constant [6 x i8] c"hlbvh\00", align 1
 
 @k_emissionfilename = private unnamed_addr constant [17 x i8] c"emissionfilename\00", align 1
+@err_unknown_color_space = private unnamed_addr constant [23 x i8] c": color space unknown\0A\00", align 1
 @err_ply = private unnamed_addr constant [22 x i8] c"Cannot read PLY file \00", align 1
 @missing_ply_name = private unnamed_addr constant [19 x i8] c"<missing filename>\00", align 1
 @err_patch_image = private unnamed_addr constant [43 x i8] c"Cannot read bilinearmesh emissionfilename \00", align 1
@@ -9998,10 +9999,67 @@ ok:
   ret i32 1
 }
 
+; The lexer also emits a string at EOF without a closing quote. Only
+; recover unknown names in complete string tokens. Walk back to the
+; opening quote so comments between the directive and the name are ignored.
+define internal i1 @color_space_string_valid(ptr %src, i64 %start, i64 %end) nounwind memory(argmem: read) {
+entry:
+  %last = sub i64 %end, 1
+  %lastp = getelementptr i8, ptr %src, i64 %last
+  %ch = load i8, ptr %lastp, align 1
+  %quoted = icmp eq i8 %ch, 34
+  br i1 %quoted, label %scan, label %invalid
+scan:
+  %pos = phi i64 [ %last, %entry ], [ %prev, %next ]
+  %p = getelementptr i8, ptr %src, i64 %pos
+  %c = load i8, ptr %p, align 1
+  %closing = icmp eq i64 %pos, %last
+  br label %slashes
+slashes:
+  %begin = phi i64 [ %pos, %scan ], [ %prev, %slashes ]
+  %prev = sub i64 %begin, 1
+  %q = getelementptr i8, ptr %src, i64 %prev
+  %before = load i8, ptr %q, align 1
+  %slash = icmp eq i8 %before, 92
+  br i1 %slash, label %slashes, label %classify
+classify:
+  %count = sub i64 %pos, %begin
+  %escaped = trunc i64 %count to i1
+  br i1 %escaped, label %escape, label %plain
+escape:
+  br i1 %closing, label %invalid, label %decode
+decode:
+  switch i8 %c, label %invalid [
+    i8 34, label %next
+    i8 39, label %next
+    i8 98, label %next
+    i8 102, label %next
+    i8 110, label %next
+    i8 114, label %next
+    i8 116, label %next
+  ]
+plain:
+  switch i8 %c, label %next [
+    i8 0, label %invalid
+    i8 10, label %invalid
+    i8 34, label %quote
+  ]
+quote:
+  br i1 %closing, label %next, label %valid
+next:
+  %more = icmp sge i64 %prev, %start
+  br i1 %more, label %scan, label %invalid
+valid:
+  ret i1 true
+invalid:
+  ret i1 false
+}
+
 define internal i32 @parse_stream(ptr %ctx, ptr %path, i32 %depth) nounwind {
 entry:
   %bad_resource = alloca ptr, align 8
   %shape_location = alloca ptr, align 8
+  %cs_location = alloca ptr, align 8
   %ply_cursor = alloca [3 x i64], align 8
   %imp_saved_st = alloca %struct.PbrtGfxState, align 16
   %opt_iv = alloca i64, align 8
@@ -11291,17 +11349,39 @@ do_acc:
 
 ; --- ColorSpace ---
 do_cs:
+  %cs_posp = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 2
+  %cs_pos = load i64, ptr %cs_posp, align 8
+  %cs_start = sub i64 %cs_pos, 10
   %cs_k = call i32 @pbrt_lex_peek(ptr %lex)
   %cs_is_s = icmp eq i32 %cs_k, 2
   br i1 %cs_is_s, label %cs_eat, label %tok_loop
 cs_eat:
   %cs_name = call ptr @consume_string_arena(ptr %lex, ptr %arena)
+  %cs_read = icmp ne ptr %cs_name, null
+  br i1 %cs_read, label %cs_lookup, label %cleanup_fail
+cs_lookup:
   %cs_named = call ptr @pbrt_colorspace_get_named(ptr %cs_name)
+  %cs_found = icmp ne ptr %cs_named, null
+  br i1 %cs_found, label %cs_set, label %cs_unknown
+cs_set:
   %st_cs = call ptr @cur_state(ptr %ctx)
   %cs_current = getelementptr %struct.PbrtGfxState, ptr %st_cs, i64 0, i32 9
   store ptr %cs_named, ptr %cs_current, align 8
-  %cs_found = icmp ne ptr %cs_named, null
-  br i1 %cs_found, label %reset_arena, label %cleanup_fail
+  br label %reset_arena
+cs_unknown:
+  %cs_end = load i64, ptr %cs_posp, align 8
+  %cs_src = load ptr, ptr %lex, align 8
+  %cs_closed = call i1 @color_space_string_valid(ptr %cs_src, i64 %cs_pos, i64 %cs_end)
+  br i1 %cs_closed, label %cs_report, label %cleanup_fail
+cs_report:
+  %cs_length = sub i64 %cs_end, %cs_start
+  store ptr null, ptr %cs_location, align 8
+  %cs_saved = call i1 @keep_directive_location_from(ptr %cs_location, ptr %path, ptr %lex, i64 %cs_length, ptr %ply_cursor)
+  %cs_error = call i32 @directive_error(ptr %cs_location, ptr %cs_name)
+  call void @pbrt_err(ptr @err_unknown_color_space)
+  %cs_owned = load ptr, ptr %cs_location, align 8
+  call void @lml_free(ptr %cs_owned)
+  br label %reset_arena
 
 ; --- Include / Import ---
 do_inc:

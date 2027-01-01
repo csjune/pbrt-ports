@@ -2009,6 +2009,36 @@ fn t_p6_blackbody_emission() {
     p6_end()
 }
 
+fn check_malformed_space(sc: usize, text: usize) {
+    let path = mem.literal("build/test_tmp/unterminated.pbrt")
+    p6_check(scene_files.write_text(path, text) != 0)
+    scene.scene_init(sc)
+    p6_check(parser.parse_scene_file(path, sc) == 0)
+    scene.scene_free(sc)
+}
+
+fn t_p6_color_space_recovery() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    p6_begin(mem.literal("phase6/unknown_color_space"))
+    scene.scene_init(sc)
+    let parsed = parser.parse_scene_file(mem.literal("tests/data/color-space-recovery.pbrt"), sc) != 0
+    let ready = parsed && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 2
+    p6_check(ready)
+    if ready {
+        let film = sc + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_COLOR_SPACE
+        let first = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS) + layout.PBRT_LIGHT_SPECTRUM_TABLE
+        p6_check(spectrum.rgb_source_space(film) == spectrum.colorspace_for_image(1))
+        p6_check(spectrum.rgb_source_space(first) == spectrum.colorspace_for_image(3))
+        p6_check(spectrum.rgb_source_space(first + layout.PBRT_LIGHT_SIZE) == spectrum.colorspace_for_image(2))
+    }
+    scene.scene_free(sc)
+    check_malformed_space(sc, mem.literal("WorldBegin ColorSpace \"bad\\x\""))
+    check_malformed_space(sc, mem.literal("WorldBegin ColorSpace \"bad\nname\""))
+    check_malformed_space(sc, mem.literal("WorldBegin ColorSpace \"unfinished"))
+    check_malformed_space(sc, mem.literal("WorldBegin ColorSpace \"unfinished\\\""))
+    p6_end()
+}
+
 fn t_p6_rgb_spaces() {
     var visit_fail: bool = false
     let maj_iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 16)
@@ -2665,6 +2695,7 @@ pub fn test_phase6_all() {
     t_p6_nvdb_med()
     t_p6_disp_fmt()
     t_p6_multiple_inputs()
+    t_p6_color_space_recovery()
     t_p6_rgb_spaces()
     t_p6_camera_motion()
     t_p6_medium_emission()

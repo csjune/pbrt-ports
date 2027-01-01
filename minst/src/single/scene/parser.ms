@@ -6706,11 +6706,41 @@ fn parse_accelerator(sc: usize, name: usize, pl: usize) -> bool {
     return scene.set_accelerator(sc, kind, limit, depth, isect, traversal, bonus)
 }
 
+// The lexer also emits a string at EOF without a closing quote. Only
+// recover unknown names in complete string tokens. Walk back to the
+// opening quote so comments between the directive and the name are ignored.
+fn color_space_string_valid(src: usize, start: i64, end: i64) -> bool {
+    let last = end - 1
+    if mem.load_u8(src + last as usize) != 34 {
+        return false
+    }
+    var pos = last
+    while pos >= start {
+        let c = mem.load_u8(src + pos as usize)
+        var first = pos
+        while mem.load_u8(src + (first - 1) as usize) == 92 {
+            first = first - 1
+        }
+        if (pos - first) % 2 != 0 {
+            if pos == last || !(c == 34 || c == 39 || c == 98 || c == 102 || c == 110 || c == 114 || c == 116) {
+                return false
+            }
+        } else if c == 0 || c == 10 {
+            return false
+        } else if c == 34 && pos != last {
+            return true
+        }
+        pos = first - 1
+    }
+    return false
+}
+
 fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
     let bad_resource = mem.stack(8, 8)
     let ply_cursor = mem.stack(24, 8)
     init_location_cursor(ply_cursor)
     let shape_location = mem.stack(8, 8)
+    let cs_location = mem.stack(8, 8)
     let imp_saved_st: usize = mem.stack(layout.PBRT_GFX_STATE_SIZE, 16)
     let opt_iv: usize = mem.stack(8, 8)
     let opt_fv: usize = mem.stack(4, 4)
@@ -7368,17 +7398,30 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             } else {
                                 let e_cs: i32 = ffi.lml_str_eq(dir, mem.literal("ColorSpace"))
                                 if e_cs != 0 {
-                                    let cs_k: i32 = lexer.lex_peek(lex)
-                                    if cs_k != 2 {
+                                    let cs_pos = mem.load_i64(lex + layout.PBRT_LEX_POSITION)
+                                    if lexer.lex_peek(lex) != 2 {
                                         continue
                                     }
-                                    let cs_name: usize = consume_string_arena(lex, arena)
-                                    let cs_named: usize = spectrum.colorspace_get_named(cs_name)
-                                    let st_cs: usize = cur_state(ctx)
-                                    mem.store_usize(st_cs + layout.PBRT_GFX_STATE_RGB_SPACE, cs_named)
-                                    if cs_named == 0 {
+                                    let cs_name = consume_string_arena(lex, arena)
+                                    if cs_name == 0 {
                                         exit_tok_loop = 1
                                         break
+                                    }
+                                    let cs_named = spectrum.colorspace_get_named(cs_name)
+                                    if cs_named != 0 {
+                                        mem.store_usize(cur_state(ctx) + layout.PBRT_GFX_STATE_RGB_SPACE, cs_named)
+                                    } else {
+                                        let cs_end = mem.load_i64(lex + layout.PBRT_LEX_POSITION)
+                                        let src = mem.load_usize(lex + layout.PBRT_LEX_BUFFER)
+                                        if !color_space_string_valid(src, cs_pos, cs_end) {
+                                            exit_tok_loop = 1
+                                            break
+                                        }
+                                        mem.store_usize(cs_location, 0)
+                                        keep_directive_location_from(cs_location, path, lex, cs_end - (cs_pos - 10), ply_cursor)
+                                        directive_error(cs_location, cs_name)
+                                        args_log.err_value(mem.literal(": color space unknown\n"))
+                                        ffi.lml_free(mem.load_usize(cs_location))
                                     }
                                     visit_reset_arena = true
                                 } else {

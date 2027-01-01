@@ -7651,3 +7651,33 @@ test "Import keeps inclusion history and isolates the final directive" {
     try t.expectError(LoadError.ParseFailed, loadSceneFile(t.allocator, main, .{}, &err));
     try t.expect(std.mem.indexOf(u8, err.message(), "recursive") != null);
 }
+
+test "unknown color space preserves the current selection and later directives still apply" {
+    const t = std.testing;
+    const cases = [_]struct { []const u8, ColorSpaceId }{
+        .{ "ColorSpace \"no-such-space\"", .srgb },
+        .{ "ColorSpace \"rec2020\"\nColorSpace \"no-such-space\"", .rec2020 },
+        .{ "ColorSpace \"DCI-P3\"\nColorSpace \"no-such-space\"", .dci_p3 },
+        .{ "ColorSpace \"DCIP3\"\nColorSpace \"no-such-space\"", .dci_p3 },
+        .{ "ColorSpace \"no-such-space\"\nColorSpace \"ACES2065-1\"", .aces2065_1 },
+        .{ "ColorSpace \"Rec2020\"\nColorSpace \"no-such-space\"\nColorSpace \"sRGB\"", .srgb },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\{s}
+            \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+            \\ColorSpace "srgb"
+            \\WorldBegin
+        , .{case[0]});
+        var scene = try loadSceneString(t.allocator, src, "colors.pbrt", .{ .quiet = true }, null);
+        defer scene.deinit();
+        try t.expectEqual(case[1], scene.color_space.id);
+    }
+
+    const bad = "ColorSpace \"rec2020\"\nColorSpace unquoted\nWorldBegin\n";
+    var err: ParseError = .{};
+    try t.expectError(LoadError.ParseFailed, loadSceneString(t.allocator, bad, "bad.pbrt", .{ .quiet = true }, &err));
+    try t.expect(std.mem.indexOf(u8, err.message(), "expected quoted string") != null);
+    try t.expectEqual(2, err.line);
+}

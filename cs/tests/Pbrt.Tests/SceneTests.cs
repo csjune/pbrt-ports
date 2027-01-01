@@ -597,6 +597,17 @@ public class SceneTests
     }
 
     [Fact]
+    public void UnknownColorSpaceKeepsTheActiveSpace()
+    {
+        const string unknown = "ColorSpace \"no-such-space\" ";
+        const string film = "Film \"rgb\" WorldBegin";
+        Assert.Same(RGBColorSpace.sRGB, Parse(unknown + film).filmColorSpace);
+        string rec = "ColorSpace \"rec2020\" " + unknown;
+        Assert.Same(RGBColorSpace.Rec2020, Parse(rec + film).filmColorSpace);
+        Assert.Same(RGBColorSpace.DCI_P3, Parse(rec + "ColorSpace \"dci-p3\" " + film).filmColorSpace);
+    }
+
+    [Fact]
     public void ColorSpacesAndAttributes()
     {
         BasicScene scene = Parse("""

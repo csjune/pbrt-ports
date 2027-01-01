@@ -3602,6 +3602,69 @@ done:
   ret void
 }
 
+@t_color_space_recovery = private unnamed_addr constant [27 x i8] c"phase6/unknown_color_space\00"
+@s_color_space_recovery = private unnamed_addr constant [37 x i8] c"tests/data/color-space-recovery.pbrt\00"
+@s_color_space_bad_path = private unnamed_addr constant [33 x i8] c"build/test_tmp/unterminated.pbrt\00"
+@s_color_space_escape = private unnamed_addr constant [30 x i8] c"WorldBegin ColorSpace \22bad\5Cx\22\00"
+@s_color_space_line = private unnamed_addr constant [33 x i8] c"WorldBegin ColorSpace \22bad\0Aname\22\00"
+@s_color_space_bad = private unnamed_addr constant [34 x i8] c"WorldBegin ColorSpace \22unfinished\00"
+@s_color_space_escaped = private unnamed_addr constant [36 x i8] c"WorldBegin ColorSpace \22unfinished\5C\22\00"
+
+define internal void @t_p6_color_space_recovery() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @p6_begin(ptr @t_color_space_recovery)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_color_space_recovery, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %countp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %count = load i32, ptr %countp, align 4
+  %two = icmp eq i32 %count, 2
+  %ready = and i1 %ok, %two
+  call void @p6_check(i1 %ready)
+  br i1 %ready, label %inspect, label %done
+inspect:
+  %srgb = call ptr @pbrt_colorspace_for_image(i32 1)
+  %rec = call ptr @pbrt_colorspace_for_image(i32 3)
+  %p3 = call ptr @pbrt_colorspace_for_image(i32 2)
+  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 12, i32 1
+  %film_cs = call ptr @pbrt_rgb_source_space(ptr %film)
+  %default = icmp eq ptr %film_cs, %srgb
+  call void @p6_check(i1 %default)
+  %lights = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %lt = load ptr, ptr %lights, align 8
+  %first = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 18
+  %first_cs = call ptr @pbrt_rgb_source_space(ptr %first)
+  %kept = icmp eq ptr %first_cs, %rec
+  call void @p6_check(i1 %kept)
+  %second = getelementptr %struct.PbrtLight, ptr %lt, i64 1, i32 18
+  %second_cs = call ptr @pbrt_rgb_source_space(ptr %second)
+  %changed = icmp eq ptr %second_cs, %p3
+  call void @p6_check(i1 %changed)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @check_malformed_space(ptr %sc, ptr @s_color_space_escape)
+  call void @check_malformed_space(ptr %sc, ptr @s_color_space_line)
+  call void @check_malformed_space(ptr %sc, ptr @s_color_space_bad)
+  call void @check_malformed_space(ptr %sc, ptr @s_color_space_escaped)
+  call void @p6_end()
+  ret void
+}
+
+define internal void @check_malformed_space(ptr %sc, ptr %text) nounwind {
+entry:
+  %written = call i32 @test_write_scene(ptr @s_color_space_bad_path, ptr %text)
+  %ok = icmp ne i32 %written, 0
+  call void @p6_check(i1 %ok)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_color_space_bad_path, ptr %sc)
+  %rejected = icmp eq i32 %status, 0
+  call void @p6_check(i1 %rejected)
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
 @t_rgb_spaces = private unnamed_addr constant [25 x i8] c"phase6/rgb_source_spaces\00"
 @s_rgb_path = private unnamed_addr constant [27 x i8] c"tests/data/rgb-spaces.pbrt\00"
 
@@ -4373,6 +4436,7 @@ entry:
   call void @t_p6_cam_lights()
   call void @t_p6_nvdb_med()
   call void @t_p6_disp_fmt()
+  call void @t_p6_color_space_recovery()
   call void @t_p6_rgb_spaces()
   call void @t_p6_camera_motion()
   call void @t_p6_medium_emission()

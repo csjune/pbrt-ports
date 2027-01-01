@@ -1,0 +1,10 @@
+ColorSpace "no-default"
+Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+Camera "perspective"
+WorldBegin
+ColorSpace "rec2020"
+  ColorSpace # The diagnostic points to the directive, not the string.
+      "no-override"
+LightSource "point" "rgb I" [1 0 0]
+ColorSpace "dci-p3"
+LightSource "point" "rgb I" [1 0 0]

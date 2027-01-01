@@ -27,6 +27,7 @@
     "tests/test_phase5.ll",
     "tests/test_phase6.ll",
     "tests/test_phase7.ll",
+    "tests/test_transport.ll",
     "tests/test_parity_fixes.ll"
   ],
   "testExclude": [

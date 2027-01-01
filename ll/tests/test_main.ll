@@ -15,6 +15,7 @@ declare void @test_intersection()
 declare void @test_phase5_all()
 declare void @test_phase6_all()
 declare void @test_phase7_all()
+declare void @test_transport()
 declare void @test_parity_fixes_all()
 
 @s_test_tmp_dir = private unnamed_addr constant [15 x i8] c"build/test_tmp\00", align 1
@@ -35,6 +36,7 @@ entry:
   call void @test_phase5_all()
   call void @test_phase6_all()
   call void @test_phase7_all()
+  call void @test_transport()
   call void @test_parity_fixes_all()
   %rc = call i32 @lml_test_finish()
   ret i32 %rc

@@ -1,5 +1,10 @@
 # CPU renderer coverage
 
+See the [measured results](../../docs/CPU_COVERAGE.md) for all eight
+renderers in FP32 and FP64, the file-level gaps and the RGB digests.
+The [full-size scene comparison](../../docs/CPU_PARITY.md#eight-renderer-scene-comparison)
+records which original inputs were rerun and which results were reused.
+
 Use a separate Linux x86-64 build for each renderer and precision. Profiles
 are for the renderer CLI, including the CPU wavefront implementation. They
 do not measure CUDA, companion tools, or the unit-test binaries. Coverage

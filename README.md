@@ -99,6 +99,7 @@ python3 tools/check_minst_cli.py --check-libraries --fp64 minst/build-double
 ## Documentation & Tools
 
 - [docs/CPU_PARITY.md](docs/CPU_PARITY.md) — Current CPU regression results, test-only reference fixes and remaining differences
+- [docs/CPU_COVERAGE.md](docs/CPU_COVERAGE.md) — Measured CPU coverage in both precisions, remaining gaps and the [observatory scene](scenes/observatory/README.md)
 - [docs/CPU_PREFLIGHT.md](docs/CPU_PREFLIGHT.md) — Previous seven-way correctness checks (no timing)
 - [docs/PRECISION.md](docs/PRECISION.md) — Numerical precision & parity policy (FP32 & FP64)
 - [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) — Cross-port optimization matrix

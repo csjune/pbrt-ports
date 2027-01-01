@@ -140,7 +140,10 @@ constant index of refraction changes the result.
 ACES cases also exercise D60 normalization and conversion to sRGB for PFM output.
 
 The [coverage workload](../tools/coverage/README.md) separates the original
-1,816 cases from 28 additions and 17 transport regressions.
+1,816 cases from 28 feature tests, six production variants and 17 transport
+regressions. The [coverage report](CPU_COVERAGE.md) gives the measured
+change at each stage and the remaining gaps for all eight renderers.
+
 A one-step Loop mesh must match a projected
 octagon and differ from the input square. The star aperture must match its
 stop-limited control and differ from a circular pupil. The Ptex cases check

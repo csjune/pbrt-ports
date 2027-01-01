@@ -27,6 +27,76 @@ measurements below and from the seven-renderer timing plan.
 
 ## Eight-renderer scene comparison
 
+### Coverage follow-up
+
+The [CPU coverage work](CPU_COVERAGE.md) also required **82 new renders**
+of affected production inputs, covering 177,951,560 RGB pixels. Each matched
+the existing v4 output at the same precision. The other 334 verified results
+remain applicable, including all 52 reference images. This preserves the
+two 26-frame hashes below. Profile hits and small test renders are tracked
+separately from these 416 EXRs.
+
+| Renderer | FP32 | FP64 | Rerendered | Reused |
+|---|---:|---:|---:|---:|
+| v4 | 26 refs | 26 refs | 0 | 52 |
+| v4o | 26/26 | 26/26 | 10 | 42 |
+| cpp | 26/26 | 26/26 | 10 | 42 |
+| C# | 26/26 | 26/26 | 10 | 42 |
+| C | 26/26 | 26/26 | 20 | 32 |
+| Zig | 26/26 | 26/26 | 20 | 32 |
+| LL | 26/26 | 26/26 | 6 | 46 |
+| Minst | 26/26 | 26/26 | 6 | 46 |
+
+The inputs below keep the original film and crop. Each precision has
+19 primary inputs, three repeats at seed 0 and four alternate-seed runs.
+A dash means all results for that scene were reused.
+
+- **A** covers the [instance-leaf bounds fix](https://github.com/csjune/pbrt-ports/issues/386)
+  in C and Zig at both precisions and the FP32 wide BVH in v4o, cpp and C#.
+  Both pavilion scenes include a repeat.
+- **B** covers the [face-index fix](https://github.com/csjune/pbrt-ports/issues/378)
+  and [coordinate arithmetic](https://github.com/csjune/pbrt-ports/issues/380)
+  in LL and Minst at both precisions. All 25 `kroken` channels were checked
+  for each affected build.
+
+| Input | Full film | Stored pixels | SPP | Seeds | Rerun group |
+|---|---:|---:|---:|---|---|
+| [bistro](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/bistro/bistro_vespa.pbrt) | 1920 × 1080 | 1920 × 1080 | 8 | 0 | — |
+| [bmw-m6](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/bmw-m6/bmw-m6.pbrt) | 1400 × 1000 | 1400 × 1000 | 64 | 0 | — |
+| [bunny-cloud](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/bunny-cloud/bunny-cloud.pbrt) | 1920 × 1080 | 1920 × 1080 | 16 | 0 | — |
+| [bunny-fur](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/bunny-fur/bunny-fur.pbrt) | 1200 × 900 | 1200 × 900 | 8 | 0 | B |
+| [disney-cloud](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/disney-cloud/disney-cloud.pbrt) | 1280 × 720 | 1280 × 720 | 8 | 0 | — |
+| [explosion](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/explosion/explosion.pbrt) | 1300 × 1800 | 1300 × 1800 | 32 | 0, 1, 2 | — |
+| [ganesha](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/ganesha/ganesha.pbrt) | 1440 × 1440 | 1440 × 1440 | 64 | 0, 1, 2 | — |
+| [hair](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/hair/hair-blonde-50-bounces.pbrt) | 1024 × 1024 | 1024 × 1024 | 2 | 0 | — |
+| [head](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/head/head.pbrt) | 1920 × 1080 | 960 × 594 | 128 | 0 twice | — |
+| [kroken](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/kroken/camera-1.pbrt) | 1500 × 1500 | 1500 × 1500 | 4 | 0 | A, B |
+| [landscape](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/landscape/view-0.pbrt) | 3840 × 2160 | 3840 × 2160 | 2 | 0 | A |
+| [pavilion-day](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/barcelona-pavilion/pavilion-day.pbrt) | 1600 × 850 | 1600 × 850 | 32 | 0 twice | A |
+| [pavilion-night](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/barcelona-pavilion/pavilion-night.pbrt) | 1600 × 850 | 1600 × 850 | 16 | 0 twice | A |
+| [sanmiguel](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/sanmiguel/sanmiguel-courtyard-second.pbrt) | 1600 × 1100 | 1580 × 986 | 16 | 0 | A |
+| [sportscar](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/sportscar/sportscar-sky.pbrt) | 1920 × 1080 | 1920 × 1080 | 32 | 0 | B |
+| [sssdragon](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/sssdragon/dragon_10.pbrt) | 1366 × 1024 | 1366 × 1024 | 16 | 0 | — |
+| [transparent-machines](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/transparent-machines/frame675.pbrt) | 1920 × 840 | 1920 × 840 | 16 | 0 | A |
+| [villa](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/villa/villa-daylight.pbrt) | 1800 × 870 | 1800 × 870 | 32 | 0 | A |
+| [zero-day](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572/zero-day/frame25.pbrt) | 1920 × 840 | 1920 × 840 | 16 | 0 | A |
+
+The rerenders used the relevant code through
+[a20f70fc](https://github.com/csjune/pbrt-ports/tree/a20f70fc0c545c4edd76cf443d4836ebe599029c).
+All 19 original views use perspective cameras. The subsequent orthographic,
+spherical and realistic lens corrections are checked by the small fixtures
+and the [production variants](../tools/coverage/PRODUCTION.md). The PFM
+precision change does not affect these EXRs.
+
+The [PLY checks](V4_PARITY_TESTS.md) cover missing, empty and unsupported
+faces separately. Among the 4,545 distinct PLY assets referenced by the
+19 inputs, the face lists contain 91,371,459 triangles and 3,578,632
+quads. No file is empty or uses any other polygon size. Each file matched
+the pinned upstream blob. The pavilion reruns include the
+[shared landscape assets](../tools/coverage/PRODUCTION.md).
+
+### Earlier baseline
+
 The Linux x86-64 CPU checks through [5a810b6b](https://github.com/csjune/pbrt-ports/commit/5a810b6b222555812f61ce4187707ab076671259)
 used the [v4 fork](https://github.com/csjune/pbrt-v4/tree/417f2ddabf2d297f677d182f6a6e3d5180538930)
 as the reference for each precision. **All 364 port outputs matched** across

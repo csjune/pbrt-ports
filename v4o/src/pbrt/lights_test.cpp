@@ -4,6 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/memory.h>
+#include <pbrt/textures.h>
+#include <pbrt/testparams.h>
 #include <pbrt/pbrt.h>
 
 #include <pbrt/cpu/integrators.h>
@@ -809,3 +812,239 @@ TEST(ProjectionLight, ProjectedAreaAndDensity) {
         EXPECT_EQ(light.Phi(lambda)[0], area * le->L[0]);
     }
 }
+
+namespace {
+struct LightInputs : SceneParameters {
+    pstd::pmr::monotonic_buffer_resource arena;
+    Light Create(const char *name) {
+        CameraTransform camera{AnimatedTransform(Transform())};
+        return Light::Create(name, Dict(), Transform(), camera, nullptr, nullptr,
+                             Allocator(&arena));
+    }
+};
+
+TEST(Light, PointAndSpotDeltaDensities) {
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    for (bool spot : {false, true}) {
+        LightInputs in;
+        in.Floats("spectrum", "I", {300, 1, 830, 1});
+        in.Floats("point3", "from", {1, 2, 3});
+        in.Floats("float", "power", {10});
+        if (spot) {
+            in.Floats("point3", "to", {1, 2, 4});
+            in.Floats("float", "coneangle", {60});
+            in.Floats("float", "conedeltaangle", {30});
+        }
+        Light light = in.Create(spot ? "spot" : "point");
+        EXPECT_EQ(LightType::DeltaPosition, light.Type());
+        ConstantSpectrum one(1);
+        Float power = light.Phi(lambda)[0] * SpectrumToPhotometric(&one);
+        EXPECT_NEAR(10, power, 320 * MachineEpsilon);
+        LightSampleContext nearCtx(Point3f(1, 2, 5), {}, {}), farCtx(Point3f(1, 2, 7), {}, {});
+        auto a = light.SampleLi(nearCtx, {}, lambda), b = light.SampleLi(farCtx, {}, lambda);
+        ASSERT_TRUE(a.has_value());
+        ASSERT_TRUE(b.has_value());
+        EXPECT_EQ(Point3f(1, 2, 3), a->pLight.p());
+        EXPECT_EQ(Vector3f(0, 0, -1), a->wi);
+        EXPECT_EQ(1, a->pdf);
+        EXPECT_EQ(0, light.PDF_Li(nearCtx, a->wi));
+        EXPECT_EQ(a->L, b->L * 4);
+        if (spot)
+            EXPECT_FALSE(light.SampleLi(LightSampleContext(Point3f(), {}, {}), {}, lambda)
+                             .has_value());
+        // Select both the inner cone and its smooth falloff.
+        for (Float region : {.125f, .875f}) {
+            auto s = light.SampleLe({.375f, .625f}, {region, .5f}, lambda, .25f);
+            ASSERT_TRUE(s.has_value());
+            EXPECT_EQ(.25f, s->ray.time);
+            EXPECT_EQ(1, s->pdfPos);
+            EXPECT_GT(s->pdfDir, 0);
+            Float pos, dir;
+            light.PDF_Le(s->ray, &pos, &dir);
+            EXPECT_EQ(0, pos);
+            EXPECT_NEAR(s->pdfDir, dir, 32 * MachineEpsilon * dir);
+            EXPECT_NEAR(light.Phi(lambda)[0], s->L[0] / dir, 1e-5 * light.Phi(lambda)[0]);
+        }
+    }
+}
+
+TEST(Light, DistantAndUniformEmissionDisks) {
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    ConstantSpectrum two(2);
+    UniformInfiniteLight uniform({}, &two, 1.5f);
+    DistantLight distant({}, &two, 1.5f);
+    LightSampleContext ctx(Point3f(1, 0, 0), {}, {});
+    for (bool delta : {false, true}) {
+        Light light = delta ? Light(&distant) : Light(&uniform);
+        EXPECT_FALSE(light.Bounds().has_value());
+        auto type = delta ? LightType::DeltaDirection : LightType::Infinite;
+        EXPECT_EQ(type, light.Type());
+        for (Float r : {Float(0x1.04p-15), Float(4)}) {
+            light.Preprocess(Bounds3f({-r, 0, 0}, {r, 0, 0}));
+            auto li = light.SampleLi(ctx, {.25f, .75f}, lambda);
+            ASSERT_TRUE(li.has_value());
+            EXPECT_EQ(SampledSpectrum(3), li->L);
+            EXPECT_EQ(delta ? 1 : Inv4Pi, li->pdf);
+            EXPECT_EQ(delta ? 0 : Inv4Pi, light.PDF_Li(ctx, li->wi));
+            EXPECT_EQ(delta, light.SampleLi(ctx, {}, lambda, true).has_value());
+            EXPECT_EQ(0, light.PDF_Li(ctx, li->wi, true));
+            if (delta) {
+                EXPECT_EQ(Vector3f(0, 0, 1), li->wi);
+                EXPECT_EQ(ctx.p() + Vector3f(0, 0, 2 * r), li->pLight.p());
+            } else
+                EXPECT_EQ(li->L, light.Le(Ray(ctx.p(), li->wi), lambda));
+
+            auto le = light.SampleLe({.5f, .5f}, {.5f, .5f}, lambda, .375f);
+            ASSERT_TRUE(le.has_value());
+            EXPECT_EQ(.375f, le->ray.time);
+            EXPECT_EQ(SampledSpectrum(3), le->L);
+            EXPECT_NEAR(0, Distance(Point3f(), le->ray(r)), 1e-6 * r);
+            EXPECT_EQ(1 / (Pi * (r * r)), le->pdfPos);
+            EXPECT_EQ(delta ? 1 : Inv4Pi, le->pdfDir);
+            Float pos, dir;
+            light.PDF_Le(le->ray, &pos, &dir);
+            EXPECT_EQ(delta ? 1 / (Pi * r * r) : le->pdfPos, pos);
+            EXPECT_EQ(delta ? 0 : Inv4Pi, dir);
+            Float flux = 3 * Pi * (r * r) * (delta ? 1 : 4 * Pi);
+            EXPECT_NEAR(flux, light.Phi(lambda)[0], 8 * MachineEpsilon * flux);
+        }
+    }
+}
+
+TEST(Light, InfiniteImageCellDensities) {
+    // Each equal-area cell covers pi steradians. The compensated weights are
+    // max(value - 2.5, 0), so only the second row contributes.
+    Image image(PixelFormat::Float, {2, 2}, {"R", "G", "B"});
+    for (int i = 0; i < 4; ++i)
+        for (int c = 0; c < 3; ++c)
+            image.SetChannel({i % 2, i / 2}, c, i + 1);
+    Transform rotation = RotateY(37);
+    ImageInfiniteLight env(rotation, std::move(image), RGBColorSpace::sRGB, 2, "", {});
+    Light light = &env;
+    light.Preprocess(Bounds3f({-2, 0, 0}, {2, 0, 0}));
+    EXPECT_FALSE(light.Bounds().has_value());
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    LightSampleContext ctx(Point3f(), {}, {});
+    SampledSpectrum sum(0);
+    for (int i = 0; i < 4; ++i) {
+        Vector3f wi = rotation(EqualAreaSquareToSphere(
+            Point2f((i % 2 + .5f) / 2, (i / 2 + .5f) / 2)));
+        Float pdf = Float(i + 1) / (10 * Pi);
+        Float compensated = i < 2 ? 0 : (i == 2 ? .25f : .75f) / Pi;
+        EXPECT_NEAR(pdf, light.PDF_Li(ctx, wi), 8 * MachineEpsilon * pdf);
+        EXPECT_NEAR(compensated, light.PDF_Li(ctx, wi, true),
+                    8 * MachineEpsilon * compensated);
+        RGB rgb(i + 1, i + 1, i + 1);
+        auto L = 2 * RGBIlluminantSpectrum(*RGBColorSpace::sRGB, rgb).Sample(lambda);
+        EXPECT_EQ(L, light.Le(Ray(ctx.p(), wi), lambda));
+        sum += L;
+        Float pos, dir;
+        light.PDF_Le(Ray(Point3f(wi * 2), -wi), &pos, &dir);
+        EXPECT_EQ(Inv4Pi, pos);
+        EXPECT_NEAR(pdf, dir, 8 * MachineEpsilon * pdf);
+    }
+    auto flux = light.Phi(lambda);
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        EXPECT_NEAR(4 * Sqr(Pi) * sum[i], flux[i], 16 * MachineEpsilon * flux[i]);
+
+    for (Point2f u : {Point2f(.125f, .125f), Point2f(.625f, .875f)}) {
+        auto le = light.SampleLe(u, {.5f, .5f}, lambda, .5f);
+        ASSERT_TRUE(le.has_value());
+        EXPECT_EQ(.5f, le->ray.time);
+        EXPECT_NEAR(0, Distance(Point3f(), le->ray(2)), 1e-6);
+        for (bool partial : {false, true}) {
+            auto li = light.SampleLi(ctx, u, lambda, partial);
+            ASSERT_TRUE(li.has_value());
+            EXPECT_GT(li->pdf, 0);
+            EXPECT_EQ(li->pdf, light.PDF_Li(ctx, li->wi, partial));
+            EXPECT_EQ(li->L, light.Le(Ray(ctx.p(), li->wi), lambda));
+            if (!partial) {
+                EXPECT_EQ(-li->wi, le->ray.d);
+                EXPECT_EQ(li->pdf, le->pdfDir);
+                EXPECT_EQ(li->L, le->L);
+            }
+        }
+    }
+}
+
+TEST(Light, InfiniteImagePDFPreservesDirection) {
+    Image image(PixelFormat::Float, {2, 2}, {"R", "G", "B"});
+    for (int c = 0; c < 3; ++c)
+        image.SetChannel({1, 1}, c, 1);
+    ImageInfiniteLight light({}, std::move(image), RGBColorSpace::sRGB, 1, "", {});
+    light.Preprocess(Bounds3f({-1, -1, -1}, {1, 1, 1}));
+    LightSampleContext ctx(Point3f(), {}, {});
+    // Renormalizing this direction moves it into a different texel.
+    Vector3f wi(-0x1p-11, 0, 1);
+    for (bool partial : {false, true})
+        EXPECT_EQ(1 / Pi, light.PDF_Li(ctx, wi, partial));
+    Float pos, dir;
+    light.PDF_Le(Ray(ctx.p(), -wi), &pos, &dir);
+    EXPECT_EQ(1 / Pi, dir);
+}
+
+TEST(Light, GoniometricFilePowerAndRelativeIntensity) {
+    for (bool rgb : {false, true}) {
+        const char *file = rgb ? "gonio-rgb.exr" : "gonio-y.exr";
+        Image map = rgb ? Image(PixelFormat::Float, {2, 2}, {"R", "G", "B"})
+                        : Image(PixelFormat::Float, {2, 2}, {"Y"});
+        for (int i = 0; i < 4; ++i)
+            for (int c = 0; c < map.NChannels(); ++c) {
+                // Each RGB cell has the same average as its Y counterpart.
+                Float value = rgb && i < 3 ? (i == c ? 3 * (i + 1) : 0) : i + 1;
+                map.SetChannel({i % 2, i / 2}, c, value);
+            }
+        ASSERT_TRUE(map.Write(file));
+        LightInputs in;
+        in.Add("string", "filename").AddString(file);
+        in.Floats("spectrum", "I", {300, 1, 830, 1});
+        in.Floats("float", "power", {10});
+        Light light = in.Create("goniometric");
+        EXPECT_TRUE(RemoveFile(file));
+        ASSERT_TRUE(light.Is<GoniometricLight>());
+        auto lambda = SampledWavelengths::SampleUniform(.5f);
+        Float phi = light.Phi(lambda)[0];
+        ConstantSpectrum one(1);
+        EXPECT_NEAR(10, phi * SpectrumToPhotometric(&one), 320 * MachineEpsilon);
+        for (int i = 0; i < 4; ++i) {
+            Point2f uv((i % 2 + .5f) / 2, (i / 2 + .5f) / 2);
+            auto w = EqualAreaSquareToSphere(uv);
+            auto I = light.Cast<GoniometricLight>()->I(w, lambda);
+            EXPECT_NEAR(Float(i + 1) / 10, I[0] * Pi / phi, 32 * MachineEpsilon);
+        }
+    }
+}
+
+TEST(Light, InvisibleEmitterKeepsLightSampling) {
+    Transform identity;
+    TriangleMesh mesh(identity, false, {0, 1, 2}, {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}},
+                      {}, {}, {}, {}, Allocator());
+    auto tri = Triangle::CreateTriangles(&mesh, Allocator());
+    ASSERT_EQ(1u, tri.size());
+    FloatConstantTexture alpha(0);
+    LightInputs in;
+    in.Floats("rgb", "L", {1, 1, 1});
+    auto make = [&](FloatTexture mask) {
+        return Light::CreateArea("diffuse", in.Dict(), identity, {}, tri[0], mask,
+                                 nullptr, Allocator(&in.arena));
+    };
+    auto visible = make(nullptr), hidden = make(&alpha);
+    EXPECT_EQ(LightType::Area, visible.Type());
+    EXPECT_EQ(LightType::DeltaPosition, hidden.Type());
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    Point3f p;
+    Vector3f w(0, 0, 1);
+    auto front = visible.L(p, Normal3f(w), {}, w, lambda);
+    EXPECT_GT(front[0], 0);
+    EXPECT_EQ(SampledSpectrum(0), visible.L(p, Normal3f(w), {}, -w, lambda));
+    LightSampleContext ctx(Point3f(0, 0, 1), {}, {});
+    auto a = visible.SampleLi(ctx, {.25f, .625f}, lambda);
+    auto b = hidden.SampleLi(ctx, {.25f, .625f}, lambda);
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(b.has_value());
+    EXPECT_EQ(front, b->L);
+    EXPECT_EQ(a->wi, b->wi);
+    EXPECT_EQ(a->pdf, b->pdf);
+    EXPECT_EQ(visible.Phi(lambda), hidden.Phi(lambda));
+}
+}  // namespace

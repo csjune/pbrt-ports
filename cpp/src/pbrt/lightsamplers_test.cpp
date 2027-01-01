@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/memory.h>
 #include <pbrt/interaction.h>
 #include <pbrt/lights.h>
 #include <pbrt/lightsamplers.h>
@@ -580,6 +581,39 @@ TEST(BVHLightSampling, CoincidentAndOverflowFinite) {
             Float pmf = distrib.PMF(intr, sl->light);
             EXPECT_TRUE(std::isfinite(pmf));
             EXPECT_FLOAT_EQ(sl->p, pmf);
+        }
+    }
+}
+
+TEST(LightSampler, ContextFreeSamplingAndPower) {
+    ConstantSpectrum one(1);
+    PointLight a({}, {}, &one, 1), b({}, {}, &one, 2), c({}, {}, &one, 5);
+    const Light lights[] = {&a, &b, &c};
+    for (std::string name : {"uniform", "power", "bvh", "exhaustive"}) {
+        pstd::pmr::monotonic_buffer_resource arena;
+        Allocator alloc(&arena);
+        auto sampler = LightSampler::Create(name, lights, alloc);
+        auto empty = LightSampler::Create(name, {}, alloc);
+        EXPECT_FALSE(empty.Sample(.25f).has_value());
+        EXPECT_EQ(0, empty.PMF(lights[0]));
+        int counts[3] = {};
+        for (int i = 0; i < 24; ++i) {
+            auto s = sampler.Sample((i + .5f) / 24);
+            ASSERT_TRUE(s.has_value());
+            int j = s->light == lights[0] ? 0 : (s->light == lights[1] ? 1 : 2);
+            EXPECT_EQ(lights[j], s->light);
+            EXPECT_EQ(s->p, sampler.PMF(s->light));
+            ++counts[j];
+        }
+        const int expected[] = {3, 6, 15};
+        for (int i = 0; i < 3; ++i) {
+            if (name == "power") {
+                EXPECT_EQ(expected[i], counts[i]);
+                EXPECT_NEAR(Float(expected[i]) / 24, sampler.PMF(lights[i]), 1e-6);
+            } else {
+                EXPECT_EQ(8, counts[i]);
+                EXPECT_EQ(Float(1.f / 3), sampler.PMF(lights[i]));
+            }
         }
     }
 }

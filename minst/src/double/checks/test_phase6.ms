@@ -5,6 +5,7 @@ use abi.records as rec
 use checks.scene_files
 use formats.display
 use formats.image
+use formats.image_io
 use formats.nanovdb
 use formats.pyramid
 use formats.ptex
@@ -1925,12 +1926,27 @@ fn t_p6_portal_illuminance() {
 }
 
 // CPU v4 SpectrumToXYZ and sRGB conversion before storing the image.
+// The light has full precision while the image stores binary32 texels.
+fn check_default_portal(first: usize, index: usize, named: usize) {
+    let reference = first + named * layout.PBRT_LIGHT_SIZE
+    let rgb = codec.read_vec3f(reference + layout.PBRT_LIGHT_RGB)
+    check_portal_rgb(first, index, rgb.x, rgb.y, rgb.z)
+    let a = mem.load_usize(first + index * layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_AUX)
+    let b = mem.load_usize(reference + layout.PBRT_LIGHT_AUX)
+    p6_check(a != 0 && b != 0)
+    if a != 0 && b != 0 {
+        for c in 0..3 {
+            p6_check(image_io.image_get_channel(a, 0, 0, c as i32, 0) == image_io.image_get_channel(b, 0, 0, c as i32, 0))
+        }
+    }
+}
+
 fn t_p6_portal_spectra() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     p6_begin(mem.literal("phase6/portal_spectra"))
     scene.scene_init(sc)
     let status = parser.parse_scene_file(mem.literal("tests/data/portal-spectra.pbrt"), sc)
-    let parsed = status != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 8
+    let parsed = status != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 11
     p6_check(parsed)
     if parsed {
         let first = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
@@ -1942,6 +1958,11 @@ fn t_p6_portal_spectra() {
         check_portal_rgb(first, 5, 0.0089223420261409225, -0.014815658481408284, 0.18955353749500387)
         check_portal_rgb(first, 6, 1.0086611776610472, 0.19470760153291342, 0.073944947773094655)
         check_portal_rgb(first, 7, 0.69982775003193076, 0.24968324800927805, 0.099893714960529637)
+        // The D60 white point appears warmer than sRGB D65.
+        let d60 = codec.read_vec3f(first + 8 * layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_RGB)
+        p6_check(d60.x > 1.03125 && d60.z < 0.9375)
+        check_default_portal(first, 9, 8)
+        check_default_portal(first, 10, 3)
     }
     scene.scene_free(sc)
     p6_end()

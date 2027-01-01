@@ -3445,6 +3445,50 @@ done:
   float f0x3F3327D4, float f0x3E7FACEB, float f0x3DCC9523
 ]
 
+declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32)
+
+; The spectrum stored on the light has full precision. The image always
+; stores binary32 texels, so compare the two representations independently.
+define internal void @check_default_portal(ptr %lights, i64 %index, i64 %named) nounwind {
+entry:
+  %a = getelementptr %struct.PbrtLight, ptr %lights, i64 %index
+  %b = getelementptr %struct.PbrtLight, ptr %lights, i64 %named
+  %sa = getelementptr %struct.PbrtLight, ptr %a, i32 0, i32 3
+  %sb = getelementptr %struct.PbrtLight, ptr %b, i32 0, i32 3
+  %wa = load float, ptr %sa, align 4
+  %wb = load float, ptr %sb, align 4
+  %same = fcmp oeq float %wa, %wb
+  call void @p6_check(i1 %same)
+  %pa = getelementptr %struct.PbrtLight, ptr %a, i32 0, i32 11
+  %pb = getelementptr %struct.PbrtLight, ptr %b, i32 0, i32 11
+  %ia = load ptr, ptr %pa, align 8
+  %ib = load ptr, ptr %pb, align 8
+  %av = icmp ne ptr %ia, null
+  %bv = icmp ne ptr %ib, null
+  %both = and i1 %av, %bv
+  call void @p6_check(i1 %both)
+  br i1 %both, label %channels, label %done
+channels:
+  %c = phi i32 [ 0, %entry ], [ %next, %channels ]
+  %ra = getelementptr %struct.PbrtLight, ptr %a, i32 0, i32 2
+  %rb = getelementptr %struct.PbrtLight, ptr %b, i32 0, i32 2
+  %ca = getelementptr float, ptr %ra, i32 %c
+  %cb = getelementptr float, ptr %rb, i32 %c
+  %xa = load float, ptr %ca, align 4
+  %xb = load float, ptr %cb, align 4
+  %rgb = fcmp oeq float %xa, %xb
+  call void @p6_check(i1 %rgb)
+  %ta = call float @pbrt_image_get_channel(ptr %ia, i32 0, i32 0, i32 %c, i32 0)
+  %tb = call float @pbrt_image_get_channel(ptr %ib, i32 0, i32 0, i32 %c, i32 0)
+  %texel = fcmp oeq float %ta, %tb
+  call void @p6_check(i1 %texel)
+  %next = add nuw nsw i32 %c, 1
+  %more = icmp ult i32 %next, 3
+  br i1 %more, label %channels, label %done
+done:
+  ret void
+}
+
 define internal void @t_p6_portal_spectra() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
@@ -3454,7 +3498,7 @@ entry:
   %ok = icmp ne i32 %status, 0
   %np = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 19
   %n = load i32, ptr %np, align 4
-  %count = icmp eq i32 %n, 8
+  %count = icmp eq i32 %n, 11
   %parsed = and i1 %ok, %count
   call void @p6_check(i1 %parsed)
   br i1 %parsed, label %inspect, label %done
@@ -3463,6 +3507,17 @@ inspect:
   %lights = load ptr, ptr %lp, align 8
   %first = getelementptr %struct.PbrtLight, ptr %lights, i32 0, i32 3
   %scale = load float, ptr %first, align 4
+  ; The D60 white point appears warmer than sRGB D65.
+  %d60r = getelementptr %struct.PbrtLight, ptr %lights, i64 8, i32 2, i32 0
+  %d60b = getelementptr %struct.PbrtLight, ptr %lights, i64 8, i32 2, i32 2
+  %red = load float, ptr %d60r, align 4
+  %blue = load float, ptr %d60b, align 4
+  %warm = fcmp ogt float %red, 1.03125
+  %cool = fcmp olt float %blue, 0.9375
+  call void @p6_check(i1 %warm)
+  call void @p6_check(i1 %cool)
+  call void @check_default_portal(ptr %lights, i64 9, i64 8)
+  call void @check_default_portal(ptr %lights, i64 10, i64 3)
   br label %loop
 loop:
   %i = phi i64 [ 0, %inspect ], [ %next, %advance ]

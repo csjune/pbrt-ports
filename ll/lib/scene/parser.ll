@@ -8243,9 +8243,18 @@ entry:
   ; Four-wide evaluation needs one extra lane beyond 830 nm.
   %buffer = alloca [472 x float], align 32
   %srgb = call ptr @pbrt_colorspace_for_image(i32 0)
+  %unspecified = icmp eq ptr %active, null
+  %space = select i1 %unspecified, ptr %srgb, ptr %active
   %param = call ptr @pbrt_pl_find(ptr %pl, ptr @k_L)
   %missing = icmp eq ptr %param, null
-  br i1 %missing, label %fallback, label %check
+  br i1 %missing, label %source_white, label %check
+source_white:
+  ; Without L, integrate the active color space's illuminant before
+  ; converting to the portal image's sRGB color space.
+  %ip = getelementptr %struct.RGBColorSpace, ptr %space, i64 0, i32 6
+  %white = load ptr, ptr %ip, align 8
+  %ready = icmp ne ptr %white, null
+  br i1 %ready, label %integrate, label %fallback
 check:
   %kind = load i32, ptr %param, align 4
   %literal = icmp eq i32 %kind, 4
@@ -8259,8 +8268,6 @@ fallback:
   %legacy = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %pl, ptr @k_L, %struct.Vec3f %default)
   ret %struct.Vec3f %legacy
 illuminant:
-  %unspecified = icmp eq ptr %active, null
-  %space = select i1 %unspecified, ptr %srgb, ptr %active
   %rgb = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_L, %struct.Vec3f %default)
   %poly = call <4 x float> @pbrt_rgb_unbounded_bake_in_space(ptr %space, %struct.Vec3f %rgb)
   br label %batch
@@ -8277,7 +8284,7 @@ batch:
   %next = icmp ult i64 %step, 471
   br i1 %next, label %batch, label %integrate
 integrate:
-  %values = phi ptr [ %samples, %spectral ], [ %buffer, %batch ]
+  %values = phi ptr [ %white, %source_white ], [ %samples, %spectral ], [ %buffer, %batch ]
   %cie = call ptr @pbrt_spectrum_cie_xyz_lut()
   br label %sum
 sum:

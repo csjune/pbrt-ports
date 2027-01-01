@@ -21,3 +21,15 @@ AttributeBegin
 AttributeEnd
 LightSource "infinite" "rgb L" [0.7 0.25 0.1]
     "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+
+# Omitted L follows the current illuminant. Compare each with the named
+# spectrum, including the restored sRGB illuminant after AttributeEnd.
+AttributeBegin
+    ColorSpace "aces2065-1"
+    LightSource "infinite" "spectrum L" "illum-acesD60"
+        "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+    LightSource "infinite"
+        "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+AttributeEnd
+LightSource "infinite"
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]

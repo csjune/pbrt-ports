@@ -5342,14 +5342,18 @@ fn parse_medium_coefficients(sc: usize, pl: usize, med: usize) {
 // uses the original RGB mean. RGB literals are illuminants in the source space.
 fn portal_input_rgb(sc: usize, pl: usize, active: usize, fallback: rec.Vec3f) -> rec.Vec3f {
     let param = lexer.pl_find(pl, mem.literal("L"))
-    if param == 0 {
-        return fallback
-    }
+    let space = if active == 0 { data.cs_srgb() } else { active }
     var values: usize = 0
-    if mem.load_i32(param) == 4 {
+    if param == 0 {
+        // Without L, integrate the active color space's illuminant before
+        // converting to the portal image's sRGB color space.
+        values = mem.load_usize(space + layout.RGB_COLOR_SPACE_ILLUMINANT)
+        if values == 0 {
+            return fallback
+        }
+    } else if mem.load_i32(param) == 4 {
         // Four-wide evaluation needs one extra lane beyond 830 nm.
         values = mem.stack(1888, 32)
-        let space = if active == 0 { data.cs_srgb() } else { active }
         let rgb = lexer.pl_get_vec3(pl, mem.literal("L"), fallback)
         let poly = spectrum.rgb_unbounded_bake_in_space(space, rgb)
         var offset: usize = 0

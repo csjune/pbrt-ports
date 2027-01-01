@@ -2555,3 +2555,96 @@ test "PLY parallel triangle unpacking preserves face order and validates the par
     std.mem.writeInt(i32, b.items[b.items.len - 4 ..][0..4], 32771, .little);
     try t.expectError(error.IndexOutOfBounds, readMem(alloc, b.items));
 }
+
+test "PLY big endian doubles, UV aliases and leading face IDs survive a skipped two-vertex face" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(alloc);
+    try b.appendSlice(alloc,
+        \\ply
+        \\format binary_big_endian 1.0
+        \\element vertex 4
+        \\property double x
+        \\property double y
+        \\property double z
+        \\property double texture_u
+        \\property double texture_v
+        \\element face 3
+        \\property int face_indices
+        \\property list uchar ushort vertex_index
+        \\end_header
+        \\
+    );
+    const pts = [_][5]f64{
+        .{ 0, 0, 1.5, 0, 0 }, .{ 2, 0, 1.5, 1, 0 },
+        .{ 2, 2, 1.5, 1, 1 }, .{ 0, 2, 1.5, 0, 1 },
+    };
+    for (pts) |point| {
+        for (point) |v| {
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, @bitCast(v), .big);
+            try b.appendSlice(alloc, &bytes);
+        }
+    }
+    const faces = [_]struct { i32, []const u16 }{
+        .{ 77, &.{ 0, 1, 2, 3 } }, .{ 88, &.{ 0, 1 } }, .{ 99, &.{ 0, 2, 3 } },
+    };
+    for (faces) |face| {
+        var id: [4]u8 = undefined;
+        std.mem.writeInt(i32, &id, face[0], .big);
+        try b.appendSlice(alloc, &id);
+        try b.append(alloc, @intCast(face[1].len));
+        for (face[1]) |v| {
+            var bytes: [2]u8 = undefined;
+            std.mem.writeInt(u16, &bytes, v, .big);
+            try b.appendSlice(alloc, &bytes);
+        }
+    }
+    var mesh = try readMem(alloc, b.items);
+    defer mesh.deinit(alloc);
+    try t.expectEqual(4, mesh.n_verts);
+    try t.expectEqual(1, mesh.n_tris);
+    try t.expectEqual(1, mesh.n_quads);
+    try t.expectEqualSlices(Float, &.{ 0, 0, 1.5, 2, 0, 1.5, 2, 2, 1.5, 0, 2, 1.5 }, mesh.p);
+    try t.expectEqualSlices(Float, &.{ 0, 0, 1, 0, 1, 1, 0, 1 }, mesh.uv.?);
+    try t.expectEqualSlices(i32, &.{ 0, 1, 3, 2 }, mesh.quad_indices);
+    try t.expectEqualSlices(i32, &.{ 0, 2, 3 }, mesh.tri_indices);
+    try t.expectEqualSlices(i32, &.{77}, mesh.quad_face_indices.?);
+    try t.expectEqualSlices(i32, &.{99}, mesh.tri_face_indices.?);
+    try t.expectError(error.InvalidPly, readMem(alloc, b.items[0 .. b.items.len - 1]));
+}
+
+test "PLY mixed faces averaging thirteen bytes fall back to the variable length decoder" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(alloc);
+    try b.appendSlice(alloc,
+        \\ply
+        \\format binary_little_endian 1.0
+        \\element vertex 4
+        \\property float x
+        \\property float y
+        \\property float z
+        \\element face 3
+        \\property list uchar int vertex_indices
+        \\end_header
+        \\
+    );
+    for ([_]f32{ 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 2, 0 }) |v| try appendF32Le(&b, alloc, v);
+    // 13 + 9 + 17 bytes look like three triangles until the second count is inspected.
+    const faces = [_][]const i32{ &.{ 1, 2, 3 }, &.{ 0, 1 }, &.{ 0, 1, 2, 3 } };
+    for (faces) |face| {
+        try b.append(alloc, @intCast(face.len));
+        for (face) |i| try appendI32Le(&b, alloc, i);
+    }
+    var mesh = try readMem(alloc, b.items);
+    defer mesh.deinit(alloc);
+    try t.expectEqual(1, mesh.n_tris);
+    try t.expectEqual(1, mesh.n_quads);
+    try t.expectEqualSlices(i32, &.{ 1, 2, 3 }, mesh.tri_indices);
+    try t.expectEqualSlices(i32, &.{ 0, 1, 3, 2 }, mesh.quad_indices);
+    try t.expect(mesh.tri_face_indices == null and mesh.quad_face_indices == null);
+    try t.expectError(error.InvalidPly, readMem(alloc, b.items[0 .. b.items.len - 1]));
+}

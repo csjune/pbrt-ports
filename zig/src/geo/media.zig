@@ -4117,3 +4117,45 @@ test "homogeneous media combine RGB albedo with named emission and distinguish z
         try t.expectEqual(if (i == 0) emission * spec.specSplat(0.5) else spec.specZero(), props.Le);
     }
 }
+
+test "NanoVDB single absorption emits scaled blackbody light only below the depth limit with finite weights" {
+    const t = std.testing;
+    var density = try makeMediumGrid(1, 0, 2, 0, false);
+    defer density.deinit(t.allocator);
+    var temp = try makeMediumGrid(1, 0, 1300, 0, false);
+    defer temp.deinit(t.allocator);
+    var med = Medium{ .nanovdb = try NanoVdbMedium.init(t.allocator, &density, &temp, .{
+        .sigma_a = SpecParam.constant(1),
+        .sigma_s = SpecParam.constant(0),
+        .le_scale = 4,
+        .temperature_offset = 100,
+        .temperature_scale = 2,
+    }) };
+    defer med.deinit(t.allocator);
+    try t.expect(med.nanovdb.isEmissive());
+    // u=0 fixes the first event at the ray origin. Pure absorption has unit probability.
+    const ray = Ray.init(Vec3.init(2, 2, 2), Vec3.init(1, 0, 0), 0, 0);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    const bb = spec.blackbodySample(2400, true, &swl);
+    const initial = spec.specSplat(0.25);
+    const weight = spec.specMake(1, 2, 4, 8);
+    // Density cancels the majorant, leaving Le_scale / average(r_u) = 4 / 2.
+    const expected = initial + weight * spec.specSplat(2) * bb;
+    var after = PbrtRNG.init(1, 2);
+    _ = after.nextFloat();
+    _ = after.nextFloat();
+    for (0..3) |i| {
+        var rng = PbrtRNG.init(1, 2);
+        var L = initial;
+        var beta = weight;
+        var ru = spec.specSplat(2);
+        var rl = spec.specSplat(1);
+        if (i == 2) beta[3] = std.math.inf(Float);
+        const event = med.nanovdb.sampleTMajVolpath(ray, 1, 0, &rng, &swl, null, null, if (i == 1) 1 else 0, 1, &L, &beta, &ru, &rl);
+        try t.expectEqual(NvdbStepStatus.terminated, event.status);
+        try t.expectEqual(after.state, rng.state);
+        // At max depth or with a nonfinite lane the whole contribution must be skipped.
+        inline for (0..4) |ch| try t.expect(expected[ch] > initial[ch]);
+        try t.expectEqual(if (i == 0) expected else initial, L);
+    }
+}

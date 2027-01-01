@@ -741,7 +741,9 @@ static void test_cloud_medium(void) {
 }
 
 static CNanoVdbGrid *make_medium_grid(f64 scale, f64 tx, f32 offset, f32 slope, bool peak) {
-    const char *path = "build/test_tmp/c23_test_nvdb_medium.nvdb";
+    char name[64], path[128];
+    c_snprintf(name, sizeof(name), "c23_test_nvdb_medium-%llu.nvdb", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
     usize size;
     u8 *raw = make_synth_nvdb_grid(1, 0, 0, 0, 0, &size);
     test_nvdb_map(raw, scale, tx, 0, 0, 8 * scale);
@@ -4063,12 +4065,57 @@ static void test_medium_spectral_absorption_and_emission(void) {
     }
 }
 
+static void test_nvdb_single_absorption_emission(void) {
+    CNanoVdbGrid *density = make_medium_grid(1, 0, 2, 0, false);
+    CNanoVdbGrid *temp = make_medium_grid(1, 0, 1300, 0, false);
+    EXPECT_TRUE(density && temp);
+    if (!density || !temp) {
+        c_nanovdb_free(density);
+        c_nanovdb_free(temp);
+        return;
+    }
+    PbrtMedium med = {};
+    bool ok = pbrt_medium_init_nanovdb(&med, xf_identity(), density, true, temp, true,
+        pbrt_spec_param_const(1), pbrt_spec_param_const(0), 1, 0, 4, 100, 2);
+    EXPECT_TRUE(ok && pbrt_medium_is_emissive(&med));
+    if (!ok) return;
+    // u=0 fixes the first event at the ray origin. Pure absorption has unit probability.
+    Ray ray = ray_make(vec3(2, 2, 2), vec3(1, 0, 0), 0, 0);
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+    SampledSpectrum bb = pbrt_blackbody_sample(2400, true, &swl);
+    const SampledSpectrum initial = spec_splat(PBRT_F(0.25));
+    const SampledSpectrum weight = spec_make(1, 2, 4, 8);
+    // Density cancels the majorant, leaving Le_scale / average(r_u) = 4 / 2.
+    const SampledSpectrum expected = initial + weight * spec_splat(2) * bb;
+    PbrtRNG after = pbrt_rng_make(1, 2);
+    (void)pbrt_rng_float(&after);
+    (void)pbrt_rng_float(&after);
+    for (int i = 0; i < 3; ++i) {
+        PbrtRNG rng = pbrt_rng_make(1, 2);
+        SampledSpectrum L = initial, beta = weight, ru = spec_splat(2), rl = spec_splat(1);
+        if (i == 2) beta[3] = PBRT_INF;
+        SampledSpectrum tr, ss;
+        Vec3f p;
+        Float g;
+        PbrtNvdbStepStatus status = pbrt_nvdb_sample_t_maj_volpath(&med, ray, 1, 0, &rng, &swl,
+            nullptr, nullptr, i == 1 ? 1 : 0, 1, &L, &beta, &ru, &rl, &tr, &p, &ss, &g);
+        EXPECT_TRUE(status == PBRT_NVDB_STEP_TERMINATED && rng.state == after.state);
+        // At max depth or with a nonfinite lane the whole contribution must be skipped.
+        for (int ch = 0; ch < 4; ++ch) {
+            EXPECT_TRUE(expected[ch] > initial[ch]);
+            EXPECT_TRUE(L[ch] == (i == 0 ? expected[ch] : initial[ch]));
+        }
+    }
+    pbrt_medium_destroy(&med);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
     (void)argv;
     c_printf("=== Media & Lights Test Suite ===\n");
 
+    TEST_RUN(nvdb_single_absorption_emission);
     TEST_RUN(medium_spectral_absorption_and_emission);
     TEST_RUN(deep_light_pmf_intervals);
     TEST_RUN(infinite_emission_transformed_direction);

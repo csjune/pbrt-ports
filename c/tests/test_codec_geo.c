@@ -1043,10 +1043,45 @@ static void test_ply_parallel_triangles_and_invalid_tail(void) {
     bbuf_free(&b);
 }
 
+static void test_ply_mixed_thirteen_byte_average(void) {
+    char name[64], path[128];
+    c_snprintf(name, sizeof(name), "mixed-faces-%llu.ply", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
+    ByteBuf b = {};
+    bbuf_str(&b,
+        "ply\nformat binary_little_endian 1.0\n"
+        "element vertex 4\nproperty float x\nproperty float y\nproperty float z\n"
+        "element face 3\nproperty list uchar int vertex_indices\nend_header\n");
+    const f32 p[12] = {0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 2, 0};
+    for (int i = 0; i < 12; ++i) bbuf_f32_le(&b, p[i]);
+    // 13 + 9 + 17 bytes look like three triangles until the second count is inspected.
+    const i32 faces[3][5] = {{3, 1, 2, 3}, {2, 0, 1}, {4, 0, 1, 2, 3}};
+    for (int i = 0; i < 3; ++i) {
+        bbuf_u8(&b, (u8)faces[i][0]);
+        for (int j = 1; j <= faces[i][0]; ++j) bbuf_i32_le(&b, faces[i][j]);
+    }
+    CTriQuadMesh m = {};
+    EXPECT_TRUE(sys_write_entire_file(path, b.data, b.len));
+    EXPECT_TRUE(c_ply_read(path, &m));
+    EXPECT_TRUE(m.n_tris == 1 && m.n_quads == 1);
+    const i32 tri[] = {1, 2, 3}, quad[] = {0, 1, 3, 2};
+    EXPECT_TRUE(m.tri_indices && memcmp(m.tri_indices, tri, sizeof(tri)) == 0);
+    EXPECT_TRUE(m.quad_indices && memcmp(m.quad_indices, quad, sizeof(quad)) == 0);
+    EXPECT_TRUE(!m.tri_face_indices && !m.quad_face_indices);
+    c_triquad_free(&m);
+    EXPECT_TRUE(sys_write_entire_file(path, b.data, b.len - 1));
+    EXPECT_TRUE(!c_ply_read(path, &m));
+    EXPECT_TRUE(!m.p && !m.tri_indices && !m.quad_indices);
+    c_triquad_free(&m);
+    (void)sys_unlink(path);
+    bbuf_free(&b);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc; (void)argv;     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT PLY & NanoVDB Codec Tests ===\n");
+    TEST_RUN(ply_mixed_thirteen_byte_average);
     TEST_RUN(ply_parallel_triangles_and_invalid_tail);
     TEST_RUN(ply_ascii_precision);
     TEST_RUN(ply_ascii_mixed_556);

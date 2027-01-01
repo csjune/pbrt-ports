@@ -533,6 +533,40 @@ static void test_pfm_qoi_tga_hdr(void) {
 // 6. OpenEXR All Compressions, Tiled, B44/YCA, PXR24, Negative Tests
 // ============================================================================
 
+static void test_exr_dwa_idct_order(void) {
+    // The two inverse DCT passes round differently before the half lookup.
+    // The CRCs cover all interleaved little-endian float samples decoded by
+    // OpenEXR, including differences too small to affect a channel mean.
+    const struct {
+        const char *path;
+        i32 w, h, x, y;
+        f32 expected;
+        u32 crc;
+    } cases[] = {
+        { "../cs/tests/Pbrt.Tests/Data/dwaa-idct.exr", 8, 8, 5, 6, 0.845703125f, 0xb59a8329u },
+        { "../cs/tests/Pbrt.Tests/Data/dwab-y.exr", 70, 40, 29, 1, 44.25f, 0x595554d7u },
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        CImage img = {};
+        bool ok = c_image_read(cases[i].path, CIMG_ENC_AUTO, 0.0f, &img);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        EXPECT_EQ_I64(img.width, cases[i].w);
+        EXPECT_EQ_I64(img.height, cases[i].h);
+        EXPECT_EQ_I64(img.n_channels, 1);
+        EXPECT_TRUE(img.pixels_f32 != nullptr);
+        if (img.width == cases[i].w && img.height == cases[i].h &&
+            img.n_channels == 1 && img.pixels_f32) {
+            EXPECT_NEAR_F32(img.pixels_f32[cases[i].y * img.width + cases[i].x],
+                            cases[i].expected, 0.0f);
+            EXPECT_EQ_I64(c_crc32(0, (const u8 *)img.pixels_f32,
+                                  (usize)img.width * (usize)img.height * sizeof(f32)),
+                          cases[i].crc);
+        }
+        c_image_free(&img);
+    }
+}
+
 static void test_exr_all_compressions_and_tiled(void) {
     const char *exr_dir = "../v4o/src/ext/openexr/src/test/OpenEXRTest";
     const char *ll_dir  = "../ll/tests/data";
@@ -560,6 +594,19 @@ static void test_exr_all_compressions_and_tiled(void) {
         EXPECT_EQ_I64(img.width, 587);
         EXPECT_EQ_I64(img.height, 675);
         EXPECT_EQ_I64(img.n_channels, 4);
+        EXPECT_TRUE(img.pixels_f32 != nullptr);
+        if (img.width != 587 || img.height != 675 || img.n_channels != 4 || !img.pixels_f32) {
+            c_image_free(&img);
+            continue;
+        }
+        if (c_streq(tests[i].name, "comp_dwaa_v1.exr") ||
+            c_streq(tests[i].name, "comp_dwaa_v2.exr")) {
+            // Both DWAA versions contain the same RGBA data. The old IDCT
+            // produced 346.5 instead of 348 here and still passed the means.
+            EXPECT_NEAR_F32(img.pixels_f32[(89 * 587 + 107) * 4 + 2], 348.0f, 0.0f);
+            EXPECT_EQ_I64(c_crc32(0, (const u8 *)img.pixels_f32, 587 * 675 * 4 * sizeof(f32)),
+                          0xf22315adu);
+        }
         f64 avgs[4];
         compute_channel_avgs(&img, avgs);
         c_printf("    EXR %-18s avg=(%.5f, %.5f, %.5f, %.5f)\n",
@@ -1128,6 +1175,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(png_synthetic_and_encodings);
     TEST_RUN(png_real_scenes);
     TEST_RUN(pfm_qoi_tga_hdr);
+    TEST_RUN(exr_dwa_idct_order);
     TEST_RUN(exr_all_compressions_and_tiled);
     TEST_RUN(exr_real_scenes);
     TEST_RUN(ptex);

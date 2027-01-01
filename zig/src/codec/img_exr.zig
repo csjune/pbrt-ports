@@ -1050,7 +1050,9 @@ const DWA_E: f32 = 0x1.1c73cep-2; // 0.27778512
 const DWA_F: f32 = 0x1.87de6cp-3; // 0.19134172
 const DWA_G: f32 = 0x1.8f8c1cp-4; // 0.09754516
 
-fn dwaIdct1d(r: *[8]f32) void {
+// Match the row and column sums of OpenEXR's AVX inverse DCT. Regrouping
+// them can change the rounded half used by the nonlinear lookup.
+fn dwaIdct1d(r: *[8]f32, comptime pass: enum { row, column }) void {
     const x0 = r[0];
     const x1 = r[1];
     const x2 = r[2];
@@ -1060,15 +1062,36 @@ fn dwaIdct1d(r: *[8]f32) void {
     const x6 = r[6];
     const x7 = r[7];
 
-    const e0 = x0 * DWA_A + x2 * DWA_C + x4 * DWA_A + x6 * DWA_F;
-    const e1 = x0 * DWA_A + x2 * DWA_F - x4 * DWA_A - x6 * DWA_C;
-    const e2 = x0 * DWA_A - x2 * DWA_F - x4 * DWA_A + x6 * DWA_C;
-    const e3 = x0 * DWA_A - x2 * DWA_C + x4 * DWA_A - x6 * DWA_F;
+    var e0: f32 = undefined;
+    var e1: f32 = undefined;
+    var e2: f32 = undefined;
+    var e3: f32 = undefined;
+    var o1: f32 = undefined;
+    var o2: f32 = undefined;
+    var o3: f32 = undefined;
 
-    const o0 = x1 * DWA_B + x3 * DWA_D + x5 * DWA_E + x7 * DWA_G;
-    const o1 = x1 * DWA_D - x3 * DWA_G - x5 * DWA_B - x7 * DWA_E;
-    const o2 = x1 * DWA_E - x3 * DWA_B + x5 * DWA_G + x7 * DWA_D;
-    const o3 = x1 * DWA_G - x3 * DWA_E + x5 * DWA_D - x7 * DWA_B;
+    const o0 = (x1 * DWA_B + x3 * DWA_D) + (x5 * DWA_E + x7 * DWA_G);
+    if (pass == .column) {
+        const sum = x0 * DWA_A + x4 * DWA_A;
+        const diff = x0 * DWA_A - x4 * DWA_A;
+        const p = x2 * DWA_C + x6 * DWA_F;
+        const q = x2 * DWA_F - x6 * DWA_C;
+        e0 = sum + p;
+        e1 = diff + q;
+        e2 = diff - q;
+        e3 = sum - p;
+        o1 = x1 * DWA_D - (x3 * DWA_G + x5 * DWA_B) - x7 * DWA_E;
+        o2 = x1 * DWA_E - x3 * DWA_B + x5 * DWA_G + x7 * DWA_D;
+        o3 = (x1 * DWA_G + x5 * DWA_D) - (x3 * DWA_E + x7 * DWA_B);
+    } else {
+        e0 = (x0 * DWA_A + x2 * DWA_C) + (x4 * DWA_A + x6 * DWA_F);
+        e1 = (x0 * DWA_A + x2 * DWA_F) - (x4 * DWA_A + x6 * DWA_C);
+        e2 = (x0 * DWA_A - x2 * DWA_F) - (x4 * DWA_A - x6 * DWA_C);
+        e3 = (x0 * DWA_A - x2 * DWA_C) + (x4 * DWA_A - x6 * DWA_F);
+        o1 = (x1 * DWA_D - x3 * DWA_G) - (x5 * DWA_B + x7 * DWA_E);
+        o2 = (x1 * DWA_E - x3 * DWA_B) + (x5 * DWA_G + x7 * DWA_D);
+        o3 = (x1 * DWA_G - x3 * DWA_E) + (x5 * DWA_D - x7 * DWA_B);
+    }
 
     r[0] = e0 + o0;
     r[7] = e0 - o0;
@@ -1082,7 +1105,7 @@ fn dwaIdct1d(r: *[8]f32) void {
 
 fn dwaIdct8x8(data: *[64]f32, zeroed_rows: i32) void {
     if (zeroed_rows == 7) {
-        dwaIdct1d(data[0..8]);
+        dwaIdct1d(data[0..8], .row);
         for (0..8) |x| {
             const v = data[x] * DWA_A;
             for (0..8) |y| data[y * 8 + x] = v;
@@ -1091,14 +1114,14 @@ fn dwaIdct8x8(data: *[64]f32, zeroed_rows: i32) void {
     }
     const nz: usize = @intCast(8 - zeroed_rows);
     for (0..nz) |y| {
-        dwaIdct1d(data[y * 8 ..][0..8]);
+        dwaIdct1d(data[y * 8 ..][0..8], .row);
     }
     for (0..8) |x| {
         var col: [8]f32 = undefined;
         for (0..8) |y| {
             col[y] = if (y < nz) data[y * 8 + x] else 0.0;
         }
-        dwaIdct1d(&col);
+        dwaIdct1d(&col, .column);
         for (0..8) |y| {
             data[y * 8 + x] = col[y];
         }
@@ -2839,6 +2862,49 @@ pub fn writeFileChromaticities(
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+fn readTestExr(path: []const u8, width: i32, height: i32, channels: i32) !ctypes.Image {
+    const t = std.testing;
+    const bytes = try fs.readFileAlloc(t.allocator, path);
+    defer t.allocator.free(bytes);
+    var image = try readMem(t.allocator, bytes);
+    errdefer image.deinit(t.allocator);
+    try t.expectEqual(width, image.width);
+    try t.expectEqual(height, image.height);
+    try t.expectEqual(channels, image.n_channels);
+    try t.expect(image.pixels_f32 != null);
+    try t.expectEqual(@as(usize, @intCast(width * height * channels)), image.pixels_f32.?.len);
+    return image;
+}
+
+// Reference checksums cover the full interleaved little-endian float arrays
+// decoded by OpenEXR, including differences too small to change the mean.
+test "EXR DWAA both inverse DCT passes affect rounding before the half lookup" {
+    var image = try readTestExr("../cs/tests/Pbrt.Tests/Data/dwaa-idct.exr", 8, 8, 1);
+    defer image.deinit(std.testing.allocator);
+    const pixels = image.pixels_f32.?;
+    try std.testing.expectEqual(@as(f32, 0.845703125), pixels[6 * 8 + 5]);
+    try std.testing.expectEqual(@as(u32, 0xb59a8329), deflate.crc32(0, std.mem.sliceAsBytes(pixels)));
+}
+
+test "EXR DWAA v1 and v2 restore identical HDR colors and alpha" {
+    for ([_][]const u8{ "../ll/tests/data/comp_dwaa_v1.exr", "../ll/tests/data/comp_dwaa_v2.exr" }) |path| {
+        var image = try readTestExr(path, 587, 675, 4);
+        defer image.deinit(std.testing.allocator);
+        const pixels = image.pixels_f32.?;
+        try std.testing.expectEqual(@as(f32, 348), pixels[(89 * 587 + 107) * 4 + 2]);
+        try std.testing.expectEqual(@as(u32, 0xf22315ad), deflate.crc32(0, std.mem.sliceAsBytes(pixels)));
+    }
+}
+
+test "EXR DWAB restores constant and high dynamic range luminance blocks" {
+    var image = try readTestExr("../cs/tests/Pbrt.Tests/Data/dwab-y.exr", 70, 40, 1);
+    defer image.deinit(std.testing.allocator);
+    const pixels = image.pixels_f32.?;
+    try std.testing.expectEqual(@as(f32, 0.75), pixels[0]);
+    try std.testing.expectEqual(@as(f32, 44.25), pixels[70 + 29]);
+    try std.testing.expectEqual(@as(u32, 0x595554d7), deflate.crc32(0, std.mem.sliceAsBytes(pixels)));
+}
 
 test "EXR float and half ZIP round-trip with metadata and chromaticities" {
     const t = std.testing;

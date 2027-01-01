@@ -4238,6 +4238,14 @@ test "malformed directives report the failing token and preserve the source loca
         .{ "Identity\nShape \"sphere\" \"integer a\" []", "empty integer parameter array" },
         .{ "Identity\nShape \"sphere\" \"spectrum a\" []", "empty parameter array" },
         .{ "Identity\nShape \"sphere\" \"float a\" [1", "premature EOF before closing ']'" },
+        .{ "Identity\nShape \"sphere\" \"integer n\" [1 2", "premature EOF before closing ']'" },
+        .{ "Identity\nShape \"sphere\" \"spectrum Kd\" [400 [1]]", "unexpected '[' inside parameter array" },
+        .{ "Identity\nShape \"sphere\" \"spectrum Kd\" [400 \"blue\"]", "expected floating-point value" },
+        .{ "Identity\nShape \"sphere\" \"spectrum Kd\" [\"blue\" 400]", "expected string value" },
+        .{ "Identity\nShape \"sphere\" \"string s\" [\"a\" [\"b\"]]", "unexpected '[' inside parameter array" },
+        .{ "Identity\nShape \"sphere\" \"float a\" []", "empty floating-point parameter array" },
+        .{ "Identity\nInclude \"pbrt-missing-include-394.pbrt\"", "pbrt-missing-include-394.pbrt: unable to open file" },
+        .{ "Identity\nImport \"pbrt-missing-import-394.pbrt\"", "pbrt-missing-import-394.pbrt: unable to open file" },
         .{ "Identity\nShape \"sphere", "premature EOF" },
     };
     for (cases) |case| {

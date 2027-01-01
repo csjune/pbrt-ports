@@ -137,6 +137,12 @@ To include the public variants, prepare `SCENES` using [PRODUCTION.md](PRODUCTIO
 ```sh
 python3 tools/coverage/host.py "$port" "$bits" "$RENDERER" "$work/extended" \
     --merge "$work/base" --suite additional --diagnostics --jobs 2
+python3 tools/coverage/host.py "$port" "$bits" "$RENDERER" "$work/production" \
+    --merge "$work/extended" --suite production --scenes "$SCENES" --timeout 2400
 python3 tools/coverage/host.py "$port" "$bits" "$RENDERER" "$work/combined" \
-    --merge "$work/extended" --suite production --scenes "$SCENES"
+    --merge "$work/production" --suite transport --jobs 2
 ```
+
+Each report includes the preceding stages. Each manifest describes only
+the current stage. Compare the four digests separately at each precision.
+The external variants require their own invocation even with `--suite all`.

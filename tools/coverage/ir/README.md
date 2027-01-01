@@ -48,12 +48,21 @@ IR_COVERAGE_DIR="$work/base" python3 -B tools/coverage/run.py "$build/pbrt" \
 IR_COVERAGE_DIR="$work/extra" python3 -B tools/coverage/run.py "$build/pbrt" \
     --suite additional --diagnostics --manifest "$work/extra-images.json" --reference "$build/control"
 python3 -B "$tool/report.py" "$build" "$work/base" -o "$work/base.json"
-python3 -B "$tool/report.py" "$build" "$work/base" "$work/extra" --details -o "$work/combined.json"
+python3 -B "$tool/report.py" "$build" "$work/base" "$work/extra" -o "$work/extended.json"
+IR_COVERAGE_DIR="$work/production" python3 -B tools/coverage/production.py "$build/pbrt" \
+    --scenes "$SCENES" --manifest "$work/production-images.json" --timeout 2400 \
+    --reference "$build/control"
+IR_COVERAGE_DIR="$work/transport" python3 -B tools/coverage/run.py "$build/pbrt" \
+    --suite transport --manifest "$work/transport-images.json" --reference "$build/control"
+python3 -B "$tool/report.py" "$build" "$work/base" "$work/extra" \
+    "$work/production" "$work/transport" --details -o "$work/combined.json"
 ```
 
-Pass `--fp64` to both `run.py` commands for a 64-bit build. Use a fresh
-pair of profile directories for each precision. The default `--suite all`
-combines the two primary workloads. To restrict the baseline to a subset,
+Set `SCENES` to the [verified assets](../PRODUCTION.md). For FP64, select
+the double build and pass `--fp64` to each invocation of `run.py` and
+`production.py`. Use fresh profile directories for each precision. The
+default `--suite all` combines baseline, additional and transport cases.
+To restrict the baseline to a subset,
 add a filter such as `--case 'shadow/quad/path/bvh/*'`.
 
 Each launch adds hits to a file keyed by port, precision, input IR, lockfile

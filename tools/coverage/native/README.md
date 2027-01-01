@@ -46,17 +46,31 @@ python3 -B tools/coverage/native/report.py "$build" "$work/base.raw" \
     -o "$work/coverage.json" --gaps "$work/gaps.json"
 ```
 
-Use `--case 'camera/*'` on `run.py` for a smaller workload. To collect the
-additional suite, use `--suite additional --diagnostics` with a new profile
-and manifest. The default `--suite all` already includes the additional
-primary cases. For any additional scene, keep the same build and use a new
-file, then report the union.
+Keep the same build for all stages. Set `SCENES` to the
+[verified assets](../PRODUCTION.md) and collect the additional tests,
+external variants and transport cases separately. The default `--suite all`
+combines the three in-tree suites.
+
+```bash
+PBRT_COVERAGE="$work/extra.raw" python3 -B tools/coverage/run.py "$build/pbrt" \
+    --suite additional --diagnostics --manifest "$work/extra.json" --jobs 2 "${extra[@]}"
+PBRT_COVERAGE="$work/production.raw" python3 -B tools/coverage/production.py "$build/pbrt" \
+    --scenes "$SCENES" --manifest "$work/production.json" --timeout 2400 "${extra[@]}"
+PBRT_COVERAGE="$work/transport.raw" python3 -B tools/coverage/run.py "$build/pbrt" \
+    --suite transport --manifest "$work/transport.json" --jobs 2 "${extra[@]}"
+python3 -B tools/coverage/native/report.py "$build" "$work/base.raw" "$work/extra.raw" \
+    "$work/production.raw" "$work/transport.raw" -o "$work/combined.json" \
+    --gaps "$work/combined-gaps.json"
+```
+
+Use `--case 'camera/*'` on `run.py` for a smaller workload. To investigate
+an individual scene, collect a new profile and report its union with the baseline.
 
 ```bash
 PBRT_COVERAGE="$work/scene.raw" "$build/pbrt" --nthreads 1 --seed 0 \
     --outfile "$work/scene.pfm" /path/to/scene.pbrt
 python3 -B tools/coverage/native/report.py "$build" "$work/base.raw" "$work/scene.raw" \
-    -o "$work/combined.json" --gaps "$work/combined-gaps.json"
+    -o "$work/scene.json" --gaps "$work/scene-gaps.json"
 ```
 
 Keep `pbrt`, `build.json` and the Zig `map.json` together. The report validates

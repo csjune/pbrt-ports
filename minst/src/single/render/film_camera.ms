@@ -1797,15 +1797,24 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
         mem.store_f32(out_weight, 1.0 as f32)
     }
     var visit_chk_dof: bool = false
+    var ortho_step = rec.zero_vec3f()
     var ro_c: rec.Vec3f = rec.zero_vec3f()
     var rd_c: rec.Vec3f = rec.zero_vec3f()
     var oc: rec.Vec3f = rec.zero_vec3f()
     var dc: rec.Vec3f = rec.zero_vec3f()
     match kind {
         1 => {
-            let osx = ortho_raster_step(sx0, sx1, rxf, 1.0) * px + sx0
-            let osy = ortho_raster_step(sy0, sy1, ryf, -1.0) * py + sy1
-            let oo = linalg_shims.vec3_make(osx, osy, 0.0)
+            // Transform the original raster point and the pixel vectors
+            // separately. Shifting px or py first loses subpixel precision.
+            let dx = ortho_raster_step(sx0, sx1, rxf, 1.0)
+            let dy = ortho_raster_step(sy0, sy1, ryf, -1.0)
+            let oo = linalg_shims.vec3_make(dx * px + sx0, dy * py + sy1, 0.0)
+            if axis == 1 {
+                ortho_step.x = dx
+            }
+            if axis == 2 {
+                ortho_step.y = dy
+            }
             let od: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
             ro_c = oo
             rd_c = od
@@ -1864,19 +1873,21 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
         }
     }
     if visit_chk_dof {
+        let offset = kind == 1 && axis != 0
         if lens_r > 0.0 as f32 {
             let dsk: rec.Vec2f = sampling.sample_uniform_disk_concentric(u_lens)
             let lx: f32 = dsk.x * lens_r
             let ly: f32 = dsk.y * lens_r
             let step: rec.Vec3f = linalg_shims.vec3_scale(rd_c, focal_d / rd_c.z)
-            let p_foc: rec.Vec3f = linalg_shims.vec3_add(ro_c, step)
+            let focus = linalg_shims.vec3_add(ro_c, step)
+            let p_foc = if offset { linalg_shims.vec3_add(focus, ortho_step) } else { focus }
             let ro_d: rec.Vec3f = linalg_shims.vec3_make(lx, ly, 0.0 as f32)
             let diff: rec.Vec3f = linalg_shims.vec3_sub(p_foc, ro_d)
             let rd_d: rec.Vec3f = linalg_shims.vec3_normalize(diff)
             oc = ro_d
             dc = rd_d
         } else {
-            oc = ro_c
+            oc = if offset { linalg_shims.vec3_add(ro_c, ortho_step) } else { ro_c }
             dc = rd_c
         }
     }
@@ -2819,15 +2830,8 @@ fn camera_auxiliary_rays(cam: usize, pf: rec.Vec2f, ulens: rec.Vec2f, utime: f32
     var rxd: rec.Vec3f = rec.zero_vec3f()
     var ryd: rec.Vec3f = rec.zero_vec3f()
     if kind as u32 < 2 as u32 {
-        let ortho: bool = kind == 1
-        let pxs: f32 = pf.x + 1.0 as f32
-        let pys: f32 = pf.y + 1.0 as f32
-        let ox: rec.Vec2f = vec.with_vec2f_0(pf, pxs)
-        let oy: rec.Vec2f = vec.with_vec2f_1(pf, pys)
-        let pfx: rec.Vec2f = if ortho { ox } else { pf }
-        let pfy: rec.Vec2f = if ortho { oy } else { pf }
-        let rx: rec.Ray = camera_ray_at_offset(cam, pfx, ulens, utime, 1)
-        let ry: rec.Ray = camera_ray_at_offset(cam, pfy, ulens, utime, 2)
+        let rx: rec.Ray = camera_ray_at_offset(cam, pf, ulens, utime, 1)
+        let ry: rec.Ray = camera_ray_at_offset(cam, pf, ulens, utime, 2)
         let xo: rec.Vec3f = rx.origin
         let yo: rec.Vec3f = ry.origin
         let xd: rec.Vec3f = rx.direction

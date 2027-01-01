@@ -6572,6 +6572,65 @@ entry:
   ret void
 }
 
+@n_ortho_raster = private unnamed_addr constant [25 x i8] c"core/orthographic_raster\00", align 1
+declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
+
+; At either precision, the predecessor of 32 loses its low bit when
+; incremented on the raster. One camera pixel spans exactly 1/4 unit.
+define internal void @test_ortho_raster() nounwind {
+entry:
+  %cam = alloca %struct.PbrtCamera, align 16
+  %xf = alloca %struct.Transform, align 16
+  %aux = alloca %struct.PbrtRayDiff, align 4
+  call void @c_begin(ptr @n_ortho_raster)
+  %p = call float @lml_next_float_down(float 32.0)
+  %f0 = insertvalue %struct.Vec2f poison, float %p, 0
+  %film = insertvalue %struct.Vec2f %f0, float %p, 1
+  %gap = fsub float 32.0, %p
+  %epsilon = fmul float %gap, 0.25
+  call void @pbrt_xform_translate(%struct.Vec3f { float 0.0, float 0.0, float 4.0 }, ptr %xf)
+  call void @pbrt_camera_init(ptr %cam, i32 1, ptr %xf, float 90.0, i32 64, i32 64, float 0.0, float 2.0, float 0.0, float 1.0, i32 -1, i32 1, float -8.0, float 8.0, float -8.0, float 8.0)
+  %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %film, %struct.Vec2f zeroinitializer, float 0.5)
+  %o = extractvalue %struct.Ray %ray, 0
+  %d = extractvalue %struct.Ray %ray, 1
+  call void @pbrt_camera_ray_diffs(ptr %cam, %struct.Vec2f %film, %struct.Vec2f zeroinitializer, float 0.5, float 0.5, %struct.Vec3f %o, %struct.Vec3f %d, ptr %aux)
+  %r = load %struct.PbrtRayDiff, ptr %aux, align 4
+  %x = extractvalue %struct.PbrtRayDiff %r, 0, 0
+  %y = extractvalue %struct.PbrtRayDiff %r, 1, 1
+  %ex = fsub float 0.125, %epsilon
+  %ey = fneg float %ex
+  %x_ok = fcmp oeq float %x, %ex
+  %y_ok = fcmp oeq float %y, %ey
+  call void @c_check(i1 %x_ok)
+  call void @c_check(i1 %y_ok)
+
+  ; The lens point (1/4,0,0) cancels the x step on the focus plane.
+  ; The remaining vector (-epsilon,epsilon,2) rounds to length 2.
+  call void @pbrt_camera_init(ptr %cam, i32 1, ptr %xf, float 90.0, i32 64, i32 64, float 0.5, float 2.0, float 0.0, float 1.0, i32 -1, i32 1, float -8.0, float 8.0, float -8.0, float 8.0)
+  %focused = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %film, %struct.Vec2f { float 0.75, float 0.5 }, float 0.5)
+  %fo = extractvalue %struct.Ray %focused, 0
+  %fd = extractvalue %struct.Ray %focused, 1
+  call void @pbrt_camera_ray_diffs(ptr %cam, %struct.Vec2f %film, %struct.Vec2f { float 0.75, float 0.5 }, float 0.5, float 1.0, %struct.Vec3f %fo, %struct.Vec3f %fd, ptr %aux)
+  %fr = load %struct.PbrtRayDiff, ptr %aux, align 4
+  %rx = extractvalue %struct.PbrtRayDiff %fr, 2, 0
+  %target = fmul float %epsilon, -0.5
+  %focus_ok = fcmp oeq float %rx, %target
+  call void @c_check(i1 %focus_ok)
+
+  ; The transformed main ray alone receives the origin error offset.
+  %z = extractvalue %struct.Vec3f %fo, 2
+  %xz = extractvalue %struct.PbrtRayDiff %fr, 0, 2
+  %yz = extractvalue %struct.PbrtRayDiff %fr, 1, 2
+  %shifted = fcmp ogt float %z, 4.0
+  %xz_ok = fcmp oeq float %xz, 4.0
+  %yz_ok = fcmp oeq float %yz, 4.0
+  call void @c_check(i1 %shifted)
+  call void @c_check(i1 %xz_ok)
+  call void @c_check(i1 %yz_ok)
+  call void @c_end()
+  ret void
+}
+
 @n_raster = private unnamed_addr constant [24 x i8] c"core/perspective_raster\00", align 1
 
 declare void @pbrt_xform_scale(float, float, float, ptr)
@@ -8218,6 +8277,7 @@ entry:
   call void @test_reg_parser_556_robust()
   call void @test_filter_table()
   call void @test_raster()
+  call void @test_ortho_raster()
   call void @test_mesh_dimensions()
   call void @test_spline_order()
   call void @test_ggx_cutoffs()

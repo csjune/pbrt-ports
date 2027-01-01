@@ -2973,6 +2973,14 @@ k_ortho:
   %osx = fadd float %sx0, %osx.mul
   %osy = fadd float %sy1, %osy.mul
   %oo = call %struct.Vec3f @pbrt_vec3_make(float %osx, float %osy, float 0.0)
+  ; Orthographic differentials use cameraFromRaster's vector columns.
+  ; Adding 1 to a raster coordinate first can round away a subpixel bit.
+  %isx = icmp eq i32 %axis, 1
+  %isy = icmp eq i32 %axis, 2
+  %dx = select i1 %isx, float %omx, float 0.0
+  %dy = select i1 %isy, float %omy, float 0.0
+  %delta = call %struct.Vec3f @pbrt_vec3_make(float %dx, float %dy, float 0.0)
+  %aux = or i1 %isx, %isy
   %od = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   br label %chk_dof
 
@@ -3054,8 +3062,15 @@ k_sph_join:
 chk_dof:
   %ro_c = phi %struct.Vec3f [ %o0, %k_persp ], [ %oo, %k_ortho ]
   %rd_c = phi %struct.Vec3f [ %d0, %k_persp ], [ %od, %k_ortho ]
+  %shift = phi %struct.Vec3f [ zeroinitializer, %k_persp ], [ %delta, %k_ortho ]
+  %ortho_aux = phi i1 [ false, %k_persp ], [ %aux, %k_ortho ]
   %has_dof = fcmp ogt float %lens_r, 0.0
-  br i1 %has_dof, label %do_dof, label %to_world
+  br i1 %has_dof, label %do_dof, label %no_dof
+
+no_dof:
+  %shifted_o = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro_c, %struct.Vec3f %shift)
+  %origin = select i1 %ortho_aux, %struct.Vec3f %shifted_o, %struct.Vec3f %ro_c
+  br label %to_world
 
 do_dof:
   %dsk = call %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u_lens)
@@ -3066,15 +3081,19 @@ do_dof:
   %rdz = extractvalue %struct.Vec3f %rd_c, 2
   %ft = fdiv float %focal_d, %rdz
   %step = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd_c, float %ft)
-  %p_foc = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro_c, %struct.Vec3f %step)
+  ; All three lens rays start at the same point. Offset the focus
+  ; position before subtracting the lens sample and normalizing.
+  %focus = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro_c, %struct.Vec3f %step)
+  %shifted_focus = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %focus, %struct.Vec3f %shift)
+  %p_foc = select i1 %ortho_aux, %struct.Vec3f %shifted_focus, %struct.Vec3f %focus
   %ro_d = call %struct.Vec3f @pbrt_vec3_make(float %lx, float %ly, float 0.0)
   %diff = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p_foc, %struct.Vec3f %ro_d)
   %rd_d = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %diff)
   br label %to_world
 
 to_world:
-  %oc = phi %struct.Vec3f [ %ro_c, %chk_dof ], [ %ro_d, %do_dof ], [ %so, %k_sph_join ]
-  %dc = phi %struct.Vec3f [ %rd_c, %chk_dof ], [ %rd_d, %do_dof ], [ %sd, %k_sph_join ]
+  %oc = phi %struct.Vec3f [ %origin, %no_dof ], [ %ro_d, %do_dof ], [ %so, %k_sph_join ]
+  %dc = phi %struct.Vec3f [ %rd_c, %no_dof ], [ %rd_d, %do_dof ], [ %sd, %k_sph_join ]
   %m_p = getelementptr %struct.Transform, ptr %f1, i64 0, i32 0
   ; Only the main ray receives an origin error offset. Transform auxiliary
   ; origins as ordinary points and preserve the direction parameterization.
@@ -4441,19 +4460,9 @@ entry:
   %projective = icmp ult i32 %kind, 2
   br i1 %projective, label %pixel, label %finite
 pixel:
-  ; Orthographic rays still move on the raster. Perspective offsets are
-  ; applied in camera space before lens focusing and the world transform.
-  %ortho = icmp eq i32 %kind, 1
-  %px = extractvalue %struct.Vec2f %pf, 0
-  %py = extractvalue %struct.Vec2f %pf, 1
-  %pxs = fadd float %px, 1.0
-  %pys = fadd float %py, 1.0
-  %ox = insertvalue %struct.Vec2f %pf, float %pxs, 0
-  %oy = insertvalue %struct.Vec2f %pf, float %pys, 1
-  %pfx = select i1 %ortho, %struct.Vec2f %ox, %struct.Vec2f %pf
-  %pfy = select i1 %ortho, %struct.Vec2f %oy, %struct.Vec2f %pf
-  %rx = call %struct.Ray @camera_ray_at_offset(ptr %cam, %struct.Vec2f %pfx, %struct.Vec2f %ulens, float %utime, i32 1)
-  %ry = call %struct.Ray @camera_ray_at_offset(ptr %cam, %struct.Vec2f %pfy, %struct.Vec2f %ulens, float %utime, i32 2)
+  ; Offset each axis from the same projected camera sample.
+  %rx = call %struct.Ray @camera_ray_at_offset(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %ulens, float %utime, i32 1)
+  %ry = call %struct.Ray @camera_ray_at_offset(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %ulens, float %utime, i32 2)
   %xo = extractvalue %struct.Ray %rx, 0
   %yo = extractvalue %struct.Ray %ry, 0
   %xd = extractvalue %struct.Ray %rx, 1

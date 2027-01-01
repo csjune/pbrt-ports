@@ -2708,6 +2708,43 @@ fn test_wavefront_mix_footprint() {
     c_end()
 }
 
+fn test_orthographic_differentials() {
+    c_begin(mem.literal("core/orthographic_differentials"))
+    let cam = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let diff = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 16)
+    linalg_shims.xform_identity(xf)
+    // Adding a pixel before projection rounds both coordinates to 32.5.
+    // A camera-space pixel is exactly 1/4, preserving the subpixel offset.
+    let pf = rec.Vec2f { x: ffi.lml_next_float_up(31.5), y: ffi.lml_next_float_down(31.5) }
+    let edge = (pf.x - 31.5) * 0.25
+    let lens = rec.Vec2f { x: 0.75, y: 0.5 }
+    film_camera.camera_init(cam, 1, xf, 90.0, 64, 64, 0.0, 2.0, 0.0, 1.0, -1, 1, -8.0, 8.0, -8.0, 8.0)
+    let ray = film_camera.camera_generate_ray(cam, pf, lens, 0.5)
+    film_camera.camera_ray_diffs(cam, pf, lens, 0.5, 0.5, ray.origin, ray.direction, diff)
+    let parallel = codec.read_pbrt_ray_diff(diff)
+    c_check(ray.origin.x == edge - 0.125 && ray.origin.y == edge + 0.125)
+    c_check(parallel.rx_origin.x == edge && parallel.ry_origin.y == edge)
+    c_check(parallel.rx_origin.y == ray.origin.y && parallel.ry_origin.x == ray.origin.x)
+    c_check(parallel.rx_direction.z == 1.0 && parallel.ry_direction.z == 1.0)
+
+    // A finite aperture moves the focal points. Both auxiliary rays start
+    // at the same lens point without the main ray's roundoff offset.
+    film_camera.camera_init(cam, 1, xf, 90.0, 64, 64, 0.25, 2.0, 0.0, 1.0, -1, 1, -8.0, 8.0, -8.0, 8.0)
+    let focused = film_camera.camera_generate_ray(cam, pf, lens, 0.5)
+    film_camera.camera_ray_diffs(cam, pf, lens, 0.5, 1.0, focused.origin, focused.direction, diff)
+    let cone = codec.read_pbrt_ray_diff(diff)
+    c_check(focused.origin.z > 0.0 && cone.rx_origin.z == 0.0 && cone.ry_origin.z == 0.0)
+    c_check(cone.rx_origin.x == 0.125 && cone.ry_origin.x == 0.125)
+    let rx = linalg_shims.vec3_normalize(rec.Vec3f { x: edge, y: edge + 0.125, z: 2.0 })
+    let ry = linalg_shims.vec3_normalize(rec.Vec3f { x: edge - 0.25, y: edge - 0.125, z: 2.0 })
+    let dx = focused.direction.x
+    let dy = focused.direction.y
+    c_check(cone.rx_direction.x == dx + (rx.x - dx))
+    c_check(cone.ry_direction.y == dy + (ry.y - dy))
+    c_end()
+}
+
 fn test_path_mix_differentials() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 4)
@@ -5108,6 +5145,7 @@ pub fn test_core_all() {
     test_sampler_modes()
     test_reg_stratified_2d()
     test_reg_accuracy_parity()
+    test_orthographic_differentials()
     test_path_mix_differentials()
     test_wavefront_mix_footprint()
     test_specular_differentials()

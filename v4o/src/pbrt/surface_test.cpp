@@ -9,6 +9,16 @@
 #include <pbrt/util/file.h>
 #include <pbrt/util/image.h>
 
+#include <ImfChannelList.h>
+#include <ImfFrameBuffer.h>
+#include <ImfHeader.h>
+#include <ImfInputPart.h>
+#include <ImfMultiPartInputFile.h>
+#include <ImfRgbaFile.h>
+#include <ImfTiledInputPart.h>
+
+#include <vector>
+
 namespace {
 using namespace pbrt;
 
@@ -286,7 +296,7 @@ TEST(Ptex, ColorEncodingAndScale) {
 std::string OpenEXRPath(const char *name) {
     std::string source(__FILE__);
     return source.substr(0, source.find_last_of("/\\") + 1) +
-           "../ext/openexr/src/test/OpenEXRTest/" + name;
+           "../../../ll/tests/data/" + name;
 }
 
 std::string CodecPath(const char *name) {
@@ -393,23 +403,127 @@ TEST(ImageIO, TrianglePtex) {
 }
 
 TEST(ImageIO, DwaaVersionedColorAndAlpha) {
-    // These two DWAA versions store the same high-dynamic-range image.
-    // A different inverse DCT order changes B(107,89) from 348 to 346.5.
+    // The two bitstream versions encode the same image. SIMD and scalar
+    // OpenEXR builds can round a few lossy samples differently. Read v1
+    // through OpenEXR's packed RGBA interface, independently of Image's
+    // channel slices, and require bit-for-bit agreement for both versions.
+    auto v1 = OpenEXRPath("comp_dwaa_v1.exr");
+    ASSERT_TRUE(FileExists(v1));
+    Imf::RgbaInputFile input(v1.c_str());
+    const auto &window = input.dataWindow();
+    ASSERT_EQ(0, window.min.x);
+    ASSERT_EQ(0, window.min.y);
+    ASSERT_EQ(586, window.max.x);
+    ASSERT_EQ(674, window.max.y);
+    constexpr int width = 587, height = 675;
+    std::vector<Imf::Rgba> reference(width * height);
+    input.setFrameBuffer(reference.data(), 1, width);
+    input.readPixels(0, height - 1);
     for (auto name : {"comp_dwaa_v1.exr", "comp_dwaa_v2.exr"}) {
         auto path = OpenEXRPath(name);
         ASSERT_TRUE(FileExists(path));
         auto image = Image::Read(path).image;
-        ASSERT_EQ(Point2i(587, 675), image.Resolution());
+        ASSERT_EQ(Point2i(width, height), image.Resolution());
         ASSERT_EQ(PixelFormat::Half, image.Format());
+        ASSERT_EQ(4, image.NChannels());
         auto desc = image.GetChannelDesc({"R", "G", "B", "A"});
         ASSERT_EQ(4u, desc.size());
-        EXPECT_EQ(348, image.GetChannel({107, 89}, desc.offset[2]));
-        EXPECT_EQ(0xf22315adu, ChannelCRC(image, desc));
+        // A different inverse DCT order changes B(107,89) from 348 to 346.5.
+        auto highlight = image.GetChannels({107, 89}, desc);
+        EXPECT_EQ(105.875, highlight[0]);
+        EXPECT_EQ(209.625, highlight[1]);
+        EXPECT_EQ(348, highlight[2]);
+        EXPECT_EQ(1, highlight[3]);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) {
+                const auto &p = reference[y * width + x];
+                const uint16_t expected[] = {p.r.bits(), p.g.bits(), p.b.bits(), p.a.bits()};
+                for (int c = 0; c < 4; ++c) {
+                    Half sample(float(image.GetChannel({x, y}, desc.offset[c])));
+                    ASSERT_EQ(expected[c], sample.Bits())
+                        << name << " at " << x << "," << y << " channel " << c;
+                }
+            }
     }
 }
 
-// Reference values from OpenEXR 3.5.2 with separate channels. The CRCs
-// include every pixel, including incomplete blocks and signed zeros.
+// Read the first part directly into planar binary32 buffers. This exercises
+// a different OpenEXR interface and layout than Image's interleaved slices.
+// DWA inverse-transform rounding can vary between OpenEXR builds. Compare
+// every sample bitwise, including values close to a half rounding boundary.
+void CheckDwaPixels(const std::string &path, const Image &image,
+                    const std::vector<std::string> &channels) {
+    Imf::MultiPartInputFile file(path.c_str());
+    const auto &header = file.header(0);
+    const auto &window = header.dataWindow();
+    int width = window.max.x - window.min.x + 1;
+    int height = window.max.y - window.min.y + 1;
+    ASSERT_EQ(Point2i(width, height), image.Resolution());
+    ASSERT_EQ(int(channels.size()), image.NChannels());
+    auto desc = image.GetChannelDesc(channels);
+    ASSERT_EQ(channels.size(), desc.size());
+    std::vector<std::vector<float>> planes(channels.size());
+    Imf::FrameBuffer buffer;
+    for (size_t c = 0; c < channels.size(); ++c) {
+        const auto *channel = header.channels().findChannel(channels[c]);
+        ASSERT_NE(nullptr, channel);
+        EXPECT_EQ(channel->type == Imf::HALF ? PixelFormat::Half : PixelFormat::Float,
+                  image.Format());
+        planes[c].resize(width * height);
+        buffer.insert(channels[c], Imf::Slice::Make(Imf::FLOAT, planes[c].data(), window));
+    }
+    if (header.hasTileDescription()) {
+        Imf::TiledInputPart part(file, 0);
+        part.setFrameBuffer(buffer);
+        part.readTiles(0, part.numXTiles() - 1, 0, part.numYTiles() - 1);
+    } else {
+        Imf::InputPart part(file, 0);
+        part.setFrameBuffer(buffer);
+        part.readPixels(window.min.y, window.max.y);
+    }
+    for (size_t c = 0; c < channels.size(); ++c)
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) {
+                float value = image.GetChannel({x, y}, desc.offset[c]);
+                ASSERT_EQ(FloatToBits(planes[c][y * width + x]), FloatToBits(value))
+                    << channels[c] << " at " << x << "," << y;
+            }
+}
+
+TEST(ImageIO, DwaIdctOrder) {
+    // OpenEXR 3.1.5, DWAA, a single 8x8 tile, FLOAT Y channel (nonlinear).
+    // Y(x, y) = (155 + 10*x + 8*y + 6*x*y) / 512. Both inverse DCT
+    // passes affect rounding to half at (5, 6) before conversion to linear.
+    static constexpr char bytes[] =
+        "v/1\001\002\002\0\0channels\0chlist\0\023\0\0\0Y\0\002\0\0\0\0\0\0\0\001\0\0\0"
+        "\001\0\0\0\0compression\0compression\0\001\0\0\0\010dataWindow\0box2i\0\020\0"
+        "\0\0\0\0\0\0\0\0\0\0\007\0\0\0\007\0\0\0displayWindow\0box2i\0\020\0\0\0\0\0\0"
+        "\0\0\0\0\0\007\0\0\0\007\0\0\0lineOrder\0lineOrder\0\001\0\0\0\0pixelAspectRat"
+        "io\0float\0\004\0\0\0\0\0\200?screenWindowCenter\0v2f\0\010\0\0\0\0\0\0\0\0\0"
+        "\0\0screenWindowWidth\0float\0\004\0\0\0\0\0\200?tiles\0tiledesc\0\011\0\0\0"
+        "\010\0\0\0\010\0\0\0\0\09\001\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\250"
+        "\0\0\0\002\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0@\0\0\0\0\0\0\0\012\0"
+        "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\037\0\0\0\0\0\0\0"
+        "\001\0\0\0\0\0\0\0\001\0\0\0\0\0\0\0\006\0Y\0\004\002x\332\213\330\371cG\303"
+        "\212\004c\207\225\007\3264\250:\250&\254aX\300\240\316\300\0\304\013\031\2261"
+        "\3101H\0\241,\303R\206\031\014\012@Q\011 V\0\262\027\260\375\007\252\373\017\0"
+        "t\316\020\371x^\223^\015\0\0\343\0\307";
+    const std::string path = "dwa-idct.exr";
+    ASSERT_FALSE(FileExists(path));
+    ASSERT_TRUE(WriteFileContents(path, std::string(bytes, sizeof(bytes) - 1)));
+    auto read = Image::Read(path);
+    CheckDwaPixels(path, read.image, {"Y"});
+    EXPECT_TRUE(RemoveFile(path));
+    ASSERT_EQ(Point2i(8, 8), read.image.Resolution());
+    ASSERT_EQ(PixelFormat::Float, read.image.Format());
+    // Also check the decoded tile against the source polynomial before
+    // lossy compression. The reference comparison above includes (5, 6).
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            EXPECT_NEAR((155 + 10 * x + 8 * y + 6 * x * y) / 512.f,
+                        read.image.GetChannel({x, y}, 0), .005f);
+}
+
 TEST(ImageIO, DwaaColorAlphaAndAuxiliaryChannel) {
     auto path = CodecPath("dwaa-rgba.exr");
     ASSERT_TRUE(FileExists(path));
@@ -423,7 +537,7 @@ TEST(ImageIO, DwaaColorAlphaAndAuxiliaryChannel) {
     EXPECT_EQ(.25f, values[0]);
     EXPECT_EQ(.7348633f, values[3]);
     EXPECT_EQ(.123168945f, values[4]);
-    EXPECT_EQ(0x1b73970eu, ChannelCRC(image, desc));
+    CheckDwaPixels(path, image, {"A", "B", "G", "N.X", "R"});
 }
 
 TEST(ImageIO, DwaaTiledLayers) {
@@ -440,7 +554,8 @@ TEST(ImageIO, DwaaTiledLayers) {
     auto values = image.GetChannels({9, 2}, desc);
     EXPECT_EQ(.548828125f, values[0]);
     EXPECT_EQ(4.5390625f, values[5]);
-    EXPECT_EQ(0x059a31f0u, ChannelCRC(image, desc));
+    CheckDwaPixels(path, image, {"diffuse.B", "diffuse.G", "diffuse.R",
+                                 "specular.B", "specular.G", "specular.R"});
 }
 
 TEST(ImageIO, DwabFloatLuminance) {
@@ -466,7 +581,7 @@ TEST(ImageIO, MultipartFirstImage) {
     auto desc = image.GetChannelDesc({"B", "G", "R"});
     ASSERT_EQ(3u, desc.size());
     EXPECT_EQ(.65966797f, image.GetChannel({99, 0}, desc.offset[0]));
-    EXPECT_EQ(0xc8a8f0bdu, ChannelCRC(image, desc));
+    CheckDwaPixels(path, image, {"B", "G", "R"});
 }
 
 TEST(ImageIO, B44PerceptuallyLinear) {

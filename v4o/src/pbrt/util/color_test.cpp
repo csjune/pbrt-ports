@@ -373,3 +373,47 @@ TEST(sRGB, Conversion) {
             << StringPrintf("i = %d -> linear %f -> srgb %f", i, x, y);
     }
 }
+
+TEST(Color, ChannelArithmeticAndChromaticAdaptation) {
+    RGB a(1, 2, 4), b(2, 4, 8);
+    EXPECT_EQ(RGB(1, 0, -2), 2 - a);
+    EXPECT_EQ(RGB(2, 8, 32), a * b);
+    EXPECT_EQ(RGB(.5, .5, .5), a / b);
+    EXPECT_EQ(RGB(-1, -2, -4), -a);
+    EXPECT_TRUE(a != b);
+    EXPECT_EQ(RGB(3, 4, 8), max(RGB(3, 3, 3), b));
+    a *= b;
+    a /= b;
+    EXPECT_TRUE(a == RGB(1, 2, 4));
+
+    XYZ x(1, 2, 3), y(4, 2, 1);
+    EXPECT_EQ(2, x.Average());
+    EXPECT_EQ(XYZ(5, 4, 4), x + y);
+    EXPECT_EQ(XYZ(-3, 0, 2), x - y);
+    EXPECT_EQ(XYZ(1, 0, -1), 2 - x);
+    EXPECT_EQ(XYZ(4, 4, 3), x * y);
+    EXPECT_EQ(XYZ(.25, 1, 3), x / y);
+    EXPECT_EQ(XYZ(-1, -2, -3), -x);
+    EXPECT_EQ(XYZ(2.5, 2, 2), Lerp(.5, x, y));
+    EXPECT_EQ(XYZ(0, 0, 2), ClampZero(x - y));
+    EXPECT_TRUE(x != y);
+    x += y;
+    x -= y;
+    x *= y;
+    x /= y;
+    x *= 2;
+    x /= 2;
+    EXPECT_TRUE(x == XYZ(1, 2, 3));
+
+    Point2f source(.3127f, .329f), target(.32168f, .33767f);
+    XYZ white = XYZ::FromxyY(source);
+    XYZ converted = WhiteBalance(source, target) * white;
+    EXPECT_NEAR(1, converted.Y, 2e-6);
+    EXPECT_LT(Distance(target, converted.xy()), 2e-6);
+    EXPECT_EQ(XYZ(0, 0, 0), XYZ::FromxyY({1, 0}));
+    for (Float v : {Float(0), Float(.025), Float(.5), Float(1)}) {
+        EXPECT_EQ(v, ColorEncoding::Linear.ToFloatLinear(v));
+        double expected = v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4);
+        EXPECT_NEAR(expected, ColorEncoding::sRGB.ToFloatLinear(v), 2e-6);
+    }
+}

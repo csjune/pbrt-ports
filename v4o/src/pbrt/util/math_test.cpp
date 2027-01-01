@@ -1313,3 +1313,130 @@ TEST(FindInterval, SortedFloatLEAndSampleExponential) {
             EXPECT_LE(std::abs(got - ref) / ref, Float(1e-6));
     }
 }
+
+TEST(Math, MortonThreeAxesAndReversal) {
+    // Build each code independently, including the upper quantization edge.
+    for (uint32_t i = 0; i <= 1024; ++i) {
+        uint32_t x = i == 1024 ? 1023 : i, y = i * 37 % 1024, z = 1023 - x;
+        uint32_t expected = 0;
+        for (int bit = 0; bit < 10; ++bit) {
+            uint32_t mask = 1u << bit;
+            expected |= ((x & mask) | ((y & mask) << 1) | ((z & mask) << 2)) << (2 * bit);
+        }
+        uint32_t code = EncodeMorton3(i, y, z);
+        EXPECT_EQ(expected, code);
+        EXPECT_EQ(x, Compact1By2(code));
+        EXPECT_EQ(y, Compact1By2(code >> 1));
+        EXPECT_EQ(z, Compact1By2(code >> 2));
+    }
+    for (int bit = 0; bit < 64; ++bit)
+        EXPECT_EQ(uint64_t(1) << (63 - bit), ReverseBits64(uint64_t(1) << bit));
+    EXPECT_EQ(0xf7b3d591e6a2c480ULL, ReverseBits64(0x0123456789abcdefULL));
+}
+
+TEST(Float, SignedZerosRoundingAndFusedResiduals) {
+    EXPECT_EQ(0x80000000u, SignBit(-0.f));
+    EXPECT_EQ(0x8000000000000000ULL, SignBit(-0.));
+    EXPECT_EQ(0u, SignBit(0.f));
+    EXPECT_EQ(0u, SignBit(0.));
+    EXPECT_EQ(FloatToBits(-0.), FloatToBits(FlipSign(0., -1.)));
+    EXPECT_EQ(2., FlipSign(-2., -0.));
+    EXPECT_EQ(-2., FlipSign(-2., 0.));
+    EXPECT_EQ(-0x1p-26f, FMA(1 + 0x1p-13f, 1 - 0x1p-13f, -1.f));
+    EXPECT_EQ(-0x1p-54, FMA(1 + 0x1p-27, 1 - 0x1p-27, -1.));
+    EXPECT_EQ(1., double(Half(1. + 0x1p-11)));
+    EXPECT_EQ(1. + 0x1p-9, double(Half(1. + 3 * 0x1p-11)));
+    EXPECT_EQ(float(0), SafeSqrt(-1e-6f));
+    EXPECT_EQ(double(0), SafeSqrt(-1e-6));
+    EXPECT_EQ(Float(0), SafeACos(NextFloatUp(Float(1))));
+    EXPECT_NEAR(-PiOver2, SafeASin(NextFloatDown(Float(-1))), 1e-6);
+    // Floating remainders retain the sign of the dividend, while the\n    // integer overload wraps into the nonnegative index range.\n    EXPECT_EQ(Float(-.75), Mod(Float(-1.75), Float(1)));\n    EXPECT_EQ(1, Mod(-7, 4));
+}
+
+TEST(Matrix, DeterminantsAndOverdeterminedFit) {
+    EXPECT_EQ(-7, Determinant(SquareMatrix<1>(-7)));
+    SquareMatrix<2> a(1, 2, 3, 4), b(1, 2, 3, 5);
+    EXPECT_EQ(-2, Determinant(a));
+    EXPECT_TRUE(a < b);
+    EXPECT_FALSE(b < a);
+    EXPECT_FALSE(a < a);
+    Float rows[4][4] = {{0, 2, 1, 3}, {1, 0, -1, 2}, {0, 0, 3, 7}, {0, 0, 0, 5}};
+    SquareMatrix<4> m(rows);
+    EXPECT_EQ(-30, Determinant(m));
+    EXPECT_EQ(SquareMatrix<4>::Diag(2, 4, 6, 8),
+              SquareMatrix<4>::Diag(1, 2, 3, 4) * SquareMatrix<4>::Diag(2, 2, 2, 2));
+
+    // The fourth equation is the sum of the first three. A transposed
+    // solution would still pass a diagonal-only test.
+    const Float x[][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 1}};
+    const Float y[][3] = {{2, 4, -1}, {1, -3, 0}, {5, 0, 3}, {8, 1, 2}};
+    auto result = LinearLeastSquares<3>(x, y, 4);
+    ASSERT_TRUE(bool(result));
+    EXPECT_EQ(SquareMatrix<3>(2, 1, 5, 4, -3, 0, -1, 0, 3), *result);
+    EXPECT_FALSE(bool(LinearLeastSquares<3>(x, y, 2)));
+}
+
+static void CheckRange(Interval range, Float low, Float high) {
+    EXPECT_TRUE(InRange(low, range));
+    EXPECT_TRUE(InRange(high, range));
+    EXPECT_NEAR(low, range.LowerBound(), 2e-5);
+    EXPECT_NEAR(high, range.UpperBound(), 2e-5);
+}
+
+TEST(Interval, SignedScalarOperationsAndBounds) {
+    Interval a(-2.25, 1.5), b(2, 4);
+    EXPECT_EQ(-3, Floor(a));
+    EXPECT_EQ(-3, floor(a));
+    EXPECT_EQ(2, Ceil(a));
+    EXPECT_EQ(2, ceil(a));
+    EXPECT_EQ(-2.25, Min(a, b));
+    EXPECT_EQ(-2.25, min(a, b));
+    EXPECT_EQ(4, Max(a, b));
+    EXPECT_EQ(4, max(a, b));
+    EXPECT_TRUE(abs(a) == Interval(0, 2.25));
+    EXPECT_TRUE(MulPow2(-2, a) == Interval(-3, 4.5));
+    EXPECT_TRUE(MulPow2(a, .5) == Interval(-1.125, .75));
+    EXPECT_TRUE(InRange(a, Interval(1.5, 7)));
+    EXPECT_FALSE(InRange(a, b));
+    EXPECT_TRUE(a != 2);
+    EXPECT_FALSE(a != 0);
+    CheckRange(2 + a, -.25, 3.5);
+    CheckRange(a + 2, -.25, 3.5);
+    CheckRange(2 - a, .5, 4.25);
+    CheckRange(a - 2, -4.25, -.5);
+    CheckRange(-2 * b, -8, -4);
+    CheckRange(b * -2, -8, -4);
+    CheckRange(-8 / b, -4, -2);
+    CheckRange(b / -2, -2, -1);
+    EXPECT_TRUE((8 / a) == Interval(-Infinity, Infinity));
+    EXPECT_TRUE((b / Float(0)) == Interval(-Infinity, Infinity));
+
+    Interval c;
+    c = 6;
+    EXPECT_TRUE(c.Exactly(6));
+    EXPECT_TRUE(c == 6);
+    c -= b;
+    CheckRange(c, 2, 4);
+    c -= Float(1);
+    c *= Interval(2, 3);
+    c /= Interval(2, 4);
+    CheckRange(c, .5, 4.5);
+    c *= Float(-2);
+    c /= Float(-4);
+    CheckRange(c, .25, 2.25);
+}
+
+TEST(Interval, ClampedAnglesAndQuadraticRoots) {
+    auto angle = ACos(Interval(NextFloatDown(Float(-1)), NextFloatUp(Float(1))));
+    CheckRange(angle, 0, Pi);
+    CheckRange(ACos(Interval(0, .5)), Pi / 3, PiOver2);
+    for (Float s : {Float(-1), Float(1)}) {
+        Interval near, far;
+        ASSERT_TRUE(Quadratic(Interval(1), Interval(-5 * s), Interval(6), &near, &far));
+        Float first = s > 0 ? 2 : -3, last = s > 0 ? 3 : -2;
+        CheckRange(near, first, first);
+        CheckRange(far, last, last);
+    }
+    Interval near, far;
+    EXPECT_FALSE(Quadratic(Interval(1), Interval(0), Interval(1), &near, &far));
+}

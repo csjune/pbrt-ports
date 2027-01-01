@@ -234,3 +234,29 @@ TEST(Spectrum, SampledXYZAndLuminance) {
         }
     }
 }
+
+TEST(Spectrum, SampleArithmeticAndWavelengthIdentity) {
+    SampledSpectrum values;
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        values[i] = i + 1;
+    EXPECT_EQ(1, values.MinComponentValue());
+    EXPECT_TRUE(values != SampledSpectrum(1));
+    auto squared = Pow(values, 2);
+    EXPECT_EQ(values, Sqrt(squared));
+    squared[0] = -1e-6f;
+    EXPECT_EQ(0, SafeSqrt(squared)[0]);
+    SampledSpectrum corners[] = {values, values * 2, values * 3, values * 4};
+    EXPECT_EQ(values * 2.75f, Bilerp({.25, .75}, corners));
+    ConstantSpectrum constant(3);
+    Spectrum tagged = &constant;
+    EXPECT_EQ(3, tagged.MaxValue());
+    auto wavelengths = SampledWavelengths::SampleVisible(.375f);
+    auto hero = wavelengths;
+    EXPECT_TRUE(hero == wavelengths);
+    hero.TerminateSecondary();
+    EXPECT_TRUE(hero != wavelengths);
+    EXPECT_EQ(wavelengths[0], hero[0]);
+    EXPECT_EQ(wavelengths.PDF()[0] / NSpectrumSamples, hero.PDF()[0]);
+    for (int i = 1; i < NSpectrumSamples; ++i)
+        EXPECT_EQ(0, hero.PDF()[i]);
+}

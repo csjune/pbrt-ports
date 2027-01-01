@@ -112,6 +112,7 @@ jobs:
           if changed '^ll/tests/data/comp_(piz|dwaa_v[12])\.exr$'; then
             cs=true
             cpp=true
+            v4o=true
           fi
           if changed '^cs/tests/Pbrt\.Tests/Data/(dwaa-(rgba|tiled-layers)|dwab-y|multipart|piz16|b44-plinear)\.exr$'; then
             cpp=true

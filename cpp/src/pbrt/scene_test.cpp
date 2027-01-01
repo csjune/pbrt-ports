@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/options.h>
+#include <pbrt/scene.h>
+#include <pbrt/parser.h>
 #include <pbrt/cameras.h>
 #include <pbrt/cpu/integrators.h>
 #include <pbrt/cpu/primitive.h>
@@ -625,6 +628,375 @@ TEST(Film, AuxiliaryChannelsOnDisk) {
             }
         }
     }
+}
+
+}  // namespace
+
+namespace {
+
+TEST(SceneParameters, TypedLookupsAndRemoval) {
+    SceneParameters p;
+    p.Add("float", "f").AddFloat(1.5);
+    p.Add("integer", "i").AddInt(3);
+    p.Add("bool", "b").AddBool(true);
+    p.Add("string", "s").AddString("value");
+    p.Floats("point2", "p2", {1, 2});
+    p.Floats("vector2", "v2", {3, 4});
+    p.Floats("point3", "p3", {1, 2, 3});
+    p.Floats("vector3", "v3", {4, 5, 6});
+    p.Floats("normal", "n", {0, 0, 1});
+    p.Add("texture", "t").AddString("tex");
+    p.Floats("float", "fa", {1, 2, 3});
+    auto &ints = p.Add("integer", "ia");
+    ints.AddInt(4);
+    ints.AddInt(5);
+    auto &strings = p.Add("string", "sa");
+    strings.AddString("a");
+    strings.AddString("b");
+    auto &flags = p.Add("bool", "ba");
+    flags.AddBool(false);
+    flags.AddBool(true);
+    p.Floats("point2", "pa", {1, 2, 3, 4});
+    p.Floats("vector2", "va", {5, 6, 7, 8});
+    p.Floats("point3", "pb", {1, 2, 3, 4, 5, 6});
+    p.Floats("vector3", "vb", {3, 2, 1, 6, 5, 4});
+    p.Floats("normal", "na", {0, 0, 1, 0, 1, 0});
+    auto dict = p.Dict();
+    NamedTextures textures;
+    TextureParameterDictionary params(&dict, &textures);
+    EXPECT_EQ(1.5, params.GetOneFloat("f", 0));
+    EXPECT_EQ(3, params.GetOneInt("i", 0));
+    EXPECT_TRUE(params.GetOneBool("b", false));
+    EXPECT_EQ("value", params.GetOneString("s", ""));
+    EXPECT_EQ(Point2f(1, 2), params.GetOnePoint2f("p2", {}));
+    EXPECT_EQ(Vector2f(3, 4), params.GetOneVector2f("v2", {}));
+    EXPECT_EQ(Point3f(1, 2, 3), params.GetOnePoint3f("p3", {}));
+    EXPECT_EQ(Vector3f(4, 5, 6), params.GetOneVector3f("v3", {}));
+    EXPECT_EQ(Normal3f(0, 0, 1), params.GetOneNormal3f("n", {}));
+    EXPECT_EQ("tex", dict.GetTexture("t"));
+    EXPECT_EQ(7, params.GetOneFloat("i", 7));
+    EXPECT_TRUE(params.GetFloatArray("i").empty());
+    EXPECT_TRUE(dict.GetTexture("s").empty());
+    EXPECT_EQ("\"float f\" [ 1.5 ]", dict.ToParameterDefinition("f"));
+    EXPECT_NE(nullptr, dict.loc("f"));
+    EXPECT_EQ(nullptr, dict.loc("absent"));
+
+    auto checkPair = [](const auto &values, const auto &a, const auto &b) {
+        ASSERT_EQ(2u, values.size());
+        EXPECT_EQ(a, values[0]);
+        EXPECT_EQ(b, values[1]);
+    };
+    auto floats = params.GetFloatArray("fa");
+    ASSERT_EQ(3u, floats.size());
+    EXPECT_EQ(1, floats[0]);
+    EXPECT_EQ(2, floats[1]);
+    EXPECT_EQ(3, floats[2]);
+    checkPair(params.GetIntArray("ia"), 4, 5);
+    checkPair(params.GetBoolArray("ba"), 0, 1);
+    checkPair(params.GetStringArray("sa"), "a", "b");
+    checkPair(params.GetPoint2fArray("pa"), Point2f(1, 2), Point2f(3, 4));
+    checkPair(params.GetVector2fArray("va"), Vector2f(5, 6), Vector2f(7, 8));
+    checkPair(params.GetPoint3fArray("pb"), Point3f(1, 2, 3), Point3f(4, 5, 6));
+    checkPair(params.GetVector3fArray("vb"), Vector3f(3, 2, 1), Vector3f(6, 5, 4));
+    checkPair(params.GetNormal3fArray("na"), Normal3f(0, 0, 1), Normal3f(0, 1, 0));
+    for (auto *param : dict.GetParameterVector())
+        EXPECT_TRUE(param->lookedUp) << param->name;
+
+    auto copy = dict;
+    copy.RemoveFloat("f");
+    copy.RemoveInt("i");
+    copy.RemoveBool("b");
+    copy.RemoveString("s");
+    copy.RemovePoint2f("p2");
+    copy.RemoveVector2f("v2");
+    copy.RemovePoint3f("p3");
+    copy.RemoveVector3f("v3");
+    copy.RemoveNormal3f("n");
+    copy.RemoveTexture("t");
+    for (auto key : {"f", "i", "b", "s", "p2", "v2", "p3", "v3", "n", "t"}) {
+        EXPECT_EQ(nullptr, copy.loc(key));
+        EXPECT_NE(nullptr, dict.loc(key));
+    }
+    EXPECT_EQ(9u, copy.GetParameterVector().size());
+    EXPECT_EQ(1.5, dict.GetOneFloat("f", 0));
+}
+
+TEST(SceneParameters, ShadowingAndLegacyUpgrade) {
+    SceneParameters explicitValues, attributes;
+    explicitValues.Add("float", "a").AddFloat(2);
+    explicitValues.Add("float", "a").AddFloat(3);
+    attributes.Add("float", "a").AddFloat(1);
+    attributes.Add("float", "b").AddFloat(10);
+    ParsedParameterVector overrides, inherited;
+    for (auto &p : explicitValues.values)
+        overrides.push_back(&p);
+    for (auto &p : attributes.values) {
+        p.mayBeUnused = true;
+        inherited.push_back(&p);
+    }
+    ParameterDictionary dict(overrides, inherited, RGBColorSpace::sRGB);
+    EXPECT_EQ(3, dict.GetOneFloat("a", 0));
+    EXPECT_EQ(10, dict.GetOneFloat("b", 0));
+    EXPECT_EQ("    \"float a\" [ 3 ]\n    \"float a\" [ 2 ]\n"
+              "    \"float b\" [ 10 ]\n    \"float a\" [ 1 ]\n",
+              dict.ToParameterList());
+    dict.RemoveFloat("a");
+    EXPECT_EQ(2, dict.GetOneFloat("a", 0));
+    dict.RemoveFloat("a");
+    EXPECT_EQ(1, dict.GetOneFloat("a", 0));
+
+    SceneParameters legacy;
+    legacy.Floats("blackbody", "L", {5500, 3});
+    legacy.Floats("rgb", "Kd", {.25, .5, .75});
+    legacy.Add("texture", "t").AddString("a");
+    legacy.Add("texture", "u").AddString("b");
+    auto upgraded = legacy.Dict();
+    EXPECT_EQ(3, upgraded.UpgradeBlackbody("L"));
+    EXPECT_EQ("\"blackbody L\" [ 5500 ]", upgraded.ToParameterDefinition("L"));
+    upgraded.RenameParameter("Kd", "reflectance");
+    EXPECT_FALSE(bool(upgraded.GetOneRGB("Kd")));
+    auto color = upgraded.GetOneRGB("reflectance");
+    ASSERT_TRUE(bool(color));
+    EXPECT_EQ(RGB(.25, .5, .75), *color);
+    std::map<std::string, std::string> names;
+    names["a"] = "a2";
+    upgraded.RenameUsedTextures(names);
+    EXPECT_EQ("a2", upgraded.GetTexture("t"));
+    EXPECT_EQ("b", upgraded.GetTexture("u"));
+    upgraded.RemoveSpectrum("L");
+    upgraded.RemoveSpectrum("reflectance");
+    EXPECT_EQ(nullptr, upgraded.loc("L"));
+    EXPECT_EQ(nullptr, upgraded.loc("reflectance"));
+}
+
+TEST(SceneParameters, SpectrumRepresentationsAndFileLookup) {
+    std::string file = TestPath("table.spd");
+    ASSERT_FALSE(FileExists(file));
+    ASSERT_TRUE(WriteFileContents(file, "400 1\n700 2\n"));
+    SceneParameters p;
+    p.Floats("rgb", "c", {.25, .5, .75});
+    p.Floats("rgb", "palette", {.25, .5, .75, .5, .25, 1});
+    p.Floats("blackbody", "bb", {3000});
+    p.Add("spectrum", "named").AddString("metal-Cu-eta");
+    p.Add("spectrum", "file").AddString(file);
+    p.Floats("spectrum", "pl", {400, 1, 500, 2, 600, 3});
+    auto dict = p.Dict();
+    NamedTextures named;
+    TextureParameterDictionary params(&dict, &named);
+    auto get = [&](const char *key, SpectrumType type) {
+        return params.GetOneSpectrum(key, nullptr, type, {});
+    };
+    auto fromFile = get("file", SpectrumType::Unbounded);
+    EXPECT_TRUE(RemoveFile(file));
+    ASSERT_TRUE(bool(fromFile));
+    EXPECT_NEAR(1.5, fromFile(550), 1e-6);
+    EXPECT_TRUE(get("c", SpectrumType::Albedo).Is<RGBAlbedoSpectrum>());
+    EXPECT_TRUE(get("c", SpectrumType::Unbounded).Is<RGBUnboundedSpectrum>());
+    EXPECT_TRUE(get("c", SpectrumType::Illuminant).Is<RGBIlluminantSpectrum>());
+    EXPECT_TRUE(get("bb", SpectrumType::Illuminant).Is<BlackbodySpectrum>());
+    EXPECT_EQ(GetNamedSpectrum("metal-Cu-eta"), get("named", SpectrumType::Unbounded));
+    EXPECT_FALSE(bool(get("absent", SpectrumType::Albedo)));
+    auto piecewise = get("pl", SpectrumType::Unbounded);
+    ASSERT_TRUE(bool(piecewise));
+    EXPECT_NEAR(1.5, piecewise(450), 1e-6);
+    auto rgb = dict.GetRGBArray("palette");
+    ASSERT_EQ(2u, rgb.size());
+    EXPECT_EQ(RGB(.25, .5, .75), rgb[0]);
+    EXPECT_EQ(RGB(.5, .25, 1), rgb[1]);
+    auto spectra = params.GetSpectrumArray("palette", SpectrumType::Albedo, {});
+    ASSERT_EQ(2u, spectra.size());
+    for (int i = 0; i < 2; ++i) {
+        RGBAlbedoSpectrum expected(*RGBColorSpace::sRGB, rgb[i]);
+        for (int wavelength : {420, 550, 690})
+            EXPECT_EQ(expected(wavelength), spectra[i](wavelength));
+    }
+}
+
+void ParseTestScene(BasicScene *scene, const std::string &source) {
+    BasicSceneBuilder builder(scene);
+    ParseString(&builder, source);
+    // Wait for both creation jobs before the scene or a scoped option
+    // override can go out of scope.
+    scene->GetCamera();
+    scene->GetSampler();
+}
+
+TEST(SceneBuilder, DefaultsAndOptionDirectives) {
+    struct RestoreOptions {
+        PBRTOptions saved = *Options;
+        ~RestoreOptions() { *Options = saved; }
+    } restore;
+    BasicScene scene;
+    ParseTestScene(&scene, R"(
+        Option "seed" 7
+        Option "disablepixeljitter" true
+        Option "disable-wavelength-jitter" true
+        Option "disabletexturefiltering" true
+        Option "displacementedgescale" .5
+        Option "forcediffuse" true
+        Option "rendercoordsys" "world"
+        Film "rgb" "integer xresolution" 3 "integer yresolution" 2
+        WorldBegin
+    )");
+    EXPECT_EQ(7, Options->seed);
+    EXPECT_TRUE(Options->disablePixelJitter);
+    EXPECT_TRUE(Options->disableWavelengthJitter);
+    EXPECT_TRUE(Options->disableTextureFiltering);
+    EXPECT_EQ(.5, Options->displacementEdgeScale);
+    EXPECT_TRUE(Options->forceDiffuse);
+    EXPECT_EQ(RenderingCoordinateSystem::World, Options->renderingSpace);
+    EXPECT_TRUE(scene.integrator.name == "volpath");
+    EXPECT_TRUE(scene.accelerator.name == "bvh");
+    EXPECT_TRUE(scene.GetCamera().Is<PerspectiveCamera>());
+    EXPECT_TRUE(scene.GetSampler().Is<ZSobolSampler>());
+    auto film = scene.GetCamera().GetFilm();
+    EXPECT_TRUE(film.Is<RGBFilm>());
+    EXPECT_TRUE(film.GetFilter().Is<GaussianFilter>());
+    EXPECT_EQ(Point2i(3, 2), film.FullResolution());
+    EXPECT_EQ(RGBColorSpace::sRGB, scene.filmColorSpace);
+    EXPECT_TRUE(scene.shapes.empty());
+}
+
+TEST(SceneBuilder, ScopedTransformsAndAttributes) {
+    BasicScene scene;
+    ParseTestScene(&scene, R"(
+        Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        WorldBegin
+        Translate 1 2 3
+        CoordinateSystem "origin"
+        AttributeBegin
+            Material "conductor"
+            MediumInterface "fog" "air"
+            ReverseOrientation
+            Attribute "shape" "float radius" 2
+            Shape "sphere"
+            AttributeBegin
+                Scale 2 3 4
+                NamedMaterial "paint"
+                Shape "sphere" "float radius" 5
+            AttributeEnd
+        AttributeEnd
+        Identity
+        Shape "disk"
+        CoordSysTransform "origin"
+        Shape "sphere"
+        Transform [1 0 0 0  0 1 0 0  0 0 1 0  2 3 4 1]
+        ConcatTransform [2 0 0 0  0 3 0 0  0 0 4 0  0 0 0 1]
+        Rotate 90 0 0 1
+        Shape "cylinder"
+    )");
+    ASSERT_EQ(5u, scene.shapes.size());
+    const auto &a = scene.shapes[0], &b = scene.shapes[1], &c = scene.shapes[2];
+    EXPECT_TRUE(a.reverseOrientation && b.reverseOrientation);
+    EXPECT_EQ("fog", a.insideMedium);
+    EXPECT_EQ("air", b.outsideMedium);
+    EXPECT_GT(a.materialIndex, 0);
+    EXPECT_EQ(-1, b.materialIndex);
+    EXPECT_EQ("paint", b.materialName);
+    EXPECT_EQ(2, a.parameters.GetOneFloat("radius", 0));
+    EXPECT_EQ(5, b.parameters.GetOneFloat("radius", 0));
+    EXPECT_EQ(Point3f(2, 3, 4), (*a.renderFromObject)(Point3f(1, 1, 1)));
+    EXPECT_EQ(Point3f(3, 5, 7), (*b.renderFromObject)(Point3f(1, 1, 1)));
+    EXPECT_FALSE(c.reverseOrientation);
+    EXPECT_TRUE(c.insideMedium.empty() && c.outsideMedium.empty());
+    EXPECT_TRUE(c.renderFromObject->IsIdentity());
+    EXPECT_EQ(0, c.materialIndex);
+    EXPECT_EQ(-1, c.parameters.GetOneFloat("radius", -1));
+    EXPECT_EQ(*a.renderFromObject, *scene.shapes[3].renderFromObject);
+    EXPECT_LT(Distance(Point3f(2, 6, 4),
+                       (*scene.shapes[4].renderFromObject)(Point3f(1, 0, 0))), 1e-5);
+}
+
+TEST(SceneBuilder, AnimatedShapesAndInstanceTransforms) {
+    BasicScene scene;
+    ParseTestScene(&scene, R"(
+        Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        TransformTimes 0 2
+        WorldBegin
+        ActiveTransform EndTime
+        Translate 1 0 0
+        ActiveTransform All
+        Shape "sphere"
+        ObjectBegin "obj"
+            Shape "disk"
+        ObjectEnd
+        ObjectInstance "obj"
+        ActiveTransform StartTime
+        Translate 1 0 0
+        ObjectInstance "obj"
+    )");
+    ASSERT_EQ(1u, scene.animatedShapes.size());
+    Point3f origin(0, 0, 0);
+    const auto &motion = scene.animatedShapes.front().renderFromObject;
+    EXPECT_TRUE(motion.IsAnimated());
+    EXPECT_EQ(origin, motion(origin, 0));
+    EXPECT_EQ(Point3f(.5, 0, 0), motion(origin, 1));
+    EXPECT_EQ(Point3f(1, 0, 0), motion(origin, 2));
+    ASSERT_EQ(1u, scene.instanceDefinitions.size());
+    auto *def = scene.instanceDefinitions.begin()->second;
+    ASSERT_EQ(1u, def->animatedShapes.size());
+    EXPECT_TRUE(def->animatedShapes[0].name == "disk");
+    ASSERT_EQ(2u, scene.instances.size());
+    auto &animated = scene.instances[0];
+    auto &fixed = scene.instances[1];
+    ASSERT_NE(nullptr, animated.renderFromInstanceAnim);
+    ASSERT_NE(nullptr, fixed.renderFromInstance);
+    EXPECT_EQ(Point3f(.5, 0, 0), (*animated.renderFromInstanceAnim)(origin, 1));
+    EXPECT_EQ(Point3f(1, 0, 0), (*fixed.renderFromInstance)(origin));
+}
+
+TEST(SceneBuilder, IncludesAndImportedObjectDefinitions) {
+    std::string file = TestPath("main.pbrt"), include = TestPath("include.pbrt"),
+                imported = TestPath("import.pbrt"), object = TestPath("object.pbrt");
+    for (auto &path : {file, include, imported, object})
+        ASSERT_FALSE(FileExists(path));
+    ASSERT_TRUE(WriteFileContents(include, "Shape \"disk\"\n"));
+    ASSERT_TRUE(WriteFileContents(imported,
+                                  "MakeNamedMaterial \"paint\" \"string type\" \"diffuse\"\n"
+                                  "NamedMaterial \"paint\"\nShape \"sphere\"\n"));
+    ASSERT_TRUE(WriteFileContents(object, "Shape \"disk\"\nShape \"cylinder\"\n"));
+    std::string source =
+        "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n"
+        "WorldBegin\nTranslate 1 0 0\nInclude \"" + include + "\"\nImport \"" +
+        imported + "\"\nObjectBegin \"obj\"\nImport \"" + object +
+        "\"\nObjectEnd\nShape \"cylinder\"\n";
+    ASSERT_TRUE(WriteFileContents(file, source));
+    BasicScene scene;
+    BasicSceneBuilder builder(&scene);
+    std::string files[] = {file};
+    ParseFiles(&builder, files);
+    scene.GetCamera();
+    scene.GetSampler();
+    for (auto &path : {file, include, imported, object})
+        EXPECT_TRUE(RemoveFile(path));
+    ASSERT_EQ(3u, scene.shapes.size());
+    int nIncluded = 0, nImported = 0, nMain = 0;
+    for (auto &shape : scene.shapes) {
+        EXPECT_EQ(Point3f(1, 0, 0), (*shape.renderFromObject)(Point3f(0, 0, 0)));
+        if (shape.name == "disk") {
+            ++nIncluded;
+            EXPECT_TRUE(shape.materialName.empty());
+        } else if (shape.name == "sphere") {
+            ++nImported;
+            EXPECT_EQ("paint", shape.materialName);
+        } else if (shape.name == "cylinder") {
+            ++nMain;
+            EXPECT_TRUE(shape.materialName.empty());
+        }
+    }
+    EXPECT_EQ(1, nIncluded);
+    EXPECT_EQ(1, nImported);
+    EXPECT_EQ(1, nMain);
+    ASSERT_EQ(1u, scene.instanceDefinitions.size());
+    auto *def = scene.instanceDefinitions.begin()->second;
+    ASSERT_EQ(2u, def->shapes.size());
+    EXPECT_TRUE(def->shapes[0].name == "disk");
+    EXPECT_TRUE(def->shapes[1].name == "cylinder");
+    std::map<std::string, Material> named;
+    std::vector<Material> materials;
+    scene.CreateMaterials(scene.CreateTextures(), &named, &materials);
+    ASSERT_EQ(1u, named.size());
+    EXPECT_TRUE(named["paint"].Is<DiffuseMaterial>());
 }
 
 }  // namespace

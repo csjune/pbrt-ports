@@ -1919,3 +1919,76 @@ TEST(Sampling, VisibleWavelengthDensity) {
     for (int offset : {1, 25, 80, 152, 175})
         EXPECT_EQ(VisibleWavelengthsPDF(center - offset), VisibleWavelengthsPDF(center + offset));
 }
+
+namespace pbrt {
+// The reference rejection sampler lives in sampling.cpp.
+Point2f RejectionSampleDisk(RNG &rng);
+}  // namespace pbrt
+
+TEST(Sampling, WeightsAndAnalyticDensities) {
+    EXPECT_EQ(.25, BalanceHeuristic(2, .25, 3, .5));
+    EXPECT_EQ(0, BalanceHeuristic(1, 0, 1, 1));
+    EXPECT_EQ(1, BalanceHeuristic(1, 1, 1, 0));
+    EXPECT_NEAR(.1, PowerHeuristic(2, .25, 3, .5), 1e-7);
+    for (Float s : {Float(.25), Float(1), Float(3)}) {
+        for (Float u : {Float(.125), Float(.25), Float(.5), Float(.875)}) {
+            Float x = SampleExponential(u, s);
+            EXPECT_NEAR(s * (1 - u), ExponentialPDF(x, s), 1e-6);
+            x = SampleLogistic(u, s);
+            EXPECT_NEAR(u * (1 - u) / s, LogisticPDF(x, s), 1e-6);
+            EXPECT_EQ(LogisticPDF(-x, s), LogisticPDF(x, s));
+        }
+    }
+    EXPECT_EQ(Point2f(3, 3), SampleTwoNormal({0, .25}, 3, 2));
+    auto point = SampleTwoNormal({.5, .25}, 3, 2);
+    EXPECT_NEAR(3, point.x, 1e-6);
+    EXPECT_NEAR(3 + 2 * std::sqrt(2 * std::log(2.)), point.y, 1e-6);
+}
+
+TEST(Sampling, DiskRejectionAndConcentricHemisphere) {
+    RNG rng(42), replay = rng;
+    int rejected = 0;
+    for (int i = 0; i < 128; ++i) {
+        Point2f expected;
+        for (;;) {
+            expected.x = 1 - 2 * replay.Uniform<Float>();
+            expected.y = 1 - 2 * replay.Uniform<Float>();
+            if (DistanceSquared(Point2f(0, 0), expected) <= 1)
+                break;
+            ++rejected;
+        }
+        EXPECT_EQ(expected, RejectionSampleDisk(rng));
+    }
+    EXPECT_GT(rejected, 0);
+    EXPECT_EQ(Vector3f(0, 0, 1), SampleUniformHemisphereConcentric({.5, .5}));
+    for (int i = 0; i <= 8; ++i)
+        for (int j = 0; j <= 8; ++j) {
+            Float x = Float(i) / 8, y = Float(j) / 8;
+            Vector3f d = SampleUniformHemisphereConcentric({x, y});
+            EXPECT_NEAR(1, LengthSquared(d), 5e-7);
+            EXPECT_EQ(1 - std::max(Sqr(2 * x - 1), Sqr(2 * y - 1)), d.z);
+            EXPECT_GE(d.x * (2 * x - 1), 0);
+            EXPECT_GE(d.y * (2 * y - 1), 0);
+        }
+}
+
+TEST(PiecewiseConstant2D, RectangularDomainSampling) {
+    Float weights[] = {0, 2, 0, 0, 0, 4};
+    Bounds2f bounds({-2, 1}, {4, 5});
+    PiecewiseConstant2D d(weights, 3, 2, bounds);
+    EXPECT_EQ(bounds, d.Domain());
+    EXPECT_EQ(Point2i(3, 2), d.Resolution());
+    EXPECT_EQ(0, d.PDF({-1, 2}));
+    EXPECT_NEAR(1. / 12, d.PDF({1, 2}), 1e-7);
+    EXPECT_NEAR(1. / 6, d.PDF({3, 4}), 1e-7);
+    for (Point2f u : {Point2f(.25, .125), Point2f(.75, .875)}) {
+        Float pdf;
+        Point2i offset;
+        Point2f p = d.Sample(u, &pdf, &offset);
+        EXPECT_EQ(u.y < .5 ? Point2i(1, 0) : Point2i(2, 1), offset);
+        EXPECT_NEAR(d.PDF(p), pdf, 1e-7);
+        auto inverted = d.Invert(p);
+        ASSERT_TRUE(bool(inverted));
+        EXPECT_LT(Distance(*inverted, u), 1e-6);
+    }
+}

@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/memory.h>
 #include <pbrt/util/pstd.h>
 #include <pbrt/util/rng.h>
 
@@ -237,4 +238,32 @@ TEST(MonotonicBufferResource, BlockRolloverAndRelease) {
         }
     }
     EXPECT_TRUE(upstream.allocs.empty());
+}
+
+TEST(Memory, AllocationHighWaterMarkAndScratchMove) {
+    TrackedMemoryResource memory;
+    EXPECT_TRUE(memory == memory);
+    EXPECT_FALSE(memory == *pstd::pmr::new_delete_resource());
+    EXPECT_EQ(0u, memory.CurrentAllocatedBytes());
+    void *a = memory.allocate(64, 32);
+    void *b = memory.allocate(128, 64);
+    EXPECT_EQ(192u, memory.CurrentAllocatedBytes());
+    memory.deallocate(b, 128, 64);
+    EXPECT_EQ(64u, memory.CurrentAllocatedBytes());
+    EXPECT_EQ(192u, memory.MaxAllocatedBytes());
+    memory.deallocate(a, 64, 32);
+    EXPECT_EQ(0u, memory.CurrentAllocatedBytes());
+    EXPECT_EQ(192u, memory.MaxAllocatedBytes());
+
+    ScratchBuffer small(16), other(128);
+    auto *first = small.Alloc<int>(17);
+    auto *bytes = static_cast<uint8_t *>(small.Alloc(256, 8));
+    bytes[255] = 123;
+    other = std::move(small);
+    auto *next = other.Alloc<int>(23);
+    EXPECT_EQ(17, *first);
+    EXPECT_EQ(123, bytes[255]);
+    EXPECT_EQ(23, *next);
+    other.Reset();
+    EXPECT_EQ(29, *other.Alloc<int>(29));
 }

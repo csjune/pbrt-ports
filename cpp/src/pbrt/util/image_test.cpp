@@ -1574,3 +1574,202 @@ TEST(Image, JointBilateralFilterExact) {
             EXPECT_NEAR(constFiltered.GetChannel({x, y}, 0), Float(3.5), 1e-5f);
 }
 
+TEST(MIPMap, ResizeOneAxisKeepsBothFilterPasses) {
+    // The unchanged axis still goes through the four-tap float filter.
+    // Skipping either pass changes the following point lookup by one ULP.
+    float data[] = {.25f, .75f, .5f, 1.f, 0.f, .125f};
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const uint64_t expected[] = {0x3fcf0f76c0000000ULL, 0x3fcac6e960000000ULL};
+#else
+    const uint32_t expected[] = {0x3e787bb3u, 0x3e563749u};
+#endif
+    for (int vertical = 0; vertical < 2; ++vertical) {
+        Point2i resolution = vertical ? Point2i(2, 3) : Point2i(3, 2);
+        Image image(PixelFormat::Float, resolution, {"Y"});
+        image.CopyRectIn(Bounds2i({0, 0}, resolution), data);
+        MIPMapFilterOptions options;
+        options.filter = FilterFunction::Point;
+        MIPMap mip(std::move(image), RGBColorSpace::sRGB, WrapMode::Repeat, {}, options);
+        EXPECT_EQ(vertical ? Point2i(2, 4) : Point2i(4, 2), mip.LevelResolution(0));
+        Float value = mip.Filter<Float>({.125, .125}, {}, {});
+        EXPECT_EQ(expected[vertical], FloatToBits(value));
+    }
+}
+
+TEST(Image, NonPowerOfTwoPyramidAveragesChildren) {
+    Image image(PixelFormat::Float, {5, 3}, {"Y"});
+    for (int y = 0; y < 3; ++y)
+        for (int x = 0; x < 5; ++x)
+            image.SetChannel({x, y}, 0, (x * x + 2 * y + 1) / 16.f);
+    auto pyramid = Image::GeneratePyramid(std::move(image), WrapMode::Clamp);
+    ASSERT_EQ(4u, pyramid.size());
+    EXPECT_EQ(Point2i(8, 4), pyramid[0].Resolution());
+    EXPECT_EQ(Point2i(1, 1), pyramid[3].Resolution());
+    for (int level = 1; level < 4; ++level) {
+        const auto &parent = pyramid[level], &child = pyramid[level - 1];
+        for (Point2i pixel : Bounds2i({0, 0}, parent.Resolution())) {
+            double sum = 0;
+            for (int dy = 0; dy < 2; ++dy)
+                for (int dx = 0; dx < 2; ++dx) {
+                    int x = std::min(2 * pixel.x + dx, child.Resolution().x - 1);
+                    int y = std::min(2 * pixel.y + dy, child.Resolution().y - 1);
+                    sum += child.GetChannel({x, y}, 0);
+                }
+            EXPECT_NEAR(sum / 4, parent.GetChannel(pixel, 0), 1e-6);
+        }
+    }
+}
+
+TEST(Image, ChannelErrorsMatchReorderedReference) {
+    Image image(PixelFormat::Float, {2, 1}, {"R", "G", "B"});
+    Image reference(PixelFormat::Float, {2, 1}, {"G", "B", "R"});
+    float rgb[] = {2, 1, 0, 3, 2, 5};
+    float gbr[] = {1, 1, 4, 4, 2, 2};
+    image.CopyRectIn(Bounds2i({0, 0}, {2, 1}), rgb);
+    reference.CopyRectIn(Bounds2i({0, 0}, {2, 1}), gbr);
+    auto desc = image.AllChannelsDesc();
+    EXPECT_TRUE(desc.IsIdentity());
+    Image absolute, squared, relative;
+    auto mae = image.MAE(desc, reference, &absolute);
+    auto mse = image.MSE(desc, reference, &squared);
+    auto mrse = image.MRSE(desc, reference, &relative);
+    for (int c = 0; c < 3; ++c) {
+        double a = 0, b = 0, r = 0;
+        for (int x = 0; x < 2; ++x) {
+            double ref = gbr[x * 3 + (c + 2) % 3];
+            double error = std::abs(rgb[x * 3 + c] - ref);
+            a += error;
+            b += error * error;
+            double relativeError = error * error / ((ref + .01) * (ref + .01));
+            r += relativeError;
+            EXPECT_EQ(error, absolute.GetChannel({x, 0}, c));
+            EXPECT_EQ(error * error, squared.GetChannel({x, 0}, c));
+            EXPECT_NEAR(relativeError, relative.GetChannel({x, 0}, c), 1e-6);
+        }
+        EXPECT_EQ(a / 2, mae[c]);
+        EXPECT_EQ(b / 2, mse[c]);
+        EXPECT_NEAR(r / 2, mrse[c], 1e-6);
+    }
+    auto selection = image.GetChannelDesc({"B", "G", "R"});
+    auto subset = image.Average(selection);
+    auto errors = image.MSE(selection, reference);
+    EXPECT_EQ(2.5, subset[0]);
+    EXPECT_EQ(1.5, subset[1]);
+    EXPECT_EQ(2.5, subset[2]);
+    EXPECT_EQ(5, errors[0]);
+    EXPECT_EQ(2, errors[1]);
+    EXPECT_EQ(2.5, errors[2]);
+}
+
+TEST(Image, GaussianBlurSelectedChannels) {
+    Image image(PixelFormat::Float, {5, 5}, {"R", "G", "B"});
+    for (Point2i p : Bounds2i({0, 0}, {5, 5})) {
+        image.SetChannel(p, 0, p == Point2i(2, 2) ? 1 : 0);
+        image.SetChannel(p, 1, 17);
+        image.SetChannel(p, 2, 3);
+    }
+    auto blurred = image.GaussianFilter(image.GetChannelDesc({"B", "R"}), 1, 1);
+    ASSERT_EQ(2, blurred.NChannels());
+    EXPECT_TRUE(blurred.GetChannelDesc({"B", "R"}).IsIdentity());
+    double weight = std::exp(-.5), sum = 1 + 2 * weight;
+    for (Point2i p : Bounds2i({0, 0}, {5, 5})) {
+        int x = std::abs(p.x - 2), y = std::abs(p.y - 2);
+        double expected = x > 1 || y > 1
+                              ? 0
+                              : (x ? weight : 1) * (y ? weight : 1) / (sum * sum);
+        EXPECT_NEAR(3, blurred.GetChannel(p, 0), 1e-6);
+        EXPECT_NEAR(expected, blurred.GetChannel(p, 1), 1e-6);
+    }
+}
+
+TEST(Image, RectangleCopiesAlphaAndCrop) {
+    for (PixelFormat format : {PixelFormat::U256, PixelFormat::Half, PixelFormat::Float}) {
+        ColorEncoding encoding = format == PixelFormat::U256 ? ColorEncoding::sRGB : nullptr;
+        Image image(format, {3, 2}, {"Y", "A"}, encoding);
+        float values[] = {.25f, .5f, 1.f, .125f, 0.f, 1.f, .5f, .25f};
+        Bounds2i bounds({1, 0}, {3, 2});
+        image.CopyRectIn(bounds, values);
+        Image crop = image.Crop(bounds);
+        EXPECT_EQ(format, crop.Format());
+        EXPECT_EQ(Point2i(2, 2), crop.Resolution());
+        auto desc = crop.GetChannelDesc({"A", "Y"});
+        ASSERT_EQ(2u, desc.size());
+        float copied[8];
+        crop.CopyRectOut(Bounds2i({0, 0}, {2, 2}), copied);
+        for (int i = 0; i < 4; ++i) {
+            auto pixel = crop.GetChannels({i % 2, i / 2}, desc);
+            double alpha = values[2 * i + 1];
+            if (format == PixelFormat::U256)
+                alpha = int(alpha * 255 + .5) / 255.;
+            EXPECT_NEAR(alpha, pixel[0], 1e-7);
+            EXPECT_NEAR(values[2 * i], pixel[1], format == PixelFormat::U256 ? .004 : 0);
+            EXPECT_EQ(float(pixel[0]), copied[2 * i + 1]);
+            EXPECT_EQ(float(pixel[1]), copied[2 * i]);
+        }
+        // A clamped out-of-bounds rectangle writes the leftmost pixel
+        // twice. The later sample wins, independently in both channels.
+        float edge[] = {1, 1, 0, .5};
+        image.CopyRectIn(Bounds2i({-1, 0}, {1, 1}), edge);
+        EXPECT_EQ(0, image.GetChannel({0, 0}, 0));
+        EXPECT_NEAR(format == PixelFormat::U256 ? 128. / 255 : .5,
+                    image.GetChannel({0, 0}, 1), 1e-7);
+    }
+}
+
+TEST(Image, NearestAndBilinearChannelOrderAndWrap) {
+    Image image(PixelFormat::Float, {2, 1}, {"R", "G", "B"});
+    float values[] = {1, 2, 3, 4, 5, 6};
+    image.CopyRectIn(Bounds2i({0, 0}, {2, 1}), values);
+    auto br = image.GetChannelDesc({"B", "R"});
+    auto y = image.GetChannelDesc({"G"});
+    float x = 1.125f;
+    EXPECT_EQ(1, image.LookupNearest({x, .5}, WrapMode::Repeat)[0]);
+    EXPECT_EQ(6, image.LookupNearest({x, .5}, br, WrapMode::Clamp)[0]);
+    EXPECT_EQ(0, image.LookupNearest({x, .5}, br, WrapMode::Black).MaxValue());
+    EXPECT_EQ(5, Float(image.LookupNearest({.75, .5}, y)));
+    auto rgb = pstd::array<Float, 3>(image.Bilerp({.5, .5}));
+    EXPECT_EQ(2.5, rgb[0]);
+    EXPECT_EQ(3.5, rgb[1]);
+    EXPECT_EQ(4.5, rgb[2]);
+    auto reordered = image.Bilerp({.5, .5}, br);
+    EXPECT_EQ(4.5, reordered[0]);
+    EXPECT_EQ(2.5, reordered[1]);
+    for (auto name : {"black", "clamp", "repeat", "octahedralsphere"}) {
+        auto wrap = ParseWrapMode(name);
+        ASSERT_TRUE(bool(wrap));
+        EXPECT_EQ(name, ToString(*wrap));
+    }
+    EXPECT_FALSE(bool(ParseWrapMode("invalid")));
+}
+
+TEST(ImageIO, RadianceRGBELiteralAndRLE) {
+    const std::string path = inTestDir("radiance-scanline.hdr");
+    ASSERT_FALSE(FileExists(path));
+    for (bool rle : {false, true}) {
+        std::string contents = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n";
+        if (rle) {
+            contents += "-Y 1 +X 8\n";
+            // A single run per channel. RGBE(128,64,32,130) = (2,1,.5).
+            for (int byte : {2, 2, 0, 8, 136, 128, 136, 64, 136, 32, 136, 130})
+                contents.push_back(char(byte));
+        } else {
+            contents += "-Y 2 +X 3\n";
+            for (int y = 0; y < 2; ++y)
+                for (int x = 0; x < 3; ++x)
+                    for (int byte : {64 * (x + 1), 64 * (y + 1), 32, 129})
+                        contents.push_back(char(byte));
+        }
+        ASSERT_TRUE(WriteFileContents(path, contents));
+        Image image = Image::Read(path).image;
+        EXPECT_TRUE(RemoveFile(path));
+        ASSERT_EQ(rle ? Point2i(8, 1) : Point2i(3, 2), image.Resolution());
+        ASSERT_EQ(PixelFormat::Float, image.Format());
+        ASSERT_EQ(3, image.NChannels());
+        for (Point2i p : Bounds2i({0, 0}, image.Resolution())) {
+            auto pixel = image.GetChannels(p);
+            EXPECT_EQ(rle ? 2 : .5 * (p.x + 1), pixel[0]);
+            EXPECT_EQ(rle ? 1 : .5 * (p.y + 1), pixel[1]);
+            EXPECT_EQ(rle ? .5 : .25, pixel[2]);
+        }
+    }
+}

@@ -289,3 +289,95 @@ TEST(Transform, ReflectedExtremeScale) {
         EXPECT_FALSE(Inverse(singular).has_value());
     }
 }
+
+TEST(Transform, DecompositionAndQuaternionRoundTrip) {
+    EXPECT_TRUE(Transform().IsIdentity());
+    Transform t = Translate(Vector3f(1, -2, 3)) * Rotate(40, Vector3f(1, 1, 0)) *
+                  Scale(2, 3, .5);
+    Vector3f translation;
+    SquareMatrix<4> rotation, scale;
+    t.Decompose(&translation, &rotation, &scale);
+    EXPECT_EQ(Vector3f(1, -2, 3), translation);
+    EXPECT_NEAR(2, scale[0][0], 1e-4);
+    EXPECT_NEAR(3, scale[1][1], 1e-4);
+    EXPECT_NEAR(.5, scale[2][2], 1e-4);
+    Transform restored = Translate(translation) * Transform(rotation) * Transform(scale);
+    for (int row = 0; row < 4; ++row)
+        for (int col = 0; col < 4; ++col)
+            EXPECT_NEAR(t.GetMatrix()[row][col], restored.GetMatrix()[row][col], 1e-4);
+    EXPECT_EQ(t, Transpose(Transpose(t)));
+    EXPECT_LT(Length(RotateZ(90)(Vector3f(1, 0, 0)) - Vector3f(0, 1, 0)), 1e-6);
+
+    RNG rng(11);
+    for (int i = 0; i < 1000; ++i) {
+        Float angle = 360 * rng.Uniform<Float>();
+        Point2f u;
+        u.x = rng.Uniform<Float>();
+        u.y = rng.Uniform<Float>();
+        Transform r = Rotate(angle, SampleUniformSphere(u));
+        Quaternion q = Quaternion(r);
+        EXPECT_NEAR(1, Length(q), 1e-4);
+        Transform qt(q);
+        for (int row = 0; row < 4; ++row)
+            for (int col = 0; col < 4; ++col)
+                EXPECT_NEAR(r.GetMatrix()[row][col], qt.GetMatrix()[row][col], 1e-3);
+    }
+}
+
+TEST(Quaternion, ComponentOperationsAndAngularDistance) {
+    Quaternion a = Quaternion(RotateZ(90)), b;
+    EXPECT_NEAR(PiOver4, AngleBetween(a, b), 1e-6);
+    EXPECT_NEAR(3 * PiOver4, AngleBetween(-a, b), 1e-6);
+    Quaternion c = 2 * a;
+    c += b;
+    c -= b;
+    c *= 2;
+    c /= 4;
+    EXPECT_NEAR(a.w, c.w, 1e-6);
+    EXPECT_LT(Length(a.v - c.v), 1e-6);
+}
+
+TEST(Frame, AxisConstructorsForVectorsAndNormals) {
+    Vector3f axis = Normalize(Vector3f(1, -2, 3));
+    Normal3f n(axis);
+    for (bool x : {false, true}) {
+        auto vectorFrame = x ? Frame::FromX(axis) : Frame::FromY(axis);
+        auto normalFrame = x ? Frame::FromX(n) : Frame::FromY(n);
+        for (Frame frame : {vectorFrame, normalFrame}) {
+            EXPECT_EQ(axis, x ? frame.x : frame.y);
+            EXPECT_LT(Length(Cross(frame.x, frame.y) - frame.z), 1e-6);
+            Normal3f recovered = frame.FromLocal(frame.ToLocal(n));
+            EXPECT_LT(Length(recovered - n), 1e-6);
+        }
+    }
+}
+
+TEST(AnimatedTransform, InverseAtAndBeyondShutterEndpoints) {
+    Transform a = Translate({1, -3, 2}), b = Translate({9, 1, -2});
+    AnimatedTransform moving(a, 2, b, 6);
+    EXPECT_TRUE(moving.IsAnimated());
+    EXPECT_FALSE(moving.HasScale());
+    Normal3f n(0, 0, 1);
+    Vector3f outgoing(0, 0, 1);
+    Point3f p(1, 2, 3);
+    for (Float time : {1, 2, 3, 4, 5, 6, 7}) {
+        Float dt = Clamp(time, Float(2), Float(6)) - 2;
+        Vector3f offset(1 + 2 * dt, -3 + dt, 2 - dt);
+        EXPECT_EQ(p + offset, moving(p, time));
+        EXPECT_EQ(p, moving.ApplyInverse(p + offset, time));
+        EXPECT_EQ(n, moving(n, time));
+        EXPECT_EQ(n, moving.ApplyInverse(n, time));
+        EXPECT_EQ(outgoing, moving(outgoing, time));
+        EXPECT_EQ(outgoing, moving.ApplyInverse(outgoing, time));
+        Interaction hit(Point3fi(p), n, Point2f(.25, .5), outgoing, time);
+        auto moved = moving(hit);
+        EXPECT_EQ(p + offset, moved.p());
+        EXPECT_EQ(hit.uv, moved.uv);
+        EXPECT_EQ(time, moved.time);
+        EXPECT_EQ(p, moving.ApplyInverse(moved).p());
+        auto r = moving.ApplyInverse(Ray(p + offset, outgoing, time));
+        EXPECT_LT(Distance(p, r.o), 1e-5);
+        EXPECT_EQ(outgoing, r.d);
+        EXPECT_EQ(time, r.time);
+    }
+}

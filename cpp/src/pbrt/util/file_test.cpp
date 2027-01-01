@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/spectrum.h>
 #include <pbrt/pbrt.h>
 #include <pbrt/util/file.h>
 
@@ -78,4 +79,27 @@ l5l
     EXPECT_TRUE(floats.empty());
 
     remove(fn.c_str());
+}
+
+TEST(Spectrum, PiecewiseLinearFileAndInvalidKnots) {
+    const std::string path = "piecewise-spectrum.spd";
+    ASSERT_FALSE(FileExists(path));
+    ASSERT_TRUE(WriteFileContents(path, "# wavelength value\n400 .25\n500 1\n750 .5\n"));
+    pstd::pmr::monotonic_buffer_resource pool;
+    auto spectrum = PiecewiseLinearSpectrum::Read(path, &pool);
+    EXPECT_TRUE(RemoveFile(path));
+    ASSERT_TRUE(bool(spectrum));
+    EXPECT_EQ(0, (*spectrum)(399));
+    EXPECT_EQ(.25, (*spectrum)(400));
+    EXPECT_EQ(.625, (*spectrum)(450));
+    EXPECT_EQ(.75, (*spectrum)(625));
+    EXPECT_EQ(.5, (*spectrum)(750));
+    EXPECT_EQ(0, (*spectrum)(751));
+    EXPECT_EQ(1, spectrum->MaxValue());
+    for (auto data : {"# no knots\n", "400 1 500\n", "400 1 400 2\n", "500 1 400 2\n"}) {
+        ASSERT_TRUE(WriteFileContents(path, data));
+        auto invalid = PiecewiseLinearSpectrum::Read(path, &pool);
+        EXPECT_TRUE(RemoveFile(path));
+        EXPECT_FALSE(bool(invalid));
+    }
 }

@@ -189,6 +189,19 @@ test "Float rounding, domain clamps and scaled elementary functions" {
     const scale: Float = if (Float == f32) 0x1p95 else 0x1p700;
     try t.expectEqual(5 * scale, math.cfHypot(3 * scale, -4 * scale));
     try t.expectEqual(5 / scale, math.cfHypot(3 / scale, -4 / scale));
+    // An infinite magnitude takes precedence over a NaN in either argument.
+    inline for (.{ f32, f64 }) |T| {
+        const length = if (T == f32) math.hypotf else math.hypot;
+        const inf = std.math.inf(T);
+        const nan = std.math.nan(T);
+        try t.expectEqual(inf, length(-inf, nan));
+        try t.expectEqual(inf, length(nan, -inf));
+        try t.expect(std.math.isNan(length(nan, 1)));
+    }
+    try check32(math.hypotf(-0.0, -0.0), 0);
+    try check64(math.hypot(-0.0, -0.0), 0);
+    try check64(math.hypot(3 * 0x1p700, -4 * 0x1p700), 5 * 0x1p700);
+    try check64(math.hypot(-4 * 0x1p-700, 3 * 0x1p-700), 5 * 0x1p-700);
     const args: types.Float4 = .{ -3, -0.25, 0, 4 };
     const exponentials = math.cfExp4(args);
     inline for (0..4) |i| try t.expectEqual(math.cfExp(args[i]), exponentials[i]);

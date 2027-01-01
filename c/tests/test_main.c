@@ -724,6 +724,14 @@ static void test_float_rounding_and_elementary_functions(void) {
     const Float scale = sizeof(Float) == 4 ? 0x1p95f : 0x1p700;
     EXPECT_TRUE(cf_hypot(3 * scale, -4 * scale) == 5 * scale);
     EXPECT_TRUE(cf_hypot(3 / scale, -4 / scale) == 5 / scale);
+    // Both fixed-width helpers are available regardless of the renderer precision.
+    EXPECT_TRUE(c_hypot(-PBRT_INF_D, PBRT_NAN_D) == PBRT_INF_D);
+    EXPECT_TRUE(c_hypot(PBRT_NAN_D, -PBRT_INF_D) == PBRT_INF_D);
+    EXPECT_TRUE(c_isnan(c_hypot(PBRT_NAN_D, 1)));
+    EXPECT_TRUE(f64_to_u64(c_hypot(-0.0, -0.0)) == 0);
+    EXPECT_TRUE(f32_to_u32(c_hypotf(-0.0f, -0.0f)) == 0);
+    EXPECT_TRUE(c_hypot(3 * 0x1p700, -4 * 0x1p700) == 5 * 0x1p700);
+    EXPECT_TRUE(c_hypot(-4 * 0x1p-700, 3 * 0x1p-700) == 5 * 0x1p-700);
     const Float4 args = {-3, -0.25, 0, 4};
     Float4 exponentials = cf_exp4(args);
     for (i32 lane = 0; lane < 4; ++lane) EXPECT_TRUE(exponentials[lane] == cf_exp(args[lane]));

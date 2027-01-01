@@ -209,3 +209,25 @@ test "inverse error function retains odd symmetry and finite tails" {
         try t.expectApproxEqAbs(x, math.cfErf(y), if (Float == f32) 1e-7 else 1e-12);
     }
 }
+
+test "Float logarithm lanes keep signed zero, nonfinite values and precision-specific exponent limits" {
+    const t = std.testing;
+    const special = math.cfFastLog4(.{ -0.0, -1, types.nan, types.inf });
+    try t.expectEqual(-types.inf, special[0]);
+    try t.expect(math.cfIsnan(special[1]) and math.cfIsnan(special[2]));
+    try t.expectEqual(types.inf, special[3]);
+    try t.expectEqual(-types.inf, math.cfFastLog2(0));
+    try t.expect(math.cfIsnan(math.cfFastLog2(-1)));
+    const args: types.Float4 = if (types.float_as_double)
+        .{ 0x1p-1022, 0x1p-8, 1, 0x1p1023 }
+    else
+        .{ 0x1p-126, 0x1p-8, 1, 0x1p127 };
+    const exponents: types.Float4 = if (types.float_as_double) .{ -1022, -8, 0, 1023 } else .{ -126, -8, 0, 127 };
+    const lanes = math.cfFastLog4(args);
+    inline for (0..4) |i| {
+        try t.expectEqual(lanes[i], math.cfFastLog(args[i]));
+        try t.expectEqual(exponents[i], math.cfFastLog2(args[i]));
+        const expected: f64 = @as(f64, exponents[i]) * 0x1.62e42fefa39efp-1;
+        try t.expectApproxEqAbs(expected, @as(f64, lanes[i]), if (types.float_as_double) 2e-13 else 4e-6);
+    }
+}

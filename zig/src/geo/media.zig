@@ -4092,3 +4092,28 @@ test "NanoVdbMedium transformed, chromatic fallback & expanded union bounds + Un
     // Le = (le_scale_grid=0.25 * le_scale=2.0) * (Le=4.0) = 2.0
     try t.expectApproxEqAbs(@as(Float, 2.0), mp_le.Le[0], 1e-5);
 }
+
+test "homogeneous media combine RGB albedo with named emission and distinguish zero scale from missing spectra" {
+    const t = std.testing;
+    const swl = SampledWavelengths{ .lambda = .{ 450, 520, 610, 700 }, .pdf = spec.specSplat(1) };
+    const rgb = Vec3.init(0.25, 0.75, 0.5);
+    const cs = spec.getColorSpace(.srgb);
+    const albedo = SpecParam.rgbAlbedo(null, rgb);
+    const daylight = SpecParam.namedStr("stdillum-D65");
+    const unknown = SpecParam.namedStr("no-such-illuminant");
+    try t.expect(albedo.cs == cs and albedo.kind == .rgb_albedo);
+    try t.expect(daylight.kind == .named and daylight.maxValue() > 0);
+    try t.expect(unknown.kind == .constant and unknown.maxValue() == 0);
+    const absorption = spec.rgbAlbedoSample(cs, rgb, &swl);
+    const emission = spec.namedSpectrumSample(daylight.named_id, &swl);
+    for (0..3) |i| {
+        var medium = Medium.initHomogeneous(albedo, SpecParam.constant(0.25), 2, if (i == 2) unknown else daylight, if (i == 1) 0 else 0.5, -0.25);
+        defer medium.deinit(t.allocator);
+        try t.expectEqual(i == 0, medium.isEmissive());
+        const props = medium.samplePoint(Vec3.init(3, 4, 5), &swl);
+        try t.expectEqual(@as(Float, -0.25), props.g);
+        try t.expectEqual(absorption * spec.specSplat(2), props.sigma_a);
+        try t.expectEqual(spec.specSplat(0.5), props.sigma_s);
+        try t.expectEqual(if (i == 0) emission * spec.specSplat(0.5) else spec.specZero(), props.Le);
+    }
+}

@@ -1431,7 +1431,9 @@ static void test_ptex_constant_face_channels(void) {
         {2, 4, 3, {0, 0xb4, 0, 0x3e, 0, 0x3a, 0, 0x34}, {-0.25f, 1.5f, 0.75f, 0.25f}},
         {3, 3, -1, {0, 0, 0, 0x40, 0, 0, 0, 0xbf, 0, 0, 0x80, 0x3e}, {2, -0.5f, 0.25f, 1}},
     };
-    const char *path = "build/test_tmp/constant_face.ptx";
+    char name[64], path[128];
+    c_snprintf(name, sizeof(name), "constant_face-%llu.ptx", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
     usize fi_size, level_size;
     u8 *fi = c_zlib_compress(face, sizeof(face), &fi_size, 6);
     u8 *level = c_zlib_compress(fdh, sizeof(fdh), &level_size, 6);
@@ -1474,6 +1476,36 @@ static void test_ptex_constant_face_channels(void) {
     (void)sys_unlink(path);
 }
 
+static void test_png_gray_paeth_ties(void) {
+    // Columns 1 and 3 tie with the upper-left predictor. PNG chooses left
+    // and above, respectively. Column 5 chooses upper-left outright.
+    u8 raw[] = {0, 2, 3, 2, 0, 4, 8, 18, 4, 254, 7, 252, 6, 250, 195, 70};
+    const u8 pixels[] = {2, 3, 2, 0, 4, 8, 18, 0, 7, 3, 6, 0, 199, 13};
+    for (i32 bad = 0; bad < 2; ++bad) {
+        raw[8] = bad ? 5 : 4;
+        usize size = 0;
+        u8 *data = build_test_png(7, 2, 8, 0, 0, raw, sizeof(raw), nullptr, 0, nullptr, 0, &size);
+        EXPECT_TRUE(data != nullptr);
+        if (!data) continue;
+        CImage full = {}, compact = {};
+        bool a = c_png_read_mem(data, size, CIMG_ENC_LINEAR, 1, &full);
+        bool b = c_png_read_mem_u8(data, size, CIMG_ENC_LINEAR, 1, &compact);
+        EXPECT_TRUE(a == !bad && b == !bad);
+        if (a) {
+            EXPECT_TRUE(full.n_channels == 1 && full.width == 7 && full.height == 2);
+            for (usize i = 0; i < sizeof(pixels); ++i)
+                EXPECT_NEAR_F32(full.pixels_f32[i], (f32)pixels[i] / 255, 1e-7f);
+            c_image_free(&full);
+        }
+        if (b) {
+            EXPECT_TRUE(compact.n_channels == 1 && compact.width == 7 && compact.height == 2);
+            EXPECT_TRUE(compact.pixels_u8 && !memcmp(compact.pixels_u8, pixels, sizeof(pixels)));
+            c_image_free(&compact);
+        }
+        sys_free(data);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     for (int i = 1; i < argc; ++i) {
@@ -1484,6 +1516,7 @@ int c_main(int argc, char **argv) {
     sys_parallel_init(4);
 
     c_printf("=== C23 Zero-CRT Codec & Image Test Suite ===\n");
+    TEST_RUN(png_gray_paeth_ties);
     TEST_RUN(ptex_constant_face_channels);
     TEST_RUN(qoi_opcodes_and_gamma);
     TEST_RUN(exr_yca_chromaticities_and_upsampling);

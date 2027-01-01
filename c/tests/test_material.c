@@ -1181,10 +1181,41 @@ static void test_coated_bsdf_exact_bits(void) {
  * Main Entry Point (Zero-CRT c_main)
  * ============================================================================ */
 
+static void test_hair_default_absorption_before_and_after_bake(void) {
+    PbrtTextureStore ts;
+    PbrtMaterialStore ms;
+    pbrt_tex_store_init(&ts);
+    pbrt_mat_store_init(&ms);
+    i32 hair = pbrt_mat_add_hair(&ms, -1, -1, -1, -1, -1, -1, -1, -1);
+    const Float u[] = {0.125, 0.5, 0.875};
+    const Float ce = PBRT_F(1.3);
+    Vec3f pigment = vec3(ce * 0.419f, ce * 0.697f, ce * 1.37f);
+    PbrtBSDF empty = {};
+    EXPECT_TRUE(!pbrt_bsdf_valid(&empty) && !pbrt_bsdf_is_pure_delta(&empty));
+    EXPECT_TRUE(!pbrt_bsdf_valid(nullptr) && !pbrt_bsdf_is_pure_delta(nullptr));
+    for (i32 baked = 0; baked < 2; ++baked) {
+        if (baked) pbrt_mat_store_bake(&ms, &ts);
+        for (i32 i = 0; i < 3; ++i) {
+            SampledWavelengths swl = pbrt_swl_sample_visible(u[i]);
+            SurfaceInteraction si = make_flat_si(vec3(0, 0, 0), vec2(0.5, u[i]), vec3(0, 0, 1));
+            SampledSpectrum expected = pbrt_rgb_unbounded_sample(pbrt_colorspace_get(PBRT_CS_SRGB), pigment, &swl);
+            PbrtBSDF bsdf = {};
+            EXPECT_TRUE(pbrt_material_eval_bsdf(&ms, &ts, hair, &si, &swl, true, 0.5, &bsdf, nullptr, nullptr));
+            EXPECT_TRUE(pbrt_bsdf_valid(&bsdf) && !pbrt_bsdf_is_pure_delta(&bsdf));
+            EXPECT_TRUE(bsdf.bxdf.hair.h == 2 * u[i] - 1);
+            for (i32 lane = 0; lane < 4; ++lane)
+                EXPECT_TRUE(bsdf.bxdf.hair.sigma_a[lane] == expected[lane]);
+        }
+    }
+    pbrt_mat_store_destroy(&ms);
+    pbrt_tex_store_destroy(&ts);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     c_printf("=== P4-M C23 Materials System Unit & Parity Test Suite ===\n");
+    TEST_RUN(hair_default_absorption_before_and_after_bake);
     TEST_RUN(bsdf_shading_axes);
     TEST_RUN(bsdf_frame_and_wrappers);
     TEST_RUN(interface_and_diffuse);

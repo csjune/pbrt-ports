@@ -2510,3 +2510,30 @@ test "NormalMap priority over BumpMap, BumpMap, Displacement fallback, and Hair 
     try t.expectApproxEqAbs(@as(Float, 0.0), si_hair.shading.n.y, 1e-6);
     try t.expectApproxEqAbs(@as(Float, 1.0), si_hair.shading.n.z, 1e-6);
 }
+
+test "default hair pigment matches all wavelength lanes before and after baking" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var ts = TextureStore.init();
+    defer ts.deinit(alloc);
+    var ms = MaterialStore.init();
+    defer ms.deinit(alloc);
+    const hair = try ms.addHair(alloc, -1, -1, -1, -1, -1, -1, -1, -1);
+    const ce: Float = 1.3;
+    const pigment = Vec3.init(ce * @as(f32, 0.419), ce * @as(f32, 0.697), ce * @as(f32, 1.37));
+    const empty = BSDF{};
+    try t.expect(!empty.isValid() and !empty.isPureDelta());
+    for ([_]bool{ false, true }) |baked| {
+        if (baked) ms.bake(&ts);
+        for ([_]Float{ 0.125, 0.5, 0.875 }) |u| {
+            var swl = spec.sampleVisibleWavelengths(u);
+            var si = makeTestSi();
+            si.uv = Vec2.init(0.5, u);
+            const expected = spec.rgbUnboundedSample(spec.getColorSpace(.srgb), pigment, &swl);
+            const bsdf = ms.evalBsdf(&ts, hair, &si, &swl, 0.5, true, .radiance, null) orelse return error.TestUnexpectedResult;
+            try t.expect(bsdf.isValid() and !bsdf.isPureDelta());
+            try t.expectEqual(2 * u - 1, bsdf.bxdf.hair.h);
+            try t.expectEqual(expected, bsdf.bxdf.hair.sigma_a);
+        }
+    }
+}

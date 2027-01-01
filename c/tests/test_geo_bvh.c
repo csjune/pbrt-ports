@@ -7,6 +7,7 @@
 #include "core/transform.h"
 #include "core/vecmath.h"
 #include "geo/bvh.h"
+#include "geo/primitive_order.h"
 #include "geo/shapes.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
@@ -2938,9 +2939,80 @@ static void test_curve_area_and_subdivision(void) {
     EXPECT_TRUE(!pbrt_curve_intersect_p(&bent, ray, 3, nullptr, nullptr, -1, 0));
 }
 
+static void test_degenerate_triangles_and_probe_callbacks(void) {
+    // Both triangles have the same bounds. The first is a line passing through the ray.
+    Vec3f points[] = {{-1,-1,1}, {0,0,1}, {1,1,1}, {-1,-1,1}, {1,-1,1}, {0,1,1}};
+    i32 indices[] = {0, 1, 2, 3, 4, 5}, faces[] = {11, 22};
+    PbrtTriangleMesh mesh = {
+        .p = points, .indices = indices, .face_indices = faces, .n_verts = 6, .n_tris = 2,
+    };
+    const PbrtAccelMethod methods[] = {PBRT_ACCEL_SAH, PBRT_ACCEL_KDTREE};
+    for (i32 i = 0; i < 2; ++i) {
+        PbrtBVHBuilder builder;
+        pbrt_bvh_builder_init(&builder);
+        builder.options = accel_options(methods[i]);
+        pbrt_bvh_builder_add_trimesh(&builder, &mesh, 7, -1, -1, -1, -1);
+        PbrtBVH tree = {};
+        EXPECT_TRUE(pbrt_bvh_build(&builder, &tree));
+
+        Ray ray = ray_make(vec3(0, 0, 0), vec3(0, 0, 1), 0.5, -1);
+        SurfaceInteraction si = {};
+        Float distance = 0;
+        EXPECT_TRUE(pbrt_bvh_intersect(&tree, ray, 2, nullptr, nullptr, 0, &si, &distance));
+        EXPECT_TRUE(si.face_index == 22 && si.material_id == 7 && distance == 1);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&tree, ray, 2, nullptr, nullptr, 0));
+        ray.o = vec3(0.75, 0.75, 0);
+        EXPECT_TRUE(!pbrt_bvh_intersect(&tree, ray, 2, nullptr, nullptr, 0, &si, &distance));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&tree, ray, 2, nullptr, nullptr, 0));
+
+        PbrtBVHBSSRDFProbeCtx ctx = { .bvh = &tree, .target_material_id = 7, .time = 0.5 };
+        BSSRDFProbeHit hit = {};
+        Vec3f start = vec3(0, 0, 0), end = vec3(0, 0, 4);
+        EXPECT_TRUE(pbrt_bvh_probe_bssrdf(&ctx, start, end, &hit, 9) == 1);
+        EXPECT_TRUE(hit.p.z == 1 && hit.n.z == 1 && hit.t == 0.25);
+        EXPECT_TRUE(pbrt_bvh_probe_bssrdf(&ctx, end, start, &hit, 9) == 1);
+        EXPECT_TRUE(hit.p.z == 1 && hit.t == 0.75);
+        EXPECT_TRUE(pbrt_bvh_probe_bssrdf(&ctx, start, start, &hit, 9) == 0);
+        ctx.target_material_id = 8;
+        EXPECT_TRUE(pbrt_bvh_probe_bssrdf(&ctx, start, end, &hit, 9) == 0);
+        pbrt_bvh_destroy(&tree);
+        pbrt_bvh_builder_destroy(&builder);
+    }
+}
+
+static void test_rotated_centroids_and_coincident_edges(void) {
+    // Moving the smallest entry to the end exhausts the median-of-three depth
+    // budget before the middle is reached. Exercise the heap fallback naturally.
+    PrimitiveKey centroids[128], edges[128];
+    for (u32 i = 0; i < 128; ++i) {
+        u32 rank = (i + 1) % 128;
+        centroids[i] = (PrimitiveKey){(Float)rank, i, false};
+        edges[i] = (PrimitiveKey){(Float)(rank / 2), i, (rank & 1) != 0};
+    }
+    key_select(centroids, 128, 64);
+    EXPECT_TRUE(centroids[64].value == 64 && centroids[64].index == 63);
+    bool seen[128] = {};
+    for (u32 i = 0; i < 128; ++i) {
+        PrimitiveKey k = centroids[i];
+        EXPECT_TRUE(k.index < 128 && !seen[k.index]);
+        if (k.index >= 128) continue;
+        seen[k.index] = true;
+        EXPECT_TRUE(k.value == (Float)((k.index + 1) % 128));
+        EXPECT_TRUE(i < 64 ? k.value < 64 : k.value >= 64);
+    }
+    key_sort(edges, 128);
+    for (u32 i = 0; i < 128; ++i) {
+        EXPECT_TRUE(edges[i].value == (Float)(i / 2));
+        EXPECT_TRUE(edges[i].end == ((i & 1) != 0));
+        EXPECT_TRUE(edges[i].index == (i + 127) % 128);
+    }
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     c_printf("=== P3-A: C23 Geo Shapes & CWBVH8/Tri8/HotCurve Tests ===\n");
+    TEST_RUN(rotated_centroids_and_coincident_edges);
+    TEST_RUN(degenerate_triangles_and_probe_callbacks);
     TEST_RUN(quadric_area_density_limits);
     TEST_RUN(surface_sampling_context_and_rotation);
     TEST_RUN(curve_area_and_subdivision);

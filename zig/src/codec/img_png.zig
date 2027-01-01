@@ -1493,3 +1493,35 @@ test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     defer srgb.deinit(alloc);
     try std.testing.expectEqual(@as(f32, 0.005046844482421875), srgb.pixels_f32.?[0]);
 }
+
+test "PNG grayscale Paeth predictor resolves left and above ties and rejects filter five" {
+    const t = std.testing;
+    // Columns 1 and 3 tie with upper-left. Column 5 selects upper-left outright.
+    var raw = [_]u8{ 0, 2, 3, 2, 0, 4, 8, 18, 4, 254, 7, 252, 6, 250, 195, 70 };
+    const pixels = [_]u8{ 2, 3, 2, 0, 4, 8, 18, 0, 7, 3, 6, 0, 199, 13 };
+    for ([_]u8{ 4, 5 }) |filter| {
+        raw[8] = filter;
+        const compressed = try deflate.zlibCompress(t.allocator, &raw, 6);
+        defer t.allocator.free(compressed);
+        var png: [256]u8 = undefined;
+        @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
+        var n: usize = 8;
+        n += appendChunk(png[n..], "IHDR", &.{ 0, 0, 0, 7, 0, 0, 0, 2, 8, 0, 0, 0, 0 });
+        n += appendChunk(png[n..], "IDAT", compressed);
+        n += appendChunk(png[n..], "IEND", &.{});
+        if (filter == 5) {
+            try t.expectError(error.InvalidPng, readMem(t.allocator, png[0..n], .linear, 1));
+            try t.expectError(error.InvalidPng, readMemU8(t.allocator, png[0..n], .linear, 1));
+            continue;
+        }
+        var full = try readMem(t.allocator, png[0..n], .linear, 1);
+        defer full.deinit(t.allocator);
+        var compact = try readMemU8(t.allocator, png[0..n], .linear, 1);
+        defer compact.deinit(t.allocator);
+        try t.expectEqual(1, full.n_channels);
+        try t.expectEqual(1, compact.n_channels);
+        try t.expectEqualSlices(u8, &pixels, compact.pixels_u8.?);
+        for (pixels, full.pixels_f32.?) |px, value|
+            try t.expectApproxEqAbs(@as(f32, @floatFromInt(px)) / 255, value, 1e-7);
+    }
+}

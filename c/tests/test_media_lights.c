@@ -4034,12 +4034,42 @@ static void test_direction_cone_identity_and_opposites(void) {
     EXPECT_TRUE(pbrt_dir_cone_union(x, pbrt_dir_cone_make(vec3(-1, 0, 0), 1)).cos_theta == -1);
 }
 
+static void test_medium_spectral_absorption_and_emission(void) {
+    SampledWavelengths swl = { .lambda = {450, 520, 610, 700}, .pdf = {1, 1, 1, 1} };
+    Vec3f rgb = vec3(0.25, 0.75, 0.5);
+    const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+    PbrtSpecParam albedo = pbrt_spec_param_rgb_albedo(nullptr, rgb);
+    PbrtSpecParam daylight = pbrt_spec_param_named_str("stdillum-D65");
+    PbrtSpecParam unknown = pbrt_spec_param_named_str("no-such-illuminant");
+    EXPECT_TRUE(albedo.cs == cs && albedo.kind == PBRT_SP_RGB_ALBEDO);
+    EXPECT_TRUE(daylight.kind == PBRT_SP_NAMED && pbrt_spec_param_max_value(&daylight) > 0);
+    EXPECT_TRUE(unknown.kind == PBRT_SP_CONSTANT && pbrt_spec_param_max_value(&unknown) == 0);
+    SampledSpectrum absorption = pbrt_rgb_albedo_sample(cs, rgb, &swl);
+    SampledSpectrum emission = pbrt_named_spectrum_sample(daylight.named_id, &swl);
+    EXPECT_TRUE(!pbrt_medium_is_emissive(nullptr));
+    for (i32 i = 0; i < 3; ++i) {
+        PbrtMedium medium;
+        pbrt_medium_init_homogeneous(&medium, albedo, pbrt_spec_param_const(0.25), 2,
+                                     i == 2 ? unknown : daylight, i == 1 ? 0 : 0.5, -0.25);
+        EXPECT_TRUE(pbrt_medium_is_emissive(&medium) == (i == 0));
+        PbrtMediumProps props = pbrt_medium_sample_point(&medium, vec3(3, 4, 5), &swl);
+        EXPECT_TRUE(props.g == -0.25);
+        for (i32 lane = 0; lane < 4; ++lane) {
+            EXPECT_TRUE(props.sigma_a[lane] == 2 * absorption[lane]);
+            EXPECT_TRUE(props.sigma_s[lane] == 0.5);
+            EXPECT_TRUE(props.Le[lane] == (i == 0 ? emission[lane] * 0.5 : 0));
+        }
+        pbrt_medium_destroy(&medium);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
     (void)argv;
     c_printf("=== Media & Lights Test Suite ===\n");
 
+    TEST_RUN(medium_spectral_absorption_and_emission);
     TEST_RUN(deep_light_pmf_intervals);
     TEST_RUN(infinite_emission_transformed_direction);
     TEST_RUN(direction_cone_identity_and_opposites);

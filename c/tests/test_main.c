@@ -805,7 +805,9 @@ static void test_unsigned_number_prefix_and_overflow(void) {
 
 static void test_formatted_file_short_and_heap_buffers(void) {
     char path[128], data[2305], buf[6];
-    test_tmp_path(path, sizeof(path), "c23_format_buffer.tmp");
+    char name[64];
+    c_snprintf(name, sizeof(name), "c23_format_buffer-%llu.tmp", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
     memset(data, 'q', sizeof(data) - 1);
     data[sizeof(data) - 1] = 0;
     EXPECT_EQ_I64(c_snprintf(buf, sizeof(buf), "%s", data), 2304);
@@ -834,10 +836,34 @@ static void test_formatted_file_short_and_heap_buffers(void) {
     EXPECT_EQ_I64(sys_unlink(path), 0);
 }
 
+static void test_logarithm_lanes_and_domain_limits(void) {
+    const Float4 args = {0x1.827a74p-7f, 0x1p-149f, 0x1.01c74ep+0f, 0x1.fffffep+127f};
+    Float4 lanes = cf_fast_log4(args);
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_TRUE(lanes[i] == cf_log(args[i]));
+        EXPECT_TRUE(cf_fast_log(args[i]) == cf_log(args[i]));
+        EXPECT_TRUE(cf_fast_log2(args[i]) == cf_log2(args[i]));
+    }
+    Float4 special = cf_fast_log4((Float4){-0.0, -1, PBRT_NAN, PBRT_INF});
+    EXPECT_TRUE(special[0] == -PBRT_INF && special[3] == PBRT_INF);
+    EXPECT_TRUE(cf_isnan(special[1]) && cf_isnan(special[2]));
+    EXPECT_TRUE(cf_fast_log2(0) == -PBRT_INF && cf_isnan(cf_fast_log2(-1)));
+    const f64x4 p = {0x1p-1022, 0x1p-8, 1, 0x1p1023};
+    const f64 exponents[] = {-1022, -8, 0, 1023};
+    f64x4 natural = c_fast_log4(p);
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_TRUE(natural[i] == c_fast_log(p[i]));
+        EXPECT_TRUE(c_fast_log2(p[i]) == exponents[i]);
+        EXPECT_NEAR_F64(natural[i], exponents[i] * 0x1.62e42fefa39efp-1, 2e-13);
+    }
+    EXPECT_TRUE(c_fast_log2f(0x1p-126f) == -126 && c_fast_log2f(0x1p127f) == 127);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT pbrt unit tests (Phase 0) ===\n");
+    TEST_RUN(logarithm_lanes_and_domain_limits);
     TEST_RUN(float_rounding_and_elementary_functions);
     TEST_RUN(inverse_error_function_tails);
     TEST_RUN(bit_boundaries_and_atomic_float);

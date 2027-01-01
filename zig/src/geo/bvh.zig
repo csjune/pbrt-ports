@@ -7108,3 +7108,79 @@ test "Large-mesh parallel SAH BVH2 + parallel CWBVH8 collapse and HLBVH (>32k tr
     }
     try t.expect(hits > 50);
 }
+
+test "BVH and kd-tree ignore a degenerate triangle sharing bounds and probe the valid face in both directions" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var points = [_]Vec3{
+        Vec3.init(-1, -1, 1), Vec3.init(0, 0, 1),  Vec3.init(1, 1, 1),
+        Vec3.init(-1, -1, 1), Vec3.init(1, -1, 1), Vec3.init(0, 1, 1),
+    };
+    var indices = [_]i32{ 0, 1, 2, 3, 4, 5 };
+    var faces = [_]i32{ 11, 22 };
+    var mesh = TriangleMesh{ .p = &points, .indices = &indices, .face_indices = &faces, .n_verts = 6, .n_tris = 2 };
+    var builder = BVHBuilder.init();
+    defer builder.deinit(alloc);
+    _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+
+    inline for (.{ BVH, KdTree }, .{ BVHBSSRDFProbeCtx, KdTreeBSSRDFProbeCtx }) |Tree, Context| {
+        var tree = if (Tree == BVH) try builder.build(alloc) else try builder.buildKdTree(alloc, .{});
+        defer tree.deinit(alloc);
+        var ray = Ray.init(Vec3.zero(), Vec3.init(0, 0, 1), 0.5, -1);
+        const nearest = tree.intersect(ray, 2, null, null, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(22, nearest.si.face_index);
+        try t.expectEqual(7, nearest.si.material_id);
+        try t.expectEqual(@as(Float, 1), nearest.t_hit);
+        try t.expect(tree.intersectP(ray, 2, null, null, 0));
+        ray.o = Vec3.init(0.75, 0.75, 0);
+        try t.expect(tree.intersect(ray, 2, null, null, 0) == null);
+        try t.expect(!tree.intersectP(ray, 2, null, null, 0));
+
+        var ctx: Context = if (Tree == BVH)
+            .{ .bvh = &tree, .target_material_id = 7, .time = 0.5 }
+        else
+            .{ .kdtree = &tree, .target_material_id = 7, .time = 0.5 };
+        const probe: bssrdf.ProbeFn = Tree.probeBssrdf;
+        var hit: BSSRDFProbeHit = .{};
+        const start = Vec3.zero();
+        const end = Vec3.init(0, 0, 4);
+        try t.expectEqual(1, probe(&ctx, start, end, &hit, 9));
+        try t.expect(hit.p.z == 1 and hit.n.z == 1 and hit.t == 0.25);
+        try t.expectEqual(1, probe(&ctx, end, start, &hit, 9));
+        try t.expect(hit.p.z == 1 and hit.t == 0.75);
+        try t.expectEqual(0, probe(&ctx, start, start, &hit, 9));
+        ctx.target_material_id = 8;
+        try t.expectEqual(0, probe(&ctx, start, end, &hit, 9));
+    }
+}
+
+test "rotated centroids and coincident kd edges preserve every primitive through the heap fallback" {
+    const t = std.testing;
+    // A one-place rotation exhausts the median-of-three depth budget naturally.
+    var prims: [128]BVHBuildPrim = undefined;
+    var edges: [128]KdBoundEdge = undefined;
+    for (&prims, &edges, 0..) |*prim, *edge, i| {
+        const rank = (i + 1) % prims.len;
+        const value: Float = @floatFromInt(rank);
+        prim.* = .{ .pmin = .{ 0, value, 0 }, .pmax = .{ 0, value, 0 }, .prim_index = @intCast(i) };
+        edge.* = .{ .t = @floatFromInt(rank / 2), .prim_num = @intCast(i), .edge_type = if (rank & 1 != 0) .end else .start };
+    }
+    nthElementCentroid(&prims, 0, 64, prims.len, 1);
+    try t.expectEqual(@as(Float, 64), primCenter(&prims[64], 1));
+    try t.expectEqual(63, prims[64].prim_index);
+    var seen: [prims.len]bool = @splat(false);
+    for (&prims, 0..) |*prim, i| {
+        const index = prim.prim_index;
+        try t.expect(index < prims.len and !seen[index]);
+        seen[index] = true;
+        const value = primCenter(prim, 1);
+        try t.expectEqual(@as(Float, @floatFromInt((index + 1) % prims.len)), value);
+        try t.expect(if (i < 64) value < 64 else value >= 64);
+    }
+    Order(KdBoundEdge, void, KdBoundEdge.lessThan).sort(&edges, {});
+    for (edges, 0..) |edge, i| {
+        try t.expectEqual(@as(Float, @floatFromInt(i / 2)), edge.t);
+        try t.expectEqual(if (i & 1 != 0) KdEdgeType.end else .start, edge.edge_type);
+        try t.expectEqual((i + 127) % 128, edge.prim_num);
+    }
+}

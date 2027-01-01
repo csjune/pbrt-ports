@@ -999,7 +999,9 @@ static void test_nanovdb_real_production(void) {
 
 static void test_ply_parallel_triangles_and_invalid_tail(void) {
     // One face past a 32768-face chunk boundary, with the final index at nverts-1.
-    const char *path = "build/test_tmp/parallel_triangle_strip.ply";
+    char name[64], path[128];
+    c_snprintf(name, sizeof(name), "parallel_triangle_strip-%llu.ply", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
     ByteBuf b = {};
     bbuf_str(&b,
         "ply\nformat binary_little_endian 1.0\n"

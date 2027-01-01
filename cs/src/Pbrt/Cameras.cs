@@ -480,6 +480,7 @@ public abstract class CameraBase : Camera
     {
         minPosDifferentialX = minPosDifferentialY = minDirDifferentialX = minDirDifferentialY =
             new Vector3f(Infinity, Infinity, Infinity);
+        bool haveDifferentials = false;
 
         CameraSample sample = new() { pLens = new Point2f(0.5f, 0.5f), time = 0.5f };
         SampledWavelengths lambda = SampledWavelengths.SampleVisible(0.5f);
@@ -491,9 +492,10 @@ public abstract class CameraBase : Camera
             sample.pFilm.y = (Float)i / (n - 1) * film.FullResolution().y;
 
             CameraRayDifferential? crd = camera.GenerateRayDifferential(sample, ref lambda);
-            if (crd is not { } c)
+            if (crd is not { } c || !c.ray.hasDifferentials)
                 continue;
 
+            haveDifferentials = true;
             RayDifferential ray = c.ray;
             Vector3f dox = CameraFromRender(ray.rxOrigin - ray.o, ray.time);
             if (Length(dox) < Length(minPosDifferentialX))
@@ -516,6 +518,10 @@ public abstract class CameraBase : Camera
             if (Length(dyf - df) < Length(minDirDifferentialY))
                 minDirDifferentialY = dyf - df;
         }
+
+        // A narrow aperture can admit primary rays but no complete probe pair.
+        if (!haveDifferentials)
+            minPosDifferentialX = minPosDifferentialY = minDirDifferentialX = minDirDifferentialY = default;
 
         LOG_VERBOSE($"Camera min pos differentials: {minPosDifferentialX}, {minPosDifferentialY}");
         LOG_VERBOSE($"Camera min dir differentials: {minDirDifferentialX}, {minDirDifferentialY}");

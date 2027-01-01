@@ -308,6 +308,51 @@ public class CameraTransportTests
         }
     }
 
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(1, 128)]
+    [InlineData(16, 16)]
+    public void MinimumFootprintRequiresACompleteLensProbe(int width, int height)
+    {
+        var settings = Settings(size: new Point2i(width, height));
+        Image mask = new(PixelFormat.Float, new Point2i(512, 1), ["Y"]);
+        mask.SetChannel(new Point2i(257, 0), 0, 1);
+        var camera = new RealisticCamera(settings, [50, 5, 1.5f, 20, -50, 2, 1, 20, 0, 45, 0, 16], 2, 16, mask);
+        var lambda = SampledWavelengths.SampleVisible(.5f);
+        int complete = 0, partial = 0;
+        for (int i = 0; i < 512; ++i)
+        {
+            Float t = (Float)i / 511;
+            var probe = Sample(new Point2f(t * width, t * height), new Point2f(.5f, .5f), .5f);
+            if (camera.GenerateRayDifferential(probe, ref lambda) is not { } ray)
+                continue;
+            if (ray.ray.hasDifferentials)
+                ++complete;
+            else
+                ++partial;
+        }
+
+        camera.Approximate_dp_dxy(new Point3f(0, 0, 2), new Normal3f(0, 0, 1), .5f, 1,
+                                  out Vector3f dx, out Vector3f dy);
+        if (width == 1)
+        {
+            Assert.Equal(0, complete);
+            Assert.Equal(height == 1 ? 16 : 0, partial);
+            // A primary ray can still reach the film through this off-center opening.
+            var center = Sample(new Point2f(.5f, .5f * height), new Point2f(257f / 512, .5f), .5f);
+            var primary = camera.GenerateRayDifferential(center, ref lambda);
+            Assert.True(primary.HasValue && !primary.Value.ray.hasDifferentials);
+            Assert.Equal(default(Vector3f), dx);
+            Assert.Equal(default(Vector3f), dy);
+        }
+        else
+        {
+            Assert.True(complete > 0 && partial > 0);
+            Assert.True(Float.IsFinite(Length(dx)) && Length(dx) > 0);
+            Assert.True(Float.IsFinite(Length(dy)) && Length(dy) > 0);
+        }
+    }
+
     [Fact]
     public void CurvedLensAndMaskedStop()
     {
@@ -318,6 +363,10 @@ public class CameraTransportTests
                 mask.SetChannel(new Point2i(x, y), 0, y < 16 ? .5f : 2);
         var camera = new RealisticCamera(settings, [50, 5, 1.5f, 20, -50, 2, 1, 20, 0, 45, 0, 16], 2, 16, mask);
         var lambda = SampledWavelengths.SampleVisible(.5f);
+        camera.Approximate_dp_dxy(new Point3f(0, 0, 2), new Normal3f(0, 0, 1), .5f, 1,
+                                  out Vector3f dx, out Vector3f dy);
+        Assert.True(Float.IsFinite(Length(dx)) && Length(dx) > 0);
+        Assert.True(Float.IsFinite(Length(dy)) && Length(dy) > 0);
         Float filmArea = Sqr(settings.film.Diagonal()) * 2 / 5;
         Float radius = (Float)50 / 1000, aperture = (Float)10 / 1000;
         Float h = radius - FMath.Sqrt(Sqr(radius) - Sqr(aperture));

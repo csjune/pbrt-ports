@@ -2949,3 +2949,56 @@ test "mlt sampler accept/reject restoration and cornell box render" {
     const mean = try checkFilmFiniteAndMean(scene.film, stats.splat_scale);
     try std.testing.expect(mean > 0.05 and mean < 50.0);
 }
+
+test "bdpt isolates single scattering in a fog sphere" {
+    const alloc = std.testing.allocator;
+    const source =
+        \\LookAt 0 0 -3 0 0 0 0 1 0
+        \\Camera "perspective" "float fov" 90
+        \\Film "rgb" "integer xresolution" 16 "integer yresolution" 16 "bool savefp16" false "string sensor" "cie1931"
+        \\PixelFilter "box"
+        \\Sampler "independent" "integer pixelsamples" 128
+        \\Integrator "bdpt" "integer maxdepth" 1
+        \\WorldBegin
+        \\LightSource "point" "point3 from" [0 3 0] "spectrum I" [360 16 830 16]
+        \\MakeNamedMedium "fog" "string type" "homogeneous" {s}
+        \\MediumInterface "fog" ""
+        \\Material "interface"
+        \\Shape "sphere" "float radius" 1
+    ;
+    for ([_]bool{ false, true }) |scatter| {
+        const coefficients = if (scatter)
+            "\"spectrum sigma_a\" [360 .2 830 .2] \"spectrum sigma_s\" [360 .8 830 .8]"
+        else
+            "\"spectrum sigma_a\" [360 1 830 1] \"spectrum sigma_s\" [360 0 830 0]";
+        const src = try std.fmt.allocPrint(alloc, source, .{coefficients});
+        defer alloc.free(src);
+        var opts = sc.SceneOverrides.default();
+        opts.n_threads = 1;
+        var perr = sc.ParseError{};
+        var scene = try sc.loadSceneString(alloc, src, "bdpt_fog.pbrt", opts, &perr);
+        defer scene.deinit();
+        var stats = common.RenderStats{};
+        integrateBdpt(&scene, &opts, &stats);
+        _ = try checkFilmFiniteAndMean(scene.film, stats.splat_scale);
+        var center: f64 = 0;
+        var upper: f64 = 0;
+        var lower: f64 = 0;
+        for (0..16) |y| {
+            for (0..16) |x| {
+                const rgb = scene.film.getPixelRgb(Point2i.init(@intCast(x), @intCast(y)), stats.splat_scale);
+                if (!scatter or ((x == 0 or x == 15) and (y == 0 or y == 15)))
+                    try std.testing.expect(rgb.x == 0 and rgb.y == 0 and rgb.z == 0);
+                if (x >= 6 and x < 10 and y >= 6 and y < 10) center += rgb.y;
+                if (x >= 5 and x < 11 and y >= 5 and y < 11) {
+                    if (y < 8) upper += rgb.y else lower += rgb.y;
+                }
+            }
+        }
+        if (scatter) {
+            try std.testing.expect(center > 0);
+            // Attenuation raises the upper/lower ratio from about 1.6 to 3.8.
+            try std.testing.expect(lower > 0 and upper > 2.2 * lower);
+        }
+    }
+}

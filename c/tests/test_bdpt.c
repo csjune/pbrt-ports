@@ -799,6 +799,64 @@ static void test_media_interface_infinite_dispersive(void) {
     pbrt_scene_destroy(&scene);
 }
 
+/* No visible surface or background. With depth one, only a single scattering
+ * event inside the sphere can connect the camera and the point light. */
+static void test_bdpt_single_scatter(void) {
+    for (i32 scatter = 0; scatter < 2; ++scatter) {
+        char src[1024];
+        i32 len = c_snprintf(src, sizeof(src),
+            "LookAt 0 0 -3 0 0 0 0 1 0\n"
+            "Camera \"perspective\" \"float fov\" 90\n"
+            "Film \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16 "
+            "\"bool savefp16\" false \"string sensor\" \"cie1931\"\n"
+            "PixelFilter \"box\"\n"
+            "Sampler \"independent\" \"integer pixelsamples\" 128\n"
+            "Integrator \"bdpt\" \"integer maxdepth\" 1\n"
+            "WorldBegin\n"
+            "LightSource \"point\" \"point3 from\" [0 3 0] \"spectrum I\" [360 16 830 16]\n"
+            "MakeNamedMedium \"fog\" \"string type\" \"homogeneous\" %s\n"
+            "MediumInterface \"fog\" \"\"\n"
+            "Material \"interface\"\n"
+            "Shape \"sphere\" \"float radius\" 1\n",
+            scatter ? "\"spectrum sigma_a\" [360 .2 830 .2] \"spectrum sigma_s\" [360 .8 830 .8]"
+                    : "\"spectrum sigma_a\" [360 1 830 1] \"spectrum sigma_s\" [360 0 830 0]");
+        EXPECT_TRUE(len > 0 && (usize)len < sizeof(src));
+        if (len <= 0 || (usize)len >= sizeof(src)) return;
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        opts.n_threads = 1;
+        PbrtScene scene = {};
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, (usize)len, "bdpt_fog.pbrt", &opts, &scene, &err);
+        if (!ok) c_eprintf("    bdpt_fog build error: %s\n", err.message);
+        EXPECT_TRUE(ok);
+        if (!ok) return;
+        PbrtRenderStats stats = {};
+        pbrt_integrate_bdpt(&scene, &opts, &stats);
+        f64 center = 0, upper = 0, lower = 0;
+        for (i32 y = 0; y < 16; ++y) {
+            for (i32 x = 0; x < 16; ++x) {
+                Vec3f rgb = pbrt_film_get_pixel_rgb(&scene.film, pt2i(x, y), stats.splat_scale);
+                EXPECT_TRUE(c_isfinitef(rgb.x) && c_isfinitef(rgb.y) && c_isfinitef(rgb.z));
+                if (!scatter || ((x == 0 || x == 15) && (y == 0 || y == 15)))
+                    EXPECT_TRUE(rgb.x == 0 && rgb.y == 0 && rgb.z == 0);
+                if (x >= 6 && x < 10 && y >= 6 && y < 10) center += rgb.y;
+                if (x >= 5 && x < 11 && y >= 5 && y < 11) {
+                    if (y < 8) upper += rgb.y;
+                    else lower += rgb.y;
+                }
+            }
+        }
+        if (scatter) {
+            EXPECT_TRUE(center > 0);
+            EXPECT_TRUE(lower > 0);
+            /* The light is above the sphere. Attenuation raises the ratio
+             * of the two halves from about 1.6 to 3.8. */
+            EXPECT_TRUE(upper > 2.2 * lower);
+        }
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 /* ============================================================================
  * Main Entry Point (Zero-CRT c_main)
  * ============================================================================ */
@@ -815,6 +873,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(552_spp_and_crop_splat_invariance);
         TEST_RUN(385_veach_correct_shading_normal);
         TEST_RUN(media_interface_infinite_dispersive);
+        TEST_RUN(bdpt_single_scatter);
     }
 
     c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);

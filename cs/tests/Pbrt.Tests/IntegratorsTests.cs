@@ -737,6 +737,53 @@ public class IntegratorsTests
         return img;
     }
 
+    [Fact]
+    public void BdptIsolatesSingleScatteringInFogSphere()
+    {
+        // Keep extinction fixed while replacing scattering with pure absorption.
+        foreach (bool scatter in new[] { false, true })
+        {
+            string coefficients = scatter
+                ? "\"spectrum sigma_a\" [360 .2 830 .2] \"spectrum sigma_s\" [360 .8 830 .8]"
+                : "\"spectrum sigma_a\" [360 1 830 1] \"spectrum sigma_s\" [360 0 830 0]";
+            Image image = RenderScene($$"""
+                LookAt 0 0 -3 0 0 0 0 1 0
+                Camera "perspective" "float fov" 90
+                Film "rgb" "integer xresolution" 16 "integer yresolution" 16
+                    "bool savefp16" false "string sensor" "cie1931" "string filename" "$OUT$"
+                PixelFilter "box"
+                Sampler "independent" "integer pixelsamples" 128
+                Integrator "bdpt" "integer maxdepth" 1
+                WorldBegin
+                LightSource "point" "point3 from" [0 3 0] "spectrum I" [360 16 830 16]
+                MakeNamedMedium "fog" "string type" "homogeneous" {{coefficients}}
+                MediumInterface "fog" ""
+                Material "interface"
+                Shape "sphere" "float radius" 1
+                """, false);
+            double upper = 0, lower = 0;
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 16; ++x)
+                {
+                    Point2i p = new(x, y);
+                    if (!scatter || ((x is 0 or 15) && (y is 0 or 15)))
+                        for (int c = 0; c < 3; ++c)
+                            Assert.Equal((Float)0, image.GetChannel(p, c));
+                    if (x >= 5 && x < 11 && y >= 5 && y < 11)
+                    {
+                        if (y < 8) upper += image.GetChannel(p, 1);
+                        else lower += image.GetChannel(p, 1);
+                    }
+                }
+            if (scatter)
+            {
+                Assert.True(CenterAverage(image) > 0);
+                // With the light above the sphere, attenuation raises the ratio from 1.6 to 3.8.
+                Assert.True(lower > 0 && upper > 2.2 * lower, $"upper={upper}, lower={lower}");
+            }
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

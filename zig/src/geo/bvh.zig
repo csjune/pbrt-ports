@@ -7184,3 +7184,89 @@ test "rotated centroids and coincident kd edges preserve every primitive through
         try t.expectEqual((i + 127) % 128, edge.prim_num);
     }
 }
+
+test "BVH and kd-tree retain the oldest pending hit through multiple stack expansions" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var points = [_]Vec3{ Vec3.init(-1, -1, 261), Vec3.init(1, -1, 261), Vec3.init(0, 1, 261) };
+    var indices = [_]i32{ 0, 1, 2 };
+    var faces = [_]i32{17};
+    var mesh = TriangleMesh{ .p = &points, .indices = &indices, .face_indices = &faces, .n_verts = 3, .n_tris = 1 };
+    var builder = BVHBuilder.init();
+    defer builder.deinit(alloc);
+    _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+
+    // Visit overlapping empty subtrees first. The oldest pending sibling holds
+    // the only triangle and must survive growth from 128 to 256 to 512 entries.
+    const depth = 260;
+    const bounds = Bounds3.init(Vec3.init(-1, -1, 0), Vec3.init(1, 1, 262));
+    var leaf = try builder.build(alloc);
+    defer leaf.deinit(alloc);
+    try t.expect(leaf.nodes.len == 1 and leaf.root_leaf_only);
+    var deep = leaf;
+    deep.nodes = try alloc.alloc(CWBVH8Node, depth + 2);
+    defer alloc.free(deep.nodes);
+    @memset(deep.nodes, .{});
+    deep.nodes[depth + 1] = leaf.nodes[0];
+    deep.root_leaf_only = false;
+    deep.world_bounds = bounds;
+    for (deep.nodes[0..depth], 0..) |*n, i| {
+        n.valid_mask = 3;
+        n.imask = 3;
+        if (!types.float_as_double) {
+            n.p = .{ -1, -1, 0 };
+            n.e = .{ 127, 127, 128 };
+        }
+        for (0..2) |j| {
+            n.leaf_kind[j] = .interior;
+            if (types.float_as_double) {
+                n.bmin_x[j] = -1;
+                n.bmin_y[j] = -1;
+                n.bmin_z[j] = 0;
+                n.bmax_x[j] = 1;
+                n.bmax_y[j] = 1;
+                n.bmax_z[j] = 262;
+            } else {
+                n.qmin_x[j] = 0;
+                n.qmin_y[j] = 0;
+                n.qmin_z[j] = 0;
+                n.qmax_x[j] = 2;
+                n.qmax_y[j] = 2;
+                n.qmax_z[j] = 131;
+            }
+        }
+        n.leaf_idx[0] = @intCast(i + 1);
+        n.leaf_idx[1] = if (i == 0) depth + 1 else depth;
+    }
+
+    // The kd-tree descends through successive z planes from 260 down to 1.
+    // All lower intervals are empty. Only the upper child of the root can hit.
+    var kd_leaf = try builder.buildKdTree(alloc, .{});
+    defer kd_leaf.deinit(alloc);
+    try t.expect(kd_leaf.nodes.len == 1 and kd_leaf.nodes[0].isLeaf());
+    var kd = kd_leaf;
+    kd.nodes = try alloc.alloc(KdTreeNode, 2 * depth + 1);
+    defer alloc.free(kd.nodes);
+    @memset(kd.nodes, .{});
+    kd.world_bounds = bounds;
+    kd.nodes[2 * depth] = kd_leaf.nodes[0];
+    for (kd.nodes[0..depth], 0..) |*n, i| {
+        const above: u32 = @intCast(2 * depth - i);
+        n.flags = (above << 2) | 2;
+        n.payload = .{ .split = @floatFromInt(depth - i) };
+    }
+
+    inline for (.{ &deep, &kd }) |tree| {
+        var ray = Ray.init(Vec3.init(0, 0, -1), Vec3.init(0, 0, 1), 0, -1);
+        const hit = tree.intersect(ray, 263, null, null, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(Float, 262), hit.t_hit);
+        try t.expectEqual(7, hit.si.material_id);
+        try t.expectEqual(17, hit.si.face_index);
+        try t.expect(tree.intersectP(ray, 263, null, null, 0));
+        try t.expect(tree.intersect(ray, 261, null, null, 0) == null);
+        try t.expect(!tree.intersectP(ray, 261, null, null, 0));
+        ray.d = Vec3.init(1.0 / 512.0, 1.0 / 512.0, 1);
+        try t.expect(tree.intersect(ray, 263, null, null, 0) == null);
+        try t.expect(!tree.intersectP(ray, 263, null, null, 0));
+    }
+}

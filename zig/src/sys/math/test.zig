@@ -231,3 +231,42 @@ test "Float logarithm lanes keep signed zero, nonfinite values and precision-spe
         try t.expectApproxEqAbs(expected, @as(f64, lanes[i]), if (types.float_as_double) 2e-13 else 4e-6);
     }
 }
+
+test "CPU math rounds near-midpoint inverse angles, error functions and hyperbolics to the nearest double" {
+    // MPFR 4.2.1, rounded to nearest at both 256 and 512 bits. The adjacent
+    // inverse-angle inputs cross a rounding boundary within a fraction of an ulp.
+    try check64(math.asin(0x1.7137449123ef5p-26), 0x1.7137449123ef5p-26);
+    try check64(math.asin(0x1.7137449123ef6p-26), 0x1.7137449123ef7p-26);
+    try check64(math.atan(0x1.250bfe1b082f5p-26), 0x1.250bfe1b082f5p-26);
+    try check64(math.atan(0x1.250bfe1b082f6p-26), 0x1.250bfe1b082f5p-26);
+    try check64(math.acos(0x1.8d313198a2e03p-53), 0x1.921fb54442d18p+0);
+    try check64(math.acos(0x1.8d313198a2e04p-53), 0x1.921fb54442d17p+0);
+    try check64(math.erf(0x1.43ep+0), 0x1.da52d22304694p-1);
+    try check64(math.erf(0x1.b2p-1), 0x1.89ec5cd5c2ffdp-1);
+    try check64(math.erfc(0x1.7c1p+1), 0x1.c184d4e0ec2d3p-16);
+    try check64(math.erfc(0x1.c12p+0), 0x1.ad338691fa1c9p-7);
+    try check64(math.sinh(0x1.e65p+1), 0x1.652f9e70268d4p+4);
+    try check64(math.sinh(0x1.3p-6), 0x1.3004772fb44fep-6);
+    try check64(math.cosh(0x1.616p+1), 0x1.fbfe837d3c900p+2);
+    try check64(math.cosh(0x1.774p+1), 0x1.2cfcaee763265p+3);
+    try check64(math.tanh(0x1.994p-1), 0x1.53ca8372b3cf1p-1);
+    try check64(math.tanh(0x1.bdep+1), 0x1.ff091e3ab804ep-1);
+}
+
+test "interpolation stays finite across opposite extreme endpoints and clamp keeps negative zero" {
+    const t = std.testing;
+    const Float = types.Float;
+    const scale: Float = if (Float == f32) 0x1p127 else 0x1p1023;
+    // The endpoint difference overflows even though every expected result is finite.
+    const ts = [_]Float{ -0.25, 0, 0.125, 0.5, 0.875, 1, 1.25 };
+    const ys = [_]Float{ 1.5, 1, 0.75, 0, -0.75, -1, -1.5 };
+    for (ts, ys, 0..) |u, y, i| {
+        const v = types.flerp(u, scale, -scale);
+        try t.expectEqual(y * scale, v);
+        const clipped: Float = if (i == 0) 1 else if (i == 6) -1 else y;
+        try t.expectEqual(clipped * scale, types.fclamp(v, -scale, scale));
+    }
+    try t.expect(std.math.signbit(types.fclamp(-0.0, -1, 1)));
+    const root: Float = if (Float == f32) 0x1p-63 else 0x1p-511;
+    try t.expectEqual(std.math.floatMin(Float), types.fsqr(-root));
+}

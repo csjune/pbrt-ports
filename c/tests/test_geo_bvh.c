@@ -3008,9 +3008,74 @@ static void test_rotated_centroids_and_coincident_edges(void) {
     }
 }
 
+static void test_bvh_pending_hit_survives_stack_growth(void) {
+    Vec3f points[] = {{-1,-1,261}, {1,-1,261}, {0,1,261}};
+    i32 indices[] = {0, 1, 2}, faces[] = {17};
+    PbrtTriangleMesh mesh = {
+        .p = points, .indices = indices, .face_indices = faces, .n_verts = 3, .n_tris = 1,
+    };
+    PbrtBVHBuilder builder;
+    pbrt_bvh_builder_init(&builder);
+    pbrt_bvh_builder_add_trimesh(&builder, &mesh, 7, -1, -1, -1, -1);
+    PbrtBVH leaf = {};
+    bool ok = pbrt_bvh_build(&builder, &leaf);
+    EXPECT_TRUE(ok && leaf.n_nodes == 1 && leaf.root_leaf_only);
+    // Visit overlapping empty subtrees first. The oldest pending sibling holds
+    // the only triangle and must survive growth from 128 to 256 to 512 entries.
+    constexpr u32 depth = 260;
+    PbrtCWBVH8Node *nodes = sys_alloc_aligned((depth + 2) * sizeof(*nodes), 64);
+    EXPECT_TRUE(nodes != nullptr);
+    if (ok && leaf.n_nodes == 1 && nodes) {
+        memset(nodes, 0, (depth + 2) * sizeof(*nodes));
+        nodes[depth + 1] = leaf.nodes[0];
+        for (u32 i = 0; i < depth; ++i) {
+            PbrtCWBVH8Node *n = &nodes[i];
+            n->valid_mask = n->imask = 3;
+#ifndef PBRT_FLOAT_AS_DOUBLE
+            n->p[0] = n->p[1] = -1;
+            n->e[0] = n->e[1] = 127;
+            n->e[2] = 128;
+#endif
+            for (int j = 0; j < 2; ++j) {
+                n->leaf_kind[j] = PBRT_LEAF_INTERIOR;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+                n->bmin_x[j] = n->bmin_y[j] = -1;
+                n->bmax_x[j] = n->bmax_y[j] = 1;
+                n->bmax_z[j] = 262;
+#else
+                n->qmax_x[j] = n->qmax_y[j] = 2;
+                n->qmax_z[j] = 131;
+#endif
+            }
+            n->leaf_idx[0] = i + 1;
+            n->leaf_idx[1] = i == 0 ? depth + 1 : depth;
+        }
+        PbrtBVH deep = leaf;
+        deep.nodes = nodes;
+        deep.n_nodes = depth + 2;
+        deep.root_leaf_only = false;
+        deep.world_bounds = (Bounds3f){vec3(-1, -1, 0), vec3(1, 1, 262)};
+        SurfaceInteraction si = {};
+        Float distance = 0;
+        Ray ray = ray_make(vec3(0, 0, -1), vec3(0, 0, 1), 0, -1);
+        EXPECT_TRUE(pbrt_bvh_intersect(&deep, ray, 263, nullptr, nullptr, 0, &si, &distance));
+        EXPECT_TRUE(distance == 262 && si.material_id == 7 && si.face_index == 17);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&deep, ray, 263, nullptr, nullptr, 0));
+        EXPECT_TRUE(!pbrt_bvh_intersect(&deep, ray, 261, nullptr, nullptr, 0, &si, &distance));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&deep, ray, 261, nullptr, nullptr, 0));
+        ray.d = vec3(PBRT_F(0.001953125), PBRT_F(0.001953125), 1);
+        EXPECT_TRUE(!pbrt_bvh_intersect(&deep, ray, 263, nullptr, nullptr, 0, &si, &distance));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&deep, ray, 263, nullptr, nullptr, 0));
+    }
+    sys_free(nodes);
+    pbrt_bvh_destroy(&leaf);
+    pbrt_bvh_builder_destroy(&builder);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     c_printf("=== P3-A: C23 Geo Shapes & CWBVH8/Tri8/HotCurve Tests ===\n");
+    TEST_RUN(bvh_pending_hit_survives_stack_growth);
     TEST_RUN(rotated_centroids_and_coincident_edges);
     TEST_RUN(degenerate_triangles_and_probe_callbacks);
     TEST_RUN(quadric_area_density_limits);

@@ -859,10 +859,52 @@ static void test_logarithm_lanes_and_domain_limits(void) {
     EXPECT_TRUE(c_fast_log2f(0x1p-126f) == -126 && c_fast_log2f(0x1p127f) == 127);
 }
 
+static void test_cpu_math_rounding_midpoints(void) {
+    // MPFR 4.2.1, rounded to nearest at both 256 and 512 bits. The adjacent
+    // inverse-angle inputs cross a rounding boundary within a fraction of an ulp.
+    EXPECT_TRUE(c_asin(0x1.7137449123ef5p-26) == 0x1.7137449123ef5p-26);
+    EXPECT_TRUE(c_asin(0x1.7137449123ef6p-26) == 0x1.7137449123ef7p-26);
+    EXPECT_TRUE(c_atan(0x1.250bfe1b082f5p-26) == 0x1.250bfe1b082f5p-26);
+    EXPECT_TRUE(c_atan(0x1.250bfe1b082f6p-26) == 0x1.250bfe1b082f5p-26);
+    EXPECT_TRUE(c_acos(0x1.8d313198a2e03p-53) == 0x1.921fb54442d18p+0);
+    EXPECT_TRUE(c_acos(0x1.8d313198a2e04p-53) == 0x1.921fb54442d17p+0);
+    EXPECT_TRUE(c_erf(0x1.43ep+0) == 0x1.da52d22304694p-1);
+    EXPECT_TRUE(c_erf(0x1.b2p-1) == 0x1.89ec5cd5c2ffdp-1);
+    EXPECT_TRUE(c_erfc(0x1.7c1p+1) == 0x1.c184d4e0ec2d3p-16);
+    EXPECT_TRUE(c_erfc(0x1.c12p+0) == 0x1.ad338691fa1c9p-7);
+    EXPECT_TRUE(c_sinh(0x1.e65p+1) == 0x1.652f9e70268d4p+4);
+    EXPECT_TRUE(c_sinh(0x1.3p-6) == 0x1.3004772fb44fep-6);
+    EXPECT_TRUE(c_cosh(0x1.616p+1) == 0x1.fbfe837d3c900p+2);
+    EXPECT_TRUE(c_cosh(0x1.774p+1) == 0x1.2cfcaee763265p+3);
+    EXPECT_TRUE(c_tanh(0x1.994p-1) == 0x1.53ca8372b3cf1p-1);
+    EXPECT_TRUE(c_tanh(0x1.bdep+1) == 0x1.ff091e3ab804ep-1);
+}
+
+static void test_interpolation_extreme_endpoints(void) {
+    // The endpoint difference overflows even though every expected result is finite.
+    const f64 t[] = {-0.25, 0, 0.125, 0.5, 0.875, 1, 1.25};
+    const f64 y[] = {1.5, 1, 0.75, 0, -0.75, -1, -1.5};
+    for (usize i = 0; i < ARRAY_LEN(t); ++i) {
+        const f32 a = f32_lerp((f32)t[i], 0x1p127f, -0x1p127f);
+        const f64 b = f64_lerp(t[i], 0x1p1023, -0x1p1023);
+        EXPECT_TRUE(a == (f32)y[i] * 0x1p127f);
+        EXPECT_TRUE(b == y[i] * 0x1p1023);
+        const f64 clipped = i == 0 ? 1 : (i == 6 ? -1 : y[i]);
+        EXPECT_TRUE(f32_clamp(a, -0x1p127f, 0x1p127f) == (f32)clipped * 0x1p127f);
+        EXPECT_TRUE(f64_clamp(b, -0x1p1023, 0x1p1023) == clipped * 0x1p1023);
+    }
+    EXPECT_TRUE(f32_to_u32(f32_clamp(-0.0f, -1, 1)) == f32_to_u32(-0.0f));
+    EXPECT_TRUE(f64_to_u64(f64_clamp(-0.0, -1, 1)) == f64_to_u64(-0.0));
+    EXPECT_TRUE(f32_sqr(-0x1p-63f) == 0x1p-126f);
+    EXPECT_TRUE(f64_sqr(-0x1p-511) == 0x1p-1022);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT pbrt unit tests (Phase 0) ===\n");
+    TEST_RUN(cpu_math_rounding_midpoints);
+    TEST_RUN(interpolation_extreme_endpoints);
     TEST_RUN(logarithm_lanes_and_domain_limits);
     TEST_RUN(float_rounding_and_elementary_functions);
     TEST_RUN(inverse_error_function_tails);

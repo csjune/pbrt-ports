@@ -165,3 +165,47 @@ test "CPU math: Float aliases and vector lanes use the same rounding as scalar c
     try check32(exponentials[2], 1.0);
     try check32(exponentials[3], std.math.inf(f32));
 }
+
+test "Float rounding, domain clamps and scaled elementary functions" {
+    const t = std.testing;
+    const Float = types.Float;
+    const values = [_]Float{ -2.5, -1.5, -0.5, 0.5, 1.5, 2.5 };
+    const nearest = [_]Float{ -2, -2, -0.0, 0, 2, 2 };
+    const toward_zero = [_]Float{ -2, -1, -0.0, 0, 1, 2 };
+    const tol: Float = if (Float == f32) 2e-6 else 1e-13;
+    for (values, nearest, toward_zero) |x, rounded, truncated| {
+        try t.expectEqual(types.floatToBits(rounded), types.floatToBits(math.cfRint(x)));
+        try t.expectEqual(types.floatToBits(truncated), types.floatToBits(math.cfTrunc(x)));
+        try t.expectApproxEqAbs(x, math.cfLog2(math.cfExp2(x)), tol);
+        try t.expectApproxEqAbs(x, math.cfLog1p(math.cfExpm1(x)), tol);
+        try t.expectApproxEqAbs(x, math.cfAtanh(math.cfTanh(x)), tol);
+    }
+    try t.expect(math.cfSafeSqrt(-1) == 0 and math.cfSafeSqrt(9) == 3);
+    try t.expect(math.cfSafeAcos(2) == 0 and math.cfSafeAsin(-2) == -std.math.pi / 2.0);
+    try t.expectApproxEqAbs(@as(Float, std.math.pi / 6.0), math.cfAsin(0.5), tol);
+    try t.expectApproxEqAbs(@as(Float, -std.math.pi / 4.0), math.cfAtan(-1), tol);
+    try t.expectApproxEqAbs(@as(Float, -3), math.cfCbrt(-27), tol);
+    try t.expectApproxEqAbs(@as(Float, 3), math.cfLog10(1000), tol);
+    const scale: Float = if (Float == f32) 0x1p95 else 0x1p700;
+    try t.expectEqual(5 * scale, math.cfHypot(3 * scale, -4 * scale));
+    try t.expectEqual(5 / scale, math.cfHypot(3 / scale, -4 / scale));
+    const args: types.Float4 = .{ -3, -0.25, 0, 4 };
+    const exponentials = math.cfExp4(args);
+    inline for (0..4) |i| try t.expectEqual(math.cfExp(args[i]), exponentials[i]);
+}
+
+test "inverse error function retains odd symmetry and finite tails" {
+    const t = std.testing;
+    const Float = types.Float;
+    for ([_]f32{ 0, 0.1125, 0.25, 0.753, 1.521, 2.5115 }) |x| {
+        const y = math.cfErf(x);
+        try t.expectApproxEqAbs(@as(Float, x), math.cfErfinv(y), 1e-4 * @as(Float, x));
+        try t.expectApproxEqAbs(@as(Float, 1), y + math.cfErfc(x), if (Float == f32) 1e-7 else 1e-15);
+    }
+    for ([_]Float{ 0.5, 0.99, types.one_minus_eps, 1 }) |x| {
+        const y = math.cfErfinv(x);
+        try t.expect(y > 0 and math.cfIsfinite(y));
+        try t.expectEqual(-y, math.cfErfinv(-x));
+        try t.expectApproxEqAbs(x, math.cfErf(y), if (Float == f32) 1e-7 else 1e-12);
+    }
+}

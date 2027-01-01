@@ -160,3 +160,26 @@ pub fn endsWithIgnoreCase(path: []const u8, suffix: []const u8) bool {
     if (path.len < suffix.len) return false;
     return std.ascii.eqlIgnoreCase(path[path.len - suffix.len ..], suffix);
 }
+
+test "case-insensitive image suffixes and path normalization preserve parent segments until resolution" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    try t.expect(asciiEqlIgnoreCase("RGb", "rGB"));
+    try t.expect(!asciiEqlIgnoreCase("RGB", "RGBA"));
+    try t.expect(endsWithIgnoreCase("maps/color.ExR", ".exr"));
+    try t.expect(!endsWithIgnoreCase("exr", ".exr"));
+    try t.expect(!endsWithIgnoreCase("map.exr.bak", ".exr"));
+    const raw = try resolveRelativePath(alloc, "scene/mesh/dragon.pbrt", "../maps/color.exr");
+    defer alloc.free(raw);
+    const expected = try std.fs.path.join(alloc, &.{ "scene/mesh", "../maps/color.exr" });
+    defer alloc.free(expected);
+    try t.expectEqualStrings(expected, raw);
+    const normalized = try normalizePath(alloc, raw);
+    defer alloc.free(normalized);
+    const clean = try normalizePath(alloc, "scene/maps/color.exr");
+    defer alloc.free(clean);
+    try t.expectEqualStrings(clean, normalized);
+    const stdin = try resolveRelativePath(alloc, "-", "maps/color.exr");
+    defer alloc.free(stdin);
+    try t.expectEqualStrings("maps/color.exr", stdin);
+}

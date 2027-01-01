@@ -701,10 +701,149 @@ static void test_iss90_mem_and_libm(void) {
     EXPECT_NEAR_F64(c_erfc(2.0), 0.004677734981047266, 1e-14);
 }
 
+static void test_float_rounding_and_elementary_functions(void) {
+    const Float values[] = {-2.5, -1.5, -0.5, 0.5, 1.5, 2.5};
+    const Float nearest[] = {-2, -2, -0.0, 0, 2, 2};
+    const Float toward_zero[] = {-2, -1, -0.0, 0, 1, 2};
+    const double tol = sizeof(Float) == 4 ? 2e-6 : 1e-13;
+    for (usize i = 0; i < ARRAY_LEN(values); ++i) {
+        Float x = values[i];
+        EXPECT_TRUE(Float_to_bits(cf_rint(x)) == Float_to_bits(nearest[i]));
+        EXPECT_TRUE(Float_to_bits(cf_trunc(x)) == Float_to_bits(toward_zero[i]));
+        EXPECT_NEAR_F64(cf_log2(cf_exp2(x)), x, tol);
+        EXPECT_NEAR_F64(cf_log1p(cf_expm1(x)), x, tol);
+        EXPECT_NEAR_F64(cf_atanh(cf_tanh(x)), x, tol);
+        EXPECT_TRUE(cf_fast_sin(x) == cf_sin(x) && cf_fast_cos(x) == cf_cos(x));
+    }
+    EXPECT_TRUE(cf_safe_sqrt(-1) == 0 && cf_safe_sqrt(9) == 3);
+    EXPECT_TRUE(cf_safe_acos(2) == 0 && cf_safe_asin(-2) == -PBRT_PI_OVER_2);
+    EXPECT_NEAR_F64(cf_asin(0.5), PBRT_PI_D / 6, tol);
+    EXPECT_NEAR_F64(cf_atan(-1), -PBRT_PI_D / 4, tol);
+    EXPECT_NEAR_F64(cf_cbrt(-27), -3, tol);
+    EXPECT_NEAR_F64(cf_log10(1000), 3, tol);
+    const Float scale = sizeof(Float) == 4 ? 0x1p95f : 0x1p700;
+    EXPECT_TRUE(cf_hypot(3 * scale, -4 * scale) == 5 * scale);
+    EXPECT_TRUE(cf_hypot(3 / scale, -4 / scale) == 5 / scale);
+    const Float4 args = {-3, -0.25, 0, 4};
+    Float4 exponentials = cf_exp4(args);
+    for (i32 lane = 0; lane < 4; ++lane) EXPECT_TRUE(exponentials[lane] == cf_exp(args[lane]));
+}
+
+static void test_inverse_error_function_tails(void) {
+    const Float x[] = {0, 0.1125f, 0.25, 0.753f, 1.521f, 2.5115f};
+    for (usize i = 0; i < ARRAY_LEN(x); ++i) {
+        Float y = cf_erf(x[i]);
+        EXPECT_NEAR_F64(cf_erfinv(y), x[i], 1e-4 * (double)x[i]);
+        EXPECT_NEAR_F64(y + cf_erfc(x[i]), 1, sizeof(Float) == 4 ? 1e-7 : 1e-15);
+    }
+    const Float tails[] = {0.5, PBRT_F(0.99), PBRT_ONE_MINUS_EPS, 1};
+    for (usize i = 0; i < ARRAY_LEN(tails); ++i) {
+        Float y = cf_erfinv(tails[i]);
+        EXPECT_TRUE(y > 0 && cf_isfinite(y));
+        EXPECT_TRUE(cf_erfinv(-tails[i]) == -y);
+        EXPECT_NEAR_F64(cf_erf(y), tails[i], sizeof(Float) == 4 ? 1e-7 : 1e-12);
+    }
+}
+
+static void test_bit_boundaries_and_atomic_float(void) {
+    EXPECT_EQ_I64(pbrt_clz32(0), 32);
+    EXPECT_EQ_I64(pbrt_clz64(0), 64);
+    for (u32 i = 0; i < 64; ++i) {
+        u64 bit = (u64)1 << i;
+        EXPECT_EQ_I64(pbrt_clz64(bit), 63 - i);
+        EXPECT_EQ_I64(pbrt_pop64(bit - 1), i);
+        if (i < 32) {
+            EXPECT_EQ_I64(pbrt_clz32((u32)bit), 31 - i);
+            EXPECT_EQ_I64(pbrt_pop32((u32)bit - 1), i);
+        }
+    }
+    _Atomic u32 small = f32_to_u32(-0.0f);
+    _Atomic FloatBits full = Float_to_bits(-PBRT_F(0.0));
+    sys_atomic_add_f32(&small, 0);
+    sys_atomic_add_float(&full, 0);
+    EXPECT_TRUE(atomic_load(&small) == f32_to_u32(-0.0f));
+    EXPECT_TRUE(atomic_load(&full) == Float_to_bits(-PBRT_F(0.0)));
+    for (i32 i = 0; i < 17; ++i) {
+        sys_atomic_add_f32(&small, i == 0 ? 2.5f : -0.125f);
+        sys_atomic_add_float(&full, i == 0 ? 2.5 : -0.125);
+    }
+    EXPECT_TRUE(u32_to_f32(atomic_load(&small)) == 0.5);
+    EXPECT_TRUE(bits_to_Float(atomic_load(&full)) == 0.5);
+}
+
+static void test_string_prefixes_and_scene_paths(void) {
+    const char *path = "scene/mesh/dragon.PLY";
+    EXPECT_TRUE(c_starts_with(path, "scene/") && c_starts_with(path, ""));
+    EXPECT_TRUE(!c_starts_with(path, "Scene") && !c_starts_with("a", "ab"));
+    EXPECT_TRUE(c_ends_with(path, ".PLY") && !c_ends_with(path, ".ply"));
+    EXPECT_TRUE(c_strchr(path, '/') == path + 5 && c_strrchr(path, '/') == path + 10);
+    EXPECT_TRUE(c_strchr(path, 0) == path + strlen(path));
+    EXPECT_TRUE(c_strstr(path, "mesh/") == path + 6 && !c_strstr(path, "mesh2/"));
+    char *base = c_path_dirname(path);
+    char *local = c_path_join(base, "../maps/color.exr");
+    EXPECT_TRUE(c_streq(base, "scene/mesh") && c_streq(local, "scene/mesh/../maps/color.exr"));
+    char *clean = c_path_normalize(local);
+    EXPECT_TRUE(c_streq(clean, "scene/maps/color.exr"));
+    sys_free(clean);
+    sys_free(local);
+    sys_free(base);
+}
+
+static void test_unsigned_number_prefix_and_overflow(void) {
+    const struct { const char *input; int base; u64 value; const char *tail; } cases[] = {
+        {" +0Xff:0", 0, 255, ":0"}, {"0777!", 0, 511, "!"}, {"-1", 10, UINT64_MAX, ""},
+        {"10112", 2, 11, "2"}, {"Zz-", 36, 1295, "-"}, {"  +", 10, 0, "  +"},
+        {"18446744073709551615;", 10, UINT64_MAX, ";"},
+        {"184467440737095516160000;", 10, UINT64_MAX, ";"},
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        const char *end = nullptr;
+        u64 got = c_strtoull(cases[i].input, &end, cases[i].base);
+        EXPECT_TRUE(got == cases[i].value && c_streq(end, cases[i].tail));
+    }
+}
+
+static void test_formatted_file_short_and_heap_buffers(void) {
+    char path[128], data[2305], buf[6];
+    test_tmp_path(path, sizeof(path), "c23_format_buffer.tmp");
+    memset(data, 'q', sizeof(data) - 1);
+    data[sizeof(data) - 1] = 0;
+    EXPECT_EQ_I64(c_snprintf(buf, sizeof(buf), "%s", data), 2304);
+    EXPECT_TRUE(c_streq(buf, "qqqqq"));
+    i32 fd = sys_open_wo_trunc(path);
+    EXPECT_TRUE(fd >= 0);
+    if (fd < 0) return;
+    c_fprintf_fd(fd, "%s %d\n", "width", 42);
+    c_fprintf_fd(fd, "%s|%.2f", data, 1.25);
+    sys_close(fd);
+    fd = sys_open_ro(path);
+    EXPECT_TRUE(fd >= 0);
+    if (fd >= 0) {
+        char bytes[2320] = {};
+        EXPECT_EQ_I64(sys_read(fd, bytes, sizeof(bytes)), 2318);
+        EXPECT_TRUE(memcmp(bytes, "width 42\n", 9) == 0);
+        EXPECT_TRUE(memcmp(bytes + 9, data, 2304) == 0);
+        EXPECT_TRUE(c_streq(bytes + 2313, "|1.25"));
+#if defined(__linux__)
+        EXPECT_EQ_I64(sys_lseek(fd, -5, SEEK_END), 2313);
+        EXPECT_EQ_I64(sys_read(fd, buf, 5), 5);
+        EXPECT_TRUE(memcmp(buf, "|1.25", 5) == 0);
+#endif
+        sys_close(fd);
+    }
+    EXPECT_EQ_I64(sys_unlink(path), 0);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT pbrt unit tests (Phase 0) ===\n");
+    TEST_RUN(float_rounding_and_elementary_functions);
+    TEST_RUN(inverse_error_function_tails);
+    TEST_RUN(bit_boundaries_and_atomic_float);
+    TEST_RUN(string_prefixes_and_scene_paths);
+    TEST_RUN(unsigned_number_prefix_and_overflow);
+    TEST_RUN(formatted_file_short_and_heap_buffers);
     TEST_RUN(sys_types_and_half);
     TEST_RUN(sys_mem_and_arena);
     TEST_RUN(memory_boundaries);

@@ -176,6 +176,7 @@ public class MediumTransportTests
                 Point2f u = new(rng.Uniform<Float>(), rng.Uniform<Float>());
                 var ps = phase.Sample_p(wo, u)!.Value;
                 Assert.Equal(ps.p, ps.pdf);
+                Assert.Equal(phase.p(wo, ps.wi), phase.PDF(wo, ps.wi));
                 Assert.InRange(FMath.Abs(ps.p - phase.p(wo, ps.wi)), 0, 1e-4f);
             }
         }
@@ -353,6 +354,88 @@ public class MediumTransportTests
         }
         Assert.True(corner);
         Assert.True(roulette);
+    }
+
+    [Fact]
+    public void MajorantGridStridesAndSingleSegmentLifetime()
+    {
+        MajorantGrid grid = new(new Bounds3f(default, new Point3f(2, 3, 5)), new Point3i(2, 3, 5));
+        for (int i = 0; i < grid.voxels.Length; ++i)
+            grid.voxels[i] = i + 1;
+        Assert.Equal(1, grid.Lookup(0, 0, 0));
+        Assert.Equal(2, grid.Lookup(1, 0, 0));
+        Assert.Equal(3, grid.Lookup(0, 1, 0));
+        Assert.Equal(7, grid.Lookup(0, 0, 1));
+        Assert.Equal(30, grid.Lookup(1, 2, 4));
+        grid.Set(0, 1, 3, 41);
+        Assert.Equal(41, grid.voxels[20]);
+        HomogeneousMajorantIterator empty = new();
+        Assert.Null(empty.Next());
+        SampledSpectrum density = new([1, 3, 5, 7]);
+        HomogeneousMajorantIterator single = new(.25f, 1.5f, density);
+        RayMajorantSegment segment = single.Next()!.Value;
+        Assert.Equal(.25f, segment.tMin);
+        Assert.Equal(1.5f, segment.tMax);
+        Assert.Equal(density, segment.sigma_maj);
+        Assert.Null(single.Next());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NanoVdbAchromaticOverloadsPreserveTheCollisionAndRandomStream(bool scatter)
+    {
+        const float density = 64;
+        NanoVDBMedium volume = new(new Transform(), new ConstantSpectrum(scatter ? 0 : 1),
+            new ConstantSpectrum(scatter ? 1 : 0), 1, .25f,
+            new NanoVDBGridHandle(NanoVDBTests.MakeGrid("density", constantLeaf: density)), null, 0, 0, 1);
+        Assert.True(volume.IsAchromaticNonEmissive);
+        Assert.Equal(.25f, volume.G);
+        Assert.Equal(volume.G, volume.Phase.G);
+        Ray ray = new(new Point3f(2, 2, 2), new Vector3f(1, 0, 0), 0, volume);
+        NanoVDBFastAccessor acc = new(volume.DensityGrid);
+        RNG a = new(3, 19), b = a, c = a;
+        var outcome = volume.DeltaTrackAchromatic(ray, 1, .5f, ref a, ref acc,
+            out Float t, out Point3f p, out Float weight, out Float g);
+        Assert.Equal(scatter ? MediumTrackingResult.Scattered : MediumTrackingResult.Absorbed, outcome);
+        if (scatter)
+        {
+            Assert.Equal(SampleExponential(.5f, density), t);
+            Assert.Equal(ray.At(t), p);
+        }
+        Assert.Equal(1, weight);
+        Assert.Equal(.25f, g);
+        Assert.Equal(outcome, volume.DeltaTrackAchromatic(ray.o, ray.d, 1, .5f, ref b, ref acc,
+            out Float tb, out Point3f pb, out Float wb, out Float gb));
+        Assert.Equal((t, p, weight, g), (tb, pb, wb, gb));
+        SampledSpectrum emission = new(.25f);
+        Assert.Equal(outcome, volume.DeltaTrackAchromatic(ray, 1, .5f, ref c, ref acc, Lambda,
+            true, new SampledSpectrum(1), 1, ref emission, out Float tc, out Point3f pc,
+            out Float wc, out HGPhaseFunction phase));
+        Assert.Equal((t, p, weight), (tc, pc, wc));
+        Assert.Same(volume.Phase, phase);
+        Assert.Equal(new SampledSpectrum(.25f), emission);
+        Assert.Equal(0, a - b);
+        Assert.Equal(0, a - c);
+
+        // Constant density equals the majorant, so the first event has zero null weight.
+        RNG r = new(7, 11), s = r;
+        Assert.Equal(0, volume.RatioTrackAchromatic(ray, 1, ref r, ref acc));
+        Assert.Equal(0, volume.RatioTrackAchromatic(ray.o, ray.d, 1, ref s, ref acc));
+        Assert.Equal(0, r - s);
+        SampledSpectrum tr = new(1), rl = new(1), ru = new(1);
+        volume.RatioTrackAchromaticLd(ray.o, ray.d, 1, ref r, ref acc, ref tr, ref rl, ref ru);
+        Assert.Equal(default(SampledSpectrum), tr);
+        Assert.Equal(default(SampledSpectrum), ru);
+        Assert.Equal(new SampledSpectrum(1), rl);
+
+        // A ray parallel to and outside the box never takes a collision.
+        Ray miss = new(new Point3f(2, -1, 2), ray.d);
+        Assert.Equal(1, volume.RatioTrackAchromatic(miss, 1, ref r, ref acc));
+        RNG start = r;
+        Assert.Equal(MediumTrackingResult.Escaped, volume.DeltaTrackAchromatic(miss, 1, .5f, ref r, ref acc,
+            out _, out _, out _, out _));
+        Assert.Equal(0, r - start);
     }
 
     [Fact]

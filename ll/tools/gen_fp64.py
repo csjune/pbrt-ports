@@ -101,7 +101,6 @@ LML_MAP: dict[str, str] = {
     "lml_mat4_transpose": "lml_mat4_transpose_f64",
     "lml_mat4_mul_compensated": "lml_mat4_mul_compensated_f64",
     "lml_mat4_invert_compensated": "lml_mat4_invert_compensated_f64",
-    "lml_mat4_apply_point": "lml_mat4_apply_point_f64",
     "lml_mat4_apply_vec": "lml_mat4_apply_vec_f64",
     "lml_mat4_swaps_handedness": "lml_mat4_swaps_handedness_f64",
     "lml_xform_identity": "lml_xform_identity_f64",

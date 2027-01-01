@@ -42,7 +42,6 @@ declare void @lml_xform_scale(float, float, float, ptr)
 declare float @pbrt_cpu_sinf(float) nounwind memory(none)
 declare float @pbrt_cpu_cosf(float) nounwind memory(none)
 declare void @lml_xform_mul_compensated(ptr, ptr, ptr)
-declare %struct.Vec3f @lml_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @lml_mat4_apply_vec(ptr, %struct.Vec3f)
 declare void @lml_xform_perspective_fov_deg_f32(float, float, float, ptr)
 
@@ -1616,9 +1615,10 @@ done:
   ret float %offset
 }
 
-; Transform::ApplyInverse(Point3f) groups z with translation. The caller
-; supplies the inverse matrix. Forward points retain their own addition order.
-define internal float @inverse_point_row(ptr captures(none) %m, i64 %i, <4 x float> %p) nounwind memory(argmem: read) alwaysinline {
+; Forward points accumulate left to right. ApplyInverse groups z with
+; translation. Both divide each coordinate by w, even when an affine
+; matrix inversion has rounded w just above or below one.
+define internal float @point_row(ptr captures(none) %m, i64 %i, <4 x float> %p, i1 %inverse) nounwind memory(argmem: read) alwaysinline {
 entry:
   %rp = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 %i
   %row = load <4 x float>, ptr %rp, align 16
@@ -1628,12 +1628,15 @@ entry:
   %z = extractelement <4 x float> %v, i32 2
   %t = extractelement <4 x float> %v, i32 3
   %xy = fadd float %x, %y
+  %xyz = fadd float %xy, %z
+  %forward = fadd float %xyz, %t
   %zt = fadd float %z, %t
-  %r = fadd float %xy, %zt
+  %grouped = fadd float %xy, %zt
+  %r = select i1 %inverse, float %grouped, float %forward
   ret float %r
 }
 
-define dso_local %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr captures(none) %m, %struct.Vec3f %p) nounwind memory(argmem: read) alwaysinline {
+define internal %struct.Vec3f @transform_point(ptr captures(none) %m, %struct.Vec3f %p, i1 %inverse) nounwind memory(argmem: read) alwaysinline {
 entry:
   %x = extractvalue %struct.Vec3f %p, 0
   %y = extractvalue %struct.Vec3f %p, 1
@@ -1642,10 +1645,10 @@ entry:
   %v1 = insertelement <4 x float> %v0, float %y, i32 1
   %v2 = insertelement <4 x float> %v1, float %z, i32 2
   %v = insertelement <4 x float> %v2, float 1.0, i32 3
-  %xp = call float @inverse_point_row(ptr %m, i64 0, <4 x float> %v)
-  %yp = call float @inverse_point_row(ptr %m, i64 1, <4 x float> %v)
-  %zp = call float @inverse_point_row(ptr %m, i64 2, <4 x float> %v)
-  %wp = call float @inverse_point_row(ptr %m, i64 3, <4 x float> %v)
+  %xp = call float @point_row(ptr %m, i64 0, <4 x float> %v, i1 %inverse)
+  %yp = call float @point_row(ptr %m, i64 1, <4 x float> %v, i1 %inverse)
+  %zp = call float @point_row(ptr %m, i64 2, <4 x float> %v, i1 %inverse)
+  %wp = call float @point_row(ptr %m, i64 3, <4 x float> %v, i1 %inverse)
   %affine = fcmp oeq float %wp, 1.0
   br i1 %affine, label %out, label %project
 project:
@@ -1663,8 +1666,15 @@ out:
   ret %struct.Vec3f %r
 }
 
-define dso_local %struct.Vec3f @pbrt_mat4_apply_point(ptr %m, %struct.Vec3f %p) nounwind memory(read) alwaysinline {
-  %r = call %struct.Vec3f @lml_mat4_apply_point(ptr %m, %struct.Vec3f %p)
+define dso_local %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr captures(none) %m, %struct.Vec3f %p) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %r = call %struct.Vec3f @transform_point(ptr %m, %struct.Vec3f %p, i1 true)
+  ret %struct.Vec3f %r
+}
+
+define dso_local %struct.Vec3f @pbrt_mat4_apply_point(ptr captures(none) %m, %struct.Vec3f %p) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %r = call %struct.Vec3f @transform_point(ptr %m, %struct.Vec3f %p, i1 false)
   ret %struct.Vec3f %r
 }
 

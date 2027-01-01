@@ -97,6 +97,7 @@ declare i32 @pbrt_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, floa
 declare void @pbrt_mat3_mul(ptr, ptr, ptr)
 declare i32 @pbrt_mat3_invert(ptr, ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
+declare void @pbrt_mat4_identity(ptr)
 declare void @pbrt_mat4_mul(ptr, ptr, ptr)
 declare i32 @pbrt_mat4_invert(ptr, ptr)
 declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
@@ -520,8 +521,33 @@ entry:
   call void @lml_test_assert_true(i32 %okiy, ptr @m_ok)
   call void @lml_test_assert_true(i32 %okiz, ptr @m_ok)
 
+  ; The last row gives w = 3. Multiplying by a rounded reciprocal
+  ; changes all three coordinates by one ULP in both precisions.
+  call void @pbrt_mat4_identity(ptr %m4p)
+  %row3 = getelementptr %struct.SquareMatrix4, ptr %m4p, i64 0, i32 0, i64 3
+  store <4 x float> <float 0.5, float 0.0, float 0.0, float 0.5>, ptr %row3, align 16
+  %proj = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %m4p, %struct.Vec3f {float 5.0, float -7.0, float 10.0})
+  %qx = extractvalue %struct.Vec3f %proj, 0
+  %qy = extractvalue %struct.Vec3f %proj, 1
+  %qz = extractvalue %struct.Vec3f %proj, 2
+  %xdiv = fdiv float 5.0, 3.0
+  %ydiv = fdiv float -7.0, 3.0
+  %zdiv = fdiv float 10.0, 3.0
+  %xexact = fcmp oeq float %qx, %xdiv
+  %yexact = fcmp oeq float %qy, %ydiv
+  %zexact = fcmp oeq float %qz, %zdiv
+  %xyexact = and i1 %xexact, %yexact
+  %xyzexact = and i1 %xyexact, %zexact
+  %div_ok = zext i1 %xyzexact to i32
+  call void @lml_test_assert_true(i32 %div_ok, ptr @m_ok)
+
   ; With the inverse already supplied, z and translation cancel before
   ; the x term is added. Left-to-right evaluation loses x in both precisions.
+  %forward = call %struct.Vec3f @pbrt_mat4_apply_point(ptr @inverse_cancellation, %struct.Vec3f {float 1.0, float 0.0, float 1.0})
+  %forward_x = extractvalue %struct.Vec3f %forward, 0
+  %forward_ok = fcmp oeq float %forward_x, 0.0
+  %forward_test = zext i1 %forward_ok to i32
+  call void @lml_test_assert_true(i32 %forward_test, ptr @m_ok)
   %grouped = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr @inverse_cancellation, %struct.Vec3f {float 1.0, float 0.0, float 1.0})
   %grouped_x = extractvalue %struct.Vec3f %grouped, 0
   %group_ok = fcmp oeq float %grouped_x, 1.0

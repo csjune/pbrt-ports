@@ -253,8 +253,19 @@ fn t_matrix_xform() {
     lml_test_assert_true(okix, mem.literal("math check"))
     lml_test_assert_true(okiy, mem.literal("math check"))
     lml_test_assert_true(okiz, mem.literal("math check"))
-    let grouped: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(fixtures.inverse_cancellation(), rec.Vec3f { x: 1.0, y: 0.0, z: 1.0 })
-    lml_test_assert_true((grouped.x == 1.0) as i32, mem.literal("math check"))
+    // The last row gives w = 3. Multiplying by a rounded reciprocal
+    // changes all three coordinates by one ULP in both precisions.
+    linalg_shims.mat4_identity(m4p)
+    codec.write_f64x4(m4p + layout.SQUARE_MATRIX4_ROWS + 96, rec.F64x4 { x: 0.5, y: 0.0, z: 0.0, w: 0.5 })
+    let proj = linalg_shims.mat4_apply_point(m4p, rec.Vec3f { x: 5.0, y: -7.0, z: 10.0 })
+    let w: f64 = 3.0
+    let exact = proj.x == 5.0 as f64 / w && proj.y == -7.0 as f64 / w && proj.z == 10.0 as f64 / w
+    lml_test_assert_true(exact as i32, mem.literal("homogeneous point division"))
+    // Only ApplyInverse groups z and translation before adding x.
+    let p = rec.Vec3f { x: 1.0, y: 0.0, z: 1.0 }
+    let forward = linalg_shims.mat4_apply_point(fixtures.inverse_cancellation(), p)
+    let grouped = linalg_shims.mat4_apply_inverse_point(fixtures.inverse_cancellation(), p)
+    lml_test_assert_true((forward.x == 0.0 && grouped.x == 1.0) as i32, mem.literal("point addition order"))
     codec.write_transform(xf_t, rec.zero_transform())
     let ny: f64 = 1.0 / 10.0
     mem.store_f64(xf_t + layout.TRANSFORM_INVERSE + layout.SQUARE_MATRIX4_ROWS, ny * -3.0)

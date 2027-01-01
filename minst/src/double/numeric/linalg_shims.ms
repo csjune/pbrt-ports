@@ -1039,48 +1039,34 @@ fn mat4_apply_ray_impl(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, out_r
     return offset
 }
 
-// Transform::ApplyInverse(Point3f) groups z with translation. The caller
-// supplies the inverse matrix. Forward points retain their own addition order.
-fn inverse_point_row(m: usize, i: i64, p: rec.F64x4) -> f64 {
+// Forward points accumulate left to right. ApplyInverse groups z with
+// translation. Both divide each coordinate by w, even when an affine
+// matrix inversion has rounded w just above or below one.
+fn point_row(m: usize, i: i64, p: rec.F64x4, inverse: bool) -> f64 {
     let row: rec.F64x4 = codec.read_f64x4(m + layout.SQUARE_MATRIX4_ROWS + i as usize * 32)
     let v: rec.F64x4 = vec.fmul_f64x4(row, p)
     let xy: f64 = v.x + v.y
-    return xy + (v.z + v.w)
+    return if inverse { xy + (v.z + v.w) } else { (xy + v.z) + v.w }
+}
+
+fn transform_point(m: usize, p: rec.Vec3f, inverse: bool) -> rec.Vec3f {
+    let v = rec.F64x4 { x: p.x, y: p.y, z: p.z, w: 1.0 }
+    let xp: f64 = point_row(m, 0, v, inverse)
+    let yp: f64 = point_row(m, 1, v, inverse)
+    let zp: f64 = point_row(m, 2, v, inverse)
+    let wp: f64 = point_row(m, 3, v, inverse)
+    if wp == 1.0 {
+        return rec.Vec3f { x: xp, y: yp, z: zp }
+    }
+    return rec.Vec3f { x: xp / wp, y: yp / wp, z: zp / wp }
 }
 
 pub fn mat4_apply_inverse_point(m: usize, p: rec.Vec3f) -> rec.Vec3f {
-    let v0: rec.F64x4 = rec.F64x4 { x: p.x, y: 0.0, z: 0.0, w: 0.0 }
-    let v1: rec.F64x4 = vec.with_f64x4_1(v0, p.y)
-    let v2: rec.F64x4 = vec.with_f64x4_2(v1, p.z)
-    let v: rec.F64x4 = vec.with_f64x4_3(v2, 1.0)
-    let xp: f64 = inverse_point_row(m, 0, v)
-    let yp: f64 = inverse_point_row(m, 1, v)
-    let zp: f64 = inverse_point_row(m, 2, v)
-    let wp: f64 = inverse_point_row(m, 3, v)
-    var u: f64 = 0.0
-    var vout: f64 = 0.0
-    var w: f64 = 0.0
-    if wp == 1.0 {
-        u = xp
-        vout = yp
-        w = zp
-    } else {
-        let xx: f64 = xp / wp
-        let yy: f64 = yp / wp
-        let zz: f64 = zp / wp
-        u = xx
-        vout = yy
-        w = zz
-    }
-    let r0: rec.Vec3f = rec.Vec3f { x: u, y: 0.0, z: 0.0 }
-    let r1: rec.Vec3f = vec.with_vec3f_1(r0, vout)
-    let r: rec.Vec3f = vec.with_vec3f_2(r1, w)
-    return r
+    return transform_point(m, p, true)
 }
 
 pub fn mat4_apply_point(m: usize, p: rec.Vec3f) -> rec.Vec3f {
-    let r: rec.Vec3f = ffi.lml_mat4_apply_point_f64(m, p)
-    return r
+    return transform_point(m, p, false)
 }
 
 // Transform::Apply(Vector3f) uses separate products and left-to-right sums.

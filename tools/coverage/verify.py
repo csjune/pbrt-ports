@@ -8,6 +8,8 @@ import re
 
 from production import CASES
 from run import SUITES, digest
+from outputs import CHANNELS, check_mse_curve
+from check_function import CASES as FUNCTIONS
 
 
 def inventory(suite, bits):
@@ -15,6 +17,42 @@ def inventory(suite, bits):
         return {(case.name, case.seed): case.size for case in CASES}
     return {(case.name, seed): case.size for case in SUITES[suite](bits == 64)
             for seed in case.seeds}
+
+
+def is_digest(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+
+
+def check_diagnostics(data, bits):
+    # Two equally truncated files must not pass simply because they agree.
+    if (not isinstance(data, dict) or data.get('pfm_precision') is not True
+            or data.get('spectral_sppm_rejected') is not True
+            or not isinstance(data.get('conversions'), dict)
+            or not isinstance(data.get('functions'), dict)
+            or set(data['functions']) != FUNCTIONS.keys()):
+        raise ValueError('Incomplete diagnostics')
+    grid = data['conversions']
+    if (grid.get('triangles') != 200 or grid.get('hits') != 400
+            or not is_digest(grid.get('rgb_sha256'))):
+        raise ValueError('Invalid conversion results')
+    for name, rows in data['functions'].items():
+        check_mse_curve(rows, name, bits == 64)
+    for key, films in [('exr', CHANNELS), ('roundtrip', [None])]:
+        expected = {(film, width) for film in films for width in (16, 32)}
+        rows = data.get(key)
+        if not isinstance(rows, list):
+            raise ValueError(f'Missing {key} results')
+        for row in rows:
+            if not isinstance(row, dict) or not is_digest(row.get('sha256')):
+                raise ValueError(f'Invalid {key} hash')
+            film, width = row.get('film'), row.get('bits')
+            if (film, width) not in expected:
+                raise ValueError(f'Unexpected or duplicate {key} record')
+            expected.remove((film, width))
+            if key == 'exr' and row.get('channels') != CHANNELS[film]:
+                raise ValueError(f'Wrong channels for {film}')
+        if expected:
+            raise ValueError(f'Incomplete {key} results')
 
 
 def validate(data, suite=None):
@@ -31,7 +69,7 @@ def validate(data, suite=None):
         name, seed, width, height, rgb = row
         if (not isinstance(name, str) or not name or type(seed) is not int
                 or type(width) is not int or type(height) is not int or min(width, height) <= 0
-                or not isinstance(rgb, str) or not re.fullmatch('[0-9a-f]{64}', rgb)):
+                or not is_digest(rgb)):
             raise ValueError(f'Invalid image record for {name!r}')
         if (name, seed) in images:
             raise ValueError(f'Duplicate {name} seed={seed}')
@@ -45,11 +83,7 @@ def validate(data, suite=None):
         raise ValueError(f'Expected the complete FP{bits} {suite} workload')
     diagnostics = data.get('diagnostics', {})
     if 'diagnostics' in data:
-        if (not isinstance(diagnostics, dict)
-                or diagnostics.get('pfm_precision') is not True
-                or diagnostics.get('spectral_sppm_rejected') is not True
-                or not all(diagnostics.get(k) for k in ('exr', 'functions', 'roundtrip', 'conversions'))):
-            raise ValueError('Incomplete diagnostics')
+        check_diagnostics(diagnostics, bits)
     # Reject non-finite diagnostics and retain the distinction between bool and int.
     return bits, images, json.dumps(diagnostics, sort_keys=True, allow_nan=False)
 

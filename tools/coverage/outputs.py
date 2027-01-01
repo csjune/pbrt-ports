@@ -85,9 +85,14 @@ def read_exr(image, kind, bits):
 
 
 def mse_curve(path, name, fp64):
-    _, counts, single, wide = CASES[name]
     lines = path.read_text(encoding='ascii').splitlines()
     rows = [[int(i), float(v)] for i, v in map(str.split, lines)]
+    check_mse_curve(rows, name, fp64)
+    return rows
+
+
+def check_mse_curve(rows, name, fp64):
+    _, counts, single, wide = CASES[name]
     if tuple(i for i, _ in rows) != counts:
         raise ValueError(f'{name}: wrong MSE sample counts')
     # As in check_function, only the Gaussian fixtures predate the exp/erf change.
@@ -95,7 +100,6 @@ def mse_curve(path, name, fp64):
     for (i, value), expected in zip(rows, wide if fp64 else single, strict=True):
         if not math.isclose(value, expected, rel_tol=0, abs_tol=tolerance):
             raise ValueError(f'{name} at {i} samples: expected MSE {expected}, got {value}')
-    return rows
 
 
 def diagnostics(renderer, fp64, timeout):

@@ -64,6 +64,9 @@ Use `--suite` to require the full inventory for `baseline`, `additional`,
 subsets selected with `--case`. A shared digest alone cannot distinguish
 two identical but incomplete selections. Run the same diagnostics on both
 sides when comparing them. Primary frame hashes exclude diagnostic data.
+When present, diagnostics are checked separately for the full set of EXR
+formats and channels, both texture readbacks, all six numerical curves
+and the conversion results before comparing them with the reference.
 
 Add `--diagnostics` to exercise the following paths once per invocation.
 The results appear in the manifest separately from the primary frame count.

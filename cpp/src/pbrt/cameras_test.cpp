@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <vector>
 
 #include <pbrt/util/memory.h>
 #include <pbrt/interaction.h>
@@ -314,6 +315,122 @@ TEST(Camera, ReverseProjectionWithCropAndMotion) {
     }
 }
 
+namespace {
+struct DifferentialProbes {
+    std::vector<RayDifferential> complete;
+    int incomplete = 0, xOnly = 0, yOnly = 0;
+    Vector3f dx, dy;
+};
+
+DifferentialProbes ProbeLens(RealisticCamera &camera, CameraTestFilm &f) {
+    DifferentialProbes result;
+    Point2i res = f.film.FullResolution();
+    for (int i = 0; i < 512; ++i) {
+        Float t = Float(i) / 511;
+        CameraSample s{{t * res.x, t * res.y}, {.5f, .5f}, .5f};
+        auto r = camera.GenerateRayDifferential(s, f.lambda);
+        if (!r)
+            continue;
+        if (r->ray.hasDifferentials) {
+            result.complete.push_back(r->ray);
+            continue;
+        }
+        ++result.incomplete;
+        // Trace the offsets separately. A rejected differential need not
+        // initialize the direction of the missing axis.
+        auto passes = [&](int axis) {
+            for (Float step : {.05f, -.05f}) {
+                CameraSample shifted = s;
+                shifted.pFilm[axis] += step;
+                if (camera.GenerateRay(shifted, f.lambda))
+                    return true;
+            }
+            return false;
+        };
+        bool x = passes(0), y = passes(1);
+        result.xOnly += x && !y;
+        result.yOnly += y && !x;
+    }
+    camera.Approximate_dp_dxy({0, 0, 2}, {0, 0, 1}, .5f, 1, &result.dx, &result.dy);
+    return result;
+}
+
+// For a front-facing plane, minimize the origin displacement and the
+// angle between directions independently. The closest direction has the
+// largest cosine. Project it onto the tangent basis without forming a Frame.
+double AxialFootprint(const std::vector<RayDifferential> &pairs, int axis) {
+    double minOffset2 = Infinity, maxCos = -1, slope = 0;
+    Vector3<double> offset;
+    for (const RayDifferential &r : pairs) {
+        Vector3<double> delta((axis == 0 ? r.rxOrigin : r.ryOrigin) - r.o);
+        if (LengthSquared(delta) < minOffset2) {
+            minOffset2 = LengthSquared(delta);
+            offset = delta;
+        }
+        Vector3<double> d = Normalize(Vector3<double>(r.d));
+        Vector3<double> v(axis == 0 ? r.rxDirection : r.ryDirection);
+        double z = Dot(d, v), cosTheta = z / Length(v);
+        if (cosTheta > maxCos) {
+            maxCos = cosTheta;
+            slope = (v[axis] - d[axis] * (z + v.z) / (1 + d.z)) / z;
+        }
+    }
+    return offset[axis] + (2 - offset.z) * slope;
+}
+
+DifferentialProbes NarrowStopProbes(Point2i res) {
+    CameraTestFilm f(Bounds2i({0, 0}, res), .5f, res);
+    std::vector<Float> lens = {50, 5, 1.5f, 20, -50, 2, 1, 20, 0, 45, 0, 16};
+    Image mask(PixelFormat::Float, {512, 1}, {"Y"});
+    mask.SetChannel({257, 0}, 0, 1);
+    RealisticCamera camera(f.base, lens, 2, 16, std::move(mask), {});
+    // The lens still admits a primary ray outside the diagonal pupil probes.
+    CameraSample s{{.5f * res.x, .5f * res.y}, {257.f / 512, .5f}, .5f};
+    auto r = camera.GenerateRayDifferential(s, f.lambda);
+    EXPECT_TRUE(r && !r->ray.hasDifferentials);
+    return ProbeLens(camera, f);
+}
+}  // namespace
+
+TEST(RealisticCamera, IncompleteDifferentialPairs) {
+    auto probes = NarrowStopProbes({1, 1});
+    EXPECT_EQ(probes.complete.size(), 0u);
+    EXPECT_EQ(probes.incomplete, 16);
+    EXPECT_EQ(probes.yOnly, 15);
+    EXPECT_EQ(probes.xOnly, 0);
+    EXPECT_EQ(probes.dx, Vector3f(0, 0, 0));
+    EXPECT_EQ(probes.dy, Vector3f(0, 0, 0));
+}
+
+TEST(RealisticCamera, BlockedDifferentialProbes) {
+    auto probes = NarrowStopProbes({1, 128});
+    EXPECT_EQ(probes.complete.size(), 0u);
+    EXPECT_EQ(probes.incomplete, 0);
+    EXPECT_EQ(probes.dx, Vector3f(0, 0, 0));
+    EXPECT_EQ(probes.dy, Vector3f(0, 0, 0));
+}
+
+TEST(RealisticCamera, MixedDifferentialProbes) {
+    auto probes = NarrowStopProbes({8, 8});
+    EXPECT_EQ(probes.complete.size(), 14u);
+    EXPECT_EQ(probes.incomplete, 2);
+    EXPECT_EQ(probes.xOnly, 2);
+    EXPECT_EQ(probes.yOnly, 0);
+    EXPECT_LT(Length(probes.dx - Vector3f(.118355f, .000178f, 0)), 2e-5f);
+    EXPECT_LT(Length(probes.dy - Vector3f(-.000140f, -.118402f, 0)), 2e-5f);
+
+    // Here the isolated x differential would lower dx.x to about .059247.
+    auto mixed = NarrowStopProbes({16, 16});
+    ASSERT_EQ(mixed.complete.size(), 15u);
+    EXPECT_EQ(mixed.incomplete, 1);
+    EXPECT_EQ(mixed.xOnly, 1);
+    EXPECT_NEAR(mixed.dx.x, .0592553, 2e-6);
+    EXPECT_NEAR(mixed.dy.y, -.0592368, 2e-6);
+    constexpr double eps = sizeof(Float) == 4 ? 2e-7 : 2e-14;
+    EXPECT_NEAR(mixed.dx.x, AxialFootprint(mixed.complete, 0), eps);
+    EXPECT_NEAR(mixed.dy.y, AxialFootprint(mixed.complete, 1), eps);
+}
+
 TEST(RealisticCamera, CurvedLensAndMaskedStop) {
     CameraTestFilm f(Bounds2i(Point2i(16, 8), Point2i(64, 32)));
     f.base.shutterOpen = 0.125f;
@@ -326,6 +443,12 @@ TEST(RealisticCamera, CurvedLensAndMaskedStop) {
         for (int x = 8; x < 24; ++x)
             mask.SetChannel({x, y}, 0, y < 16 ? 0.5f : 2.f);
     RealisticCamera camera(f.base, lens, 2, 16, std::move(mask), {});
+
+    auto probes = ProbeLens(camera, f);
+    EXPECT_EQ(probes.complete.size(), 512u);
+    EXPECT_EQ(probes.incomplete, 0);
+    EXPECT_LT(Length(probes.dx - Vector3f(.013121f, .000453f, 0)), 2e-5f);
+    EXPECT_LT(Length(probes.dy - Vector3f(-.000452f, -.013802f, 0)), 2e-5f);
 
     // The full film has aspect ratio 2:1, even with a crop.
     Float filmArea = Sqr(f.film.Diagonal()) * 2 / 5;

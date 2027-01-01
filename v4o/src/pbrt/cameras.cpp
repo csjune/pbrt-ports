@@ -199,6 +199,7 @@ PBRT_CPU_GPU pstd::optional<CameraRayDifferential> CameraBase::GenerateRayDiffer
 void CameraBase::FindMinimumDifferentials(Camera camera) {
     minPosDifferentialX = minPosDifferentialY = minDirDifferentialX =
         minDirDifferentialY = Vector3f(Infinity, Infinity, Infinity);
+    bool haveDifferentials = false;
 
     CameraSample sample;
     sample.pLens = Point2f(0.5, 0.5);
@@ -212,9 +213,10 @@ void CameraBase::FindMinimumDifferentials(Camera camera) {
 
         pstd::optional<CameraRayDifferential> crd =
             camera.GenerateRayDifferential(sample, lambda);
-        if (!crd)
+        if (!crd || !crd->ray.hasDifferentials)
             continue;
 
+        haveDifferentials = true;
         RayDifferential &ray = crd->ray;
         Vector3f dox = CameraFromRender(ray.rxOrigin - ray.o, ray.time);
         if (Length(dox) < Length(minPosDifferentialX))
@@ -237,6 +239,11 @@ void CameraBase::FindMinimumDifferentials(Camera camera) {
         if (Length(dyf - df) < Length(minDirDifferentialY))
             minDirDifferentialY = dyf - df;
     }
+
+    // A narrow aperture can admit primary rays but no complete probe pair.
+    if (!haveDifferentials)
+        minPosDifferentialX = minPosDifferentialY = minDirDifferentialX =
+            minDirDifferentialY = Vector3f(0, 0, 0);
 
     LOG_VERBOSE("Camera min pos differentials: %s, %s", minPosDifferentialX,
                 minPosDifferentialY);

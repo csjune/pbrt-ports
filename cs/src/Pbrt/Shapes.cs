@@ -499,8 +499,11 @@ public abstract class Shape
     protected bool TrySampleByArea(in ShapeSampleContext ctx, Point2f u, out ShapeSample sample)
     {
         // Sample shape by area and compute incident direction _wi_
-        bool ok = TrySample(u, out ShapeSample ss);
-        DCHECK(ok);
+        if (!TrySample(u, out ShapeSample ss))
+        {
+            sample = default;
+            return false;
+        }
         ss.intr.time = ctx.time;
         Vector3f wi = ss.intr.p() - ctx.p();
         if (LengthSquared(wi) == 0)
@@ -837,9 +840,30 @@ public sealed class Sphere : Shape
 
     public override bool TrySample(Point2f u, out ShapeSample sample)
     {
-        Point3f pObj = new Point3f(0, 0, 0) + radius * SampleUniformSphere(u);
-        // Reproject _pObj_ to sphere surface and compute _pObjError_
-        pObj *= radius / Distance(pObj, new Point3f(0, 0, 0));
+        Float area = Area();
+        if (!(area > 0))
+        {
+            sample = default;
+            return false;
+        }
+        Point3f pObj;
+        Float phi;
+        if (isFullSphere)
+        {
+            pObj = new Point3f(0, 0, 0) + radius * SampleUniformSphere(u);
+            pObj *= radius / Distance(pObj, new Point3f(0, 0, 0));
+            phi = FMath.Atan2(pObj.y, pObj.x);
+            if (phi < 0)
+                phi += 2 * Pi;
+        }
+        else
+        {
+            // dA = radius dz dphi. Keep the sampled z at the clipping planes.
+            Float z = Lerp(u.x, zMax, zMin);
+            Float r = SafeSqrt(Sqr(radius) - Sqr(z));
+            phi = r == 0 ? 0 : u.y * phiMax;
+            pObj = new Point3f(r * FMath.Cos(phi), r * FMath.Sin(phi), z);
+        }
         Vector3f pObjError = Gamma(5) * Abs(new Vector3f(pObj));
 
         // Compute surface normal for sphere sample and return _ShapeSample_
@@ -849,23 +873,25 @@ public sealed class Sphere : Shape
             n *= -1;
         // Compute $(u, v)$ coordinates for sphere sample
         Float theta = SafeACos(pObj.z / radius);
-        Float phi = FMath.Atan2(pObj.y, pObj.x);
-        if (phi < 0)
-            phi += 2 * Pi;
         Point2f uv = new(phi / phiMax, (theta - thetaZMin) / (thetaZMax - thetaZMin));
 
         Point3fi pi = renderFromObject.Apply(new Point3fi(pObj, pObjError));
-        sample = new ShapeSample(new Interaction(pi, n, uv), 1 / Area());
+        sample = new ShapeSample(new Interaction(pi, n, uv), 1 / area);
         return true;
     }
 
     public override ShapeSample? Sample(Point2f u) =>
         TrySample(u, out ShapeSample ss) ? ss : null;
 
-    public override Float PDF(in Interaction intr) => 1 / Area();
+    public override Float PDF(in Interaction intr) => Area() > 0 ? 1 / Area() : 0;
 
     public override bool TrySample(in ShapeSampleContext ctx, Point2f u, out ShapeSample sample)
     {
+        if (!(Area() > 0))
+        {
+            sample = default;
+            return false;
+        }
         // Sample uniformly on sphere if $\pt{}$ is inside it
         Point3f pCenter = renderFromObject.Apply(new Point3f(0, 0, 0));
         Point3f pOrigin = ctx.OffsetRayOrigin(pCenter);
@@ -900,6 +926,20 @@ public sealed class Sphere : Shape
         Frame samplingFrame = Frame.FromZ(Normalize(pCenter - ctx.p()));
         Normal3f n = new(samplingFrame.FromLocal(-w));
         Point3f p = pCenter + radius * new Point3f(n.x, n.y, n.z);
+        if (!isFullSphere)
+        {
+            // Test the whole cone proposal once. A clipped front hit may
+            // expose the back surface. Misses keep their probability mass.
+            Vector3f wi = p - ctx.p();
+            if (LengthSquared(wi) == 0 ||
+                !TryIntersect(ctx.SpawnRay(Normalize(wi)), Infinity, out ShapeIntersection hit))
+            {
+                sample = default;
+                return false;
+            }
+            sample = new ShapeSample(hit.intr, 1 / (2 * Pi * oneMinusCosThetaMax));
+            return true;
+        }
         if (reverseOrientation)
             n *= -1;
 
@@ -926,6 +966,8 @@ public sealed class Sphere : Shape
 
     public override Float PDF(in ShapeSampleContext ctx, Vector3f wi)
     {
+        if (!(Area() > 0))
+            return 0;
         Point3f pCenter = renderFromObject.Apply(new Point3f(0, 0, 0));
         Point3f pOrigin = ctx.OffsetRayOrigin(pCenter);
         if (DistanceSquared(pOrigin, pCenter) <= Sqr(radius))
@@ -944,6 +986,9 @@ public sealed class Sphere : Shape
 
             return pdf;
         }
+        if (!isFullSphere && !IntersectP(ctx.SpawnRay(wi)))
+            return 0;
+
         // Compute general solid angle sphere PDF
         Float sin2ThetaMax = radius * radius / DistanceSquared(ctx.p(), pCenter);
         Float cosThetaMax = SafeSqrt(1 - sin2ThetaMax);
@@ -1096,35 +1141,53 @@ public sealed class Disk : Shape
 
     public override bool TrySample(Point2f u, out ShapeSample sample)
     {
-        Point2f pd = SampleUniformDiskConcentric(u);
-        Point3f pObj = new(pd.x * radius, pd.y * radius, height);
+        Float area = Area();
+        if (!(area > 0))
+        {
+            sample = default;
+            return false;
+        }
+        Point3f pObj;
+        Float phi, radiusSample;
+        if (innerRadius == 0 && phiMax >= 2 * Pi)
+        {
+            Point2f pd = SampleUniformDiskConcentric(u);
+            pObj = new Point3f(pd.x * radius, pd.y * radius, height);
+            phi = FMath.Atan2(pd.y, pd.x);
+            if (phi < 0)
+                phi += 2 * Pi;
+            radiusSample = FMath.Sqrt(Sqr(pObj.x) + Sqr(pObj.y));
+        }
+        else
+        {
+            // Area on an annular sector is uniform in squared radius and azimuth.
+            radiusSample = FMath.Sqrt(Lerp(u.x, Sqr(innerRadius), Sqr(radius)));
+            phi = radiusSample == 0 ? 0 : u.y * phiMax;
+            pObj = new Point3f(radiusSample * FMath.Cos(phi), radiusSample * FMath.Sin(phi), height);
+        }
         Point3fi pi = renderFromObject.Apply(new Point3fi(pObj));
         Normal3f n = Normalize(renderFromObject.Apply(new Normal3f(0, 0, 1)));
 
         if (reverseOrientation)
             n *= -1;
         // Compute $(u,v)$ for sampled point on disk
-        Float phi = FMath.Atan2(pd.y, pd.x);
-        if (phi < 0)
-            phi += 2 * Pi;
-        Float radiusSample = FMath.Sqrt(Sqr(pObj.x) + Sqr(pObj.y));
         Point2f uv = new(phi / phiMax, (radius - radiusSample) / (radius - innerRadius));
 
-        sample = new ShapeSample(new Interaction(pi, n, uv), 1 / Area());
+        sample = new ShapeSample(new Interaction(pi, n, uv), 1 / area);
         return true;
     }
 
     public override ShapeSample? Sample(Point2f u) =>
         TrySample(u, out ShapeSample ss) ? ss : null;
 
-    public override Float PDF(in Interaction intr) => 1 / Area();
+    public override Float PDF(in Interaction intr) => Area() > 0 ? 1 / Area() : 0;
 
     public override bool TrySample(in ShapeSampleContext ctx, Point2f u, out ShapeSample sample) =>
         TrySampleByArea(in ctx, u, out sample);
 
     public override ShapeSample? Sample(in ShapeSampleContext ctx, Point2f u) => SampleByArea(ctx, u);
 
-    public override Float PDF(in ShapeSampleContext ctx, Vector3f wi) => PDFByArea(ctx, wi);
+    public override Float PDF(in ShapeSampleContext ctx, Vector3f wi) => Area() > 0 ? PDFByArea(ctx, wi) : 0;
 }
 
 // Cylinder Definition

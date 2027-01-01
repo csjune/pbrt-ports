@@ -4,6 +4,7 @@
 
 #include <pbrt/bsdf.h>
 #include <pbrt/bssrdf.h>
+#include <pbrt/testparams.h>
 #include <pbrt/textures.h>
 #include <pbrt/util/colorspace.h>
 #include <pbrt/util/file.h>
@@ -250,6 +251,37 @@ TEST(Ptex, SharedEdgesAndAnisotropicFootprints) {
     // Five faces share this vertex.
     check(quad, 4, {1, 0}, {}, {}, .3962418139f);
     check(quad, 4, {.9375f, .09375f}, {.25f, 0}, {0, .5f}, .3100119531f);
+}
+
+TEST(Ptex, TextureFactoriesShareLinearScaling) {
+    std::string path = PtexPath("quad-filter.ptx");
+    ASSERT_TRUE(FileExists(path));
+    SceneParameters source;
+    source.Add("string", "filename").AddString(path);
+    source.Add("string", "encoding").AddString("linear");
+    source.Floats("float", "scale", {.5f});
+    auto dict = source.Dict();
+    NamedTextures named;
+    TextureParameterDictionary params(&dict, &named);
+    Allocator alloc;
+    auto f = FloatTexture::Create("ptex", Transform(), params, nullptr, alloc, false);
+    auto s = SpectrumTexture::Create("ptex", Transform(), params, SpectrumType::Albedo,
+                                     nullptr, alloc, false);
+    ASSERT_TRUE(f.Is<FloatPtexTexture>());
+    ASSERT_TRUE(s.Is<SpectrumPtexTexture>());
+    TextureEvalContext ctx;
+    ctx.faceIndex = 4;
+    ctx.uv = {.9375f, .09375f};
+    ctx.dudx = .25f;
+    ctx.dvdy = .5f;
+    // Reference B-spline footprint from SharedEdgesAndAnisotropicFootprints.
+    constexpr Float expected = .5f * .3100119531f;
+    EXPECT_NEAR(expected, f.Evaluate(ctx), 2e-7);
+    auto spectrum = s.Evaluate(ctx, SampledWavelengths::SampleVisible(.375f));
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        EXPECT_NEAR(expected, spectrum[i], 2e-7);
+    alloc.delete_object(f.Cast<FloatPtexTexture>());
+    alloc.delete_object(s.Cast<SpectrumPtexTexture>());
 }
 
 TEST(Ptex, ColorEncodingAndScale) {

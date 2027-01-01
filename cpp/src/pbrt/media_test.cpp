@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/testparams.h>
 #include <pbrt/pbrt.h>
 
 #include <pbrt/lights.h>
@@ -1008,5 +1009,276 @@ TEST(Majorant, ExtremeDirectionLengths) {
         EXPECT_EQ(FastExp(Float(-1)), tr[0]);
         SampleT_maj(ray, 1, .5f, rng, lambda, visit);
         EXPECT_EQ(1, samples);
+    }
+}
+
+TEST(Medium, HomogeneousPropertiesAndSingleSegment) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    SceneParameters params;
+    params.Floats("spectrum", "sigma_a", {360, .5f, 830, .5f});
+    params.Floats("spectrum", "sigma_s", {360, 2, 830, 2});
+    params.Floats("float", "scale", {2});
+    Medium medium = Medium::Create("homogeneous", params.Dict(), Transform(), nullptr,
+                                   Allocator(&arena));
+    ASSERT_TRUE(medium.Is<HomogeneousMedium>());
+    EXPECT_FALSE(medium.IsEmissive());
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    auto mp = medium.SamplePoint({1, 2, 3}, lambda);
+    EXPECT_NEAR(Inv4Pi, mp.phase.p({1, 0, 0}, {0, 0, 1}), 1e-7);
+    ScratchBuffer scratch;
+    auto it = medium.SampleRay(Ray({0, 0, 0}, {1, 0, 0}), 3, lambda, scratch);
+    auto seg = it.Next();
+    ASSERT_TRUE(seg.has_value());
+    EXPECT_EQ(0, seg->tMin);
+    EXPECT_EQ(3, seg->tMax);
+    EXPECT_FALSE(it.Next().has_value());
+    for (int i = 0; i < NSpectrumSamples; ++i) {
+        EXPECT_EQ(1, mp.sigma_a[i]);
+        EXPECT_EQ(4, mp.sigma_s[i]);
+        EXPECT_EQ(0, mp.Le[i]);
+        EXPECT_EQ(5, seg->sigma_maj[i]);
+    }
+}
+
+TEST(Medium, PresetScatteringAndInterfaceSelection) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    Allocator alloc(&arena);
+    Spectrum a = nullptr, s = nullptr;
+    EXPECT_FALSE(GetMediumScatteringProperties("not a preset", &a, &s, alloc));
+    ASSERT_TRUE(GetMediumScatteringProperties("Skin1", &a, &s, alloc));
+    RGBUnboundedSpectrum absorption(*RGBColorSpace::sRGB, RGB(.032, .17, .48));
+    RGBUnboundedSpectrum scattering(*RGBColorSpace::sRGB, RGB(.74, .88, 1.01));
+    SceneParameters params;
+    params.Add("string", "preset").AddString("Skin1");
+    params.Floats("float", "scale", {2});
+    Medium inside = Medium::Create("homogeneous", params.Dict(), Transform(), nullptr, alloc);
+    Medium outside = Medium::Create("cloud", {}, Transform(), nullptr, alloc);
+    auto lambda = SampledWavelengths::SampleUniform(0, 400, 800);
+    auto props = inside.SamplePoint({}, lambda);
+    for (int i = 0; i < NSpectrumSamples; ++i) {
+        EXPECT_EQ(absorption(lambda[i]), a(lambda[i]));
+        EXPECT_EQ(scattering(lambda[i]), s(lambda[i]));
+        EXPECT_EQ(2 * a(lambda[i]), props.sigma_a[i]);
+        EXPECT_EQ(2 * s(lambda[i]), props.sigma_s[i]);
+    }
+    MediumInterface boundary(inside, outside);
+    ASSERT_TRUE(boundary.IsMediumTransition());
+    SurfaceInteraction surf;
+    surf.n = {0, 1, 0};
+    surf.mediumInterface = &boundary;
+    Interaction &crossing = surf;
+    EXPECT_EQ(&surf, &crossing.AsSurface());
+    EXPECT_EQ(inside, crossing.GetMedium({0, -1, 0}));
+    EXPECT_EQ(inside, crossing.GetMedium({1, 0, 0}));
+    EXPECT_EQ(outside, crossing.SpawnRay({0, 1, 0}).medium);
+    MediumInteraction collision({1, 2, 3}, {0, 0, 1}, .5f, inside, props.phase);
+    const Interaction &scatter = collision;
+    EXPECT_EQ(&collision, &scatter.AsMedium());
+    EXPECT_EQ(inside, scatter.GetMedium());
+    auto ray = scatter.SpawnRay({1, 0, 0});
+    EXPECT_EQ(inside, ray.medium);
+    EXPECT_EQ(.5f, ray.time);
+    EXPECT_EQ(Point3f(1, 2, 3), ray.o);
+}
+
+TEST(Medium, CloudAltitudeAndTransformedBounds) {
+    // With procedural density zero the residual cloud is max(0, 1-2*y).
+    SceneParameters params;
+    params.Floats("float", "density", {0});
+    params.Floats("spectrum", "sigma_a", {360, .25f, 830, .25f});
+    params.Floats("spectrum", "sigma_s", {360, .5f, 830, .5f});
+    Transform xf = Translate({1, 2, 4}) * Scale(-2, 4, 2);
+    pstd::pmr::monotonic_buffer_resource arena;
+    Medium cloud = Medium::Create("cloud", params.Dict(), xf, nullptr, Allocator(&arena));
+    ASSERT_TRUE(cloud.Is<CloudMedium>());
+    EXPECT_FALSE(cloud.IsEmissive());
+    auto lambda = SampledWavelengths::SampleVisible(.25f);
+    for (Float y : {0.f, .125f, .25f, .5f, .875f}) {
+        Float d = std::max<Float>(0, 1 - 2 * y);
+        auto mp = cloud.SamplePoint(xf(Point3f(.25f, y, .5f)), lambda);
+        for (int i = 0; i < NSpectrumSamples; ++i) {
+            EXPECT_EQ(d * .25f, mp.sigma_a[i]);
+            EXPECT_EQ(d * .5f, mp.sigma_s[i]);
+            EXPECT_EQ(0, mp.Le[i]);
+        }
+    }
+    ScratchBuffer scratch;
+    for (int sign : {-1, 1}) {
+        Ray ray({Float(-3 * sign), 3, 5}, {Float(sign), 0, 0});
+        for (Float limit : {1.f, 3.f, 8.f}) {
+            auto it = cloud.SampleRay(ray, limit, lambda, scratch);
+            auto segment = it.Next();
+            ASSERT_EQ(limit > 2, segment.has_value());
+            if (segment) {
+                EXPECT_NEAR(2, segment->tMin, 4e-6);
+                EXPECT_NEAR(std::min<Float>(4, limit), segment->tMax, 4e-6);
+                for (int i = 0; i < NSpectrumSamples; ++i)
+                    EXPECT_EQ(.75f, segment->sigma_maj[i]);
+            }
+            EXPECT_FALSE(it.Next().has_value());
+        }
+    }
+}
+
+TEST(Medium, GridMajorantSegmentsBoundEveryMidpoint) {
+    SceneParameters params;
+    params.Add("integer", "nx").AddInt(5);
+    params.Add("integer", "ny").AddInt(4);
+    params.Add("integer", "nz").AddInt(3);
+    params.Floats("point3", "p0", {-1, -1, -1});
+    params.Floats("point3", "p1", {1, 1, 1});
+    auto &density = params.Add("float", "density");
+    for (int i = 0; i < 60; ++i)
+        density.AddFloat(((i * 17 + 3) % 61) / 64.f);
+    pstd::pmr::monotonic_buffer_resource arena;
+    Medium grid = Medium::Create("uniformgrid", params.Dict(), Transform(), nullptr,
+                                 Allocator(&arena));
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    RNG rng(7);
+    ScratchBuffer scratch;
+    for (int i = 0; i < 100; ++i) {
+        Float x = 1 + rng.Uniform<Float>(), y = 1 + rng.Uniform<Float>();
+        Ray ray({-2, -2, -2}, Normalize(Vector3f(x, y, 1.5f)));
+        auto it = grid.SampleRay(ray, 10, lambda, scratch);
+        int count = 0;
+        Float end = 0;
+        while (auto seg = it.Next()) {
+            if (count > 0)
+                EXPECT_EQ(end, seg->tMin);
+            EXPECT_GE(seg->tMax, seg->tMin);
+            auto point = grid.SamplePoint(ray((seg->tMin + seg->tMax) / 2), lambda);
+            for (int j = 0; j < NSpectrumSamples; ++j)
+                EXPECT_LE(point.sigma_a[j] + point.sigma_s[j], seg->sigma_maj[j] + 1e-5f);
+            end = seg->tMax;
+            ASSERT_LT(++count, 64);
+        }
+        EXPECT_GT(count, 0);
+        scratch.Reset();
+    }
+    auto miss = grid.SampleRay(Ray({5, 5, 5}, {1, 0, 0}), 10, lambda, scratch);
+    EXPECT_FALSE(miss.Next().has_value());
+}
+
+TEST(Medium, ThermalGridEmissionAndColorInterpolation) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    SceneParameters params;
+    params.Add("integer", "nx").AddInt(2);
+    params.Floats("float", "density", {1, 1});
+    params.Floats("float", "temperature", {250, 1250});
+    params.Floats("float", "temperatureoffset", {250});
+    params.Floats("float", "temperaturescale", {3});
+    params.Floats("float", "Lescale", {1, 2});
+    auto grid = Medium::Create("uniformgrid", params.Dict(), Transform(), nullptr,
+                               Allocator(&arena));
+    ASSERT_TRUE(grid.IsEmissive());
+    auto lambda = SampledWavelengths::SampleUniform(0, 400, 800);
+    auto cold = grid.SamplePoint({.25f, .5f, .5f}, lambda);
+    auto warm = grid.SamplePoint({.5f, .5f, .5f}, lambda);
+    auto hot = grid.SamplePoint({.75f, .5f, .5f}, lambda);
+    EXPECT_FALSE(bool(cold.Le));
+    EXPECT_EQ(1.5f * BlackbodySpectrum(1500).Sample(lambda), warm.Le);
+    EXPECT_EQ(2 * BlackbodySpectrum(3000).Sample(lambda), hot.Le);
+
+    SceneParameters rgb;
+    rgb.Add("integer", "nx").AddInt(2);
+    rgb.Floats("rgb", "sigma_a", {1, 0, 0, 0, 0, 1});
+    rgb.Floats("rgb", "sigma_s", {.25f, .25f, .25f, .75f, .75f, .75f});
+    rgb.Floats("rgb", "Le", {0, 0, 0, 1, 1, 1});
+    rgb.Floats("float", "Lescale", {2});
+    auto colored = Medium::Create("rgbgrid", rgb.Dict(), Transform(), nullptr,
+                                  Allocator(&arena));
+    ASSERT_TRUE(colored.Is<RGBGridMedium>());
+    ASSERT_TRUE(colored.IsEmissive());
+    auto mid = colored.SamplePoint({.5f, .5f, .5f}, lambda);
+    auto red = RGBUnboundedSpectrum(*RGBColorSpace::sRGB, RGB(1, 0, 0)).Sample(lambda);
+    auto blue = RGBUnboundedSpectrum(*RGBColorSpace::sRGB, RGB(0, 0, 1)).Sample(lambda);
+    auto white = RGBIlluminantSpectrum(*RGBColorSpace::sRGB, RGB(1, 1, 1)).Sample(lambda);
+    EXPECT_EQ((red + blue) / 2, mid.sigma_a);
+    EXPECT_EQ(white, mid.Le);
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        EXPECT_NEAR(.5f, mid.sigma_s[i], 1e-6);
+}
+
+TEST(Majorant, InfiniteDistanceWithTransparentFirstWavelength) {
+    SceneParameters params;
+    params.Floats("spectrum", "sigma_a", {400, 0, 500, 1e-10f, 600, 1e-5f, 700, 1});
+    params.Floats("spectrum", "sigma_s", {400, 0, 800, 0});
+    pstd::pmr::monotonic_buffer_resource arena;
+    Medium m = Medium::Create("homogeneous", params.Dict(), Transform(), nullptr,
+                              Allocator(&arena));
+    auto lambda = SampledWavelengths::SampleUniform(0, 400, 800);
+    Ray ray({0, 0, 0}, {1, 0, 0}, 0, m);
+    RNG rng(42), initial = rng;
+    auto tr = SampleT_maj(ray, Infinity, .5f, rng, lambda,
+                          [](Point3f, MediumProperties, SampledSpectrum, SampledSpectrum) {
+                              ADD_FAILURE() << "Zero extinction cannot cause a collision";
+                              return false;
+                          });
+    EXPECT_EQ(0, rng - initial);
+    EXPECT_EQ(1, tr[0]);
+    for (int i = 1; i < NSpectrumSamples; ++i)
+        EXPECT_EQ(0, tr[i]);
+}
+
+TEST(Medium, RatioTrackingAgainstIntegratedExtinction) {
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    Transform xf = Translate({.1f, .2f, .3f}) * RotateY(30);
+    Bounds3f bounds({-1, -1, -1}, {1, 1, 1});
+    for (std::string type : {"homogeneous", "uniformgrid", "rgbgrid", "cloud"}) {
+        SceneParameters params;
+        if (type != "homogeneous") {
+            params.Floats("point3", "p0", {-1, -1, -1});
+            params.Floats("point3", "p1", {1, 1, 1});
+        }
+        if (type == "homogeneous") {
+            params.Floats("rgb", "sigma_a", {.2f, .2f, .2f});
+            params.Floats("rgb", "sigma_s", {.5f, .5f, .5f});
+        } else if (type == "uniformgrid") {
+            params.Floats("float", "density", {.1f, .9f, .4f, .3f, .7f, .2f, 1, .5f});
+            for (const char *axis : {"nx", "ny", "nz"})
+                params.Add("integer", axis).AddInt(2);
+        } else if (type == "rgbgrid") {
+            params.Floats("rgb", "sigma_a", {.1f, .2f, .3f, .5f, .5f, .5f});
+            params.Floats("rgb", "sigma_s", {1, .5f, .2f, .1f, .1f, .1f});
+            params.Add("integer", "nx").AddInt(2);
+        } else
+            params.Floats("float", "density", {2});
+        pstd::pmr::monotonic_buffer_resource arena;
+        Medium medium = Medium::Create(type, params.Dict(), xf, nullptr, Allocator(&arena));
+        Point3f start(-2, .2f, .4f), end(2, .4f, .1f);
+        Ray ray(start, end - start, 0, medium);
+
+        // Midpoint quadrature uses only point samples and physical distance.
+        constexpr int steps = 16384;
+        double tau = 0;
+        for (int i = 0; i < steps; ++i) {
+            Point3f p = ray((i + .5f) / steps);
+            if (type != "homogeneous" && !Inside(xf.ApplyInverse(p), bounds))
+                continue;
+            auto props = medium.SamplePoint(p, lambda);
+            tau += props.sigma_a[0] + props.sigma_s[0];
+        }
+        double expected = std::exp(-tau * Length(ray.d) / steps);
+        EXPECT_LT(expected, .95);
+        // Condition on the first flight with a stratified CDF, then keep
+        // the product of the null-scattering probabilities along the ray.
+        constexpr int samples = 32768;
+        RNG rng(1234);
+        double sum = 0;
+        Float maxExcess = 0;
+        for (int i = 0; i < samples; ++i) {
+            Float tr = 1;
+            SampleT_maj(ray, 1, (i + .5f) / samples, rng, lambda,
+                        [&](Point3f, MediumProperties mp, SampledSpectrum maj,
+                            SampledSpectrum) {
+                            Float sigmaN = maj[0] - mp.sigma_a[0] - mp.sigma_s[0];
+                            maxExcess = std::max(maxExcess, -sigmaN);
+                            tr *= std::max<Float>(0, sigmaN) / maj[0];
+                            return tr > 0;
+                        });
+            sum += tr;
+        }
+        EXPECT_LE(maxExcess, 1e-5f) << type;
+        EXPECT_NEAR(expected, sum / samples, .01) << type;
     }
 }

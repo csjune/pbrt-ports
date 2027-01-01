@@ -812,22 +812,25 @@ TEST(SceneParameters, SpectrumRepresentationsAndFileLookup) {
     }
 }
 
-void ParseTestScene(BasicScene *scene, const std::string &source) {
-    BasicSceneBuilder builder(scene);
-    ParseString(&builder, source);
-    // Wait for both creation jobs before the scene or a scoped option
-    // override can go out of scope.
-    scene->GetCamera();
-    scene->GetSampler();
-}
+// Static shapes and instances borrow transforms from the builder's cache.
+// Keep that cache alive for every access to the parsed scene, as pbrt does.
+struct ParsedTestScene {
+    BasicScene scene;
+    BasicSceneBuilder builder{&scene};
+
+    explicit ParsedTestScene(const std::string &source) {
+        ParseString(&builder, source);
+        scene.GetCamera();
+        scene.GetSampler();
+    }
+};
 
 TEST(SceneBuilder, DefaultsAndOptionDirectives) {
     struct RestoreOptions {
         PBRTOptions saved = *Options;
         ~RestoreOptions() { *Options = saved; }
     } restore;
-    BasicScene scene;
-    ParseTestScene(&scene, R"(
+    ParsedTestScene parsed(R"(
         Option "seed" 7
         Option "disablepixeljitter" true
         Option "disable-wavelength-jitter" true
@@ -838,6 +841,7 @@ TEST(SceneBuilder, DefaultsAndOptionDirectives) {
         Film "rgb" "integer xresolution" 3 "integer yresolution" 2
         WorldBegin
     )");
+    BasicScene &scene = parsed.scene;
     EXPECT_EQ(7, Options->seed);
     EXPECT_TRUE(Options->disablePixelJitter);
     EXPECT_TRUE(Options->disableWavelengthJitter);
@@ -858,8 +862,7 @@ TEST(SceneBuilder, DefaultsAndOptionDirectives) {
 }
 
 TEST(SceneBuilder, ScopedTransformsAndAttributes) {
-    BasicScene scene;
-    ParseTestScene(&scene, R"(
+    ParsedTestScene parsed(R"(
         Film "rgb" "integer xresolution" 2 "integer yresolution" 2
         WorldBegin
         Translate 1 2 3
@@ -885,6 +888,7 @@ TEST(SceneBuilder, ScopedTransformsAndAttributes) {
         Rotate 90 0 0 1
         Shape "cylinder"
     )");
+    BasicScene &scene = parsed.scene;
     ASSERT_EQ(5u, scene.shapes.size());
     const auto &a = scene.shapes[0], &b = scene.shapes[1], &c = scene.shapes[2];
     EXPECT_TRUE(a.reverseOrientation && b.reverseOrientation);
@@ -908,8 +912,7 @@ TEST(SceneBuilder, ScopedTransformsAndAttributes) {
 }
 
 TEST(SceneBuilder, AnimatedShapesAndInstanceTransforms) {
-    BasicScene scene;
-    ParseTestScene(&scene, R"(
+    ParsedTestScene parsed(R"(
         Film "rgb" "integer xresolution" 2 "integer yresolution" 2
         TransformTimes 0 2
         WorldBegin
@@ -925,6 +928,7 @@ TEST(SceneBuilder, AnimatedShapesAndInstanceTransforms) {
         Translate 1 0 0
         ObjectInstance "obj"
     )");
+    BasicScene &scene = parsed.scene;
     ASSERT_EQ(1u, scene.animatedShapes.size());
     Point3f origin(0, 0, 0);
     const auto &motion = scene.animatedShapes.front().renderFromObject;

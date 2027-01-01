@@ -209,3 +209,28 @@ TEST(Spectrum, SamplingPdfXYZ) {
     EXPECT_LT(std::abs((impInt - unifInt) / unifInt), 1e-3)
         << impInt << " vs. " << unifInt;
 }
+
+TEST(Spectrum, SampledXYZAndLuminance) {
+    // The luminance used for MLT acceptance must follow the same arithmetic
+    // as the film, including a zero PDF after secondary wavelengths terminate.
+    const SampledSpectrum s({.011f, .337f, 1.4f, .072f});
+    for (Float u : {.109f, .35f, .819f}) {
+        SampledWavelengths lambda = SampledWavelengths::SampleVisible(u);
+        for (bool terminate : {false, true}) {
+            if (terminate)
+                lambda.TerminateSecondary();
+            auto channel = [&](const DenselySampledSpectrum &curve) {
+                Float sum = 0;
+                for (int i = 0; i < NSpectrumSamples; ++i)
+                    if (Float pdf = lambda.PDF()[i])
+                        sum += curve(lambda[i]) * s[i] / pdf;
+                return sum / NSpectrumSamples / CIE_Y_integral;
+            };
+            XYZ xyz = s.ToXYZ(lambda);
+            EXPECT_EQ(channel(Spectra::X()), xyz.X);
+            EXPECT_EQ(channel(Spectra::Y()), xyz.Y);
+            EXPECT_EQ(channel(Spectra::Z()), xyz.Z);
+            EXPECT_EQ(xyz.Y, s.y(lambda));
+        }
+    }
+}

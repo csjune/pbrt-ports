@@ -101,10 +101,22 @@ jobs:
           # Unit suites also consume fixtures maintained by other ports.
           if changed '^ll/tests/data/(triangle|quad|rgb)-filter\.ptx$'; then
             cpp=true
+            cs=true
             v4o=true
           fi
-          changed '^ll/tests/data/(comp_(piz|dwaa_v[12])\.exr|measured\.bsdf)$' && cs=true || true
-          changed '^(ll/tests/data/comp_piz|cs/tests/Pbrt\.Tests/Data/piz16)\.exr$' && cpp=true || true
+          if changed '^ll/tests/data/quad-tiled\.ptx$'; then
+            cs=true
+            v4o=true
+          fi
+          changed '^ll/tests/data/measured\.bsdf$' && cs=true || true
+          if changed '^ll/tests/data/comp_(piz|dwaa_v[12])\.exr$'; then
+            cs=true
+            cpp=true
+          fi
+          if changed '^cs/tests/Pbrt\.Tests/Data/(dwaa-(rgba|tiled-layers)|dwab-y|multipart|piz16|b44-plinear)\.exr$'; then
+            cpp=true
+            v4o=true
+          fi
           changed '^cs/tests/Pbrt\.Tests/Data/(dwaa-(idct|rgba|tiled-layers)|dwab-y|multipart|piz16)\.exr$' && ll=true || true
           if changed '^ll/tests/data/((test|triangle-filter|quad-filter|quad-tiled)\.ptx|(comp_(piz|dwaa_v[12])|invalid)\.exr|measured\.bsdf)$' ||
              changed '^cs/tests/Pbrt\.Tests/Data/(dwaa-idct|dwab-y|b44-plinear|piz16)\.exr$'; then

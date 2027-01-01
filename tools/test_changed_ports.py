@@ -82,17 +82,22 @@ class ChangedPorts(unittest.TestCase):
 
     def test_shared_image_fixtures(self):
         cases = {
-            'll/tests/data/triangle-filter.ptx': {'ll', 'c', 'zig', 'v4o', 'cpp'},
-            'll/tests/data/quad-filter.ptx': {'ll', 'c', 'zig', 'v4o', 'cpp'},
-            'll/tests/data/rgb-filter.ptx': {'ll', 'v4o', 'cpp'},
-            'll/tests/data/quad-tiled.ptx': {'ll', 'c', 'zig'},
+            'll/tests/data/triangle-filter.ptx': PORTS,
+            'll/tests/data/quad-filter.ptx': PORTS,
+            'll/tests/data/rgb-filter.ptx': {'ll', 'cs', 'v4o', 'cpp'},
+            'll/tests/data/quad-tiled.ptx': {'ll', 'c', 'zig', 'cs', 'v4o'},
             'll/tests/data/comp_piz.exr': {'ll', 'c', 'zig', 'cs', 'cpp'},
-            'll/tests/data/comp_dwaa_v2.exr': {'ll', 'c', 'zig', 'cs'},
+            'll/tests/data/comp_dwaa_v1.exr': {'ll', 'c', 'zig', 'cs', 'cpp'},
+            'll/tests/data/comp_dwaa_v2.exr': {'ll', 'c', 'zig', 'cs', 'cpp'},
             'll/tests/data/invalid.exr': {'ll', 'c', 'zig'},
             'll/tests/data/measured.bsdf': {'ll', 'c', 'zig', 'cs'},
-            'cs/tests/Pbrt.Tests/Data/piz16.exr': {'cs', 'll', 'c', 'zig', 'cpp'},
+            'cs/tests/Pbrt.Tests/Data/piz16.exr': PORTS,
             'cs/tests/Pbrt.Tests/Data/dwaa-idct.exr': {'cs', 'll', 'c', 'zig'},
-            'cs/tests/Pbrt.Tests/Data/b44-plinear.exr': {'cs', 'c', 'zig'},
+            'cs/tests/Pbrt.Tests/Data/b44-plinear.exr': {'cs', 'c', 'zig', 'cpp', 'v4o'},
+            'cs/tests/Pbrt.Tests/Data/dwaa-rgba.exr': {'cs', 'll', 'cpp', 'v4o'},
+            'cs/tests/Pbrt.Tests/Data/dwaa-tiled-layers.exr': {'cs', 'll', 'cpp', 'v4o'},
+            'cs/tests/Pbrt.Tests/Data/dwab-y.exr': PORTS,
+            'cs/tests/Pbrt.Tests/Data/multipart.exr': {'cs', 'll', 'cpp', 'v4o'},
             'cs/tests/Pbrt.Tests/Data/unrelated.exr': {'cs'},
         }
         for caller in ('ci.yml', 'macos.yml'):

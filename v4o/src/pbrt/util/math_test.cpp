@@ -3,6 +3,7 @@
 // SPDX: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <pbrt/util/cpumath.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1123,4 +1124,192 @@ TEST(Math, QuadraticDegenerateAndNaN) {
     EXPECT_FALSE(Quadratic(qnand, 1.0, 1.0, &d0, &d1));
     EXPECT_FALSE(Quadratic(1.0, qnand, 1.0, &d0, &d1));
     EXPECT_FALSE(Quadratic(1.0, 1.0, qnand, &d0, &d1));
+}
+
+TEST(InverseAngles, Binary32Reduction) {
+    // MPFR references include the low terms of the quotient and quadrant
+    // correction before the final binary32 rounding.
+    EXPECT_EQ(math::atan(0x1.505984p+1f), 0x1.3508a6p+0f);
+    EXPECT_EQ(math::atan2(-0x1.3fcff6p-4f, -0x1.1f8b6ap-2f), -0x1.6f68e6p+1f);
+    EXPECT_EQ(math::atan2(-0x1.79c308p-1f, 0x1.630ad8p-3f), -0x1.570b6cp+0f);
+    EXPECT_EQ(math::asin(0x1.10c046p-1f), 0x1.1fa542p-1f);
+    EXPECT_EQ(math::acos(0x1.3f2ce6p-2f), 0x1.40fa5ep+0f);
+}
+
+TEST(InverseAngles, Binary64Reduction) {
+    // These angles require the low parts of the quotient, quadrant, or root.
+    EXPECT_EQ(math::atan(0x1.2f3395201ddedp-1), 0x1.11be9c6acd8f7p-1);
+    EXPECT_EQ(math::atan2(-0x1.04b0039436db0p-2, -0x1.53d5f59afed3ap-1),
+              -0x1.633e9929b82a8p+1);
+    EXPECT_EQ(math::atan2(-0x1.a20356fb08dd4p-1, 0x1.8f2c4b2941a4ep-1),
+              -0x1.9ded01708ac90p-1);
+    EXPECT_EQ(math::acos(0x1.d297a16082eecp-1), 0x1.b284a2fa9ccbep-2);
+    EXPECT_EQ(math::acos(0x1.43cb47ad42cd2p-1), 0x1.c5b38ee19bb29p-1);
+
+    // Small half-chord angles on both sides of rounding boundaries.
+    // A one-ULP change can move a sampled point across a triangle edge.
+    EXPECT_EQ(math::asin(0x1.e3f7e2ff5115fp-6), 0x1.e409e957e1366p-6);
+    EXPECT_EQ(math::asin(0x1.1d16a7d672da4p-4), 0x1.1d51b5e82a64bp-4);
+    EXPECT_EQ(math::asin(-0x1.389da01425332p-4), -0x1.38eb86b1aa04ap-4);
+    EXPECT_EQ(math::asin(0x1.f6dac57a0d493p-4), 0x1.f8205a0932912p-4);
+
+    // Half-angle reduction near both endpoints, rounded once.
+    EXPECT_EQ(math::asin(0x1.fa8204c02d372p-1), 0x1.6c9805fdf4f44p+0);
+    EXPECT_EQ(math::acos(0x1.f8f3481a61c6ap-1), 0x1.543f3a1e677dp-3);
+    EXPECT_EQ(math::acos(-0x1.fb9e050c0b894p-1), 0x1.815d28b8090cdp+1);
+}
+
+#ifdef PBRT_FLOAT_AS_DOUBLE
+TEST(InverseAngles, SamplingHalfChords) {
+    // Angles near rounding boundaries on either side of a segment
+    // center. One bit changes the sampled direction for a coated path.
+    EXPECT_EQ(math::asin(0x1.67ed360e2efcdp-1), 0x1.8f254591948a9p-1);
+    EXPECT_EQ(math::asin(0x1.6fc5128552e8dp-2), 0x1.782c7bc43f393p-2);
+    EXPECT_EQ(math::asin(-0x1.801d98621d14bp-2), -0x1.89bf3bdb8459bp-2);
+    EXPECT_EQ(math::asin(-0x1.8076d489fb27fp-2), -0x1.8a1f8158a2f85p-2);
+    EXPECT_EQ(math::asin(-0x1.e1a2daba8b07ap-1), -0x1.39844bb197bf5p+0);
+    EXPECT_EQ(math::acos(0x1.e680ed25580eap-1), 0x1.44847d1ac9ac9p-2);
+    EXPECT_EQ(math::acos(-0x1.edddee0149a0dp-1), 0x1.6ff4c576e72fep+1);
+}
+
+TEST(InverseAngles, SamplingQuadrants) {
+    // The first three pairs changed visibility or sampling in environment-lit
+    // paths. Check both orders of the arguments and all quadrant corrections.
+    EXPECT_EQ(math::atan2(0x1.1c2bf05ee396bp-1, 0x1.a0c9e23ddfdd3p-3),
+              0x1.38273df7e02bep+0);
+    EXPECT_EQ(math::atan2(-0x1.250aa097ffc55p-4, 0x1.226241255641ep-1),
+              -0x1.00fc54cedc13dp-3);
+    EXPECT_EQ(math::atan2(-0x1.475514baf1397p-1, -0x1.47e4525873854p-2),
+              -0x1.047f0e6d4c263p+1);
+    EXPECT_EQ(math::atan2(0x1.254144d907886p+0, -0x1.08768987892a5p-1),
+              0x1.fe916d531950bp+0);
+    EXPECT_EQ(math::atan2(0x1.2fccf71fdafecp-5, 0x1.af7228fe56fc9p+0),
+              0x1.6876d889e948ap-6);
+
+    // On both sides of the first interval, and for two subnormal coordinates.
+    EXPECT_EQ(math::atan2(0x1.fffffffffffffp-5, 1.), 0x1.ff55bb72cfde9p-5);
+    EXPECT_EQ(math::atan2(0x1p-4, 1), 0x1.ff55bb72cfdeap-5);
+    EXPECT_EQ(math::atan2(0x1.0000000000001p-4, 1), 0x1.ff55bb72cfdecp-5);
+    EXPECT_EQ(math::atan2(0x0.2faa26eb426c2p-1022, 0x0.fbdf91426aabdp-1022),
+              0x1.7f090287d320fp-3);
+}
+#endif
+
+TEST(InverseAngles, SignedAxesAndDomain) {
+    float infinity = std::numeric_limits<float>::infinity();
+    EXPECT_EQ(FloatToBits(math::atan2(-0.f, 1.f)), 0x80000000u);
+    EXPECT_EQ(FloatToBits(math::asin(-0.f)), 0x80000000u);
+    EXPECT_EQ(math::atan2(-0.f, -0.f), -0x1.921fb6p+1f);
+    EXPECT_EQ(math::atan2(infinity, -infinity), 0x1.2d97c8p+1f);
+    EXPECT_EQ(math::acos(1.f), 0.f);
+    EXPECT_EQ(math::acos(-1.f), 0x1.921fb6p+1f);
+    EXPECT_TRUE(std::isnan(math::acos(0x1.000002p+0f)));
+    EXPECT_TRUE(std::isnan(math::asin(-0x1.000002p+0f)));
+
+    double inf = std::numeric_limits<double>::infinity();
+    double tiny = BitsToFloat(uint64_t(1));
+    EXPECT_EQ(FloatToBits(math::atan2(-0., 1.)), 0x8000000000000000ull);
+    EXPECT_EQ(FloatToBits(math::asin(-0.)), 0x8000000000000000ull);
+    EXPECT_EQ(math::atan2(-0., -0.), -0x1.921fb54442d18p+1);
+    EXPECT_EQ(math::atan2(inf, -inf), 0x1.2d97c7f3321d2p+1);
+    EXPECT_EQ(math::atan2(tiny, tiny), 0x1.921fb54442d18p-1);
+    EXPECT_EQ(math::acos(1.), 0.);
+    EXPECT_EQ(math::acos(-1.), 0x1.921fb54442d18p+1);
+    EXPECT_TRUE(std::isnan(math::acos(0x1.0000000000001p+0)));
+    EXPECT_TRUE(std::isnan(math::asin(-0x1.0000000000001p+0)));
+}
+
+TEST(Math, ErrorFunctionRounding) {
+    // A one-ulp difference can change an inverse-CDF mutation and the
+    // subsequent MLT path. Check the reference results in each interval.
+    // Force a runtime call even when the compiler can fold a constant.
+    auto erf = [](auto value) {
+        volatile auto x = value;
+        return math::erf(x);
+    };
+    auto erfc = [](auto value) {
+        volatile auto x = value;
+        return math::erfc(x);
+    };
+    EXPECT_EQ(erf(0.171875), 0x1.895010fdbdbfdp-3);
+    EXPECT_EQ(erf(0.171875f), 0x1.89501p-3f);
+    EXPECT_EQ(erf(-1.125), -0x1.c6dad2829ec62p-1);
+    EXPECT_EQ(erfc(0.84375), 0x1.dcb8cae2d747fp-3);
+    EXPECT_EQ(erfc(0.84375f), 0x1.dcb8cap-3f);
+    EXPECT_EQ(erfc(1.25), 0x1.3bcd133aa0ffcp-4);
+    EXPECT_EQ(erfc(1.5f), 0x1.15aaa8p-5f);
+    EXPECT_EQ(erfc(3.0), 0x1.729df6503422ap-16);
+    EXPECT_EQ(erfc(3.f), 0x1.729df6p-16f);
+    EXPECT_EQ(FloatToBits(erf(-0.0)), FloatToBits(-0.0));
+    EXPECT_EQ(FloatToBits(erf(-0.f)), FloatToBits(-0.f));
+    EXPECT_EQ(erfc(-std::numeric_limits<double>::infinity()), 2.0);
+    EXPECT_EQ(erfc(std::numeric_limits<float>::infinity()), 0.f);
+    EXPECT_TRUE(IsNaN(erf(std::numeric_limits<float>::quiet_NaN())));
+    EXPECT_TRUE(IsNaN(erfc(std::numeric_limits<double>::quiet_NaN())));
+}
+
+TEST(Math, DoubleExponentialRounding) {
+    // Include a subnormal result and the transition to overflow. Use
+    // runtime inputs to exercise the portable math implementation.
+    auto exp = [](double value) {
+        volatile double x = value;
+        return math::exp(x);
+    };
+    EXPECT_EQ(exp(-746.), 0.);
+    EXPECT_EQ(FloatToBits(exp(-710.)), FloatToBits(0x0.33802fd28b3c3p-1022));
+    EXPECT_EQ(exp(-708.), 0x1.7c8ab2288c9abp-1022);
+    EXPECT_EQ(exp(-10.), 0x1.7cd79b5647c9bp-15);
+    EXPECT_EQ(exp(0.), 1.);
+    EXPECT_EQ(exp(709.), 0x1.d422d2be5dc9bp+1022);
+    EXPECT_TRUE(IsInf(exp(710.)));
+    EXPECT_TRUE(IsNaN(exp(std::numeric_limits<double>::quiet_NaN())));
+}
+
+TEST(FindInterval, SortedFloatLEAndSampleExponential) {
+    RNG rng(123, 456);
+    for (size_t n : {size_t(17), size_t(18), size_t(64), size_t(257), size_t(513)}) {
+        std::vector<Float> v(n);
+        Float cur = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i % 7 != 0 && i % 7 != 1)
+                cur += Float(0.25) + rng.Uniform<Float>();
+            v[i] = cur;
+        }
+        v[0] = 0;
+        for (size_t q = 0; q < 64; ++q) {
+            Float x = q == 0 ? Float(-1)
+                      : q == 1 ? v.back() + Float(1)
+                               : v[(q * 13) % n];
+            size_t ref = std::clamp<int>(std::upper_bound(v.begin(), v.end(), x) -
+                                         v.begin() - 1, 0, int(n) - 2);
+            size_t got = FindInterval(n, [&](size_t i) { return v[i] <= x; });
+            EXPECT_EQ(got, ref);
+        }
+        // Restrict the search to a subrange with repeated boundary values.
+        size_t lo = n / 4, hi = 3 * n / 4;
+        for (size_t q = lo; q <= hi; ++q) {
+            Float x = v[q];
+            auto end = std::upper_bound(v.begin() + lo, v.begin() + hi + 1, x);
+            size_t ref = end - v.begin() - 1;
+            size_t got = lo + FindInterval(hi - lo + 2,
+                                           [&](size_t i) { return v[lo + i] <= x; });
+            EXPECT_EQ(got, ref);
+        }
+    }
+
+    // Verify SampleExponential accuracy vs -log(1-u)/rate
+    for (int i = 0; i < 4096; ++i) {
+        Float u = (i == 0) ? Float(0)
+                  : (i == 1) ? OneMinusEpsilon
+                             : rng.Uniform<Float>();
+        Float rate = Float(0.1) + Float(10) * rng.Uniform<Float>();
+        Float got = SampleExponential(u, rate);
+        // Form 1-u in binary64 so the reference retains small FP32 inputs.
+        Float ref = Float(-std::log(1.0 - double(u)) / double(rate));
+        EXPECT_TRUE(IsFinite(got));
+        if (ref == 0)
+            EXPECT_EQ(got, Float(0));
+        else
+            EXPECT_LE(std::abs(got - ref) / ref, Float(1e-6));
+    }
 }

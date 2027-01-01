@@ -691,3 +691,15 @@ TEST(Frame, FromLocalV4Order) {
     EXPECT_EQ(fb(w.z), 0x3db06b54u);
 }
 #endif
+
+TEST(Bounds3, ExtremeBoundingSphere) {
+    Float large = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    for (Float s : {Float(1), large, 1 / large}) {
+        Bounds3f bounds({-3 * s, -4 * s, 0}, {3 * s, 4 * s, 0});
+        Point3f center;
+        Float radius;
+        bounds.BoundingSphere(&center, &radius);
+        EXPECT_EQ(Point3f(0, 0, 0), center);
+        EXPECT_EQ(5, radius / s);
+    }
+}

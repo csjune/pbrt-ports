@@ -283,4 +283,206 @@ TEST(Ptex, ColorEncodingAndScale) {
     }
 }
 
+std::string OpenEXRPath(const char *name) {
+    std::string source(__FILE__);
+    return source.substr(0, source.find_last_of("/\\") + 1) +
+           "../ext/openexr/src/test/OpenEXRTest/" + name;
+}
+
+std::string CodecPath(const char *name) {
+    std::string source(__FILE__);
+    return source.substr(0, source.find_last_of("/\\") + 1) +
+           "../../../cs/tests/Pbrt.Tests/Data/" + name;
+}
+
+// CRC32 of the interleaved little-endian binary32 samples, in the
+// requested channel order, independent of the host byte order.
+uint32_t ChannelCRC(const Image &image, const ImageChannelDesc &desc) {
+    uint32_t crc = 0xffffffffu;
+    for (int y = 0; y < image.Resolution().y; ++y)
+        for (int x = 0; x < image.Resolution().x; ++x)
+            for (int c : desc.offset) {
+                crc ^= FloatToBits(float(image.GetChannel({x, y}, c)));
+                for (int bit = 0; bit < 32; ++bit)
+                    crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0u);
+            }
+    return ~crc;
+}
+
+TEST(ImageIO, Piz14ColorAndAlpha) {
+    auto path = OpenEXRPath("comp_piz.exr");
+    ASSERT_TRUE(FileExists(path));
+    Image image = Image::Read(path).image;
+    ASSERT_EQ(Point2i(587, 675), image.Resolution());
+    auto desc = image.GetChannelDesc({"R", "G", "B", "A"});
+    ASSERT_EQ(4u, desc.size());
+    // OpenEXR reference in interleaved RGBA order. The final PIZ block
+    // contains just three scanlines.
+    EXPECT_EQ(.0650634765625f, image.GetChannel({0, 0}, desc.offset[0]));
+    EXPECT_EQ(.0101165771484375f, image.GetChannel({586, 674}, desc.offset[2]));
+    EXPECT_EQ(1, image.GetChannel({586, 674}, desc.offset[3]));
+    EXPECT_EQ(0x3026f5e9u, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, Piz16FullRange) {
+    // More than 2^14 distinct half codes select the 16-bit wavelet.
+    auto path = CodecPath("piz16.exr");
+    ASSERT_TRUE(FileExists(path));
+    Image image = Image::Read(path).image;
+    ASSERT_EQ(Point2i(1024, 32), image.Resolution());
+    ASSERT_EQ(1, image.NChannels());
+    auto desc = image.GetChannelDesc({"Y"});
+    ASSERT_EQ(1u, desc.size());
+    for (int i = 0; i < 1024 * 32; ++i) {
+        Float value = image.GetChannel({i % 1024, i / 1024}, 0);
+        ASSERT_EQ(float(Half::FromBits(i % 18000)), value) << i;
+    }
+    EXPECT_EQ(0xac20d95au, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, QuadPtex) {
+    for (bool tiled : {false, true}) {
+        std::string path = PtexPath(tiled ? "quad-tiled.ptx" : "quad-filter.ptx");
+        ASSERT_TRUE(FileExists(path));
+        FloatPtexTexture texture(path, ColorEncoding::Linear, 1);
+        auto sample = [&](float u, float v, float du, float dv) {
+            TextureEvalContext ctx;
+            ctx.faceIndex = 0;
+            ctx.uv = Point2f(u, v);
+            ctx.dudx = du;
+            ctx.dvdy = dv;
+            ctx.dvdx = ctx.dudy = 0;
+            return texture.Evaluate(ctx);
+        };
+        // Regenerate with the bundled PtexFilter::f_bspline using
+        // filter->eval(&value, 0, 1, 0, u, v, du, 0, 0, dv).
+        if (tiled) {
+            EXPECT_EQ(sample(.25f, .25f, 0, 0), 0x1.7d55fcp-1f);
+            EXPECT_EQ(sample(.75f, .75f, .5f, 0), 0x1.02e954p-1f);
+            EXPECT_EQ(sample(.75f, .625f, 0, .5f), 0x1.243232p-1f);
+        } else {
+            EXPECT_EQ(sample(0, 0, 0, 0), 0x1.84679ep-9f);
+            EXPECT_EQ(sample(.375f, .375f, .5f, .5f), 0x1.a7e0c4p-3f);
+            EXPECT_EQ(sample(.375f, .375f, .7f, .85f), 0x1.e5742ap-3f);
+        }
+    }
+}
+
+TEST(ImageIO, TrianglePtex) {
+    auto path = PtexPath("triangle-filter.ptx");
+    ASSERT_TRUE(FileExists(path));
+    FloatPtexTexture texture(path, ColorEncoding::Linear, 1);
+    auto sample = [&](int face, float u, float v, float ux, float vx, float uy, float vy) {
+        TextureEvalContext ctx;
+        ctx.faceIndex = face;
+        ctx.uv = Point2f(u, v);
+        ctx.dudx = ux;
+        ctx.dvdx = vx;
+        ctx.dudy = uy;
+        ctx.dvdy = vy;
+        return texture.Evaluate(ctx);
+    };
+    // Regenerate the values with the bundled PtexFilter::f_bspline by calling
+    // filter->eval(&value, 0, 1, face, u, v, ux, vx, uy, vy) on this file.
+    EXPECT_NEAR(sample(0, .375f, .375f, 0, 0, 0, 0), .3948425651f, 2e-7f);
+    EXPECT_NEAR(sample(0, .375f, .375f, 1, 0, 0, 1), .5765912533f, 2e-7f);
+    EXPECT_NEAR(sample(0, .625f, .25f, .7f, .2f, -.25f, .15f), .5567013025f, 2e-7f);
+    EXPECT_NEAR(sample(0, .625f, .25f, .7f, -.2f, .25f, .15f), .5260953307f, 2e-7f);
+    EXPECT_NEAR(sample(1, .125f, .25f, 0, 0, 0, 0), .8173469901f, 2e-7f);
+    EXPECT_NEAR(sample(1, .75f, .125f, 0, 0, 0, 0), 231.f / 255.f, 2e-7f);
+}
+
+TEST(ImageIO, DwaaVersionedColorAndAlpha) {
+    // These two DWAA versions store the same high-dynamic-range image.
+    // A different inverse DCT order changes B(107,89) from 348 to 346.5.
+    for (auto name : {"comp_dwaa_v1.exr", "comp_dwaa_v2.exr"}) {
+        auto path = OpenEXRPath(name);
+        ASSERT_TRUE(FileExists(path));
+        auto image = Image::Read(path).image;
+        ASSERT_EQ(Point2i(587, 675), image.Resolution());
+        ASSERT_EQ(PixelFormat::Half, image.Format());
+        auto desc = image.GetChannelDesc({"R", "G", "B", "A"});
+        ASSERT_EQ(4u, desc.size());
+        EXPECT_EQ(348, image.GetChannel({107, 89}, desc.offset[2]));
+        EXPECT_EQ(0xf22315adu, ChannelCRC(image, desc));
+    }
+}
+
+// Reference values from OpenEXR 3.5.2 with separate channels. The CRCs
+// include every pixel, including incomplete blocks and signed zeros.
+TEST(ImageIO, DwaaColorAlphaAndAuxiliaryChannel) {
+    auto path = CodecPath("dwaa-rgba.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto image = Image::Read(path).image;
+    ASSERT_EQ(Point2i(37, 29), image.Resolution());
+    ASSERT_EQ(PixelFormat::Half, image.Format());
+    auto desc = image.GetChannelDesc({"A", "B", "G", "N.X", "R"});
+    ASSERT_EQ(5u, desc.size());
+    // RLE alpha and ZIP normal data alongside the three color channels.
+    auto values = image.GetChannels({25, 2}, desc);
+    EXPECT_EQ(.25f, values[0]);
+    EXPECT_EQ(.7348633f, values[3]);
+    EXPECT_EQ(.123168945f, values[4]);
+    EXPECT_EQ(0x1b73970eu, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, DwaaTiledLayers) {
+    auto path = CodecPath("dwaa-tiled-layers.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto result = Image::Read(path);
+    const Image &image = result.image;
+    ASSERT_EQ(Point2i(45, 33), image.Resolution());
+    ASSERT_TRUE(result.metadata.pixelBounds.has_value());
+    EXPECT_EQ(Bounds2i({-5, 7}, {40, 40}), *result.metadata.pixelBounds);
+    auto desc = image.GetChannelDesc({"diffuse.B", "diffuse.G", "diffuse.R",
+                                      "specular.B", "specular.G", "specular.R"});
+    ASSERT_EQ(6u, desc.size());
+    auto values = image.GetChannels({9, 2}, desc);
+    EXPECT_EQ(.548828125f, values[0]);
+    EXPECT_EQ(4.5390625f, values[5]);
+    EXPECT_EQ(0x059a31f0u, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, DwabFloatLuminance) {
+    auto path = CodecPath("dwab-y.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto image = Image::Read(path).image;
+    ASSERT_EQ(Point2i(70, 40), image.Resolution());
+    ASSERT_EQ(PixelFormat::Float, image.Format());
+    auto desc = image.GetChannelDesc({"Y"});
+    ASSERT_EQ(1u, desc.size());
+    EXPECT_EQ(.75f, image.GetChannel({0, 0}, 0));
+    EXPECT_EQ(44.25f, image.GetChannel({29, 1}, 0));
+    EXPECT_EQ(0x595554d7u, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, MultipartFirstImage) {
+    auto path = CodecPath("multipart.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto result = Image::Read(path);
+    const Image &image = result.image;
+    ASSERT_EQ(Point2i(300, 20), image.Resolution());
+    EXPECT_EQ("beauty", result.metadata.strings["name"]);
+    auto desc = image.GetChannelDesc({"B", "G", "R"});
+    ASSERT_EQ(3u, desc.size());
+    EXPECT_EQ(.65966797f, image.GetChannel({99, 0}, desc.offset[0]));
+    EXPECT_EQ(0xc8a8f0bdu, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, B44PerceptuallyLinear) {
+    // Only red and blue have the pLinear flag set.
+    auto path = CodecPath("b44-plinear.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto image = Image::Read(path).image;
+    ASSERT_EQ(Point2i(17, 9), image.Resolution());
+    ASSERT_EQ(PixelFormat::Half, image.Format());
+    auto desc = image.GetChannelDesc({"B", "G", "R"});
+    ASSERT_EQ(3u, desc.size());
+    auto values = image.GetChannels({5, 2}, desc);
+    EXPECT_EQ(6.0390625f, values[0]);
+    EXPECT_EQ(27.828125f, values[1]);
+    EXPECT_EQ(7.734375f, values[2]);
+    EXPECT_EQ(0xa734855du, ChannelCRC(image, desc));
+}
+
 }  // namespace

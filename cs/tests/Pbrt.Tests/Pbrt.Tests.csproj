@@ -19,12 +19,16 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
-  <!-- Generated images and shared OpenEXR and measured material fixtures. -->
+  <!-- Generated images and shared OpenEXR, Ptex and measured material fixtures. -->
   <ItemGroup>
     <None Include="Data\*.exr" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\..\ll\tests\data\comp_piz.exr;
                    ..\..\..\ll\tests\data\comp_dwaa_v1.exr;
                    ..\..\..\ll\tests\data\comp_dwaa_v2.exr;
+                   ..\..\..\ll\tests\data\triangle-filter.ptx;
+                   ..\..\..\ll\tests\data\quad-filter.ptx;
+                   ..\..\..\ll\tests\data\quad-tiled.ptx;
+                   ..\..\..\ll\tests\data\rgb-filter.ptx;
                    ..\..\..\ll\tests\data\measured.bsdf"
           Link="Data\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

@@ -606,9 +606,12 @@ def main() -> int:
     if 'pbrt_test' in selected:
         data_dir = out_dir / 'testdata'
         data_dir.mkdir(exist_ok=True)
-        for filename in ('triangle-filter.ptx', 'quad-filter.ptx', 'rgb-filter.ptx', 'comp_piz.exr'):
+        for filename in ('triangle-filter.ptx', 'quad-filter.ptx', 'rgb-filter.ptx',
+                         'comp_piz.exr', 'comp_dwaa_v1.exr', 'comp_dwaa_v2.exr'):
             shutil.copyfile(ROOT.parent / 'll/tests/data' / filename, data_dir / filename)
-        shutil.copyfile(ROOT.parent / 'cs/tests/Pbrt.Tests/Data/piz16.exr', data_dir / 'piz16.exr')
+        for filename in ('piz16.exr', 'dwaa-rgba.exr', 'dwaa-tiled-layers.exr',
+                         'dwab-y.exr', 'multipart.exr', 'b44-plinear.exr'):
+            shutil.copyfile(ROOT.parent / 'cs/tests/Pbrt.Tests/Data' / filename, data_dir / filename)
 
     if args.test:
         for name in TESTS:

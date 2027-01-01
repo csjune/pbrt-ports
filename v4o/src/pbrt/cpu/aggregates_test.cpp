@@ -920,3 +920,139 @@ TEST(BVHAggregate, SmallAdjacentTriangles) {
         }
     }
 }
+
+TEST(BVHAggregate, LargeCoincidentLeafKeepsLastFace) {
+    // The root swaps the first and last elements. All 65534 faces
+    // in the right child then have one centroid and must stay one leaf.
+    TriangleMesh mesh(
+        Transform(), false, {0, 1, 2, 3, 4, 5, 3, 4, 5},
+        {{-1, -1, 4}, {1, -1, 4}, {0, 2, 4}, {9, -1, 4}, {11, -1, 4}, {10, 2, 4}}, {}, {},
+        {}, {1, 2, 3}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive left(tris[0], nullptr), right(tris[1], nullptr), last(tris[2], nullptr);
+    std::vector<Primitive> prims(65536, &right);
+    prims[0] = &last;
+    prims[1] = prims.back() = &left;
+    BVHAggregate bvh(std::move(prims), 1);
+    for (int sign : {-1, 1}) {
+        Ray ray(Point3f(10 - sign, 0, 0), Vector3f(sign * .25f, 0, 1));
+        auto hit = bvh.Intersect(ray, 4);
+        ASSERT_TRUE(hit.has_value());
+        EXPECT_EQ(3, hit->intr.faceIndex);
+    }
+}
+
+TEST(BVHAggregate, OverflowingSplitCosts) {
+    // Distinct, finite bounds with unrepresentable surface areas. Building
+    // the hierarchy must still terminate and retain the ordinary marker.
+    const Float s = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    TriangleMesh mesh(Transform(), false, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+                      {{-1, -1, 2}, {1, -1, 2}, {0, 1, 2},
+                       {s, 0, 2}, {2 * s, 0, 2}, {s, s, 2},
+                       {3 * s, 0, 2}, {4 * s, 0, 2}, {3 * s, s, 2},
+                       {5 * s, 0, 2}, {6 * s, 0, 2}, {5 * s, s, 2}},
+                      {}, {}, {}, {}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive a(tris[0], nullptr), b(tris[1], nullptr);
+    SimplePrimitive c(tris[2], nullptr), d(tris[3], nullptr);
+    Ray ray({0, 0, 0}, {0, 0, 1});
+    for (auto method : {BVHAggregate::SplitMethod::SAH, BVHAggregate::SplitMethod::HLBVH}) {
+        BVHAggregate bvh({&a, &b, &c, &d}, 1, method);
+        auto hit = bvh.Intersect(ray, 3);
+        EXPECT_TRUE(bool(hit));
+        if (hit)
+            EXPECT_EQ(2, hit->tHit);
+        EXPECT_TRUE(bvh.IntersectP(ray, 3));
+        EXPECT_FALSE(bvh.IntersectP(ray, 1));
+    }
+}
+
+TEST(BVHAggregate, ExtremeTriangleCoordinates) {
+    Float large = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    for (Float s : {Float(1), large, 1 / large}) {
+        // Vary the transverse scales together and independently.
+        for (Float z : {Float(1), s}) {
+            TriangleMesh mesh(Transform(), false, {0, 1, 2},
+                              {{-s, 2 * s, -z}, {s, 2 * s, -z}, {0, 2 * s, z}},
+                              {}, {}, {}, {}, Allocator());
+            auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+            SimplePrimitive tri(tris[0], nullptr);
+            BVHAggregate bvh({&tri});
+            FloatConstantTexture mask(1);
+            GeometricPrimitive masked(tris[0], nullptr, nullptr, {}, &mask);
+            BVHAggregate alpha({&masked});
+            Ray ray({0, 0, 0}, {0, s, 0});
+            for (Primitive prim : {Primitive(&tri), Primitive(&bvh), Primitive(&alpha)}) {
+                EXPECT_FALSE(prim.IntersectP(ray, 1));
+                EXPECT_FALSE(prim.IntersectP(Ray({2 * s, 0, 0}, ray.d), 3));
+                EXPECT_TRUE(prim.IntersectP(ray, 3));
+                auto hit = prim.Intersect(ray, 3);
+                ASSERT_TRUE(hit.has_value());
+                EXPECT_EQ(2, hit->tHit);
+                EXPECT_EQ(Normal3f(0, -1, 0), hit->intr.n);
+                EXPECT_EQ(hit->intr.n, hit->intr.shading.n);
+            }
+        }
+    }
+}
+
+TEST(BVHAggregate, TinyObliqueTarget) {
+    // Translation erases the transverse width at the two smaller scales.
+    int power = sizeof(Float) == 4 ? 22 : 51;
+    for (int extra : {0, 4, 32}) {
+        Float h = std::ldexp(Float(1), -power - extra);
+        Point3f a(-h, -h, 2), b(h, -h, 2), c(0, h, 2);
+        Ray ray({0, -1, 0}, {0, 1, 2});
+        auto hit = IntersectTriangle(ray, 1, a, b, c);
+        ASSERT_TRUE(hit.has_value());
+        EXPECT_EQ(1, hit->t);
+        EXPECT_EQ(.5f, hit->b2);
+        EXPECT_FALSE(IntersectTriangle(ray, 2, Point3f(-h, h, 2), Point3f(h, h, 2),
+                                       Point3f(0, 2 * h, 2)));
+        TriangleMesh mesh(Transform(), false, {0, 1, 2}, {a, b, c}, {}, {}, {}, {}, Allocator());
+        auto triangles = Triangle::CreateTriangles(&mesh, Allocator());
+        SimplePrimitive plain(triangles[0], nullptr);
+        FloatConstantTexture mask(1);
+        GeometricPrimitive alpha(triangles[0], nullptr, nullptr, {}, &mask);
+        for (Primitive prim : {Primitive(&plain), Primitive(&alpha)}) {
+            BVHAggregate bvh({prim});
+            EXPECT_TRUE(bvh.IntersectP(ray, 1));
+            EXPECT_FALSE(bvh.IntersectP(ray, NextFloatDown(Float(1))));
+            EXPECT_FALSE(bvh.IntersectP(Ray({h, -1, 0}, ray.d), 1));
+            auto si = bvh.Intersect(ray, 1);
+            ASSERT_TRUE(si.has_value());
+            EXPECT_EQ(1, si->tHit);
+        }
+    }
+}
+
+TEST(BVHAggregate, SharedEdgeSplitOrder) {
+    // The first two faces share only a diagonal. Off-axis faces force the
+    // equal-count split and the kd-tree edge sort past their small ranges.
+    std::vector<Point3f> points = {{-1, -1, 4}, {1, -1, 4}, {1, 1, 4}, {-1, 1, 4}};
+    std::vector<int> indices = {0, 1, 2, 0, 2, 3};
+    for (int x = 4; x <= 10; ++x) {
+        for (int d = -1; d <= 1; ++d) {
+            indices.push_back(int(points.size()));
+            points.emplace_back(x + d, d == 0 ? 1 : -1, 4);
+        }
+    }
+    TriangleMesh mesh(Transform(), false, indices, points, {}, {}, {},
+                      {1, 2, 3, 4, 5, 6, 7, 8, 9}, Allocator());
+    auto triangles = Triangle::CreateTriangles(&mesh, Allocator());
+    std::vector<SimplePrimitive> storage;
+    for (Shape s : triangles) storage.emplace_back(s, nullptr);
+    std::vector<Primitive> prims;
+    for (auto &p : storage) prims.push_back(&p);
+    BVHAggregate bvh({prims[0], prims[1], prims[2], prims[3]}, 1,
+                     BVHAggregate::SplitMethod::EqualCounts);
+    KdTreeAggregate kd(prims);
+    for (Primitive tree : {Primitive(&bvh), Primitive(&kd)}) {
+        for (Float x : {-.25f, 0.f, .25f}) {
+            auto hit = tree.Intersect(Ray({x, 0, 0}, {0, 0, 1}), Infinity);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(4, hit->tHit);
+            EXPECT_EQ(x < 0 ? 2 : 1, hit->intr.faceIndex);
+        }
+    }
+}

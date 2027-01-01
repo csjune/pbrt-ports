@@ -743,6 +743,155 @@ Float CenterAvgG(const Image &img, int r = 2) {
 
 }  // namespace
 
+namespace {
+
+// A convex sphere under a constant environment receives the same incident
+// radiance over its entire upper hemisphere. The central 4x4 pixels lie
+// within the silhouette. The corners sample the environment directly.
+const char *diffuseSphereMaterial =
+    R"(Material "diffuse" "spectrum reflectance" [300 .5 800 .5])";
+
+Image RenderFurnace(const char *integrator, const char *material,
+                    bool wavefront = false) {
+    std::string scene = R"(
+        LookAt 0 0 -3  0 0 0  0 1 0
+        Camera "perspective" "float fov" 90
+        Sampler "independent" "integer pixelsamples" 512
+        Film "rgb" "integer xresolution" 16 "integer yresolution" 16
+             "string filename" "$OUT$" "bool savefp16" false "string sensor" "cie1931"
+        PixelFilter "box"
+        Integrator )";
+    scene += integrator;
+    scene += R"(
+        WorldBegin
+        LightSource "infinite" "spectrum L" [300 1 800 1]
+    )";
+    scene += material;
+    scene += R"(
+        Shape "sphere" "float radius" 1
+    )";
+    return RenderTestScene(scene, inTestDir("sphere-furnace.exr"), wavefront);
+}
+
+TEST(Integrator, DiffuseFurnace) {
+    for (const char *integrator : {
+             R"("randomwalk")", R"("simplepath")",
+             R"("simplepath" "bool samplelights" false)",
+             R"("simplepath" "bool samplebsdf" false)",
+             R"("simplepath" "bool samplelights" false "bool samplebsdf" false)",
+             R"("path" "integer maxdepth" 5)", R"("path" "string lightsampler" "uniform")",
+             R"("volpath")", R"("volpath" "bool regularize" true)",
+             R"("bdpt")", R"("bdpt" "integer maxdepth" 2)"}) {
+        Image image = RenderFurnace(integrator, diffuseSphereMaterial);
+        ASSERT_EQ(Point2i(16, 16), image.Resolution());
+        Float sky = image.GetChannel({0, 0}, 1);
+        ASSERT_GT(sky, 0);
+        EXPECT_NEAR(.5, CenterAvgG(image) / sky, .04) << integrator;
+    }
+}
+
+TEST(Integrator, LightPathDirectEnvironmentAndReflectedRadiance) {
+    Image reference = RenderFurnace(R"("path")", diffuseSphereMaterial);
+    Image image = RenderFurnace(R"("lightpath")", diffuseSphereMaterial);
+    ASSERT_GT(CenterAvgG(reference), 0);
+    EXPECT_NEAR(1, CenterAvgG(image) / CenterAvgG(reference), .1);
+    for (int y : {0, 15})
+        for (int x : {0, 15}) {
+            EXPECT_GT(reference.GetChannel({x, y}, 1), 0);
+            for (int c = 0; c < 3; ++c)
+                EXPECT_EQ(reference.GetChannel({x, y}, c), image.GetChannel({x, y}, c));
+        }
+}
+
+TEST(Integrator, UnoccludedAmbientOcclusion) {
+    Image image = RenderFurnace(R"("ambientocclusion")", R"(Material "diffuse")");
+    EXPECT_NEAR(1, CenterAvgG(image), .05);
+    EXPECT_EQ(0, image.GetChannel({0, 0}, 1));
+}
+
+TEST(Integrator, ScatteringFurnace) {
+    // A nonabsorbing volume in an isotropic light field preserves radiance.
+    const char *homogeneous = R"(
+        MakeNamedMedium "m" "string type" "homogeneous"
+            "spectrum sigma_a" [300 0 800 0] "spectrum sigma_s" [300 2 800 2]
+        MediumInterface "m" "" Material "interface")";
+    const char *cloud = R"(
+        MakeNamedMedium "m" "string type" "cloud"
+            "point3 p0" [-1 -1 -1] "point3 p1" [1 1 1] "float g" .5
+            "spectrum sigma_a" [300 0 800 0] "spectrum sigma_s" [300 2 800 2]
+        MediumInterface "m" "" Material "interface")";
+    const char *grid = R"(
+        MakeNamedMedium "m" "string type" "uniformgrid"
+            "float density" [.2 1 .5 .8] "integer nx" 2 "integer ny" 2 "integer nz" 1
+            "point3 p0" [-1 -1 -1] "point3 p1" [1 1 1] "float g" -.3
+            "spectrum sigma_a" [300 0 800 0] "spectrum sigma_s" [300 2 800 2]
+        MediumInterface "m" "" Material "interface")";
+    for (bool simple : {false, true}) {
+        const char *integrator = simple ? R"("simplevolpath" "integer maxdepth" 100)"
+                                        : R"("volpath" "integer maxdepth" 100)";
+        Image reference = RenderFurnace(integrator, R"(Material "interface")");
+        ASSERT_GT(CenterAvgG(reference), 0);
+        for (const char *medium : {homogeneous, simple ? grid : cloud}) {
+            Image image = RenderFurnace(integrator, medium);
+            EXPECT_NEAR(1, CenterAvgG(image) / CenterAvgG(reference), .04)
+                << integrator << " " << medium;
+        }
+    }
+}
+
+TEST(Integrator, AbsorbingSphereChordTransmittance) {
+    const char *medium = R"(
+        MakeNamedMedium "m" "string type" "homogeneous"
+            "spectrum sigma_a" [300 .5 800 .5] "spectrum sigma_s" [300 0 800 0]
+        MediumInterface "m" "" Material "interface")";
+    Image image = RenderFurnace(R"("volpath")", medium);
+    Image reference = RenderFurnace(R"("volpath")", R"(Material "interface")");
+
+    // Independently integrate exp(-sigma_a * chord length) over the
+    // central 2x2 film pixels. The camera is three radii from the origin.
+    constexpr int n = 200;
+    double expected = 0;
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            double sx = -.125 + .25 * (x + .5) / n, sy = -.125 + .25 * (y + .5) / n;
+            double r2 = sx * sx + sy * sy;
+            double distance2 = 9 * r2 / (1 + r2);
+            expected += std::exp(-std::sqrt(1 - distance2));
+        }
+    ASSERT_GT(CenterAvgG(reference, 1), 0);
+    EXPECT_NEAR(expected / (n * n), CenterAvgG(image, 1) / CenterAvgG(reference, 1), .02);
+}
+
+TEST(Wavefront, FurnaceMaterialAndMedium) {
+    const char *coated =
+        R"(Material "coateddiffuse" "spectrum reflectance" [300 .5 800 .5] "float roughness" .3)";
+    const char *subsurface =
+        R"(Material "subsurface" "spectrum reflectance" [300 .5 800 .5] "float eta" 1)";
+    const char *scattering = R"(
+        MakeNamedMedium "m" "string type" "homogeneous" "float g" .5
+            "spectrum sigma_a" [300 0 800 0] "spectrum sigma_s" [300 2 800 2]
+        MediumInterface "m" "" Material "interface")";
+    const char *integrator = R"("volpath" "integer maxdepth" 100)";
+    for (const char *material : {diffuseSphereMaterial, coated, scattering, subsurface}) {
+        Image image = RenderFurnace(integrator, material, true);
+        Float sky = image.GetChannel({0, 0}, 1);
+        ASSERT_GT(sky, 0);
+        Float ratio = CenterAvgG(image) / sky;
+        if (material == diffuseSphereMaterial || material == scattering)
+            EXPECT_NEAR(material == scattering ? 1 : .5, ratio, .04);
+        else {
+            EXPECT_GT(ratio, .1);
+            EXPECT_LT(ratio, 1.04);
+        }
+        if (material != subsurface) {
+            Image reference = RenderFurnace(integrator, material);
+            EXPECT_NEAR(CenterAvgG(reference), CenterAvgG(image), .02);
+        }
+    }
+}
+
+}  // namespace
+
 TEST(SPPM, ReflectedSpotFlux) {
     const std::string path = inTestDir("sppm-reflected-spot.exr");
     ASSERT_FALSE(FileExists(path));
@@ -952,6 +1101,125 @@ Shape "trianglemesh" "point3 P" [-1 -1 1  1 -1 1  1 1 1  -1 1 1]
             Float value = main.GetChannel({x, 0}, c);
             EXPECT_NEAR(sum, value, 1e-6f * std::max<Float>(1, std::abs(value)));
         }
+}
+
+TEST(Wavefront, Skin1ProbeAndExit) {
+    // The key light is behind the principal part of the visible hemisphere.
+    // The CPU reference includes the BSSRDF probe, the randomly selected
+    // exit point and the direct and indirect contributions at that point.
+    const std::string scene = R"(
+Integrator "volpath" "integer maxdepth" 5
+Sampler "zsobol" "integer pixelsamples" 128
+PixelFilter "box" "float xradius" 0.5 "float yradius" 0.5
+Film "rgb" "integer xresolution" 64 "integer yresolution" 64 "string filename" "$OUT$"
+LookAt 0 0 -3.0  0 0 0  0 1 0
+Camera "perspective" "float fov" 45
+WorldBegin
+LightSource "infinite" "rgb L" [ 0.15 0.15 0.18 ]
+AttributeBegin
+  AreaLightSource "diffuse" "rgb L" [ 25 23 20 ]
+  Material "diffuse" "rgb reflectance" [ 0 0 0 ]
+  Shape "trianglemesh"
+    "point3 P" [ 1.6 1.5 -1.5  2.6 1.5 -1.5  2.6 2.5 -0.5  1.6 2.5 -0.5 ]
+    "integer indices" [ 0 1 2  0 2 3 ]
+AttributeEnd
+AttributeBegin
+  Material "subsurface" "string name" "Skin1" "float scale" 1.0 "float eta" 1.33 "float roughness" 0.05
+  Shape "sphere" "float radius" 1.0
+AttributeEnd
+)";
+    for (bool nonTiled : {false, true}) {
+        Image image = RenderTestScene(scene, inTestDir("skin1-probe.exr"), true, nonTiled);
+        ASSERT_EQ(Point2i(64, 64), image.Resolution());
+        auto rgb = image.GetChannelDesc({"R", "G", "B"});
+        ASSERT_EQ(3, rgb.size());
+        auto mean = image.Average(rgb);
+        const double expected[] = {.114796, .103854, .105334};
+        for (int c = 0; c < 3; ++c)
+            EXPECT_NEAR(expected[c], mean[c], .01 * expected[c]);
+    }
+}
+
+TEST(Wavefront, MultipleInfiniteLightsAndGBuffer) {
+    const std::string scene = R"(
+Integrator "volpath" "integer maxdepth" 4 "bool regularize" true
+Sampler "zsobol" "integer pixelsamples" 128
+PixelFilter "box" "float xradius" 0.5 "float yradius" 0.5
+Film "gbuffer" "integer xresolution" 64 "integer yresolution" 64 "string filename" "$OUT$"
+LookAt 0 0 -3.5  0 0 0  0 1 0
+Camera "perspective" "float fov" 45
+WorldBegin
+LightSource "infinite" "rgb L" [ 0.8 0.3 0.2 ]
+LightSource "infinite" "rgb L" [ 0.2 0.6 0.9 ]
+AttributeBegin
+  Material "diffuse" "rgb reflectance" [ 0.65 0.65 0.65 ]
+  Shape "sphere" "float radius" 0.9
+AttributeEnd
+)";
+    for (bool nonTiled : {false, true}) {
+        Image image = RenderTestScene(scene, inTestDir("multi-env-gbuffer.exr"), true, nonTiled);
+        ASSERT_EQ(Point2i(64, 64), image.Resolution());
+        auto rgb = image.GetChannelDesc({"R", "G", "B"});
+        auto albedo = image.GetChannelDesc({"Albedo.R", "Albedo.G", "Albedo.B"});
+        ASSERT_EQ(3, rgb.size());
+        ASSERT_EQ(3, albedo.size());
+        auto radiance = image.Average(rgb);
+        auto reflectance = image.Average(albedo);
+        const double expected[] = {.885984, .797305, .975047};
+        const double surface[] = {.210685, .210693, .210762};
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_NEAR(expected[c], radiance[c], .01 * expected[c]);
+            EXPECT_NEAR(surface[c], reflectance[c], .01 * surface[c]);
+        }
+        // The background contributes radiance, but no surface reflectance.
+        EXPECT_EQ(0, image.GetChannels({0, 0}, albedo).MaxValue());
+        EXPECT_GT(image.GetChannels({0, 0}, rgb).Average(), 0);
+        EXPECT_GT(image.GetChannels({32, 32}, albedo).Average(), .5f);
+    }
+}
+
+TEST(VolPath, Skin1ScaleAffectsOnlySubsurfaceTransport) {
+    auto render = [](const char *integrator, int scale) {
+        std::string scene = StringPrintf(R"(
+Integrator "%s" "integer maxdepth" 5
+Sampler "zsobol" "integer pixelsamples" 128
+PixelFilter "box" "float xradius" 0.5 "float yradius" 0.5
+Film "rgb" "integer xresolution" 40 "integer yresolution" 40 "string filename" "$OUT$"
+LookAt 0 0 -3.2   0 0 0   0 1 0
+Camera "perspective" "float fov" 42
+WorldBegin
+  AttributeBegin
+    AreaLightSource "diffuse" "rgb L" [ 18 18 18 ] "bool twosided" true
+    Material "diffuse" "rgb reflectance" [ 0 0 0 ]
+    Translate 2.2 1.2 1.0
+    Shape "sphere" "float radius" 0.6
+  AttributeEnd
+  LightSource "distant" "point3 from" [ -2 1 -1 ] "point3 to" [ 0 0 0 ] "rgb L" [ 1.6 1.6 1.6 ]
+  AttributeBegin
+    Material "subsurface" "string name" "Skin1" "float scale" %d "float eta" 1.33 "float roughness" 0.05
+    Shape "sphere" "float radius" 1.0
+  AttributeEnd
+)", integrator, scale);
+        return RenderTestScene(scene, inTestDir("skin1-scale.exr"), false);
+    };
+    // A surface-only path sees the identical dielectric interface.
+    Image thin = render("path", 1), thick = render("path", 10);
+    ASSERT_EQ(Point2i(40, 40), thin.Resolution());
+    ASSERT_EQ(thin.Resolution(), thick.Resolution());
+    auto rgb = thin.GetChannelDesc({"R", "G", "B"});
+    ASSERT_EQ(3, rgb.size());
+    EXPECT_EQ(0, thin.MSE(rgb, thick).MaxValue());
+    Image a = render("volpath", 1), b = render("volpath", 10);
+    ASSERT_EQ(thin.Resolution(), a.Resolution());
+    ASSERT_EQ(thin.Resolution(), b.Resolution());
+    auto x = a.Average(rgb), y = b.Average(rgb);
+    EXPECT_GT(y[0], y[1]);
+    EXPECT_GT(y[1], y[2]);
+    EXPECT_GT(y[2], .01f);
+    Float delta = 0;
+    for (int c = 0; c < 3; ++c)
+        delta += std::abs(x[c] - y[c]);
+    EXPECT_GT(delta, .01f * (y[0] + y[1] + y[2]));
 }
 
 TEST(Wavefront, ShadowWithoutSurfaces) {

@@ -1273,3 +1273,80 @@ TEST(Sphere, BoundaryMatchesFullInteraction) {
         }
     }
 }
+
+TEST(BilinearPatch, ParallelCoefficientsAndDeferredEps) {
+    // Warped saddle patch: z = u * v
+    Point3f p00(0, 0, 0), p10(1, 0, 0), p01(0, 1, 0), p11(1, 1, 1);
+    auto h = IntersectBilinearPatch(Ray(Point3f(0.5f, 0.5f, 2.f), Vector3f(0, 0, -1)),
+                                    10.f, p00, p10, p01, p11);
+    ASSERT_TRUE(bool(h));
+    EXPECT_NEAR(h->t, 1.75f, 1e-5f);
+    EXPECT_NEAR(h->uv.x, 0.5f, 1e-5f);
+    EXPECT_NEAR(h->uv.y, 0.5f, 1e-5f);
+
+    // Self-intersection rejection (origin on patch)
+    auto hSelf = IntersectBilinearPatch(
+        Ray(Point3f(0.5f, 0.5f, 0.25f), Vector3f(0, 0, -1)), 10.f, p00, p10, p01, p11);
+    EXPECT_FALSE(hSelf.has_value());
+
+    // Two-root grazing ray crossing both sheets of a warped patch
+    Point3f q00(0, 0, 0), q10(1, 0, 1), q01(0, 1, 1), q11(1, 1, 0);
+    Ray twoRootRay(Point3f(-0.2f, 0.5f, 0.3f), Normalize(Vector3f(1.f, 0.1f, 0.05f)));
+    auto h2 = IntersectBilinearPatch(twoRootRay, 10.f, q00, q10, q01, q11);
+    if (h2) {
+        EXPECT_GT(h2->t, 0.f);
+        EXPECT_GE(h2->uv.x, 0.f);
+        EXPECT_LE(h2->uv.x, 1.f);
+        EXPECT_GE(h2->uv.y, 0.f);
+        EXPECT_LE(h2->uv.y, 1.f);
+        Point3f pHit = (1 - h2->uv.x) * (1 - h2->uv.y) * q00 +
+                       h2->uv.x * (1 - h2->uv.y) * q10 +
+                       (1 - h2->uv.x) * h2->uv.y * q01 + h2->uv.x * h2->uv.y * q11;
+        EXPECT_NEAR(Distance(pHit, twoRootRay(h2->t)), 0.f, 1e-4f);
+    }
+}
+
+TEST(Curve, ExtremeControlPoints) {
+    Transform identity;
+    Float large = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    for (Float s : {Float(1), large, 1 / large}) {
+        Point3f cp[] = {{-3 * s, 2 * s, 0}, {-s, 2 * s, 0},
+                        {s, 2 * s, 0}, {3 * s, 2 * s, 0}};
+        Normal3f normals[] = {{0, -1, 0}, {0, -1, 0}};
+        Ray ray({0, 0, 0}, {0, s, 0});
+        for (CurveType type : {CurveType::Flat, CurveType::Cylinder, CurveType::Ribbon}) {
+            CurveCommon common({cp, 4}, s / 4, s / 4, type, {normals, 2}, &identity,
+                               &identity, false);
+            Curve curve(&common, 0, 1);
+            EXPECT_FALSE(curve.IntersectP(ray, 1));
+            EXPECT_FALSE(curve.IntersectP(Ray({0, 0, s / 4}, ray.d), 3));
+            EXPECT_TRUE(curve.IntersectP(ray, 3));
+            auto hit = curve.Intersect(ray, 3);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(2, hit->tHit);
+            EXPECT_EQ(Point2f(.5f, .5f), hit->intr.uv);
+            EXPECT_NEAR(1, LengthSquared(hit->intr.n), 1e-5f);
+            EXPECT_NEAR(1, LengthSquared(hit->intr.dpdv / (s / 4)), 1e-5f);
+        }
+    }
+}
+
+TEST(SurfaceInteraction, ExtremeTangentAspectRatio) {
+    // A shared scale for either entire vector or each coordinate alone
+    // would erase a component needed to compute the unit normal.
+    Float a = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    Float b = sizeof(Float) == 4 ? Float(0x1p40) : Float(0x1p280);
+    auto check = [](Vector3f x, Vector3f y, Vector3f expected) {
+        SurfaceInteraction si(Point3fi(Point3f(0, 0, 0)), {}, {0, 1, 0}, x, y, {}, {}, 0, false);
+        EXPECT_NEAR(0, Length(Vector3f(si.n) - Normalize(expected)), 1e-5f);
+        EXPECT_EQ(si.n, si.shading.n);
+    };
+    check({a, a, 1 / a}, {a, a, 2 / a}, {1, -1, 0});
+    Float q = (1 / a) / b;
+    check({b, b, 0}, {q, 0, q}, {1, -1, -1});
+    // The ordinary cross rounds to zero even with moderate per-axis maxima.
+    Float m = 0x1p-20f;
+    check({m, m, m}, {0, std::numeric_limits<Float>::denorm_min(), 0}, {-1, 0, 1});
+    EXPECT_EQ(Vector3f(0, 0, 0), CrossForDirection({a, a, q}, {2 * a, 2 * a, 2 * q}));
+    EXPECT_EQ(Vector3f(0, 0, 0), CrossForDirection({0, 0, 0}, {a, q, 0}));
+}

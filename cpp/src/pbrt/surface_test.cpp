@@ -327,4 +327,101 @@ TEST(ImageIO, Piz16FullRange) {
     EXPECT_EQ(0xac20d95au, ChannelCRC(image, desc));
 }
 
+std::string CodecPath(const char *name) {
+    return std::string("testdata/") + name;
+}
+
+TEST(ImageIO, DwaaVersionedColorAndAlpha) {
+    // These two DWAA versions store the same high-dynamic-range image.
+    // A different inverse DCT order changes B(107,89) from 348 to 346.5.
+    for (auto name : {"comp_dwaa_v1.exr", "comp_dwaa_v2.exr"}) {
+        auto path = CodecPath(name);
+        ASSERT_TRUE(FileExists(path));
+        auto image = Image::Read(path).image;
+        ASSERT_EQ(Point2i(587, 675), image.Resolution());
+        ASSERT_EQ(PixelFormat::Half, image.Format());
+        auto desc = image.GetChannelDesc({"R", "G", "B", "A"});
+        ASSERT_EQ(4u, desc.size());
+        EXPECT_EQ(348, image.GetChannel({107, 89}, desc.offset[2]));
+        EXPECT_EQ(0xf22315adu, ChannelCRC(image, desc));
+    }
+}
+
+// Reference values from OpenEXR 3.5.2 with separate channels. The CRCs
+// include every pixel, including incomplete blocks and signed zeros.
+TEST(ImageIO, DwaaColorAlphaAndAuxiliaryChannel) {
+    auto path = CodecPath("dwaa-rgba.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto image = Image::Read(path).image;
+    ASSERT_EQ(Point2i(37, 29), image.Resolution());
+    ASSERT_EQ(PixelFormat::Half, image.Format());
+    auto desc = image.GetChannelDesc({"A", "B", "G", "N.X", "R"});
+    ASSERT_EQ(5u, desc.size());
+    // RLE alpha and ZIP normal data alongside the three color channels.
+    auto values = image.GetChannels({25, 2}, desc);
+    EXPECT_EQ(.25f, values[0]);
+    EXPECT_EQ(.7348633f, values[3]);
+    EXPECT_EQ(.123168945f, values[4]);
+    EXPECT_EQ(0x1b73970eu, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, DwaaTiledLayers) {
+    auto path = CodecPath("dwaa-tiled-layers.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto result = Image::Read(path);
+    const Image &image = result.image;
+    ASSERT_EQ(Point2i(45, 33), image.Resolution());
+    ASSERT_TRUE(result.metadata.pixelBounds.has_value());
+    EXPECT_EQ(Bounds2i({-5, 7}, {40, 40}), *result.metadata.pixelBounds);
+    auto desc = image.GetChannelDesc({"diffuse.B", "diffuse.G", "diffuse.R",
+                                      "specular.B", "specular.G", "specular.R"});
+    ASSERT_EQ(6u, desc.size());
+    auto values = image.GetChannels({9, 2}, desc);
+    EXPECT_EQ(.548828125f, values[0]);
+    EXPECT_EQ(4.5390625f, values[5]);
+    EXPECT_EQ(0x059a31f0u, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, DwabFloatLuminance) {
+    auto path = CodecPath("dwab-y.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto image = Image::Read(path).image;
+    ASSERT_EQ(Point2i(70, 40), image.Resolution());
+    ASSERT_EQ(PixelFormat::Float, image.Format());
+    auto desc = image.GetChannelDesc({"Y"});
+    ASSERT_EQ(1u, desc.size());
+    EXPECT_EQ(.75f, image.GetChannel({0, 0}, 0));
+    EXPECT_EQ(44.25f, image.GetChannel({29, 1}, 0));
+    EXPECT_EQ(0x595554d7u, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, MultipartFirstImage) {
+    auto path = CodecPath("multipart.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto result = Image::Read(path);
+    const Image &image = result.image;
+    ASSERT_EQ(Point2i(300, 20), image.Resolution());
+    EXPECT_EQ("beauty", result.metadata.strings["name"]);
+    auto desc = image.GetChannelDesc({"B", "G", "R"});
+    ASSERT_EQ(3u, desc.size());
+    EXPECT_EQ(.65966797f, image.GetChannel({99, 0}, desc.offset[0]));
+    EXPECT_EQ(0xc8a8f0bdu, ChannelCRC(image, desc));
+}
+
+TEST(ImageIO, B44PerceptuallyLinear) {
+    // Only red and blue have the pLinear flag set.
+    auto path = CodecPath("b44-plinear.exr");
+    ASSERT_TRUE(FileExists(path));
+    auto image = Image::Read(path).image;
+    ASSERT_EQ(Point2i(17, 9), image.Resolution());
+    ASSERT_EQ(PixelFormat::Half, image.Format());
+    auto desc = image.GetChannelDesc({"B", "G", "R"});
+    ASSERT_EQ(3u, desc.size());
+    auto values = image.GetChannels({5, 2}, desc);
+    EXPECT_EQ(6.0390625f, values[0]);
+    EXPECT_EQ(27.828125f, values[1]);
+    EXPECT_EQ(7.734375f, values[2]);
+    EXPECT_EQ(0xa734855du, ChannelCRC(image, desc));
+}
+
 }  // namespace

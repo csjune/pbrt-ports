@@ -240,3 +240,52 @@ TEST(Transform, DirectionCrossAtExtremeScales) {
     check({0x1p-20f, 0x1p-20f, 0x1p-20f},
           {0, std::numeric_limits<Float>::denorm_min(), 0}, {-1, 0, 1});
 }
+
+TEST(Transform, PerspectiveScreenEdge) {
+    // MPFR references round Radians(fov) / 2, its tangent, and the
+    // reciprocal separately in Float. Adjacent slopes straddle the edge.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    constexpr Float fov = 144, slope = 0x1.89f188bdcd7adp+1,
+                    invSlope = 0x1.4cb7bfb4961b0p-2, inside = 0x1.fffffffffffffp-1;
+#else
+    constexpr Float fov = 90.012f, slope = 0x1.000dbcp+0f,
+                    invSlope = 0x1.ffe48ap-1f, inside = 0x1.fffffcp-1f;
+#endif
+    // These clip distances make the depth block and its inverse exact.
+    Transform screenFromCamera = Perspective(fov, 1, 2);
+    EXPECT_EQ(screenFromCamera.GetMatrix()[0][0], invSlope);
+    EXPECT_EQ(screenFromCamera.GetInverseMatrix()[1][1], slope);
+    Point3f edge = screenFromCamera(Point3f(-slope, slope, 1));
+    EXPECT_EQ(edge.x, -1);
+    EXPECT_EQ(edge.y, 1);
+    Point3f adjacent =
+        screenFromCamera(Point3f(NextFloatDown(slope), NextFloatUp(slope), 1));
+    EXPECT_EQ(adjacent.x, inside);
+    EXPECT_EQ(adjacent.y, NextFloatUp(Float(1)));
+}
+
+TEST(Transform, ReconstructExtremeInverse) {
+    Float a = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    Transform t = Translate({3, -2, 4});
+    Transform r(SquareMatrix<4>(1, 1, 0, 0, 1, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1));
+    for (Float s : {Float(1), a, 1 / a}) {
+        for (Transform d : {Scale(s, s, s), Scale(-s, s, s), Scale(s, 1 / s, 1 / s)}) {
+            for (Transform composed : {t * d, t * d * r, t * r * d}) {
+                // Scene parsing reconstructs a transform from its forward matrix.
+                Transform reconstructed(composed.GetMatrix());
+                EXPECT_EQ(composed.GetInverseMatrix(), reconstructed.GetInverseMatrix());
+            }
+        }
+    }
+}
+
+TEST(Transform, ReflectedExtremeScale) {
+    Float a = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    for (Float s : {Float(1), a, 1 / a}) {
+        EXPECT_FALSE(Scale(s, s, s).SwapsHandedness());
+        EXPECT_TRUE(Scale(-s, s, s).SwapsHandedness());
+        SquareMatrix<4> singular = Scale(s, s, s).GetMatrix();
+        singular[1][1] = 0;
+        EXPECT_FALSE(Inverse(singular).has_value());
+    }
+}

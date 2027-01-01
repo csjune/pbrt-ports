@@ -1030,6 +1030,42 @@ fn edge_counts(text: usize, triangles: i32, vertices: i32) {
     scene.scene_free(sc)
 }
 
+fn check_ply_input(text: usize, expected: bool) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let path = mem.literal("build/p7_source.pbrt")
+    scene.scene_init(sc)
+    p7_chk(scene_files.write_text(path, text) != 0)
+    p7_chk((parser.parse_scene_file(path, sc) != 0) == expected)
+    scene.scene_free(sc)
+    ffi.lml_fs_remove(path)
+}
+
+fn test_p7_ply_input_errors() {
+    p7_begin(mem.literal("phase7/ply_input_errors"))
+    let child = mem.literal("build/p7_child.pbrt")
+    let input = mem.literal("build/p7_input.ply")
+    let pair = mem.literal("WorldBegin\nInclude \"p7_child.pbrt\"\nShape \"plymesh\" \"string filename\" \"p7_input.ply\"\n")
+    let area = mem.literal("WorldBegin\nAreaLightSource \"diffuse\"\nInclude \"p7_child.pbrt\"\n")
+    p7_chk(scene_files.write_text(child, mem.literal("# Included geometry\n  Shape \"plymesh\" \"string filename\" \"p7_input.ply\"\n")) != 0)
+    check_ply_input(mem.literal("WorldBegin\nShape \"plymesh\"\n"), false)
+    check_ply_input(mem.literal("WorldBegin\nShape \"plymesh\" \"string filename\" \"p7_absent.ply\"\n"), false)
+    // A quad-only mesh succeeds without producing any triangle buffers.
+    let quad = mem.literal("ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 2\n1 0 2\n0 1 2\n1 1 2\n4 0 1 3 2\n")
+    p7_chk(scene_files.write_text(input, quad) != 0)
+    check_ply_input(pair, true)
+    check_ply_input(area, true)
+    // Truncate just the face. Both deferred and immediate reads must fail.
+    let short = mem.literal("ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 2\n1 0 2\n0 1 2\n1 1 2\n4 0 1\n")
+    p7_chk(scene_files.write_text(input, short) != 0)
+    check_ply_input(pair, false)
+    check_ply_input(area, false)
+    check_ply_input(mem.literal("WorldBegin\nTexture \"flat\" \"float\" \"constant\"\nShape \"plymesh\" \"string filename\" \"p7_input.ply\" \"texture displacement\" \"flat\"\n"), false)
+    check_ply_input(mem.literal("WorldBegin\nTexture \"flat\" \"float\" \"constant\"\nAreaLightSource \"diffuse\"\nShape \"plymesh\" \"string filename\" \"p7_input.ply\" \"texture displacement\" \"flat\"\n"), false)
+    ffi.lml_fs_remove(input)
+    ffi.lml_fs_remove(child)
+    p7_end()
+}
+
 fn test_p7_ply_edges() {
     p7_begin(mem.literal("phase7/ply_extreme_edges"))
     let path = mem.literal("build/p7_edge.ply")
@@ -2419,6 +2455,7 @@ pub fn test_phase7_all() {
     test_p7_trajectory()
     test_p7_mis_order()
     test_p7_balance()
+    test_p7_ply_input_errors()
     test_p7_ply_edges()
     test_p7_alpha_quadric()
     test_p7_emitter()

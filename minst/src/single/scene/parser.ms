@@ -618,6 +618,7 @@ fn ply_queue_push(ctx: usize, path_owned: usize, ctm: usize, proto: usize, mesh_
     let dst: usize = cur + cnt as i64 as usize * layout.DEFERRED_PLY_SIZE
     codec.write_lml_ply_tri_quad_mesh(dst + layout.DEFERRED_PLY_PENDING, rec.zero_lml_ply_tri_quad_mesh())
     mem.store_usize(dst + layout.DEFERRED_PLY_PATH, path_owned)
+    mem.store_usize(dst + layout.DEFERRED_PLY_LOCATION, 0)
     mem.copy(dst + layout.DEFERRED_PLY_CTM, ctm, layout.TRANSFORM_SIZE as i64 as usize)
     mem.store_usize(dst + layout.DEFERRED_PLY_PROTO, proto)
     mem.store_i32(dst + layout.DEFERRED_PLY_MESH_IDX, mesh_idx)
@@ -637,9 +638,9 @@ fn ply_queue_free(ctx: usize) {
     }
     var i: i32 = 0
     while !(i >= cnt) {
-        let epp: usize = (arr + i as i64 as usize * layout.DEFERRED_PLY_SIZE) + layout.DEFERRED_PLY_PATH
-        let epath: usize = mem.load_usize(epp)
-        ffi.lml_free(epath)
+        let e = arr + i as usize * layout.DEFERRED_PLY_SIZE
+        ffi.lml_free(mem.load_usize(e + layout.DEFERRED_PLY_PATH))
+        ffi.lml_free(mem.load_usize(e + layout.DEFERRED_PLY_LOCATION))
         let i1: i32 = i + 1
         i = i1
     }
@@ -657,6 +658,7 @@ fn load_ply_worker(start: i64, end: i64, tid: i32, job: usize) {
     var i: i64 = start
     while !(i >= end) {
         var visit_xform: bool = false
+        var pending = false
         let e: usize = entries + i as usize * layout.DEFERRED_PLY_SIZE
         let ctm: usize = e + layout.DEFERRED_PLY_CTM
         let ctm_m: usize = ctm + layout.TRANSFORM_MATRIX
@@ -675,6 +677,8 @@ fn load_ply_worker(start: i64, end: i64, tid: i32, job: usize) {
                 if nq == 0 {
                     visit_xform = take_triangles(tmp_mesh, tq)
                     ffi.lml_ply_triquad_free(tq)
+                } else {
+                    pending = true
                 }
             }
         }
@@ -852,20 +856,24 @@ fn load_ply_worker(start: i64, end: i64, tid: i32, job: usize) {
                 ffi.lml_free(pN_buf)
                 ffi.lml_free(pUV_buf)
                 ffi.lml_free(pI_buf)
+                mem.store_i32(sx_p, -1)
             }
+        } else if !pending {
+            // A negative flag reports failure to the serial merge, never from a worker.
+            mem.store_i32(sx_p, -1)
         }
         let i1: i64 = i + 1
         i = i1
     }
 }
 
-fn finalize_deferred_plys(ctx: usize) {
+fn finalize_deferred_plys(ctx: usize) -> bool {
     let job: usize = mem.stack(layout.PLY_JOB_CTX_SIZE, 8)
     let arr: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_PLY_QUEUE)
     let cnt: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_PLY)
     let no_a: bool = arr == 0
     if no_a || (cnt <= 0) {
-        return
+        return true
     }
     let sc: usize = mem.load_usize(ctx)
     mem.store_usize(job + layout.PLY_JOB_CTX_SCENE, sc)
@@ -878,11 +886,18 @@ fn finalize_deferred_plys(ctx: usize) {
         ffi.lml_parallel_for(0, cnt as i64, 1, mem.function(load_ply_worker), job)
         idx = 0
     }
+    // Report in input order. Finish the merge to consume pending quad buffers.
+    var all_loaded = true
     loop {
         let e: usize = arr + idx as u32 as i64 as usize * layout.DEFERRED_PLY_SIZE
         let tq: usize = e + layout.DEFERRED_PLY_PENDING
         let nq: i32 = mem.load_i32(tq + layout.LML_PLY_TRI_QUAD_MESH_N_QUADS)
-        if nq != 0 {
+        if mem.load_i32(e + layout.DEFERRED_PLY_FLAGS) < 0 {
+            directive_error(e + layout.DEFERRED_PLY_LOCATION, mem.literal("Cannot read PLY file "))
+            args_log.err_value(mem.load_usize(e + layout.DEFERRED_PLY_PATH))
+            args_log.err_value(mem.literal("\n"))
+            all_loaded = false
+        } else if nq != 0 {
             let pr: usize = mem.load_usize(e + layout.DEFERRED_PLY_PROTO)
             let mid: i32 = mem.load_i32(e + layout.DEFERRED_PLY_MESH_IDX)
             let is_proto: bool = pr != 0
@@ -897,6 +912,7 @@ fn finalize_deferred_plys(ctx: usize) {
         }
         idx = inc
     }
+    return all_loaded
 }
 
 fn mark_tex_id(used: usize, n_tex: i32, tid: i32) {
@@ -3985,13 +4001,13 @@ fn register_instance(ctx: usize, parent: usize, proto: usize, shape: bool) -> bo
     return true
 }
 
-fn handle_shape(ctx: usize, shape_type: usize, pl: usize, bad_map: usize) {
+fn handle_shape(ctx: usize, shape_type: usize, pl: usize, bad_resource: usize) {
     let ctm = mem.stack(layout.TRANSFORM_SIZE, 32)
     let st = cur_state(ctx)
     let start = st + layout.PBRT_GFX_STATE_TRANSFORM
     if !animated.differs(start, st + layout.PBRT_GFX_STATE_END_TRANSFORM) {
         render_object_transform(ctx, start, ctm)
-        handle_shape_at(ctx, shape_type, pl, ctm, bad_map)
+        handle_shape_at(ctx, shape_type, pl, ctm, bad_resource)
         return
     }
 
@@ -4004,11 +4020,11 @@ fn handle_shape(ctx: usize, shape_type: usize, pl: usize, bad_map: usize) {
     }
     mem.store_usize(slot, proto)
     linalg_shims.xform_identity(ctm)
-    handle_shape_at(ctx, shape_type, pl, ctm, bad_map)
+    handle_shape_at(ctx, shape_type, pl, ctm, bad_resource)
     mem.store_usize(slot, parent)
 }
 
-fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_map: usize) {
+fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_resource: usize) {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     let shape: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 16)
     let tq: usize = mem.stack(layout.LML_PLY_TRI_QUAD_MESH_SIZE, 8)
@@ -4282,12 +4298,14 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_map
             }
             mem.fill(mesh, 0, msz as usize)
             let fn_value: usize = lexer.pl_get_str(pl, mem.literal("filename"), 0)
-            if fn_value == 0 {
+            if fn_value == 0 || mem.load_u8(fn_value) == 0 {
+                mem.store_usize(bad_resource, mem.literal("<missing filename>"))
                 return
             }
             let cdir: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
             let full: usize = resolve_input(cdir, fn_value)
             if full == 0 {
+                mem.store_usize(bad_resource, fn_value)
                 return
             }
             if !is_al_st {
@@ -4322,6 +4340,7 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_map
                     }
                 }
                 ffi.lml_free(full)
+                mem.store_usize(bad_resource, fn_value)
                 return
             }
             let sp_dtid: i32 = lookup_shape_disp(ctx, pl, disp_el)
@@ -4337,12 +4356,14 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_map
                 let loaded = read_displaced_ply(full, mesh)
                 ffi.lml_free(full)
                 if !loaded {
+                    mem.store_usize(bad_resource, fn_value)
                     return
                 }
             } else {
                 let valid = read_ply_faces(full, tq, false)
                 ffi.lml_free(full)
                 if !valid {
+                    mem.store_usize(bad_resource, fn_value)
                     return
                 }
                 let sp_tri: bool = install_ply(ctx, 0, ctm, mesh, tq, true)
@@ -4360,6 +4381,7 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_map
                 ffi.lml_free(pN_buf)
                 ffi.lml_free(pUV_buf)
                 ffi.lml_free(pI_buf)
+                mem.store_usize(bad_resource, fn_value)
                 return
             }
             set_face_map_flag(mesh_at(sc, cp_sh, mid_ply), shapes_ext.tri_has_faces(mesh))
@@ -4632,7 +4654,7 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_map
                 if filename != 0 && mem.load_u8(filename) != 0 {
                     distribution = read_patch_distribution(ctx, filename)
                     if distribution == 0 {
-                        mem.store_usize(bad_map, filename)
+                        mem.store_usize(bad_resource, filename)
                         return
                     }
                 }
@@ -6565,11 +6587,24 @@ fn keep_integrator(sc: usize, kind: i32, name: usize, pl: usize) -> bool {
 // The lexer has consumed the directive. Save its source prefix before
 // leaving this input stream, including when it belongs to a nested file.
 fn keep_directive_location(slot: usize, path: usize, lex: usize, length: i64) -> bool {
+    let cursor = mem.stack(24, 8)
+    init_location_cursor(cursor)
+    return keep_directive_location_from(slot, path, lex, length, cursor)
+}
+
+// A file-local cursor keeps the work linear even with thousands of queued PLYs.
+fn init_location_cursor(cursor: usize) {
+    mem.store_i64(cursor, 0)
+    mem.store_i64(cursor + 8, 1)
+    mem.store_i64(cursor + 16, 1)
+}
+
+fn keep_directive_location_from(slot: usize, path: usize, lex: usize, length: i64, cursor: usize) -> bool {
     let source = mem.load_usize(lex + layout.PBRT_LEX_BUFFER)
     let start = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - length
-    var line: i64 = 1
-    var column: i64 = 1
-    var i: i64 = 0
+    var line = mem.load_i64(cursor + 8)
+    var column = mem.load_i64(cursor + 16)
+    var i = mem.load_i64(cursor)
     while i < start {
         if mem.load_u8(source + i as usize) == 10 {
             line = line + 1
@@ -6579,6 +6614,9 @@ fn keep_directive_location(slot: usize, path: usize, lex: usize, length: i64) ->
         }
         i = i + 1
     }
+    mem.store_i64(cursor, i)
+    mem.store_i64(cursor + 8, line)
+    mem.store_i64(cursor + 16, column)
     let buf = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
     ffi.lml_buf_init(buf)
     let name = ffi.lml_buf_push_cstr(buf, path)
@@ -6666,7 +6704,9 @@ fn parse_accelerator(sc: usize, name: usize, pl: usize) -> bool {
 }
 
 fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
-    let bad_map = mem.stack(8, 8)
+    let bad_resource = mem.stack(8, 8)
+    let ply_cursor = mem.stack(24, 8)
+    init_location_cursor(ply_cursor)
     let shape_location = mem.stack(8, 8)
     let imp_saved_st: usize = mem.stack(layout.PBRT_GFX_STATE_SIZE, 16)
     let opt_iv: usize = mem.stack(8, 8)
@@ -6778,20 +6818,31 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 let sh_s: usize = consume_string_arena(lex, arena)
                                 parse_params(ctx, lex, pl, arena)
                                 if sh_s != 0 {
-                                    mem.store_usize(bad_map, 0)
-                                    handle_shape(ctx, sh_s, pl, bad_map)
-                                    let failed_name = mem.load_usize(bad_map)
+                                    mem.store_usize(bad_resource, 0)
+                                    let before = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_PLY)
+                                    handle_shape(ctx, sh_s, pl, bad_resource)
+                                    let length = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - shape_start
+                                    let failed_name = mem.load_usize(bad_resource)
                                     if failed_name != 0 {
                                         mem.store_usize(shape_location, 0)
-                                        let length = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - shape_start
-                                        if keep_directive_location(shape_location, path, lex, length) {
-                                            directive_error(shape_location, mem.literal("Cannot read bilinearmesh emissionfilename "))
-                                            ffi.lml_free(mem.load_usize(shape_location))
-                                        }
+                                        keep_directive_location(shape_location, path, lex, length)
+                                        let is_ply = ffi.lml_str_eq(sh_s, mem.literal("plymesh")) != 0
+                                        let message = if is_ply { mem.literal("Cannot read PLY file ") } else { mem.literal("Cannot read bilinearmesh emissionfilename ") }
+                                        directive_error(shape_location, message)
+                                        ffi.lml_free(mem.load_usize(shape_location))
                                         args_log.err_value(failed_name)
                                         args_log.err_value(mem.literal("\n"))
                                         exit_tok_loop = 1
                                         break
+                                    }
+                                    if mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_PLY) > before {
+                                        // Save the location before returning from a nested Include or Import.
+                                        let queue = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_PLY_QUEUE)
+                                        let slot = queue + before as usize * layout.DEFERRED_PLY_SIZE + layout.DEFERRED_PLY_LOCATION
+                                        if !keep_directive_location_from(slot, path, lex, length, ply_cursor) {
+                                            exit_tok_loop = 1
+                                            break
+                                        }
                                     }
                                     visit_reset_arena = true
                                 } else {
@@ -7922,14 +7973,12 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
     var parsed: i32 = 0
     if final_ok != 0 {
         resolve_seeds(ctx, scene_2)
-        finalize_deferred_plys(ctx)
-        finalize_deferred_textures(ctx)
-        finalize_deferred_displacements(ctx)
-        finalize_deferred_protos(ctx)
-        let expanded: i32 = expand_area_lights(scene_2)
-        parsed = expanded
-    } else {
-        parsed = 0
+        if finalize_deferred_plys(ctx) {
+            finalize_deferred_textures(ctx)
+            finalize_deferred_displacements(ctx)
+            finalize_deferred_protos(ctx)
+            parsed = expand_area_lights(scene_2)
+        }
     }
     let ta: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_NAMED_TEXTURES)
     let tc: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_TEXTURES)

@@ -2250,6 +2250,63 @@ entry:
   ret void
 }
 
+@n_ply_input = private unnamed_addr constant [24 x i8] c"phase7/ply_input_errors\00"
+@p_ply_input = private unnamed_addr constant [19 x i8] c"build/p7_input.ply\00"
+@p_ply_child = private unnamed_addr constant [20 x i8] c"build/p7_child.pbrt\00"
+@s_ply_child = private unnamed_addr constant [72 x i8] c"# Included geometry\0A  Shape \22plymesh\22 \22string filename\22 \22p7_input.ply\22\0A\00"
+@s_ply_quad = private unnamed_addr constant [189 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 4\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 2\0A1 0 2\0A0 1 2\0A1 1 2\0A4 0 1 3 2\0A\00"
+@s_ply_short = private unnamed_addr constant [185 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 4\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 2\0A1 0 2\0A0 1 2\0A1 1 2\0A4 0 1\0A\00"
+@s_ply_pair = private unnamed_addr constant [85 x i8] c"WorldBegin\0AInclude \22p7_child.pbrt\22\0AShape \22plymesh\22 \22string filename\22 \22p7_input.ply\22\0A\00"
+@s_ply_area = private unnamed_addr constant [62 x i8] c"WorldBegin\0AAreaLightSource \22diffuse\22\0AInclude \22p7_child.pbrt\22\0A\00"
+@s_ply_unnamed = private unnamed_addr constant [28 x i8] c"WorldBegin\0AShape \22plymesh\22\0A\00"
+@s_ply_absent = private unnamed_addr constant [62 x i8] c"WorldBegin\0AShape \22plymesh\22 \22string filename\22 \22p7_absent.ply\22\0A\00"
+@s_ply_disp = private unnamed_addr constant [125 x i8] c"WorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22\0AShape \22plymesh\22 \22string filename\22 \22p7_input.ply\22 \22texture displacement\22 \22flat\22\0A\00"
+@s_ply_area_disp = private unnamed_addr constant [151 x i8] c"WorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22\0AAreaLightSource \22diffuse\22\0AShape \22plymesh\22 \22string filename\22 \22p7_input.ply\22 \22texture displacement\22 \22flat\22\0A\00"
+
+define internal void @check_ply_input(ptr %text, i1 %expected) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %w = call i32 @test_write_scene(ptr @p_source, ptr %text)
+  %written = icmp ne i32 %w, 0
+  call void @p7_chk(i1 %written)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @p_source, ptr %sc)
+  %loaded = icmp ne i32 %parsed, 0
+  %same = icmp eq i1 %loaded, %expected
+  call void @p7_chk(i1 %same)
+  call void @pbrt_scene_free(ptr %sc)
+  %removed = call i32 @lml_fs_remove(ptr @p_source)
+  ret void
+}
+
+define internal void @test_p7_ply_input_errors() nounwind {
+entry:
+  call void @p7_begin(ptr @n_ply_input)
+  %child = call i32 @test_write_scene(ptr @p_ply_child, ptr @s_ply_child)
+  %saved = icmp ne i32 %child, 0
+  call void @p7_chk(i1 %saved)
+  call void @check_ply_input(ptr @s_ply_unnamed, i1 false)
+  call void @check_ply_input(ptr @s_ply_absent, i1 false)
+  ; A quad-only mesh succeeds without producing any triangle buffers.
+  %good = call i32 @test_write_scene(ptr @p_ply_input, ptr @s_ply_quad)
+  %ready = icmp ne i32 %good, 0
+  call void @p7_chk(i1 %ready)
+  call void @check_ply_input(ptr @s_ply_pair, i1 true)
+  call void @check_ply_input(ptr @s_ply_area, i1 true)
+  ; Truncate just the face. Both deferred and immediate reads must fail.
+  %bad = call i32 @test_write_scene(ptr @p_ply_input, ptr @s_ply_short)
+  %replaced = icmp ne i32 %bad, 0
+  call void @p7_chk(i1 %replaced)
+  call void @check_ply_input(ptr @s_ply_pair, i1 false)
+  call void @check_ply_input(ptr @s_ply_area, i1 false)
+  call void @check_ply_input(ptr @s_ply_disp, i1 false)
+  call void @check_ply_input(ptr @s_ply_area_disp, i1 false)
+  %remove_input = call i32 @lml_fs_remove(ptr @p_ply_input)
+  %remove_child = call i32 @lml_fs_remove(ptr @p_ply_child)
+  call void @p7_end()
+  ret void
+}
+
 @n_edge = private unnamed_addr constant [25 x i8] c"phase7/ply_extreme_edges\00"
 @p_edge = private unnamed_addr constant [18 x i8] c"build/p7_edge.ply\00"
 @s_edge = private unnamed_addr constant [328 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 3\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aproperty float nx\0Aproperty float ny\0Aproperty float nz\0Aproperty float u\0Aproperty float v\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aproperty int face_indices\0Aend_header\0A0 0 0 0 0 1 0 0\0A1 0 0 0 0 1 1 0\0A0 1 0 0 0 1 0 1\0A3 0 1 2 17\0A\00"
@@ -4545,6 +4602,7 @@ entry:
   call void @test_p7_camera_validation()
   call void @test_p7_camera_metadata()
   call void @test_p7_motion()
+  call void @test_p7_ply_input_errors()
   call void @test_p7_ply_edges()
   call void @test_p7_alpha_quadric()
   call void @test_p7_emitter()

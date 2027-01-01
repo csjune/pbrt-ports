@@ -606,6 +606,58 @@ static void test_bilinear_emission_distribution(void) {
     pbrt_scene_destroy(&s);
 }
 
+static void test_required_ply(void) {
+    const char *main = "build/test_tmp/ply-main.pbrt";
+    const char *part = "build/test_tmp/ply-part.pbrt";
+    const char *valid = "build/test_tmp/valid.ply";
+    const char *target = "build/test_tmp/required.ply";
+    const char *ply =
+        "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+        "element face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\n"
+        "Shape \"plymesh\" \"string filename\" \"valid.ply\"\nImport \"ply-part.pbrt\"\n"
+        "Shape \"plymesh\" \"string filename\" \"required.ply\"\n";
+    const char *light = "AreaLightSource \"diffuse\"\n  Shape \"plymesh\" \"string filename\" \"required.ply\"\n";
+    EXPECT_TRUE(sys_write_entire_file(main, src, strlen(src)));
+    EXPECT_TRUE(sys_write_entire_file(part, light, strlen(light)));
+    EXPECT_TRUE(sys_write_entire_file(valid, ply, strlen(ply)));
+    (void)sys_unlink(target);
+
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    PbrtScene s = {};
+    PbrtParseError err = {};
+    // The imported light owns the first reference, even after its parser has closed.
+    for (int i = 0; i < 2; ++i) {
+        if (i) EXPECT_TRUE(sys_write_entire_file(target, "ply\n", 4));
+        bool ok = pbrt_scene_build_file(main, &opts, &s, &err);
+        EXPECT_TRUE(!ok);
+        if (ok) pbrt_scene_destroy(&s);
+        EXPECT_TRUE(err.has_error && err.loc.filename && c_strstr(err.loc.filename, "ply-part.pbrt"));
+        EXPECT_EQ_I64(err.loc.line, 2);
+        EXPECT_EQ_I64(err.loc.column, 3);
+        EXPECT_TRUE(c_strstr(err.message, "PLY") && c_strstr(err.message, "required.ply"));
+    }
+    EXPECT_TRUE(sys_write_entire_file(target, ply, strlen(ply)));
+    bool ok = pbrt_scene_build_file(main, &opts, &s, &err);
+    EXPECT_TRUE(ok);
+    if (ok) {
+        EXPECT_EQ_I64(s.n_shapes, 3);
+        EXPECT_EQ_I64(s.n_lights, 1);
+        pbrt_scene_destroy(&s);
+    }
+    const char *empty = "WorldBegin\n  Shape \"plymesh\" \"string filename\" \"\"\n";
+    ok = pbrt_scene_build_string(empty, strlen(empty), main, &opts, &s, &err);
+    EXPECT_TRUE(!ok);
+    if (ok) pbrt_scene_destroy(&s);
+    EXPECT_TRUE(err.has_error && err.loc.line == 2 && err.loc.column == 3 && c_strstr(err.message, "filename"));
+    (void)sys_unlink(target);
+    (void)sys_unlink(valid);
+    (void)sys_unlink(part);
+    (void)sys_unlink(main);
+}
+
 static void test_bilinear_emission_errors(void) {
     const char *name = "build/test_tmp/required.pbrt";
     const char *src =
@@ -2143,6 +2195,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(camera_matrix_order);
         TEST_RUN(concat_transform_rounding);
         TEST_RUN(compact_triangle_positions);
+        TEST_RUN(required_ply);
         TEST_RUN(ply_extreme_edges);
         TEST_RUN(prototype_bvh_order);
         TEST_RUN(hlbvh_morton_order);

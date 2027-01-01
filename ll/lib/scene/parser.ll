@@ -130,7 +130,8 @@
 ; optional face IDs (triangle IDs followed by quad IDs).
 %struct.LmlPlyTriQuadMesh = type { i32, i32, ptr, ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, ptr }
 ; Deferred non-emissive PLY mesh entry: (0:path, 1:ctm, 2:proto (null=scene), 3:mesh_idx, 4:flags, 5:pending mixed mesh)
-%struct.DeferredPly = type { ptr, %struct.Transform, ptr, i32, i32, %struct.LmlPlyTriQuadMesh }
+; The queue owns both the resolved filename and the Shape directive location.
+%struct.DeferredPly = type { { ptr, ptr }, %struct.Transform, ptr, i32, i32, %struct.LmlPlyTriQuadMesh }
 ; Deferred geometric displacement entry: (0:proto (null=scene), 1:mesh_idx, 2:disp_tid, 3:edge_length, 4:has_ctm, 5:ctm)
 %struct.DeferredDisp = type { ptr, i32, i32, float, i32, %struct.Transform }
 ; Named coordinate system entry (CoordinateSystem / CoordSysTransform)
@@ -709,6 +710,8 @@ done:
 @k_hlbvh = private unnamed_addr constant [6 x i8] c"hlbvh\00", align 1
 
 @k_emissionfilename = private unnamed_addr constant [17 x i8] c"emissionfilename\00", align 1
+@err_ply = private unnamed_addr constant [22 x i8] c"Cannot read PLY file \00", align 1
+@missing_ply_name = private unnamed_addr constant [19 x i8] c"<missing filename>\00", align 1
 @err_patch_image = private unnamed_addr constant [43 x i8] c"Cannot read bilinearmesh emissionfilename \00", align 1
 @err_patch_end = private unnamed_addr constant [2 x i8] c"\0A\00", align 1
 @k_filename = private unnamed_addr constant [9 x i8] c"filename\00", align 1
@@ -1613,13 +1616,15 @@ append:
   %cur = phi ptr [ %arr, %start ], [ %narr, %st_n ]
   %idx = sext i32 %cnt to i64
   %dst = getelementptr %struct.DeferredPly, ptr %cur, i64 %idx
-  %d0 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 0
+  %d0 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 0, i32 0
   %d1 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 1
   %d2 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 2
   %d3 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 3
   %d4 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 4
   %d5 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 5
   store %struct.LmlPlyTriQuadMesh zeroinitializer, ptr %d5, align 8
+  %location = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 0, i32 1
+  store ptr null, ptr %location, align 8
   store ptr %path_owned, ptr %d0, align 8
   call void @llvm.memcpy.p0.p0.i64(ptr %d1, ptr %ctm, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   store ptr %proto, ptr %d2, align 8
@@ -1648,9 +1653,12 @@ loop:
 step:
   %i64 = sext i32 %i to i64
   %ep = getelementptr %struct.DeferredPly, ptr %arr, i64 %i64
-  %epp = getelementptr %struct.DeferredPly, ptr %ep, i64 0, i32 0
+  %epp = getelementptr %struct.DeferredPly, ptr %ep, i64 0, i32 0, i32 0
   %epath = load ptr, ptr %epp, align 8
   call void @lml_free(ptr %epath)
+  %slot = getelementptr %struct.DeferredPly, ptr %ep, i64 0, i32 0, i32 1
+  %location = load ptr, ptr %slot, align 8
+  call void @lml_free(ptr %location)
   %i1 = add i32 %i, 1
   br label %loop
 free_a:
@@ -1679,7 +1687,7 @@ loop:
   br i1 %done, label %ret_v, label %step
 step:
   %e = getelementptr %struct.DeferredPly, ptr %entries, i64 %i
-  %ep_p = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 0
+  %ep_p = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 0, i32 0
   %ctm = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 1
   %ctm_m = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0
   %pr_p = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 2
@@ -1693,11 +1701,11 @@ step:
 triangulate:
   ; Like upstream, geometric displacement operates on triangles in object space.
   %ply_ok = call i1 @read_displaced_ply(ptr %path, ptr %tmp_mesh)
-  br i1 %ply_ok, label %xform, label %next
+  br i1 %ply_ok, label %xform, label %read_failed
 mixed:
   %tq = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 5
   %valid = call i1 @read_ply_faces(ptr %path, ptr %tq, i1 false)
-  br i1 %valid, label %check_quads, label %next
+  br i1 %valid, label %check_quads, label %read_failed
 check_quads:
   %nqp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 8
   %nq = load i32, ptr %nqp, align 4
@@ -1706,7 +1714,7 @@ check_quads:
 triangles:
   %taken = call i1 @take_triangles(ptr %tmp_mesh, ptr %tq)
   call void @lml_ply_triquad_free(ptr %tq)
-  br i1 %taken, label %xform, label %next
+  br i1 %taken, label %xform, label %read_failed
 xform:
   %pnvp = getelementptr %struct.PbrtTriMesh, ptr %tmp_mesh, i64 0, i32 0
   %pntp = getelementptr %struct.PbrtTriMesh, ptr %tmp_mesh, i64 0, i32 1
@@ -1944,6 +1952,10 @@ free_fail:
   call void @lml_free(ptr %pN_buf)
   call void @lml_free(ptr %pUV_buf)
   call void @lml_free(ptr %pI_buf)
+  br label %read_failed
+read_failed:
+  ; A negative flag reports failure to the serial merge, never from a worker.
+  store i32 -1, ptr %sx_p, align 4
   br label %next
 next:
   %i1 = add i64 %i, 1
@@ -1952,7 +1964,7 @@ ret_v:
   ret void
 }
 
-define internal void @finalize_deferred_plys(ptr %ctx) nounwind {
+define internal i1 @finalize_deferred_plys(ptr %ctx) nounwind {
 entry:
   %job = alloca %struct.PlyJobCtx, align 8
   %ap = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 52
@@ -1981,8 +1993,23 @@ run_par:
 merge:
   ; Never grow scene/prototype shape arrays on the worker threads.
   %idx = phi i32 [ 0, %run_one ], [ 0, %run_par ], [ %inc, %next ]
+  %ok = phi i1 [ true, %run_one ], [ true, %run_par ], [ %next_ok, %next ]
   %i = zext i32 %idx to i64
   %e = getelementptr %struct.DeferredPly, ptr %arr, i64 %i
+  %fp = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 4
+  %flags = load i32, ptr %fp, align 4
+  %failed = icmp slt i32 %flags, 0
+  br i1 %failed, label %report, label %check_quads
+report:
+  ; Report in input order. Finish the merge to consume pending quad buffers.
+  %slot = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 0, i32 1
+  %namep = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 0, i32 0
+  %name = load ptr, ptr %namep, align 8
+  %error = call i32 @directive_error(ptr %slot, ptr @err_ply)
+  call void @pbrt_err(ptr %name)
+  call void @pbrt_err(ptr @err_patch_end)
+  br label %next
+check_quads:
   %tq = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 5
   %nqp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 8
   %nq = load i32, ptr %nqp, align 4
@@ -2004,11 +2031,13 @@ install:
   %has_tri = call i1 @install_ply(ptr %ctx, ptr %pr, ptr %ctm, ptr %mesh, ptr %tq, i1 false)
   br label %next
 next:
+  %next_ok = phi i1 [ false, %report ], [ %ok, %check_quads ], [ %ok, %install ]
   %inc = add i32 %idx, 1
   %more = icmp ult i32 %inc, %cnt
   br i1 %more, label %merge, label %done
 done:
-  ret void
+  %result = phi i1 [ true, %entry ], [ %next_ok, %next ]
+  ret i1 %result
 }
 
 define internal void @mark_tex_id(ptr %used, i32 %n_tex, i32 %tid) nounwind alwaysinline {
@@ -6385,7 +6414,7 @@ done:
   ret i1 true
 }
 
-define internal void @handle_shape(ptr %ctx, ptr %shape_type, ptr %pl, ptr %bad_map) nounwind {
+define internal void @handle_shape(ptr %ctx, ptr %shape_type, ptr %pl, ptr %bad_resource) nounwind {
 entry:
   %ctm = alloca %struct.Transform, align 32
   %st = call ptr @cur_state(ptr %ctx)
@@ -6394,7 +6423,7 @@ entry:
   br i1 %moving, label %animated, label %static
 static:
   call void @render_object_transform(ptr %ctx, ptr %st, ptr %ctm)
-  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_map)
+  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_resource)
   ret void
 animated:
   ; Anonymous leaf prototypes and their parent's motion are independent.
@@ -6410,14 +6439,14 @@ register:
 local:
   store ptr %proto, ptr %slot, align 8
   call void @pbrt_xform_identity(ptr %ctm)
-  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_map)
+  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_resource)
   store ptr %parent, ptr %slot, align 8
   br label %done
 done:
   ret void
 }
 
-define internal void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_map) nounwind {
+define internal void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_resource) nounwind {
 entry:
   %mesh = alloca %struct.PbrtTriMesh, align 8
   %shape = alloca %struct.PbrtShape, align 16
@@ -6743,14 +6772,23 @@ do_ply:
   call void @llvm.memset.p0.i64(ptr %mesh, i8 0, i64 %msz, i1 false)
   %fn = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_filename, ptr null)
   %no_fn = icmp eq ptr %fn, null
-  br i1 %no_fn, label %done, label %read_ply
-
+  br i1 %no_fn, label %ply_unnamed, label %ply_name
+ply_name:
+  %first = load i8, ptr %fn, align 1
+  %empty_name = icmp eq i8 %first, 0
+  br i1 %empty_name, label %ply_unnamed, label %read_ply
+ply_unnamed:
+  store ptr @missing_ply_name, ptr %bad_resource, align 8
+  br label %done
+ply_failed:
+  store ptr %fn, ptr %bad_resource, align 8
+  br label %done
 read_ply:
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %cdir = load ptr, ptr %cdir_p, align 8
   %full = call ptr @resolve_input(ptr %cdir, ptr %fn)
   %no_full = icmp eq ptr %full, null
-  br i1 %no_full, label %done, label %ply_chk_defer
+  br i1 %no_full, label %ply_failed, label %ply_chk_defer
 
 ply_chk_defer:
   ; Emissive PLYs load synchronously to attach triangle and patch emitters;
@@ -6802,7 +6840,7 @@ ply_clr_sxf:
   br label %done
 ply_defer_fail:
   call void @lml_free(ptr %full)
-  br label %done
+  br label %ply_failed
 
 read_ply_go:
   %sp_dtid = call i32 @lookup_shape_disp(ptr %ctx, ptr %pl, ptr %disp_el)
@@ -6824,11 +6862,11 @@ read_ply_go:
 sp_triangulate:
   %ply_ok = call i1 @read_displaced_ply(ptr %full, ptr %mesh)
   call void @lml_free(ptr %full)
-  br i1 %ply_ok, label %ply_store, label %done
+  br i1 %ply_ok, label %ply_store, label %ply_failed
 sp_mixed:
   %sp_valid = call i1 @read_ply_faces(ptr %full, ptr %tq, i1 false)
   call void @lml_free(ptr %full)
-  br i1 %sp_valid, label %sp_install, label %done
+  br i1 %sp_valid, label %sp_install, label %ply_failed
 sp_install:
   %sp_tri = call i1 @install_ply(ptr %ctx, ptr null, ptr %ctm, ptr %mesh, ptr %tq, i1 true)
   br i1 %sp_tri, label %ply_store, label %done
@@ -6868,7 +6906,7 @@ ply_fail_add:
   call void @lml_free(ptr %pN_buf)
   call void @lml_free(ptr %pUV_buf)
   call void @lml_free(ptr %pI_buf)
-  br label %done
+  br label %ply_failed
 
 do_quad:
   %bsph = phi i1 [ true, %sh_sw_s ], [ false, %sh_sw_d ], [ false, %sh_sw_cyl ]
@@ -7279,7 +7317,7 @@ bl_read:
   %map_failed = icmp eq ptr %map_dist, null
   br i1 %map_failed, label %bl_error, label %bl_append
 bl_error:
-  store ptr %map_name, ptr %bad_map, align 8
+  store ptr %map_name, ptr %bad_resource, align 8
   br label %done
 bl_append:
   %distribution = phi ptr [ null, %bl_got_uv ], [ null, %bl_name ], [ null, %bl_check ], [ %map_dist, %bl_read ]
@@ -9791,16 +9829,30 @@ fail:
 ; Keep a prefix owned by the parse context even after a nested Include returns.
 define internal i1 @keep_directive_location(ptr %slot, ptr %path, ptr %lex, i64 %length) nounwind {
 entry:
+  %cursor = alloca [3 x i64], align 8
+  store [3 x i64] [i64 0, i64 1, i64 1], ptr %cursor, align 8
+  %saved = call i1 @keep_directive_location_from(ptr %slot, ptr %path, ptr %lex, i64 %length, ptr %cursor)
+  ret i1 %saved
+}
+
+; A file-local cursor keeps the work linear even with thousands of queued PLYs.
+define internal i1 @keep_directive_location_from(ptr %slot, ptr %path, ptr %lex, i64 %length, ptr %cursor) nounwind {
+entry:
   %buf = alloca %struct.LmlByteBuf, align 8
   %source = load ptr, ptr %lex, align 8
   %posp = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 2
   %pos = load i64, ptr %posp, align 8
   %start = sub i64 %pos, %length
+  %linep = getelementptr i64, ptr %cursor, i64 1
+  %columnp = getelementptr i64, ptr %cursor, i64 2
+  %prev = load i64, ptr %cursor, align 8
+  %prev_line = load i64, ptr %linep, align 8
+  %prev_column = load i64, ptr %columnp, align 8
   br label %scan
 scan:
-  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
-  %line = phi i64 [ 1, %entry ], [ %ln, %advance ]
-  %column = phi i64 [ 1, %entry ], [ %col, %advance ]
+  %i = phi i64 [ %prev, %entry ], [ %next, %advance ]
+  %line = phi i64 [ %prev_line, %entry ], [ %ln, %advance ]
+  %column = phi i64 [ %prev_column, %entry ], [ %col, %advance ]
   %done = icmp sge i64 %i, %start
   br i1 %done, label %format, label %advance
 advance:
@@ -9814,6 +9866,9 @@ advance:
   %next = add i64 %i, 1
   br label %scan
 format:
+  store i64 %i, ptr %cursor, align 8
+  store i64 %line, ptr %linep, align 8
+  store i64 %column, ptr %columnp, align 8
   call void @lml_buf_init(ptr %buf)
   %a = call i32 @lml_buf_push_cstr(ptr %buf, ptr %path)
   %b = call i32 @lml_buf_push_u8(ptr %buf, i8 58)
@@ -9944,8 +9999,9 @@ ok:
 
 define internal i32 @parse_stream(ptr %ctx, ptr %path, i32 %depth) nounwind {
 entry:
-  %bad_map = alloca ptr, align 8
+  %bad_resource = alloca ptr, align 8
   %shape_location = alloca ptr, align 8
+  %ply_cursor = alloca [3 x i64], align 8
   %imp_saved_st = alloca %struct.PbrtGfxState, align 16
   %opt_iv = alloca i64, align 8
   %opt_fv = alloca float, align 4
@@ -9956,6 +10012,7 @@ entry:
   %pl = alloca %struct.PbrtParamList, align 8
   %xf = alloca %struct.Transform, align 16
   %arr_cnt = alloca i32, align 4
+  store [3 x i64] [i64 0, i64 1, i64 1], ptr %ply_cursor, align 8
 
   %bad_p = icmp eq ptr %path, null
   %bad_d0 = icmp slt i32 %depth, 0
@@ -11417,17 +11474,34 @@ do_sh:
   %ok_sh = icmp ne ptr %sh_s, null
   br i1 %ok_sh, label %call_sh, label %reset_arena
 call_sh:
-  store ptr null, ptr %bad_map, align 8
-  call void @handle_shape(ptr %ctx, ptr %sh_s, ptr %pl, ptr %bad_map)
-  %failed_name = load ptr, ptr %bad_map, align 8
-  %failed_map = icmp ne ptr %failed_name, null
-  br i1 %failed_map, label %report_map, label %reset_arena
-report_map:
-  store ptr null, ptr %shape_location, align 8
+  store ptr null, ptr %bad_resource, align 8
+  %queued_count = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 53
+  %before = load i32, ptr %queued_count, align 4
+  call void @handle_shape(ptr %ctx, ptr %sh_s, ptr %pl, ptr %bad_resource)
   %sh_end = load i64, ptr %sh_posp, align 8
   %sh_length = sub i64 %sh_end, %shape_start
+  %failed_name = load ptr, ptr %bad_resource, align 8
+  %failed_resource = icmp ne ptr %failed_name, null
+  br i1 %failed_resource, label %report_resource, label %check_queued
+check_queued:
+  %after = load i32, ptr %queued_count, align 4
+  %queued = icmp sgt i32 %after, %before
+  br i1 %queued, label %keep_queued, label %reset_arena
+keep_queued:
+  ; Save the original location before returning from a nested Include or Import.
+  %queue_ptr = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 52
+  %queue = load ptr, ptr %queue_ptr, align 8
+  %qindex = zext i32 %before to i64
+  %qslot = getelementptr %struct.DeferredPly, ptr %queue, i64 %qindex, i32 0, i32 1
+  %qsave = call i1 @keep_directive_location_from(ptr %qslot, ptr %path, ptr %lex, i64 %sh_length, ptr %ply_cursor)
+  br i1 %qsave, label %reset_arena, label %cleanup_fail
+report_resource:
+  store ptr null, ptr %shape_location, align 8
   %sh_saved = call i1 @keep_directive_location(ptr %shape_location, ptr %path, ptr %lex, i64 %sh_length)
-  %sh_error = call i32 @directive_error(ptr %shape_location, ptr @err_patch_image)
+  %sh_ply = call i32 @lml_str_eq(ptr %sh_s, ptr @k_plymesh)
+  %sh_is_ply = icmp ne i32 %sh_ply, 0
+  %sh_message = select i1 %sh_is_ply, ptr @err_ply, ptr @err_patch_image
+  %sh_error = call i32 @directive_error(ptr %shape_location, ptr %sh_message)
   %sh_owned = load ptr, ptr %shape_location, align 8
   call void @lml_free(ptr %sh_owned)
   call void @pbrt_err(ptr %failed_name)
@@ -11750,7 +11824,9 @@ post_parse:
 run_deferred:
   ; 1. Load & transform all deferred non-emissive PLY meshes in parallel
   ;    (displaced PLYs keep vertices in object space for exact pbrt-v4 displacement)
-  call void @finalize_deferred_plys(ptr %ctx)
+  %ply_ok = call i1 @finalize_deferred_plys(ptr %ctx)
+  br i1 %ply_ok, label %run_textures, label %free_tables
+run_textures:
   ; 2. Mark live textures (including shape displacement textures), decode & build MIPMaps in parallel
   call void @finalize_deferred_textures(ptr %ctx)
   ; 3. Run geometric displacement subdivision + CTM transform in parallel
@@ -11761,7 +11837,7 @@ run_deferred:
   br label %free_tables
 
 free_tables:
-  %parsed = phi i32 [ 0, %post_parse ], [ %expanded, %run_deferred ]
+  %parsed = phi i32 [ 0, %post_parse ], [ 0, %run_deferred ], [ %expanded, %run_textures ]
   %ta_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 6
   %tc_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 7
   %ma_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 9

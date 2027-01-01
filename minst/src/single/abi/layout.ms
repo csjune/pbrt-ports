@@ -244,6 +244,7 @@ pub const DEFERRED_DISP_CTM: usize = 32
 pub const DEFERRED_DISP_SIZE: usize = 160
 
 pub const DEFERRED_PLY_PATH: usize = 0
+pub const DEFERRED_PLY_LOCATION: usize = 8
 pub const DEFERRED_PLY_CTM: usize = 16
 pub const DEFERRED_PLY_PROTO: usize = 144
 pub const DEFERRED_PLY_MESH_IDX: usize = 152

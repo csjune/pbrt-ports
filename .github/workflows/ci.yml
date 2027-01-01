@@ -580,6 +580,7 @@ jobs:
           python3 cpp/tools/check_test_inventory.py v4o/build/pbrt_test --reference _build-v4/pbrt_test --reference-port v4
           FP64_FLAG=""
           if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
+          python3 tools/check_mesh_cli.py --inputs-only _build-v4/pbrt
           python3 tools/check_mesh_cli.py v4o/build/pbrt
           python3 tools/check_film_cli.py --require-sppm-location _build-v4/pbrt
           python3 tools/check_film_cli.py v4o/build/pbrt

@@ -1097,8 +1097,10 @@ const PtexCacheEntry = struct {
 
 const PlyCacheEntry = struct {
     path: []u8,
+    loc: FileLoc, // first Shape using this mesh
     mesh: codec.TriQuadMesh = .{},
     loaded: bool = false,
+    load_error: ?anyerror = null,
     refcount: i32 = 1,
 };
 
@@ -1645,7 +1647,6 @@ const SceneBuilder = struct {
     }
 
     fn cacheRegPly(self: *SceneBuilder, raw_path: []const u8, loc: FileLoc) !i32 {
-        if (raw_path.len == 0) return -1;
         const resolved = try resolveAssetPath(self.allocator, self.root_dir, loc, raw_path);
         errdefer self.allocator.free(resolved);
 
@@ -1656,8 +1657,9 @@ const SceneBuilder = struct {
         }
 
         const id: i32 = @intCast(self.ply_cache.items.len);
-        try self.ply_cache.append(self.allocator, .{ .path = resolved, .refcount = 1 });
+        try self.ply_cache.ensureUnusedCapacity(self.allocator, 1);
         try self.ply_cache_map.put(self.allocator, resolved, id);
+        self.ply_cache.appendAssumeCapacity(.{ .path = resolved, .loc = self.internLoc(loc) });
         return id;
     }
 
@@ -2642,11 +2644,13 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
     if (std.mem.eql(u8, name, "plymesh")) {
         const fn_str = pl.getOneString("filename", "");
         if (fn_str.len == 0) {
-            b.warn(loc, "plymesh missing \"filename\"", .{});
+            b.setError(loc, "plymesh requires a non-empty \"filename\".", .{});
             return;
         }
-        const pid = b.cacheRegPly(fn_str, loc) catch return;
-        if (pid < 0) return;
+        const pid = b.cacheRegPly(fn_str, loc) catch |err| {
+            b.setError(loc, "Could not register PLY file \"{s}\" ({s}).", .{ fn_str, @errorName(err) });
+            return;
+        };
         var disp_name: ?[]const u8 = null;
         var edge_len: Float = 1.0;
         if (pl.getTexture("displacement")) |dtex| {
@@ -3123,23 +3127,16 @@ fn loadAllAssetsParallel(b: *SceneBuilder, s: *Scene) !void {
         const PlyCtx = struct {
             alloc: std.mem.Allocator,
             entries: []PlyCacheEntry,
-            quiet: bool,
         };
-        const plctx = PlyCtx{ .alloc = alloc, .entries = b.ply_cache.items, .quiet = b.opts.quiet };
+        const plctx = PlyCtx{ .alloc = alloc, .entries = b.ply_cache.items };
         thread.parallelFor(b.ply_cache.items.len, 1, plctx, struct {
             fn work(c: PlyCtx, start: usize, end: usize) void {
-                for (start..end) |idx| {
-                    if (ply.readFile(c.alloc, c.entries[idx].path)) |tq| {
-                        c.entries[idx].mesh = tq;
-                        c.entries[idx].loaded = true;
-                    } else |_| {
-                        c.entries[idx].loaded = false;
-                        if (!c.quiet) {
-                            var buf: [512]u8 = undefined;
-                            const msg = std.fmt.bufPrint(&buf, "warning: failed to load PLY \"{s}\"\n", .{c.entries[idx].path}) catch continue;
-                            fs.writeStderr(msg);
-                        }
-                    }
+                for (c.entries[start..end]) |*pe| {
+                    pe.mesh = ply.readFile(c.alloc, pe.path) catch |err| {
+                        pe.load_error = err;
+                        continue;
+                    };
+                    pe.loaded = true;
                 }
             }
         }.work);
@@ -6030,6 +6027,13 @@ fn finalizeBuilderIntoScene(
         if (out_err) |oe| oe.setError(.{}, "failed to load scene assets ({s})", .{@errorName(err)});
         return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
     };
+    // Report failures in scene order after all mesh workers have joined.
+    for (b.ply_cache.items) |pe| {
+        if (pe.load_error) |err| {
+            if (out_err) |oe| oe.setError(pe.loc, "Could not read PLY file \"{s}\" ({s}).", .{ pe.path, @errorName(err) });
+            return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
+        }
+    }
     for (b.raw_imgs.items) |img| {
         if (img.emission_loc) |loc| {
             if (!img.loaded) {
@@ -7403,6 +7407,52 @@ test "Scene all materials, procedural textures, shapes, media, animated transfor
     try t.expect(scene.intersect(r_t1, 20.0) != null);
     const r_miss_t1 = Ray.init(Vec3.init(14.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 1.0, -1);
     try t.expect(scene.intersect(r_miss_t1, 20.0) == null);
+}
+
+test "required PLY reports the first imported shape even when shared by an area light" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = fs.defaultIo();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const main = try std.fs.path.join(t.allocator, &.{ dir, "main.pbrt" });
+    defer t.allocator.free(main);
+    const mesh =
+        "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n" ++
+        "element face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "valid.ply", .data = mesh });
+    try tmp.dir.writeFile(io, .{ .sub_path = "part.pbrt", .data =
+        \\AreaLightSource "diffuse"
+        \\  Shape "plymesh" "string filename" "required.ply"
+    });
+    try fs.writeFile(main,
+        \\Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        \\WorldBegin
+        \\Shape "plymesh" "string filename" "valid.ply"
+        \\Import "part.pbrt"
+        \\Shape "plymesh" "string filename" "required.ply"
+    );
+    var err: ParseError = .{};
+    for (0..2) |i| {
+        if (i == 1) try tmp.dir.writeFile(io, .{ .sub_path = "required.ply", .data = "ply\n" });
+        try t.expectError(LoadError.InvalidScene, loadSceneFile(t.allocator, main, .{ .quiet = true }, &err));
+        try t.expect(std.mem.endsWith(u8, err.filename(), "part.pbrt"));
+        try t.expectEqual(@as(u32, 2), err.line);
+        try t.expectEqual(@as(u32, 3), err.column);
+        try t.expect(std.mem.indexOf(u8, err.message(), "PLY") != null);
+        try t.expect(std.mem.indexOf(u8, err.message(), "required.ply") != null);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "required.ply", .data = mesh });
+    var scene = try loadSceneFile(t.allocator, main, .{ .quiet = true }, &err);
+    defer scene.deinit();
+    try t.expectEqual(3, scene.n_shapes);
+    try t.expectEqual(1, scene.lights.len);
+
+    const empty = "WorldBegin\n  Shape \"plymesh\" \"string filename\" \"\"\n";
+    try t.expectError(LoadError.ParseFailed, loadSceneString(t.allocator, empty, main, .{ .quiet = true }, &err));
+    try t.expect(err.line == 2 and err.column == 3);
+    try t.expect(std.mem.indexOf(u8, err.message(), "filename") != null);
 }
 
 test "extreme PLY edge lengths and a midpoint that rounds to an endpoint" {

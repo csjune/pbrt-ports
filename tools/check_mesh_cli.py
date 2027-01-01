@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check mesh compaction, bilinear sampling maps and decoded RGB in CI."""
+"""Check PLY input errors, mesh compaction and bilinear sampling maps in CI."""
 
 import math
 from pathlib import Path
@@ -13,6 +13,58 @@ from check_sppm import decode_pfm
 
 SCENE = Path(__file__).resolve().parents[1] / 'll/tests/data/compact-meshes.pbrt'
 ON, OFF = '--compact-meshes', '--no-compact-meshes'
+
+
+def check_ply_inputs(command, root):
+    """An absent shape must never yield a successful, incomplete render."""
+    # Isolate default outputs and --toply side effects. CI may pass a relative
+    # renderer path or a dotnet command with a relative DLL argument.
+    root = root.resolve()
+    command = [Path(arg).absolute() if Path(arg).is_file() else arg for arg in command]
+    base = '''Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+Camera "perspective"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 1
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+'''
+    mesh = 'Shape "plymesh" "string filename" "{}"\n'
+    missing = mesh.format('missing.ply')
+    scene = root / 'mesh-input.pbrt'
+    image = root / 'mesh-input.pfm'
+    (root / 'piece.pbrt').write_text(missing, encoding='ascii')
+    (root / 'broken.ply').write_bytes(b'not a PLY file\n')
+
+    def run(*args):
+        image.unlink(missing_ok=True)
+        before = set(root.iterdir())
+        result = subprocess.run([*command, '--quiet', '--nthreads', '2', *args, scene],
+                                cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                encoding='utf-8', errors='replace', timeout=30)
+        written = set(root.iterdir()) - before
+        if written:
+            raise AssertionError(f'{args}: unexpected files {sorted(written)}')
+        return result
+
+    for label, name, body in [
+            ('missing', 'missing.ply', missing),
+            ('unreadable header', 'broken.ply', mesh.format('broken.ply')),
+            ('area light', 'missing.ply', 'AreaLightSource "diffuse"\n' + missing),
+            ('included shape', 'missing.ply', 'Include "piece.pbrt"\n'),
+            ('shared mesh', 'missing.ply', missing * 2)]:
+        scene.write_text(base + body, encoding='ascii')
+        result = run('--outfile', image)
+        if not 0 < result.returncode < 128 or name not in result.stderr:
+            raise AssertionError(f'{label}: expected a diagnostic naming {name} and no image, '
+                                 f'got exit {result.returncode}\n{result.stderr[-512:]}')
+
+    # Editing commands preserve the reference without loading the mesh.
+    scene.write_text(base + missing, encoding='ascii')
+    for flag in ('--format', '--toply', '--upgrade'):
+        result = run(flag)
+        if result.returncode or 'missing.ply' not in result.stdout:
+            raise AssertionError(f'{flag}: expected the original mesh reference\n'
+                                 f'{result.stderr[-512:]}')
 
 
 def check_patch_images(command, root):
@@ -55,10 +107,13 @@ Shape "bilinearmesh" "point3 P" [-5 -5 2  5 -5 2  -5 5 2  5 5 2]
         reference = frame
 
 
-def check(command):
+def check(command, *, inputs_only=False):
     # PFM contains float RGB without variable EXR metadata such as render time.
     with tempfile.TemporaryDirectory() as tmp:
+        check_ply_inputs(command, Path(tmp))
         check_patch_images(command, Path(tmp))
+        if inputs_only:
+            return
         reference = None
         for i, (flags, expected) in enumerate([
             ([], 'on'), ([OFF], 'off'), ([ON], 'on'), ([ON, OFF], 'off'), ([OFF, ON], 'on'),
@@ -82,6 +137,8 @@ def check(command):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        sys.exit('usage: check_mesh_cli.py <renderer command...>')
-    check(sys.argv[1:])
+    inputs_only = sys.argv[1:2] == ['--inputs-only']
+    command = sys.argv[2:] if inputs_only else sys.argv[1:]
+    if not command:
+        sys.exit('usage: check_mesh_cli.py [--inputs-only] <renderer command...>')
+    check(command, inputs_only=inputs_only)

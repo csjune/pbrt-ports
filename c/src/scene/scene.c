@@ -484,6 +484,7 @@ typedef struct PtexCacheEntry {
 
 typedef struct PlyCacheEntry {
     char        *path;
+    PbrtFileLoc  loc; /* first Shape using this mesh */
     CTriQuadMesh mesh;
     bool         loaded;
     i32          refcount;
@@ -939,9 +940,12 @@ static i32 cache_reg_ply(SceneBuilder *b, const char *raw_path, PbrtFileLoc loc)
         b->ply_cache     = np;
         b->cap_ply_cache = nc;
     }
-    i32 id = b->n_ply_cache++;
-    b->ply_cache[id] = (PlyCacheEntry){ .path = resolved, .loaded = false, .refcount = 1 };
-    (void)simap_upsert(&b->ply_cache_map, resolved, id);
+    i32 id = b->n_ply_cache;
+    if (!simap_upsert(&b->ply_cache_map, resolved, id)) {
+        sys_free(resolved);
+        return -1;
+    }
+    b->ply_cache[b->n_ply_cache++] = (PlyCacheEntry){ .path = resolved, .loc = loc, .refcount = 1 };
     return id;
 }
 
@@ -2001,14 +2005,17 @@ static void cb_shape(void *user, const char *name, const PbrtParamList *params, 
     if (c_streq(name, "plymesh")) {
         const char *fn = pbrt_param_get_one_string(pl, "filename", "");
         if (!fn || !fn[0]) {
-            builder_warn(b, loc, "plymesh missing \"filename\"");
+            builder_set_err(b, loc, "plymesh requires a non-empty \"filename\".");
             return;
         }
         sh.kind               = PSHAPE_PLYMESH;
-        sh.u.ply.ply_cache_id = cache_reg_ply(b, fn, loc);
+        sh.u.ply.ply_cache_id = cache_reg_ply(b, fn, sh.loc);
+        if (sh.u.ply.ply_cache_id < 0) {
+            builder_set_err(b, loc, "Could not register PLY file \"%s\".", fn);
+            return;
+        }
         sh.u.ply.disp_tex_name = nullptr;
         sh.u.ply.edge_length   = PBRT_F(1.0);
-        if (sh.u.ply.ply_cache_id < 0) return;
         const char *dtex = pbrt_param_get_texture(pl, "displacement");
         if (dtex && dtex[0]) {
             sh.u.ply.disp_tex_name = arena_strdup(&b->arena, dtex);
@@ -2311,17 +2318,9 @@ static void load_bsdf_worker(i64 s, i64 e, i32 tid, void *raw) {
     }
 }
 
-typedef struct PlyLoadCtx {
-    PlyCacheEntry *entries;
-    bool           quiet;
-} PlyLoadCtx;
-
 static void load_ply_outer_worker(i64 idx, void *raw) {
-    PlyLoadCtx *c = (PlyLoadCtx *)raw;
-    PlyCacheEntry *pe = &c->entries[idx];
+    PlyCacheEntry *pe = &((PlyCacheEntry *)raw)[idx];
     pe->loaded = c_ply_read(pe->path, &pe->mesh);
-    if (!pe->loaded && !c->quiet)
-        c_eprintf("warning: failed to load PLY \"%s\"\n", pe->path);
 }
 
 static void load_all_assets_parallel(SceneBuilder *b, PbrtScene *s) {
@@ -2455,10 +2454,7 @@ static void load_all_assets_parallel(SceneBuilder *b, PbrtScene *s) {
     }
 
     /* 6. PLY meshes (outer-parallel so large binary PLYs can still use pool safely) */
-    if (b->n_ply_cache > 0) {
-        PlyLoadCtx plctx = { b->ply_cache, b->opts.quiet };
-        run_outer_parallel(b->n_ply_cache, load_ply_outer_worker, &plctx);
-    }
+    run_outer_parallel(b->n_ply_cache, load_ply_outer_worker, b->ply_cache);
 }
 
 /* ============================================================================
@@ -5026,6 +5022,14 @@ static bool finalize_builder_into_scene(SceneBuilder *b, f64 parse_sec,
     }
 
     load_all_assets_parallel(b, s);
+    /* Report failures in scene order after all mesh workers have joined. */
+    for (i32 i = 0; i < b->n_ply_cache; ++i) {
+        const PlyCacheEntry *pe = &b->ply_cache[i];
+        if (!pe->loaded) {
+            builder_set_err(b, pe->loc, "Could not read PLY file \"%s\".", pe->path);
+            goto fail;
+        }
+    }
     bool has_emission_maps = false;
     for (i32 i = 0; i < b->n_raw_imgs; ++i) {
         const RawImgEntry *img = &b->raw_imgs[i];

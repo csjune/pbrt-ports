@@ -148,6 +148,12 @@ explicit, missing, short and long face maps and mixed triangle/quad PLY files
 with and without displacement. Each PNG row predictor and both flat and RLE
 RGBE data are checked at texel centers against a separate encoding.
 
+The [mesh CLI check](../tools/check_mesh_cli.py) requires a missing PLY
+or unreadable header to stop rendering, identify the file even under
+`--quiet` and leave no output. It also exercises area lights, included
+shapes and two shapes sharing a mesh. The `--format`, `--toply` and
+`--upgrade` modes must preserve the external reference without opening it.
+
 The `patch-map/*` inputs distinguish an area light's radiance image from
 its bilinear mesh sampling map. Changing the sampling map alone must
 change the samples, while a byte-identical copy preserves every pixel.

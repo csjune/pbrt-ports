@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from check_cli_flags import run_tev_preview
-from check_mesh_cli import check_patch_images
+from check_mesh_cli import check_patch_images, check_ply_inputs
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
@@ -511,6 +511,38 @@ class CaseTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    @patch('check_mesh_cli.subprocess.run')
+    def test_mesh_inputs_and_editing_modes(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def exercise(args, **kwargs):
+                self.assertIn('--quiet', args)
+                self.assertEqual(kwargs['cwd'], root.resolve())
+                if '--outfile' not in args:
+                    return subprocess.CompletedProcess(args, 0, 'Shape "plymesh" "missing.ply"', '')
+                self.assertFalse(args[-2].exists())
+                source = args[-1].read_text(encoding='ascii')
+                name = 'broken.ply' if 'broken.ply' in source else 'missing.ply'
+                if 'Include' in source:
+                    self.assertIn(name, (root / 'piece.pbrt').read_text(encoding='ascii'))
+                return subprocess.CompletedProcess(args, 1, '', 'Could not read ' + name)
+
+            run.side_effect = exercise
+            check_ply_inputs(['renderer'], root)
+            self.assertEqual(run.call_count, 8)
+            for code, error, saved in [(0, 'missing.ply', False), (-6, 'missing.ply', False),
+                                       (0xc0000005, 'missing.ply', False),
+                                       (1, '', False), (1, 'missing.ply', True)]:
+                def fail(args, **kwargs):
+                    if saved:
+                        args[-2].touch()
+                    return subprocess.CompletedProcess(args, code, '', error)
+
+                run.side_effect = fail
+                with self.subTest(code=code, error=error, saved=saved), self.assertRaises(AssertionError):
+                    check_ply_inputs(['renderer'], root)
+
     @patch('check_mesh_cli.subprocess.run')
     def test_patch_map_failures_and_ignored_files(self, run):
         def exercise(args, **kwargs):

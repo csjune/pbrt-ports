@@ -77,9 +77,20 @@ def zig_report(build, profiles, manifest, gaps):
         raw = path.read_bytes()
         if not raw.startswith(identity) or len(raw) != len(hits) + len(identity):
             raise ValueError(f'Profile from a different build: {path}')
-        for i, value in enumerate(raw[len(identity):]):
-            if value > 1:
-                raise ValueError(f'Invalid hit in profile: {path}')
+        raw = raw[len(identity):]
+        if not any(raw) or max(raw) > 1:
+            raise ValueError(f'Invalid or empty hit map: {path}')
+        # Validate each run before the union can mask an orphaned block or edge.
+        for function in mapping['functions']:
+            entered = raw[function['blocks'][0]['slot']]
+            for block in function['blocks']:
+                index = block['slot']
+                arms = block.get('arms')
+                if raw[index] and not entered:
+                    raise ValueError(f'Block hit without function entry: {path}, slot {index}')
+                if arms and not raw[index] and any(raw[index + 1:index + 1 + len(arms)]):
+                    raise ValueError(f'Branch hit without its block: {path}, slot {index}')
+        for i, value in enumerate(raw):
             hits[i] |= value
     by_file = defaultdict(list)
     for function in mapping['functions']:
@@ -104,10 +115,6 @@ def zig_report(build, profiles, manifest, gaps):
                 arms = block.get('arms', [])
                 branch_count += len(arms)
                 seen = hits[index + 1:index + 1 + len(arms)]
-                if any(seen) and not hits[index]:
-                    raise ValueError(f'Branch hit without its block: {path}, slot {index}')
-                if hits[index] and not entered:
-                    raise ValueError(f'Block hit without function entry: {path}, slot {index}')
                 branch_hit += sum(seen)
                 if gaps is not None and any(seen) and not all(seen):
                     gaps['partial_branches'].append(dict(filename=path, name=function['name'],

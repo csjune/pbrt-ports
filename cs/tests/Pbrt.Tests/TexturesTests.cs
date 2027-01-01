@@ -255,6 +255,118 @@ public class TexturesTests
     }
 
     [Fact]
+    public void PlanarMappingSeparatesPointTranslationFromPositionDerivatives()
+    {
+        Transform renderFromTexture = Translate(new Vector3f(5, 7, 11)) * Scale(2, 4, 8);
+        TextureMapping2D map = TextureMapping2D.Create(Dict(new NamedTextures(),
+            S("string", "mapping", "planar"), P("vector3", "v1", 2, 0, -1),
+            P("vector3", "v2", 0, 1, 3), P("float", "udelta", .25f),
+            P("float", "vdelta", -.5f)), renderFromTexture, null);
+        TextureEvalContext ctx = new()
+        {
+            p = new Point3f(7, 15, 35),
+            dpdx = new Vector3f(2, 8, -8),
+            dpdy = new Vector3f(4, -4, 24),
+        };
+        TexCoord2D result = map.Map(ctx);
+        Assert.Equal(new Point2f(-.75f, 10.5f), result.st);
+        Assert.Equal(3, result.dsdx);
+        Assert.Equal(-1, result.dtdx);
+        Assert.Equal(1, result.dsdy);
+        Assert.Equal(8, result.dtdy);
+    }
+
+    [Fact]
+    public void ScalarAndSpectralBilinearTexturesUseTheSameCorners()
+    {
+        Transform t = new();
+        NamedTextures named = new();
+        UniversalTextureEvaluator evaluator = new();
+        SampledWavelengths lambda = SampledWavelengths.SampleVisible(.3f);
+        FloatTexture scalar = FloatTexture.Create("bilerp", t, Dict(named), null);
+        SpectrumTexture spectral = SpectrumTexture.Create("bilerp", t, Dict(named), SpectrumType.Albedo, null);
+        SpectrumTexture constant = SpectrumTexture.Create("constant", t, Dict(named), SpectrumType.Albedo, null);
+        Assert.True(evaluator.CanEvaluate([scalar], [spectral, constant]));
+        SpectrumBilerpTexture asymmetric = new(new UVMapping(1, 1, 0, 0),
+            new ConstantSpectrum(0), new ConstantSpectrum(1), new ConstantSpectrum(2), new ConstantSpectrum(4));
+        foreach (Float u in new Float[] { 0, .25f, .75f, 1 })
+            foreach (Float v in new Float[] { 0, .5f, 1 })
+            {
+                TextureEvalContext ctx = Ctx(u, v);
+                Assert.Equal(v, evaluator.Evaluate(scalar, ctx));
+                Assert.Equal(new SampledSpectrum(v), evaluator.Evaluate(spectral, ctx, lambda));
+                Assert.Equal(new SampledSpectrum(1), evaluator.Evaluate(constant, ctx, lambda));
+                Assert.Equal(new SampledSpectrum(2 * u + v + u * v), asymmetric.Evaluate(ctx, lambda));
+            }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void SpectralCheckerboardIncludesTheThirdAxisOnlyInThreeDimensions(int dimension)
+    {
+        ParsedParameter dim = new(new()) { type = "integer", name = "dimension", ints = [dimension] };
+        SpectrumTexture tex = SpectrumTexture.Create("checkerboard", new Transform(),
+            Dict(new NamedTextures(), dim), SpectrumType.Albedo, null);
+        SampledWavelengths lambda = SampledWavelengths.SampleVisible(.25f);
+        TextureEvalContext ctx = Ctx(.5f, .5f);
+        ctx.p.z = .5f;
+        Assert.Equal(new SampledSpectrum(1), tex.Evaluate(ctx, lambda));
+        ctx.p.z = 1.5f;
+        Assert.Equal(new SampledSpectrum(dimension == 3 ? 0 : 1), tex.Evaluate(ctx, lambda));
+        ctx.uv.x += 1;
+        ctx.p.x += 1;
+        Assert.Equal(new SampledSpectrum(dimension == 3 ? 1 : 0), tex.Evaluate(ctx, lambda));
+        ctx.dudx = ctx.dvdy = 16;
+        ctx.dpdx = new Vector3f(16, 0, 0);
+        ctx.dpdy = new Vector3f(0, 16, 0);
+        Assert.Equal(new SampledSpectrum(.5f), tex.Evaluate(ctx, lambda));
+    }
+
+    [Fact]
+    public void SpectrumMixUsesTheNormalInRenderSpaceAndTreatsBothSidesEqually()
+    {
+        NamedTextures named = new();
+        named.albedoSpectrumTextures["a"] = new SpectrumConstantTexture(new ConstantSpectrum(.25f));
+        named.albedoSpectrumTextures["b"] = new SpectrumConstantTexture(new ConstantSpectrum(.75f));
+        TextureParameterDictionary Pair(ParsedParameter last) => Dict(named,
+            S("texture", "tex1", "a"), S("texture", "tex2", "b"), last);
+        SpectrumTexture mix = SpectrumTexture.Create("mix", new Transform(), Pair(P("float", "amount", .25f)),
+                                                     SpectrumType.Albedo, null);
+        SpectrumTexture direction = SpectrumTexture.Create("directionmix", Scale(1, 1, 3),
+            Pair(P("vector3", "dir", 0, 0, 1)), SpectrumType.Albedo, null);
+        SampledWavelengths lambda = SampledWavelengths.SampleVisible(.25f);
+        TextureEvalContext ctx = Ctx(0, 0);
+        Assert.Equal(new SampledSpectrum(.375f), mix.Evaluate(ctx, lambda));
+        foreach (Float z in new Float[] { 1, .5f, 0, -.5f, -1 })
+        {
+            ctx.n = new Normal3f(SafeSqrt(1 - z * z), 0, z);
+            Assert.Equal(new SampledSpectrum(.75f - .5f * FMath.Abs(z)), direction.Evaluate(ctx, lambda));
+        }
+    }
+
+    [Fact]
+    public void WindyUsesTheTextureSpaceFootprint()
+    {
+        Transform renderFromTexture = Scale(2, 4, 8);
+        FloatTexture tex = FloatTexture.Create("windy", renderFromTexture, Dict(new NamedTextures()), null);
+        FloatTexture plain = FloatTexture.Create("windy", new Transform(), Dict(new NamedTextures()), null);
+        TextureEvalContext local = new()
+        {
+            p = new Point3f(.75f, .375f, -.25f),
+            dpdx = new Vector3f(.0625f, 0, 0),
+            dpdy = new Vector3f(0, .125f, 0),
+        };
+        TextureEvalContext render = local;
+        render.p = renderFromTexture.Apply(local.p);
+        render.dpdx = renderFromTexture.Apply(local.dpdx);
+        render.dpdy = renderFromTexture.Apply(local.dpdy);
+        Float expected = plain.Evaluate(local);
+        Assert.True(Float.IsFinite(expected) && expected != 0);
+        Assert.Equal(expected, tex.Evaluate(render));
+    }
+
+    [Fact]
     public void UnknownTexture()
     {
         Assert.Throws<FatalErrorException>(() =>

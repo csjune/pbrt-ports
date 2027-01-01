@@ -2449,6 +2449,34 @@ done:
   ret void
 }
 
+@n_disp_scale = private unnamed_addr constant [31 x i8] c"integrators/displacement_scale\00"
+@s_edge_cli = private unnamed_addr constant [220 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1\0A\00"
+@s_edge_override = private unnamed_addr constant [288 x i8] c"Option \22displacementedgescale\22 0.5\0AOption \22displacementedgescale\22 2\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1\0A\00"
+
+declare void @pbrt_set_displacement_edge_scale(float)
+
+; Parse several independent scenes under each CLI default. A scene setting
+; replaces the CLI value, and the following parse starts at the CLI default.
+define internal void @test_p7_displacement_scale() nounwind {
+entry:
+  call void @p7_begin(ptr @n_disp_scale)
+  %saved = call i32 @test_write_scene(ptr @p_edge, ptr @s_edge)
+  %written = icmp ne i32 %saved, 0
+  call void @p7_chk(i1 %written)
+  call void @pbrt_set_displacement_edge_scale(float 0.25)
+  call void @edge_counts(ptr @s_edge_override, i32 1, i32 3)
+  call void @edge_counts(ptr @s_edge_normal, i32 4, i32 6)
+  call void @edge_counts(ptr @s_edge_cli, i32 64, i32 45)
+  call void @pbrt_set_displacement_edge_scale(float 4.0)
+  call void @edge_counts(ptr @s_edge_override, i32 1, i32 3)
+  call void @edge_counts(ptr @s_edge_normal, i32 4, i32 6)
+  call void @edge_counts(ptr @s_edge_cli, i32 1, i32 3)
+  call void @pbrt_set_displacement_edge_scale(float 1.0)
+  %removed = call i32 @lml_fs_remove(ptr @p_edge)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_ply_edges() nounwind {
 entry:
   call void @p7_begin(ptr @n_edge)
@@ -4971,6 +4999,7 @@ entry:
   call void @test_p7_ply_input_errors()
   call void @test_p7_ply_supported_faces()
   call void @test_p7_ply_edges()
+  call void @test_p7_displacement_scale()
   call void @test_p7_alpha_quadric()
   call void @test_p7_emitter()
   call void @test_p7_hidden()

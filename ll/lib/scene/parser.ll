@@ -2734,11 +2734,8 @@ find:
   %found = icmp sge i32 %tid, 0
   br i1 %found, label %chk_el, label %none
 chk_el:
-  %el0 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_edgelength, float 1.0)
-  %des = load float, ptr @g_disp_edge_scale, align 4
-  %des_ok = fcmp ogt float %des, 0.0
-  %des_eff = select i1 %des_ok, float %des, float 1.0
-  %el = fmul float %el0, %des_eff
+  ; disp_queue_push applies the selected scale exactly once.
+  %el = call float @pbrt_pl_get_float(ptr %pl, ptr @k_edgelength, float 1.0)
   %el_ok = fcmp ogt float %el, 0.0
   br i1 %el_ok, label %ok, label %none
 ok:
@@ -11862,7 +11859,9 @@ after_init_cs:
   call void @pbrt_xform_identity(ptr %wfr0_p)
   store float 0.0, ptr %xft0_i, align 4
   store float 1.0, ptr %xft1_i, align 4
-  store float 1.0, ptr %des_i, align 4
+  ; Each parse starts with the CLI default. A later scene Option replaces it.
+  %cli_scale = load float, ptr @g_disp_edge_scale, align 4
+  store float %cli_scale, ptr %des_i, align 4
 
   ; Default Camera / Film specs inside ctx
   %cwfc = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 17

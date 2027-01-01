@@ -6,6 +6,9 @@
 
 #include <limits>
 
+#include <pbrt/util/memory.h>
+#include <pbrt/interaction.h>
+#include <pbrt/testparams.h>
 #include <pbrt/cameras.h>
 #include <pbrt/filters.h>
 #include <pbrt/util/colorspace.h>
@@ -563,5 +566,120 @@ TEST(PerspectiveCamera, FocusPlaneAndDensitiesUnderMotion) {
             else
                 f.CheckUnsupported(&camera, cr->ray);
         }
+    }
+}
+
+TEST(SphericalCamera, FactoryMappingsAndShutter) {
+    CameraTestFilm film;
+    for (std::string name : {"", "equalarea", "equirectangular"}) {
+        pstd::pmr::monotonic_buffer_resource arena;
+        SceneParameters p;
+        if (!name.empty())
+            p.Add("string", "mapping").AddString(name);
+        p.Floats("float", "shutteropen", {.75f});
+        p.Floats("float", "shutterclose", {.25f});
+        Camera camera = Camera::Create("spherical", p.Dict(), nullptr,
+                                       film.base.cameraTransform, &film.film, nullptr,
+                                       Allocator(&arena));
+        ASSERT_TRUE(camera.Is<SphericalCamera>());
+        EXPECT_EQ(.25f, camera.SampleTime(0));
+        EXPECT_EQ(.75f, camera.SampleTime(1));
+        bool latlong = name == "equirectangular";
+        // At the film center the two mappings look along -X and +Y respectively.
+        CameraSample center{{40, 20}, {.5f, .5f}, .25f};
+        auto axis = camera.GenerateRay(center, film.lambda);
+        ASSERT_TRUE(axis.has_value());
+        Vector3f expected = latlong ? Vector3f(-1, 0, 0) : Vector3f(0, 1, 0);
+        EXPECT_NEAR(0, Length(axis->ray.d - expected), 1e-6);
+        Vector3f average;
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 32; ++x) {
+                CameraSample sample{{(x + .5f) * 2.5f, (y + .5f) * 2.5f},
+                                    {.5f, .5f}, .25f};
+                auto cr = camera.GenerateRay(sample, film.lambda);
+                auto rd = camera.GenerateRayDifferential(sample, film.lambda);
+                ASSERT_TRUE(cr.has_value());
+                ASSERT_TRUE(rd.has_value());
+                EXPECT_EQ(.375f, cr->ray.time);
+                EXPECT_EQ(SampledSpectrum(1), cr->weight);
+                EXPECT_EQ(cr->ray.d, rd->ray.d);
+                EXPECT_TRUE(rd->ray.hasDifferentials);
+                EXPECT_NEAR(1, Length(cr->ray.d), 1e-5);
+                if (latlong)
+                    EXPECT_NEAR(std::cos(Pi * (y + .5f) / 16), cr->ray.d.y, 1e-6);
+                average += cr->ray.d;
+            }
+        EXPECT_NEAR(0, Length(average / (32 * 16)), 1e-5);
+    }
+}
+
+TEST(PerspectiveCamera, PixelFootprintAndMissingDifferentials) {
+    Point2i res(100, 100);
+    CameraTestFilm film(Bounds2i({0, 0}, res), .5f, res);
+    pstd::pmr::monotonic_buffer_resource arena;
+    SceneParameters p;
+    p.Floats("float", "fov", {10});
+    Camera camera = Camera::Create("perspective", p.Dict(), nullptr,
+                                   film.base.cameraTransform, &film.film, nullptr,
+                                   Allocator(&arena));
+    ASSERT_TRUE(camera.Is<PerspectiveCamera>());
+    Point3f point(0, 0, 5);
+    Float size = 2 * std::tan(Radians(5)) * point.z / res.x;
+    Vector3f firstX, firstY;
+    for (int spp : {1, 16, 64, 256}) {
+        Vector3f dx, dy;
+        camera.Approximate_dp_dxy(point, Normal3f(0, 0, -1), .5f, spp, &dx, &dy);
+        if (spp == 1) {
+            firstX = dx;
+            firstY = dy;
+            // The camera uses its smallest footprint, slightly below the center size.
+            EXPECT_NEAR(size, Length(dx), .03f * size);
+            EXPECT_NEAR(size, Length(dy), .03f * size);
+        }
+        Float scale = spp == 1 ? 1 : (spp == 16 ? .25f : .125f);
+        EXPECT_EQ(firstX * scale, dx);
+        EXPECT_EQ(firstY * scale, dy);
+        SurfaceInteraction si(Point3fi(point), {.5f, .5f}, {0, 0, -1}, {1, 0, 0},
+                              {0, 1, 0}, {}, {}, .5f, false);
+        si.ComputeDifferentials(RayDifferential(Point3f(), Vector3f(0, 0, 1)), camera,
+                                spp);
+        EXPECT_EQ(dx, si.dpdx);
+        EXPECT_EQ(dy, si.dpdy);
+        EXPECT_EQ(dx.x, si.dudx);
+        EXPECT_EQ(dx.y, si.dvdx);
+        EXPECT_EQ(dy.x, si.dudy);
+        EXPECT_EQ(dy.y, si.dvdy);
+    }
+}
+
+TEST(OrthographicCamera, ScreenWindowInWorldCoordinates) {
+    CameraTestFilm film;
+    pstd::pmr::monotonic_buffer_resource arena;
+    SceneParameters p;
+    p.Floats("float", "screenwindow", {-1, 3, -2, 1});
+    Transform rotation = RotateY(90);
+    Transform begin = Translate(Vector3f(1, 2, 3)) * rotation;
+    Transform end = Translate(Vector3f(5, 4, 1)) * rotation;
+    CameraTransform transform(AnimatedTransform(begin, 0, end, 1));
+    Camera camera = Camera::Create("orthographic", p.Dict(), nullptr, transform,
+                                   &film.film, nullptr, Allocator(&arena));
+    ASSERT_TRUE(camera.Is<OrthographicCamera>());
+    const auto &mapping = camera.GetCameraTransform();
+    for (Float t : {0.f, .25f, .5f, 1.f}) {
+        CameraSample sample{{20, 30}, {.5f, .5f}, t};
+        auto ray = camera.GenerateRayDifferential(sample, film.lambda);
+        ASSERT_TRUE(ray.has_value());
+        ASSERT_TRUE(ray->ray.hasDifferentials);
+        // The selected pixel lies at (0, -1.25) in the given screen window.
+        Point3f world(1 + 4 * t, 2 + 2 * t - 1.25f, 3 - 2 * t);
+        EXPECT_NEAR(0, Distance(world, mapping.WorldFromRender()(ray->ray.o)), 1e-6);
+        EXPECT_NEAR(0, Distance(ray->ray.o, mapping.RenderFromWorld(world)), 1e-6);
+        EXPECT_NEAR(0, Distance(ray->ray.o, mapping.RenderFromWorld()(world)), 1e-6);
+        EXPECT_NEAR(0, Distance(Point3f(0, -1.25f, 0), mapping.CameraFromWorld(t)(world)),
+                    1e-6);
+        auto dir = mapping.WorldFromRender()(ray->ray.d);
+        EXPECT_NEAR(0, Length(dir - Vector3f(1, 0, 0)), 1e-6);
+        EXPECT_NEAR(.05f, Distance(ray->ray.o, ray->ray.rxOrigin), 1e-6);
+        EXPECT_NEAR(.075f, Distance(ray->ray.o, ray->ray.ryOrigin), 1e-6);
     }
 }

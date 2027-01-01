@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/memory.h>
+#include <pbrt/testparams.h>
 #include <pbrt/cameras.h>
 #include <pbrt/film.h>
 #include <pbrt/filters.h>
@@ -391,4 +393,131 @@ TEST(GBufferFilm, MovingSurfaceAndBackgroundWeights) {
             EXPECT_NEAR(image.GetChannel(p, c), rgb[c],
                         1e-5f * std::max<Float>(1, std::abs(rgb[c])));
     }
+}
+
+TEST(Film, FactoryCropAndFilterSupport) {
+    BoxFilter filter(Vector2f(1, 2));
+    CameraTransform transform{AnimatedTransform(Transform())};
+    for (std::string type : {"rgb", "gbuffer", "spectral"}) {
+        pstd::pmr::monotonic_buffer_resource arena;
+        SceneParameters p;
+        p.Add("integer", "xresolution").AddInt(13);
+        p.Add("integer", "yresolution").AddInt(9);
+        auto &bounds = p.Add("integer", "pixelbounds");
+        for (int edge : {1, 11, 0, 7})
+            bounds.AddInt(edge);
+        // The film crop supersedes pixel bounds, orders the endpoints, clamps
+        // to [0,1] and rounds each edge toward the next integer pixel.
+        p.Floats("float", "cropwindow", {.75f, .25f, 1.125f, .375f});
+        p.Floats("float", "diagonal", {42});
+        Film film = Film::Create(type, p.Dict(), 1, transform, &filter, nullptr,
+                                 Allocator(&arena));
+        EXPECT_EQ(Point2i(13, 9), film.FullResolution());
+        EXPECT_EQ(Bounds2i({4, 4}, {10, 9}), film.PixelBounds());
+        EXPECT_EQ(Bounds2f({3.5f, 2.5f}, {10.5f, 10.5f}), film.SampleBounds());
+        EXPECT_NEAR(.042, film.Diagonal(), 1e-8);
+        EXPECT_EQ(type == "gbuffer", film.UsesVisibleSurface());
+        EXPECT_EQ(type == "spectral", film.Is<SpectralFilm>());
+        EXPECT_EQ(type == "rgb", film.Is<RGBFilm>());
+    }
+}
+
+TEST(Film, ResetOnlyTheSelectedPixel) {
+    BoxFilter filter(Vector2f(.5f, .5f));
+    PixelSensor sensor(RGBColorSpace::sRGB, nullptr, 1, {});
+    FilmBaseParameters fp({6, 4}, Bounds2i({2, 1}, {4, 2}), &filter, 35, &sensor,
+                          "unused.exr");
+    RGBFilm rgb(fp, RGBColorSpace::sRGB, Infinity, false);
+    GBufferFilm gbuffer(fp, AnimatedTransform(Transform()), false, RGBColorSpace::sRGB,
+                        Infinity, false);
+    SpectralFilm spectral(fp, 400, 700, 4, RGBColorSpace::sRGB, Infinity, false);
+    VisibleSurface surface;
+    surface.set = true;
+    surface.albedo = SampledSpectrum(.5f);
+    surface.p = Point3f(1, 2, 3);
+    surface.uv = Point2f(.125f, .75f);
+    surface.n = Normal3f(0, 0, 1);
+    surface.ns = Normal3f(0, 1, 0);
+    surface.dpdx = Vector3f(2, 0, 1);
+    surface.dpdy = Vector3f(0, 2, -2);
+    for (Film film : {Film(&rgb), Film(&gbuffer), Film(&spectral)}) {
+        ImageMetadata metadata;
+        auto lambda = film.SampleWavelengths(.125f);
+        auto fill = [&](Point2i p) {
+            film.AddSample(p, SampledSpectrum(1), lambda, &surface, 1);
+            film.AddSample(p, SampledSpectrum(3), lambda, &surface, 2);
+            film.AddSplat(Point2f(p) + Vector2f(.5f, .5f), SampledSpectrum(.25f), lambda);
+        };
+        Point2i p(2, 1), neighbor(3, 1);
+        fill(p);
+        fill(neighbor);
+        Image original = film.GetImage(&metadata);
+        ASSERT_EQ(Point2i(2, 1), original.Resolution());
+        ASSERT_GT(original.GetChannel({0, 0}, 1), 0);
+        if (film.Is<SpectralFilm>()) {
+            ASSERT_EQ(7, original.NChannels());
+            for (int c = 3; c < 7; ++c)
+                EXPECT_NEAR((Float(7) / 3 + .25f) * CIE_Y_integral,
+                            original.GetChannel({0, 0}, c), 1e-4);
+        }
+        if (film.Is<GBufferFilm>()) {
+            auto desc = original.GetChannelDesc({"P.Z", "dzdy", "v", "Variance.G"});
+            ASSERT_TRUE(bool(desc));
+            auto values = original.GetChannels({0, 0}, desc);
+            EXPECT_EQ(3, values[0]);
+            EXPECT_EQ(2, values[1]);
+            EXPECT_EQ(.75f, values[2]);
+            EXPECT_GT(values[3], 0);
+        }
+        film.ResetPixel(p);
+        Image cleared = film.GetImage(&metadata);
+        for (int c = 0; c < original.NChannels(); ++c) {
+            EXPECT_EQ(0, cleared.GetChannel({0, 0}, c));
+            EXPECT_EQ(original.GetChannel({1, 0}, c), cleared.GetChannel({1, 0}, c));
+        }
+        fill(p);
+        Image restored = film.GetImage(&metadata);
+        for (int c = 0; c < original.NChannels(); ++c)
+            EXPECT_EQ(original.GetChannel({0, 0}, c), restored.GetChannel({0, 0}, c));
+    }
+}
+
+TEST(PixelSensor, PermutedMatchingFunctionsRecoverXYZ) {
+    // With equal sensor and output illuminants and unchanged green response,
+    // calibration should undo the red/blue permutation of the CIE functions.
+    auto space = RGBColorSpace::sRGB;
+    PixelSensor permuted(&Spectra::Z(), &Spectra::Y(), &Spectra::X(), space,
+                         &space->illuminant, 1, {});
+    PixelSensor standard(space, nullptr, 1, {});
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            EXPECT_NEAR(i + j == 2 ? 1 : 0, permuted.XYZFromSensorRGB[i][j], 1e-4);
+    for (Float u : {.125f, .375f, .75f}) {
+        auto lambda = SampledWavelengths::SampleVisible(u);
+        auto L = space->illuminant.Sample(lambda);
+        RGB expected = standard.ToSensorRGB(L, lambda);
+        RGB measured = permuted.ToSensorRGB(L, lambda);
+        for (int c = 0; c < 3; ++c)
+            EXPECT_EQ(expected[c], measured[2 - c]);
+    }
+}
+
+TEST(PixelSensor, WhiteBalanceAndExposure) {
+    auto space = RGBColorSpace::sRGB;
+    pstd::pmr::monotonic_buffer_resource arena;
+    Allocator alloc(&arena);
+    SceneParameters p;
+    p.Floats("float", "iso", {400});
+    p.Floats("float", "whitebalance", {5000});
+    auto sensor = PixelSensor::Create(p.Dict(), space, .5f, nullptr, alloc);
+    auto reference = PixelSensor::CreateDefault(alloc);
+    auto lambda = SampledWavelengths::SampleVisible(.25f);
+    auto L = space->illuminant.Sample(lambda);
+    EXPECT_EQ(2 * reference->ToSensorRGB(L, lambda), sensor->ToSensorRGB(L, lambda));
+    auto daylight = Spectra::D(5000, alloc);
+    auto source = XYZ::FromxyY(SpectrumToXYZ(&daylight).xy());
+    auto target = XYZ::FromxyY(space->w);
+    auto corrected = sensor->XYZFromSensorRGB * source;
+    for (int c = 0; c < 3; ++c)
+        EXPECT_NEAR(target[c], corrected[c], 2e-6);
 }

@@ -4,6 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/print.h>
+#include <pbrt/util/file.h>
+#include <pbrt/options.h>
 #include <pbrt/cameras.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/parser.h>
@@ -20,6 +23,16 @@
 #include <limits>
 #include <string>
 #include <vector>
+
+#include <filesystem>
+
+#include <random>
+
+#include <cstdlib>
+
+#include <algorithm>
+
+#include <iostream>
 
 using namespace pbrt;
 
@@ -479,3 +492,286 @@ TEST(Parser, UnknownColorSpaceKeepsTheActiveSpace) {
         EXPECT_EQ(i == 3 ? 1 : 0, local);
     }
 }
+
+namespace {
+std::string FormatTestScene(const std::string &scene, bool upgrade = false,
+                            bool toPly = false) {
+    struct RestoreUpgrade {
+        bool saved = Options->upgrade;
+        ~RestoreUpgrade() { Options->upgrade = saved; }
+    } restore;
+    Options->upgrade = upgrade;
+    std::cout.flush();
+    testing::internal::CaptureStdout();
+    {
+        FormattingParserTarget target(toPly, upgrade);
+        ParseString(&target, scene);
+    }
+    std::cout.flush();
+    std::string output = testing::internal::GetCapturedStdout();
+    output.erase(std::remove(output.begin(), output.end(), '\r'), output.end());
+    return output;
+}
+
+TEST(Parser, FormatScene) {
+    const char *scene = R"(LookAt 0 0 5 0 0 0 0 1 0
+Camera "perspective" "float fov" 45
+Film "rgb" "string filename" "out.exr"
+WorldBegin
+# a comment
+AttributeBegin
+  Material "diffuse" "rgb reflectance" [ .5 .5 .5 ]
+  Shape "sphere" "float radius" 2 "bool flag" true "string s" ["a" "b"]
+AttributeEnd
+TransformBegin
+Translate 1 2 3
+TransformEnd
+Attribute "shape" "integer n" [1 2 3]
+Shape "trianglemesh" "point3 P" [0 0 0 1 0 0 0 1 0 0.123456 0.234567 0.345678 0.456789 0.567891 0.678912 0.789123 0.891234 0.912345 1.5 2.5 3.5 4.5 5.5 6.5] "integer indices" [0 1 2])";
+    const char *expected = R"(LookAt 0 0 5
+    0 0 0
+    0 1 0
+Camera "perspective"
+    "float fov" [ 45 ]
+Film "rgb"
+    "string filename" [ "out.exr" ]
+
+
+WorldBegin
+
+# a comment
+
+AttributeBegin
+    Material "diffuse"
+        "rgb reflectance" [ 0.5 0.5 0.5 ]
+    Shape "sphere"
+        "string s" [ "a" "b" ]
+        "bool flag" [ true ]
+        "float radius" [ 2 ]
+AttributeEnd
+AttributeBegin
+    Translate 1 2 3
+AttributeEnd
+Attribute "shape"     "integer n" [ 1 2 3 ]
+
+Shape "trianglemesh"
+    "integer indices" [ 0 1 2 ]
+    "point3 P" [ 0 0 0 1 0 0 0 1 0 0.123456 0.234567 0.345678 0.456789 0.567891 0.678912 )"
+                          R"(
+                 0.789123 0.891234 0.912345 1.5 2.5 3.5 4.5 5.5 6.5 ]
+)";
+    EXPECT_EQ(expected, FormatTestScene(scene));
+}
+
+TEST(Parser, UpgradeScene) {
+    const char *scene = R"(Sampler "lowdiscrepancy"
+PixelFilter "gaussian" "float xwidth" 2 "float alpha" 2
+Film "image" "float scale" 2
+WorldBegin
+Texture "t" "color" "imagemap" "string filename" "a.png" "bool trilinear" true
+Material "plastic" "color Kd" [0.1 0.2 0.3] "color Ks" [0 0 0] "float roughness" 0.1
+Material "uber" "texture Kd" "t" "float index" 1.33
+LightSource "point" "blackbody I" [5500 2] "integer samples" 4
+AreaLightSource "area" "color L" [1 1 1]
+Shape "loopsubdiv" "integer nlevels" 2 "point P" [0 0 0 1 0 0 0 1 0] "integer indices" [0 1 2])";
+    const char *expected = R"(Sampler "paddedsobol"
+PixelFilter "gaussian"
+    "float xradius" [ 2 ]
+    "float sigma" [ 0.5 ]
+Film "rgb"
+    "float iso" [ 200 ]
+
+
+WorldBegin
+
+Texture "t" "spectrum" "imagemap"
+    "string filter" "trilinear"
+    "string filename" [ "a.png" ]
+Material "diffuse"
+    "rgb reflectance" [ 0.1 0.2 0.3 ]
+Material "coateddiffuse"
+    "texture reflectance" [ "t" ]
+LightSource "point"
+    "float scale" [2]
+    "blackbody I" [ 5500 ]
+AreaLightSource "diffuse"
+    "rgb L" [ 1 1 1 ]
+Shape "loopsubdiv"
+    "integer levels" [ 2 ]
+    "integer indices" [ 0 1 2 ]
+    "point3 P" [ 0 0 0 1 0 0 0 1 0 ]
+)";
+    EXPECT_EQ(expected, FormatTestScene(scene, true));
+}
+
+TEST(Parser, FormatTransformsMediaAndInstances) {
+    const char *scene = R"(Option "bool disablepixeljitter" true
+Identity TransformTimes 0 1 ActiveTransform StartTime
+Translate 1 2 3 ActiveTransform EndTime Rotate 90 0 1 0 ActiveTransform All
+Scale 2 3 4
+Transform [1 0 0 0 0 1 0 0 0 0 1 0 2 3 4 1]
+ConcatTransform [1 0 0 0 0 1 0 0 0 0 1 0 0 1 0 1]
+CoordinateSystem "stage" CoordSysTransform "stage"
+ColorSpace "rec2020" Accelerator "bvh" Integrator "path"
+MakeNamedMedium "fog" "string type" "homogeneous"
+WorldBegin
+MediumInterface "fog" ""
+ObjectBegin "unit"
+AttributeBegin ReverseOrientation
+MakeNamedMaterial "mat" "string type" "diffuse" NamedMaterial "mat"
+Include "short.pbrt" Import "parts.pbrt"
+AttributeEnd ObjectEnd ObjectInstance "unit")";
+    const char *expected = R"(Option "bool disablepixeljitter" true
+Identity
+TransformTimes 0 1
+ActiveTransform StartTime
+Translate 1 2 3
+ActiveTransform EndTime
+Rotate 90 0 1 0
+ActiveTransform All
+Scale 2 3 4
+Transform [ 1 0 0 0 0 1 0 0 0 0 1 0 2 3 4 1  ]
+ConcatTransform [ 1 0 0 0 0 1 0 0 0 0 1 0 0 1 0 1  ]
+CoordinateSystem "stage"
+CoordSysTransform "stage"
+ColorSpace "rec2020"
+Accelerator "bvh"
+Integrator "path"
+MakeNamedMedium "fog"
+    "string type" [ "homogeneous" ]
+
+
+
+WorldBegin
+
+MediumInterface "fog" ""
+ObjectBegin "unit"
+
+AttributeBegin
+    ReverseOrientation
+    MakeNamedMaterial "mat"
+        "string type" [ "diffuse" ]
+    NamedMaterial "mat"
+    Include "short.pbrt"
+    Import "parts.pbrt"
+AttributeEnd
+ObjectEnd
+ObjectInstance "unit"
+)";
+    EXPECT_EQ(expected, FormatTestScene(scene));
+}
+
+TEST(Parser, UpgradeProjectionAndSampleStrategy) {
+    const char *scene = R"(Camera "environment"
+Sampler "random" "integer pixelsamples" 8
+Integrator "directlighting" "float rrthreshold" 1 "string lightsamplestrategy" "spatial"
+WorldBegin
+Texture "factor" "float" "scale" "float tex1" 2 "float tex2" 3
+LightSource "infinite" "string mapname" "sky.exr" "color L" [2 2 2]
+Shape "trianglemesh" "point P" [0 0 0 1 0 0 0 1 0] "integer indices" [0 1 2]
+WorldEnd)";
+    const char *expected = R"(Camera "spherical" "string mapping" "equirectangular"
+Sampler "independent"
+    "integer pixelsamples" [ 8 ]
+Integrator "path"
+    "string lightsamplestrategy" "bvh"
+    "integer maxdepth" [ 1 ]
+
+
+WorldBegin
+
+Texture "factor" "float" "scale"
+    "float scale" [ 3 ]
+    "float tex" [ 2 ]
+LightSource "infinite"
+    "float scale" [2]
+    "string filename" "sky.exr"
+Shape "trianglemesh"
+    "point3 P" [ 0 0 0 1 0 0 0 1 0 ]
+)";
+    EXPECT_EQ(expected, FormatTestScene(scene, true));
+}
+
+TEST(Parser, UpgradeNamedGlassMixAndUVs) {
+    const char *scene = R"(WorldBegin
+MakeNamedMaterial "glass" "string type" "glass" "float index" 1.5
+MakeNamedMaterial "chalk" "string type" "matte" "color Kd" [.25 .5 .75]
+Material "mix" "string namedmaterial1" "glass" "string namedmaterial2" "chalk"
+    "color amount" [0 .5 1]
+Shape "trianglemesh" "point P" [0 0 0 1 0 0 0 1 0] "float st" [0 0 1 0 0 1]
+    "texture shadowalpha" "mask" "bool discarddegenerateUVs" false)";
+    // The old mix weighted the first named material, so its operands swap.
+    const char *expected = R"(
+
+WorldBegin
+
+MakeNamedMaterial "glass"
+    "string type" [ "dielectric" ]
+    "float eta" [ 1.5 ]
+MakeNamedMaterial "chalk"
+    "string type" [ "diffuse" ]
+    "rgb reflectance" [ 0.25 0.5 0.75 ]
+Material "mix"
+    "float amount" [ 0.5 ]
+    "string materials" [ "chalk" "glass" ]
+Shape "trianglemesh"
+    "point2 uv" [ 0 0 1 0 0 1 ]
+    "point3 P" [ 0 0 0 1 0 0 0 1 0 ]
+)";
+    EXPECT_EQ(expected, FormatTestScene(scene, true));
+}
+
+TEST(Parser, FormatLargeMeshesAsPly) {
+    std::string small = R"(Shape "trianglemesh" "point3 P" [0 0 0 1 0 0 0 1 0])";
+    std::string inlineMesh = "Shape \"trianglemesh\"\n"
+                             "    \"point3 P\" [ 0 0 0 1 0 0 0 1 0 ]\n";
+    EXPECT_EQ(inlineMesh, FormatTestScene(small, false, true));
+    // An external prefix can direct the formatter outside the test directory.
+    if (const char *prefix = std::getenv("PLY_PREFIX"))
+        if (std::string(prefix).find_first_of("/\\:\"") != std::string::npos)
+            return;
+
+    namespace fs = std::filesystem;
+    auto dir = fs::temp_directory_path() /
+               ("pbrt-ply-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path previous, dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::current_path(previous, ec);
+            EXPECT_FALSE(ec);
+            fs::remove_all(dir, ec);
+            EXPECT_FALSE(ec);
+        }
+    } cleanup{fs::current_path(), dir};
+    fs::current_path(dir);
+
+    std::string indices, positions;
+    for (int i = 0; i < 200; ++i)
+        indices += StringPrintf("%d %d %d ", i % 7, (i + 1) % 7, (i + 2) % 7);
+    for (int i = 0; i < 7; ++i)
+        positions += StringPrintf("%d %d 1 ", i, i * i);
+    std::string scene = StringPrintf(
+        "WorldBegin Shape \"trianglemesh\" \"integer indices\" [%s] \"point3 P\" [%s] "
+        "\"float alpha\" 1\n%s", indices, positions, small);
+    std::string output = FormatTestScene(scene, false, true);
+    std::string start = "\n\nWorldBegin\n\nShape \"plymesh\" \"string filename\" \"";
+    ASSERT_EQ(0u, output.find(start));
+    auto end = output.find('"', start.size());
+    ASSERT_NE(std::string::npos, end);
+    std::string path = output.substr(start.size(), end - start.size());
+    ASSERT_TRUE(HasExtension(path, "ply"));
+    ASSERT_TRUE(FileExists(path));
+    EXPECT_EQ(start + path + "\"\n    \"float alpha\" [ 1 ]\n" + inlineMesh, output);
+    TriQuadMesh mesh = TriQuadMesh::ReadPLY(path);
+    EXPECT_TRUE(RemoveFile(path));
+    ASSERT_EQ(600u, mesh.triIndices.size());
+    ASSERT_EQ(7u, mesh.p.size());
+    for (int i = 0; i < 600; ++i)
+        EXPECT_EQ((i / 3 + i % 3) % 7, mesh.triIndices[i]);
+    for (int i = 0; i < 7; ++i)
+        EXPECT_EQ(Point3f(i, i * i, 1), mesh.p[i]);
+}
+
+}  // namespace

@@ -270,6 +270,36 @@ TEST(PixelSensor, ToSensorRGBExactBits) {
 }
 #endif
 
+TEST(RGBFilm, PFMKeepsUnclampedFloatChannels) {
+    BoxFilter filter;
+    Point2i p(0, 0), q(1, 0), res(2, 1);
+    FilmBaseParameters fp(res, Bounds2i(p, res), &filter, 35, PixelSensor::CreateDefault(),
+                          "frame.PfM");
+    for (bool saveFP16 : {false, true}) {
+        RGBFilm film(fp, RGBColorSpace::sRGB, Infinity, saveFP16);
+        auto lambda = film.SampleWavelengths(0.5f);
+        film.AddSample(p, SampledSpectrum(0.12345f), lambda, nullptr, 1);
+        film.AddSample(q, SampledSpectrum(1e6f), lambda, nullptr, 1);
+
+        ImageMetadata metadata;
+        Image image = film.GetImage(&metadata);
+        EXPECT_EQ(image.Format(), PixelFormat::Float);
+        EXPECT_GT(film.GetPixelRGB(q).g, 65504);
+        for (Point2i pixel : {p, q}) {
+            RGB rgb = film.GetPixelRGB(pixel);
+            for (int c = 0; c < 3; ++c)
+                EXPECT_EQ(image.GetChannel(pixel, c), float(rgb[c]));
+        }
+
+        // BDPT debug images inherit the requested precision, even from a PFM film.
+        for (const char *name : {"debug.exr", "preview.png", "preview.qoi"}) {
+            auto matching = RGBFilm::CreateMatching(&film, name);
+            EXPECT_EQ(matching->GetImage(&metadata).Format(),
+                      saveFP16 ? PixelFormat::Half : PixelFormat::Float);
+        }
+    }
+}
+
 TEST(RGBFilm, WeightedSamplesAndFilteredSplatsAtCropEdge) {
     Point2i res(8, 6), p(3, 2), q(4, 2);
     Bounds2i crop(p, Point2i(6, 4));

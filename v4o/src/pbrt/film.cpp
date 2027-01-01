@@ -543,14 +543,17 @@ void RGBFilm::WriteImage(ImageMetadata metadata, Float splatScale) {
 Image RGBFilm::GetImage(ImageMetadata *metadata, Float splatScale) {
     // Convert image to RGB and compute final pixel values
     LOG_VERBOSE("Converting image to RGB and computing final weighted pixel values");
-    PixelFormat format = writeFP16 ? PixelFormat::Half : PixelFormat::Float;
+    // PFM stores float channels. Avoid half rounding and clipping here, while
+    // keeping the requested precision for matching films with other filenames.
+    const bool useFP16 = writeFP16 && !HasExtension(filename, "pfm");
+    PixelFormat format = useFP16 ? PixelFormat::Half : PixelFormat::Float;
     Image image(format, Point2i(pixelBounds.Diagonal()), {"R", "G", "B"});
 
     std::atomic<int> nClamped{0};
     ParallelFor2D(pixelBounds, [&](Point2i p) {
         RGB rgb = GetPixelRGB(p, splatScale);
 
-        if (writeFP16 && std::max(rgb.r, std::max(rgb.g, rgb.b)) > 65504) {
+        if (useFP16 && std::max(rgb.r, std::max(rgb.g, rgb.b)) > 65504) {
             if (rgb.r > 65504)
                 rgb.r = 65504;
             if (rgb.g > 65504)

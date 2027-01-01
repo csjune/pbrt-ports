@@ -6,6 +6,76 @@
 
 namespace Pbrt.Tests;
 
+[Collection("Options")]
+public class RGBFilmOutputTests
+{
+    [Theory]
+    [InlineData(null, "pfm", false)]
+    [InlineData(true, "PfM", true)]
+    [InlineData(false, "PFM", false)]
+    public void PfmPreservesFloatSamplesAndBrightSplats(bool? saveFp16, string extension, bool useOutfile)
+    {
+        string filename = ImageTests.InTestDir($"film-{Guid.NewGuid():N}.{extension}");
+        string sceneFile = useOutfile ? "scene.exr" : filename;
+        string option = saveFp16 is bool half ? $"\"bool savefp16\" {(half ? "true" : "false")}" : "";
+        ParameterDictionary parameters = ParamDictTests.Dict($"""
+            "integer xresolution" 2 "integer yresolution" 1 "string filename" "{sceneFile}" {option}
+            """);
+        string saved = Options.imageFile;
+        RGBFilm film;
+        try
+        {
+            Options.imageFile = useOutfile ? filename : "";
+            film = RGBFilm.Create(parameters, 1, new BoxFilter(new Vector2f(0.5f, 0.5f)), RGBColorSpace.sRGB, null);
+        }
+        finally
+        {
+            Options.imageFile = saved;
+        }
+        Assert.Equal(filename, film.GetFilename());
+
+        const int nSamples = 8;
+        const Float splatScale = 1f / nSamples;
+        for (int i = 0; i < nSamples; ++i)
+        {
+            SampledWavelengths lambda = film.SampleWavelengths((i + 0.5f) / nSamples);
+            film.AddSample(new Point2i(0, 0), new SampledSpectrum(0.00987123f), lambda, default, 1);
+            film.AddSplat(new Point2f(1.5f, 0.5f), new SampledSpectrum(100000), lambda);
+        }
+
+        // Check both the intermediate image and the decoded PFM against the
+        // film's unquantized response, including values outside the half range.
+        Image intermediate = film.GetImage(new ImageMetadata(), splatScale);
+        Image decoded;
+        try
+        {
+            film.WriteImage(new ImageMetadata(), splatScale);
+            decoded = Image.Read(filename).image;
+        }
+        finally
+        {
+            File.Delete(filename);
+        }
+        Assert.Equal(PixelFormat.Float, intermediate.Format());
+        Assert.True(film.GetPixelRGB(new Point2i(1, 0), splatScale).g > 65504);
+        for (int x = 0; x < 2; ++x)
+        {
+            Point2i p = new(x, 0);
+            RGB rgb = film.GetPixelRGB(p, splatScale);
+            for (int c = 0; c < 3; ++c)
+            {
+                Float expected = (float)rgb[c];
+                Assert.Equal(expected, intermediate.GetChannel(p, c));
+                Assert.Equal(expected, decoded.GetChannel(p, c));
+            }
+        }
+
+        // BDPT creates separate EXR strategy films from the main film.
+        RGBFilm strategy = RGBFilm.CreateMatching(film, "strategy.exr");
+        Assert.Equal(saveFp16 == false ? PixelFormat.Float : PixelFormat.Half, strategy.GetImage(new()).Format());
+    }
+}
+
 public class FilmTests
 {
     // Radiance arriving at a SpectralFilm pixel may be provided via AddSample()

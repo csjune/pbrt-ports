@@ -637,7 +637,8 @@ public sealed class RGBFilm : FilmBase
     {
         // Convert image to RGB and compute final pixel values
         LOG_VERBOSE($"Converting image to RGB and computing final weighted pixel values");
-        PixelFormat format = writeFP16 ? PixelFormat.Half : PixelFormat.Float;
+        // PFM stores float32. Keep the requested precision for separate BDPT strategy EXRs.
+        PixelFormat format = writeFP16 && !HasExtension(filename, "pfm") ? PixelFormat.Half : PixelFormat.Float;
         Image image = new(format, new Point2i(pixelBounds.Diagonal()), ["R", "G", "B"]);
 
         int nClamped = 0;
@@ -645,7 +646,7 @@ public sealed class RGBFilm : FilmBase
         {
             RGB rgb = GetPixelRGB(p, splatScale);
 
-            if (writeFP16 && FMath.Max(rgb.r, FMath.Max(rgb.g, rgb.b)) > 65504)
+            if (format == PixelFormat.Half && FMath.Max(rgb.r, FMath.Max(rgb.g, rgb.b)) > 65504)
             {
                 if (rgb.r > 65504)
                     rgb.r = 65504;

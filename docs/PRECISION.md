@@ -45,10 +45,10 @@ C = F(D(C) + D(D(splatScale) * P) / D(filterIntegral))
 
 | Film / format | Precision & contract across ports | Key sources |
 |---|---|---|
-| `RGBFilm` | FP32 `weight * rgb` → FP64 RGBW sums and tiles; atomic FP64 splats divided in FP64 by the promoted `Float` filter integral; default `savefp16=true` writes HALF with positive overflow clamped to `65504`, `savefp16=false` writes FP32 | [v4 film](../v4/src/pbrt/film.cpp) · [cpp](../cpp/src/pbrt/film.h) · [Zig](../zig/src/core/film_camera.zig) · [C film](../c/src/core/film_camera.c) · [LL film](../ll/lib/core/film_camera.ll) |
+| `RGBFilm` | FP32 `weight * rgb` → FP64 RGBW sums and tiles; atomic FP64 splats divided in FP64 by the promoted `Float` filter integral; default `savefp16=true` writes HALF EXR with positive overflow clamped to `65504`, `savefp16=false` writes FLOAT EXR | [v4 film](../v4/src/pbrt/film.cpp) · [cpp](../cpp/src/pbrt/film.h) · [Zig](../zig/src/core/film_camera.zig) · [C film](../c/src/core/film_camera.c) · [LL film](../ll/lib/core/film_camera.ll) |
 | `GBufferFilm` | 25 channels including RGB (position, normal, UV, depth derivatives, albedo, variance); FP32 Welford mean/M2 (`Variance`, `RelativeVariance = 0` when mean is `0`); 64-bit sample count | [LL gbuffer](../ll/lib/core/gbuffer.ll) · [LL EXR](../ll/lib/io/film_exr.ll) |
 | `SpectralFilm` | `3 + nbuckets` channels with uniform wavelength/bucket sums, unit metadata, actual `samplesPerPixel`, and lossless 16-scanline ZIP EXR (raw fallback when incompressible). SPPM rejects `SpectralFilm` pre-render on all ports | [LL film_aux](../ll/lib/core/film_aux.ll) · [LL EXR](../ll/lib/io/film_exr.ll) · [check_film_cli.py](../tools/check_film_cli.py) |
-| Output metadata | Writes film chromaticities, actual whitepoint, crop window, and sample count; PFM outputs remain raw FP32 | [C film](../c/src/core/film_camera.c) · [LL parser](../ll/lib/scene/parser.ll) |
+| Output metadata | Writes film chromaticities, actual whitepoint, crop window, and sample count; PFM always preserves FP32 without intermediate half rounding or clipping, including when `--outfile` overrides the film filename | [C film](../c/src/core/film_camera.c) · [LL parser](../ll/lib/scene/parser.ll) |
 
 ### Sensor, Spectral Math & Embedded LUTs
 

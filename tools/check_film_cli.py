@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Film EXR metadata and SPPM output checks shared across ports."""
+"""Film precision, EXR metadata and SPPM output checks shared across ports."""
 
 import argparse
 import math
@@ -8,7 +8,7 @@ import struct
 import subprocess
 import tempfile
 
-from check_sppm import render
+from check_sppm import decode_pfm, render
 
 
 SCENE = '''Film "{kind}" "integer xresolution" 16 "integer yresolution" 12
@@ -171,7 +171,46 @@ def check_crop_camera(attrs):
                for a, b in zip(projection, ndc)), projection
 
 
+def check_pfm_precision(renderer, tmp):
+    """PFM always stores full float values, even when the EXR default is HALF."""
+    src = tmp / 'precision.pbrt'
+    scene = '''Film "rgb" "integer xresolution" 1 "integer yresolution" 1 {options}
+PixelFilter "box"
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+WorldBegin
+LightSource "infinite" "rgb L" [{level} {level} {level}]
+'''
+
+    def frame(level, settings, override):
+        out = tmp / 'sample.pfm'
+        out.unlink(missing_ok=True)
+        filename = 'unused.exr' if override else out.name
+        options = f'"string filename" "{filename}" {settings}'
+        src.write_text(scene.format(level=level, options=options))
+        flags = ['--outfile', out] if override else []
+        subprocess.run([renderer, '--quiet', '--nthreads', '1', '--seed', '0',
+                        '--disable-pixel-jitter', '--disable-wavelength-jitter', *flags, src],
+                       cwd=tmp, check=True, capture_output=True, timeout=30)
+        return decode_pfm(out.read_bytes(), 1, 1)
+
+    for level in (1, 100000):
+        control = frame(level, '"bool savefp16" false', True)
+        red, = struct.unpack_from('<f', control)
+        if level == 1:
+            # Make the fixture sensitive to rounding as well as saturation.
+            assert 1 < red < 2 and red != struct.unpack('<e', struct.pack('<e', red))[0], red
+        else:
+            assert red > 65504, red
+        for settings, override in (('', False), ('"bool savefp16" true', True)):
+            image = frame(level, settings, override)
+            assert image == control, (level, settings, struct.unpack('<3f', image),
+                                      struct.unpack('<3f', control))
+
+
 def check(renderer, tmp, imgtool=None):
+    check_pfm_precision(renderer, tmp)
     scene = tmp / 'in.pbrt'
     expected = b''.join(c + b'\0' + struct.pack('<i4xii', 2, 1, 1)
                         for c in (b'B', b'G', b'R')) + b'\0'
@@ -227,4 +266,4 @@ if __name__ == '__main__':
                 print('PASS: camera transforms:', exe)
                 continue
             check(exe.resolve(), Path(root), args.imgtool.resolve() if args.imgtool else None)
-        print('PASS: SPPM output and RGB EXR metadata:', exe)
+        print('PASS: PFM precision, SPPM output and RGB EXR metadata:', exe)

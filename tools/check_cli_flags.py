@@ -4,6 +4,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import gzip
 import math
 from pathlib import Path
 import select
@@ -301,6 +302,39 @@ def check_final_integrator(run, root):
     assert read_pfm(out)[:2] == (4, 4)
 
 
+def check_gzip_members(run, root):
+    # A gzip boundary can split a keyword. Decode and validate the entire
+    # stream, even when the first member alone is already a complete scene.
+    plain = root / 'members.pbrt'
+    scene = root / 'members.pbrt.gz'
+    out = root / 'members.pfm'
+    source = BASE_SCENE.format(w=4, h=4, spp=2).encode('ascii')
+    plain.write_bytes(source)
+    args = ['--nthreads', '1', '--seed', '73', '--outfile', str(out)]
+    run([*args, str(plain)])
+    expected = read_pfm(out)
+    assert expected[:2] == (4, 4) and max(expected[2]) > 0
+    out.unlink()
+    split = source.index(b'WorldBegin') + len(b'World')
+    scene.write_bytes(b''.join(gzip.compress(part) for part in
+                               (source[:split], b'', source[split:], b'')))
+    run([*args, str(scene)])
+    assert read_pfm(out) == expected
+    out.unlink()
+
+    suffix = bytearray(gzip.compress(b'# trailing comment\n'))
+    for kind in ('truncated', 'crc'):
+        if kind == 'truncated':
+            tail = suffix[:-8]
+        else:
+            tail = suffix.copy()
+            tail[-8] ^= 1
+        scene.write_bytes(gzip.compress(source) + tail)
+        result = run([*args, str(scene)], check=False)
+        assert result.returncode > 0 and not out.exists(), (
+            kind, result.returncode, result.stderr, result.stdout)
+
+
 def check_boolean_options(run, root):
     scene = root / 'boolean.pbrt'
     scene.write_text(BASE_SCENE.format(w=12, h=8, spp=2), encoding='ascii')
@@ -504,7 +538,6 @@ def check_bidirectional_medium(brightness, point, empty):
 
 
 def check_include_links(exe, root):
-    import gzip
     import os
 
     # A link followed by ".." must visit the target's parent. Place a
@@ -573,6 +606,7 @@ def run_cli_checks(exe, port, *, fp64=False):
         check_integer_limits(run, port)
         check_sample_counts(run, root)
         check_final_integrator(run, root)
+        check_gzip_members(run, root)
         check_camera_medium(run, root)
         check_shadow_medium(run, root)
         if port in ('cpp', 'cs', 'c', 'zig', 'll', 'minst') and sys.platform in ('linux', 'darwin'):

@@ -2220,7 +2220,7 @@ public abstract partial class Light
             }
             else
             {
-                // Either an image was provided or it's "L" with a portal.
+                // Use the current color space's illuminant for a portal without explicit emission.
                 ImageAndMetadata imageAndMetadata;
                 if (filename.Length == 0)
                 {
@@ -2231,9 +2231,10 @@ public abstract partial class Light
                     // an emissive bilinear patch at the portal location, though
                     // that doesn't allow things like putting an emissive sphere out
                     // there for the sun, so here we go...
-                    if (L[0] is not RGBIlluminantSpectrum)
+                    Spectrum emission = L.Count == 0 ? colorSpace.illuminant : L[0];
+                    if (L.Count != 0 && emission is not RGBIlluminantSpectrum)
                         Warning(loc, "Converting non-RGB \"L\" parameter to RGB so that a portal light can be used.");
-                    XYZ xyz = SpectrumToXYZ(L[0]);
+                    XYZ xyz = SpectrumToXYZ(emission);
                     RGB rgb = RGBColorSpace.sRGB.ToRGB(xyz);
 
                     int res = 1; // happily, this all just works.

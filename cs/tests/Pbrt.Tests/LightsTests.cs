@@ -276,6 +276,35 @@ public class LightsTests
     }
 
     [Fact]
+    public void PortalUsesCurrentColorSpaceIlluminantByDefault()
+    {
+        CameraTransform camera = new(new AnimatedTransform(new Transform()));
+        SampledWavelengths lambda = SampledWavelengths.SampleUniform(0.5f);
+        SampledSpectrum Power(RGBColorSpace space, string? name = null)
+        {
+            List<ParsedParameter> parameters =
+                [P("point3", "portal", 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0), P("float", "scale", 2)];
+            if (name != null)
+            {
+                ParsedParameter emission = P("spectrum", "L");
+                emission.strings.Add(name);
+                parameters.Add(emission);
+            }
+            var light = Light.Create("infinite", new ParameterDictionary(parameters, space),
+                                     new Transform(), camera, null, null);
+            return Assert.IsType<PortalImageInfiniteLight>(light).Phi(lambda);
+        }
+
+        SampledSpectrum d65 = Power(RGBColorSpace.sRGB, "stdillum-D65");
+        SampledSpectrum d60 = Power(RGBColorSpace.ACES2065_1, "illum-acesD60");
+        Assert.True(d65[0] > 0 && d60[0] > 0);
+        Assert.NotEqual(d65, d60);
+        Assert.Equal(d65, Power(RGBColorSpace.sRGB));
+        Assert.Equal(d60, Power(RGBColorSpace.ACES2065_1));
+        Assert.Equal(d65, Power(RGBColorSpace.ACES2065_1, "stdillum-D65"));
+    }
+
+    [Fact]
     public void AreaLight()
     {
         TriangleMesh mesh = new(new Transform(), false, [0, 1, 2],

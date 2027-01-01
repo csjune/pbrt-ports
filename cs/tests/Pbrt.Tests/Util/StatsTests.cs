@@ -78,3 +78,65 @@ public class StatsTests
         Assert.DoesNotContain("Things counted", w.ToString());
     }
 }
+
+// The pixel statistics output path and crop bounds are process-wide.
+[Collection("Options")]
+public class PixelStatsTests
+{
+    private static readonly StatPixelCounter rays = new("Pixel/Rays");
+    private static readonly StatPixelRatio hits = new("Pixel/Hits");
+
+    [Fact]
+    public void MergedPixelsUseTheCombinedDenominatorAndResetReportedSlots()
+    {
+        var saved = (Stats.pixelStatsEnabled, Stats.imageBounds, Stats.pixelStatsBaseName);
+        DirectoryInfo dir = Directory.CreateTempSubdirectory("pbrt-pixel-stats");
+        string prefix = Path.Combine(dir.FullName, "stats");
+        try
+        {
+            Stats.StatsEnablePixelStats(new Bounds2i(new Point2i(5, 8), new Point2i(7, 9)), prefix);
+            Point2i pixel = new(6, 8);
+            StatsAccumulator totals = new();
+            // Simulate independent worker slots without reading or flushing
+            // any of the calling thread's accumulated renderer statistics.
+            foreach ((int n, int d) in new[] { (1, 2), (5, 6) })
+            {
+                PixelStatsAccumulator worker = new();
+                worker.ReportPixelMS(pixel, 0.5f);
+                long[] slots = new long[Math.Max(rays.LongBase + 2, hits.LongBase + 4)];
+                slots[rays.LongBase] = d;
+                slots[hits.LongBase] = n;
+                slots[hits.LongBase + 2] = d;
+                rays.ReportPixel(pixel, 0, worker, slots);
+                hits.ReportPixel(pixel, 0, worker, slots);
+                totals.AccumulatePixelStats(worker);
+                rays.Report(totals, slots, []);
+                hits.Report(totals, slots, []);
+                Assert.All(slots, value => Assert.Equal(0L, value));
+            }
+
+            totals.WritePixelImages();
+            Point2i local = new(1, 0);
+            Image counts = Image.Read(prefix + "-Pixel_Rays.exr").image;
+            Assert.Equal(new Point2i(2, 1), counts.Resolution());
+            Assert.Equal(0, counts.GetChannel(new Point2i(0, 0), 0));
+            Assert.Equal(8, counts.GetChannel(local, 0));
+            Assert.Equal(1, Image.Read(prefix + "-time.exr").image.GetChannel(local, 0));
+            Image ratios = Image.Read(prefix + "-Pixel_Hits.exr").image;
+            var channels = ratios.GetChannelDesc(["numerator", "denominator", "ratio"]);
+            Assert.True((bool)channels);
+            ImageChannelValues result = ratios.GetChannels(local, channels);
+            Assert.Equal(6, result[0]);
+            Assert.Equal(8, result[1]);
+            Assert.Equal(0.75f, result[2]);
+            StringWriter printed = new();
+            totals.Print(printed);
+            Assert.Contains($"{"Hits",-42}{6,12} / {8,12} (0.75x)", printed.ToString());
+        }
+        finally
+        {
+            (Stats.pixelStatsEnabled, Stats.imageBounds, Stats.pixelStatsBaseName) = saved;
+            dir.Delete(recursive: true);
+        }
+    }
+}

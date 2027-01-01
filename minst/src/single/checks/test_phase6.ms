@@ -1296,6 +1296,22 @@ fn t_p6_cam_lights() {
     let ul: rec.Vec2f = vec.with_vec2f_1(ul0, 0.5 as f32)
     let ray: rec.Ray = film_camera.camera_generate_ray(cam, pf, ul, 0.0 as f32)
     p6_check(ray.direction.z > 0.5 as f32)
+    // The y offset at this off-axis point exposes reciprocal rounding
+    // in both the lens exit position and the outgoing direction.
+    let diff = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 16)
+    let eps = 0.05 as f32
+    let off_axis = rec.Vec2f { x: 34.5, y: 32.0 }
+    let base = film_camera.camera_generate_ray(cam, off_axis, ul, 0.0)
+    let shifted = film_camera.camera_generate_ray(cam, rec.Vec2f { x: off_axis.x, y: off_axis.y + eps }, ul, 0.0)
+    let oy = base.origin.y
+    let dy = base.direction.y
+    let ry = oy + (shifted.origin.y - oy) / eps
+    let rd = dy + (shifted.direction.y - dy) / eps
+    film_camera.camera_ray_diffs(cam, off_axis, ul, 0.0, 1.0, base.origin, base.direction, diff)
+    let aux = codec.read_pbrt_ray_diff(diff)
+    p6_check(base.direction.z > 0.5 && shifted.direction.z > 0.5)
+    p6_check(aux.ry_origin.y == oy + (ry - oy))
+    p6_check(aux.ry_direction.y == dy + (rd - dy))
     film_camera.camera_generate_ray_weighted(cam, pf, ul, 0.0 as f32, w_a)
     let w_ctr: f32 = mem.load_f32(w_a)
     let pf_cor0: rec.Vec2f = rec.Vec2f { x: 4.0 as f32, y: 0.0 }

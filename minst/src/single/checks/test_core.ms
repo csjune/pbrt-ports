@@ -2745,6 +2745,32 @@ fn test_orthographic_differentials() {
     c_end()
 }
 
+fn test_spherical_differentials() {
+    c_begin(mem.literal("core/spherical_differentials"))
+    let cam = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let diff = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 16)
+    linalg_shims.xform_identity(xf)
+    film_camera.camera_init(cam, 2, xf, -1.0, 16, 8, 0.0, 1.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
+    // At this subpixel a reciprocal multiply changes the x derivative
+    // in both precisions. Use the .05f offset from CameraBase.
+    let pf = rec.Vec2f { x: 3.75, y: 2.25 }
+    let lens = rec.zero_vec2f()
+    let eps = 0.05 as f32
+    let ray = film_camera.camera_generate_ray(cam, pf, lens, 0.5)
+    let rx = film_camera.camera_generate_ray(cam, rec.Vec2f { x: pf.x + eps, y: pf.y }, lens, 0.5)
+    let ry = film_camera.camera_generate_ray(cam, rec.Vec2f { x: pf.x, y: pf.y + eps }, lens, 0.5)
+    film_camera.camera_ray_diffs(cam, pf, lens, 0.5, 1.0, ray.origin, ray.direction, diff)
+    let aux = codec.read_pbrt_ray_diff(diff)
+    let d = ray.direction
+    let dx = d.x + (rx.direction.x - d.x) / eps
+    let dy = d.y + (ry.direction.y - d.y) / eps
+    c_check(dx < 0.0 && dy > 0.0)
+    c_check(aux.rx_direction.x == d.x + (dx - d.x))
+    c_check(aux.ry_direction.y == d.y + (dy - d.y))
+    c_end()
+}
+
 fn test_path_mix_differentials() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 4)
@@ -5146,6 +5172,7 @@ pub fn test_core_all() {
     test_reg_stratified_2d()
     test_reg_accuracy_parity()
     test_orthographic_differentials()
+    test_spherical_differentials()
     test_path_mix_differentials()
     test_wavefront_mix_footprint()
     test_specular_differentials()

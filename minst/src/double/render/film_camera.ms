@@ -2784,7 +2784,9 @@ fn camera_finite_offset(cam: usize, pf: rec.Vec2f, ulens: rec.Vec2f, utime: f64,
     var d: rec.Vec3f = rec.zero_vec3f()
     var exit_attempt: i32 = 0
     loop {
-        eps = if positive { 0.05 } else { -0.05 }
+        // CameraBase widens the .05f step even in double builds.
+        let step = 0.05 as f32 as f64
+        eps = if positive { step } else { -step }
         let x: f64 = px + eps
         let y: f64 = py + eps
         let sx: rec.Vec2f = vec.with_vec2f_0(pf, x)
@@ -2807,11 +2809,11 @@ fn camera_finite_offset(cam: usize, pf: rec.Vec2f, ulens: rec.Vec2f, utime: f64,
     if exit_attempt != 0 {
         return rec.zero_vec3f_vec3f_result()
     }
-    let inv: f64 = 1.0 / eps
+    // Divide each component directly to preserve the rounded finite difference.
     let do: rec.Vec3f = linalg_shims.vec3_sub(r.origin, ro)
     let dd: rec.Vec3f = linalg_shims.vec3_sub(d, rd)
-    let dos: rec.Vec3f = linalg_shims.vec3_scale(do, inv)
-    let dds: rec.Vec3f = linalg_shims.vec3_scale(dd, inv)
+    let dos: rec.Vec3f = rec.Vec3f { x: do.x / eps, y: do.y / eps, z: do.z / eps }
+    let dds: rec.Vec3f = rec.Vec3f { x: dd.x / eps, y: dd.y / eps, z: dd.z / eps }
     let oo: rec.Vec3f = linalg_shims.vec3_add(ro, dos)
     let od: rec.Vec3f = linalg_shims.vec3_add(rd, dds)
     let a: rec.Vec3fVec3fResult = rec.Vec3fVec3fResult { a: oo, b: rec.zero_vec3f() }

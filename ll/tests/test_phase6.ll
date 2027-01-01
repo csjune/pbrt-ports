@@ -218,6 +218,7 @@ declare void @pbrt_realistic_lens_set_diagonal(i32, float)
 declare float @pbrt_realistic_lens_rear_z(i32)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
+declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
 declare %struct.Ray @pbrt_camera_generate_ray_weighted(ptr, %struct.Vec2f, %struct.Vec2f, float, ptr)
 declare i32 @pbrt_bdpt_camera_sample_wi(ptr, ptr, %struct.Vec3f, %struct.Vec2f, ptr)
 declare void @pbrt_bdpt_camera_pdf_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
@@ -1647,6 +1648,18 @@ chk_dirmix:
 ; Test 7: RealisticCamera & Projection / Goniometric / PortalImageInfinite
 ; ============================================================================
 
+; v4 GenerateRayDifferential at one sample per pixel with an identity transform.
+define internal %struct.PbrtRayDiff @p6_camera_diffs(ptr %cam, %struct.Vec2f %film, %struct.Vec2f %lens) nounwind {
+entry:
+  %aux = alloca %struct.PbrtRayDiff, align 16
+  %r = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %film, %struct.Vec2f %lens, float 0.0)
+  %o = extractvalue %struct.Ray %r, 0
+  %d = extractvalue %struct.Ray %r, 1
+  call void @pbrt_camera_ray_diffs(ptr %cam, %struct.Vec2f %film, %struct.Vec2f %lens, float 0.0, float 1.0, %struct.Vec3f %o, %struct.Vec3f %d, ptr %aux)
+  %diff = load %struct.PbrtRayDiff, ptr %aux, align 16
+  ret %struct.PbrtRayDiff %diff
+}
+
 define internal void @t_p6_cam_lights() nounwind {
 entry:
   %lens_film = alloca %struct.PbrtFilm, align 8
@@ -1688,6 +1701,17 @@ entry:
   %rdz = extractvalue %struct.Ray %ray, 1, 2
   %kr0 = fcmp ogt float %rdz, 0.5
   call void @p6_check(i1 %kr0)
+
+  ; v4 offsets by .05f even in double builds and divides each component.
+  ; A reciprocal multiply shifts this lens direction by one float ulp.
+  %off_film = insertvalue %struct.Vec2f %pf, float 32.25, 0
+  %lr = call %struct.PbrtRayDiff @p6_camera_diffs(ptr %cam, %struct.Vec2f %off_film, %struct.Vec2f %ul)
+  %lr_o = extractvalue %struct.PbrtRayDiff %lr, 1, 1
+  %lr_d = extractvalue %struct.PbrtRayDiff %lr, 3, 1
+  %lr_o_ok = fcmp oeq float %lr_o, f0xB705A301
+  %lr_d_ok = fcmp oeq float %lr_d, f0xBB7979CE
+  call void @p6_check(i1 %lr_o_ok)
+  call void @p6_check(i1 %lr_d_ok)
 
   ; RealisticCamera radiometric weight: center > corner > 0
   %ray_ctr = call %struct.Ray @pbrt_camera_generate_ray_weighted(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %ul, float 0.0, ptr %w_a)
@@ -1810,6 +1834,15 @@ rc_sum_done:
 
   ; SphericalCamera: EqualArea (fov=0) and EquiRectangular (fov=-1) with pbrt-v4 Y/Z swap
   call void @pbrt_camera_init(ptr %cam, i32 2, ptr %xf, float 0.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  ; The equal-area camera shares the fallback. Reciprocal multiplication
+  ; changes the y differential in FP32 and the x differential in FP64.
+  %sr = call %struct.PbrtRayDiff @p6_camera_diffs(ptr %cam, %struct.Vec2f %off_film, %struct.Vec2f %ul)
+  %sr_x = extractvalue %struct.PbrtRayDiff %sr, 2, 0
+  %sr_z = extractvalue %struct.PbrtRayDiff %sr, 3, 2
+  %sr_x_ok = fcmp oeq float %sr_x, f0x3D6242BC
+  %sr_z_ok = fcmp oeq float %sr_z, f0x3D8C8C6E
+  call void @p6_check(i1 %sr_x_ok)
+  call void @p6_check(i1 %sr_z_ok)
   %ray_eqa = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %ul, float 0.0)
   %eqa_d = extractvalue %struct.Ray %ray_eqa, 1
   %eqa_l = call float @pbrt_vec3_len(%struct.Vec3f %eqa_d)
@@ -1822,6 +1855,13 @@ rc_sum_done:
   %eqr_dy = extractvalue %struct.Ray %ray_eqr, 1, 1
   %ksph1 = call i1 @p6_near(float %eqr_dy, float 1.0, float f0x3A83126F)
   call void @p6_check(i1 %ksph1)
+
+  ; A perspective camera with a finite aperture still uses a full-pixel step.
+  call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 45.0, i32 64, i32 64, float 0.5, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  %persp = call %struct.PbrtRayDiff @p6_camera_diffs(ptr %cam, %struct.Vec2f %off_film, %struct.Vec2f %ul)
+  %persp_x = extractvalue %struct.PbrtRayDiff %persp, 2, 0
+  %persp_ok = fcmp oeq float %persp_x, f0x3C8487DC
+  call void @p6_check(i1 %persp_ok)
 
   ; Check the perspective weight before returning to the real lens.
   call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 45.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)

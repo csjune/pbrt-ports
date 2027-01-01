@@ -1859,6 +1859,15 @@ check_red:
 
 def patch_test_phase6_ll(text: str) -> str:
     s = keep_raw_f32_align1_stores(text)
+    # Independent v4 double references for the 64x64 camera differentials.
+    for promoted, expected in (
+        ("f0xBEE0B46020000000", "f0xBEE0B12E92B13827"),
+        ("f0xBF6F2F39C0000000", "f0xBF6F2F98BCA05CBC"),
+        ("f0x3FAC485780000000", "f0x3FAC486DFA7E8BF4"),
+        ("f0x3FB1918DC0000000", "f0x3FB1919F0FA528AA"),
+        ("f0x3F9090FB80000000", "f0x3F9090FDE4AA71C8"),
+    ):
+        s = must_replace(s, promoted, expected, "test_phase6.ll camera differential")
     # CloudMedium::SamplePoint with and without the two DNoise iterations.
     for promoted, expected in (
         ("f0x3FD831B660000000", "f0x3FD8319E30FC3EE8"),
@@ -4293,6 +4302,8 @@ def patch_lights_ll(text: str) -> str:
 
 def patch_film_camera_ll(text: str) -> str:
     s = generic_transform(text)
+    # CameraBase uses the float step on both sides of a clipped ray.
+    s = keep_float_literals(s, "camera_finite_offset", 0.05, -0.05)
     # A double consumes two PCG words. The sample-index stride is already
     # measured in words, so scale only the logical dimension on restart.
     s = must_replace(

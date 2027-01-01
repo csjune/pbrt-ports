@@ -4414,6 +4414,22 @@ ret0:
   ret <4 x float> zeroinitializer
 }
 
+; Divide each component as in v4's Tuple3::operator/. Multiplying by
+; a rounded reciprocal can change the projected texture footprint.
+define internal %struct.Vec3f @camera_delta_div(%struct.Vec3f %v, float %eps) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %dx = fdiv float %x, %eps
+  %dy = fdiv float %y, %eps
+  %dz = fdiv float %z, %eps
+  %a = insertvalue %struct.Vec3f poison, float %dx, 0
+  %b = insertvalue %struct.Vec3f %a, float %dy, 1
+  %c = insertvalue %struct.Vec3f %b, float %dz, 2
+  ret %struct.Vec3f %c
+}
+
 ; CameraBase's finite-difference fallback for spherical and realistic
 ; cameras. Try the other side if the lens clips the first sample.
 define internal { %struct.Vec3f, %struct.Vec3f } @camera_finite_offset(ptr captures(none) %cam, %struct.Vec2f %pf, %struct.Vec2f %ulens, float %utime, %struct.Vec3f %ro, %struct.Vec3f %rd, i1 %x_axis) nounwind memory(read) {
@@ -4440,11 +4456,10 @@ fail:
   ret { %struct.Vec3f, %struct.Vec3f } zeroinitializer
 accept:
   %o = extractvalue %struct.Ray %r, 0
-  %inv = fdiv float 1.0, %eps
   %do = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %o, %struct.Vec3f %ro)
   %dd = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %d, %struct.Vec3f %rd)
-  %dos = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %do, float %inv)
-  %dds = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dd, float %inv)
+  %dos = call %struct.Vec3f @camera_delta_div(%struct.Vec3f %do, float %eps)
+  %dds = call %struct.Vec3f @camera_delta_div(%struct.Vec3f %dd, float %eps)
   %oo = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %dos)
   %od = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %rd, %struct.Vec3f %dds)
   %a = insertvalue { %struct.Vec3f, %struct.Vec3f } poison, %struct.Vec3f %oo, 0

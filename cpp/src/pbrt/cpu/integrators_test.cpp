@@ -752,13 +752,18 @@ const char *diffuseSphereMaterial =
     R"(Material "diffuse" "spectrum reflectance" [300 .5 800 .5])";
 
 Image RenderFurnace(const char *integrator, const char *material,
-                    bool wavefront = false) {
+                    bool wavefront = false, bool centerOnly = false) {
     std::string scene = R"(
         LookAt 0 0 -3  0 0 0  0 1 0
         Camera "perspective" "float fov" 90
-        Sampler "independent" "integer pixelsamples" 512
+        Sampler "independent" "integer pixelsamples" )";
+    scene += centerOnly ? "16384" : "512";
+    scene += R"(
         Film "rgb" "integer xresolution" 16 "integer yresolution" 16
-             "string filename" "$OUT$" "bool savefp16" false "string sensor" "cie1931"
+             "string filename" "$OUT$" "bool savefp16" false "string sensor" "cie1931")";
+    if (centerOnly)
+        scene += R"( "integer pixelbounds" [7 9 7 9])";
+    scene += R"(
         PixelFilter "box"
         Integrator )";
     scene += integrator;
@@ -844,8 +849,12 @@ TEST(Integrator, AbsorbingSphereChordTransmittance) {
         MakeNamedMedium "m" "string type" "homogeneous"
             "spectrum sigma_a" [300 .5 800 .5] "spectrum sigma_s" [300 0 800 0]
         MediumInterface "m" "" Material "interface")";
-    Image image = RenderFurnace(R"("volpath")", medium);
-    Image reference = RenderFurnace(R"("volpath")", R"(Material "interface")");
+    // Keep the same field of view, but spend the samples on the four
+    // pixels used in the estimate. Absorption is a binary event per path.
+    Image image = RenderFurnace(R"("volpath")", medium, false, true);
+    Image reference = RenderFurnace(R"("volpath")", R"(Material "interface")", false, true);
+    ASSERT_EQ(Point2i(2, 2), image.Resolution());
+    ASSERT_EQ(Point2i(2, 2), reference.Resolution());
 
     // Independently integrate exp(-sigma_a * chord length) over the
     // central 2x2 film pixels. The camera is three radii from the origin.

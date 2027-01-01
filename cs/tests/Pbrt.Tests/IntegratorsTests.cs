@@ -11,9 +11,11 @@ namespace Pbrt.Tests;
 [Collection("Options")]
 public class IntegratorsTests
 {
-    private static Image Render(string integrator, string material, int spp = 64, bool wavefront = false)
+    private static Image Render(string integrator, string material, int spp = 64, bool wavefront = false,
+                                bool centerOnly = false)
     {
         string fn = ImageTests.InTestDir($"render-{Guid.NewGuid():N}.pfm");
+        string bounds = centerOnly ? "\"integer pixelbounds\" [7 9 7 9]" : "";
         BasicScene scene = new();
         ParseString(new BasicSceneBuilder(scene), $$"""
             LookAt 0 0 -3  0 0 0  0 1 0
@@ -21,7 +23,7 @@ public class IntegratorsTests
             Sampler "independent" "integer pixelsamples" {{spp}}
             Integrator {{integrator}}
             Film "rgb" "integer xresolution" 16 "integer yresolution" 16 "string filename" "{{fn}}"
-              "string sensor" "cie1931"
+              "string sensor" "cie1931" {{bounds}}
             PixelFilter "box"
             WorldBegin
             LightSource "infinite" "spectrum L" [300 1 800 1]
@@ -44,8 +46,9 @@ public class IntegratorsTests
     {
         double sum = 0;
         int n = 0;
-        for (int y = 8 - r; y < 8 + r; ++y)
-            for (int x = 8 - r; x < 8 + r; ++x)
+        int cx = image.Resolution().x / 2, cy = image.Resolution().y / 2;
+        for (int y = cy - r; y < cy + r; ++y)
+            for (int x = cx - r; x < cx + r; ++x)
             {
                 sum += image.GetChannel(new Point2i(x, y), 1);
                 ++n;
@@ -140,8 +143,11 @@ public class IntegratorsTests
         // the transmittance along the ray's chord through the sphere.
         Image image = Render("\"volpath\"",
             "MakeNamedMedium \"m\" \"string type\" \"homogeneous\" \"spectrum sigma_a\" [300 0.5 800 0.5] " +
-            "\"spectrum sigma_s\" [300 0 800 0]\nMediumInterface \"m\" \"\"\nMaterial \"interface\"", 64);
-        Image reference = Render("\"volpath\"", "Material \"interface\"", 64);
+            "\"spectrum sigma_s\" [300 0 800 0]\nMediumInterface \"m\" \"\"\nMaterial \"interface\"",
+            16384, centerOnly: true);
+        Image reference = Render("\"volpath\"", "Material \"interface\"", 16384, centerOnly: true);
+        Assert.Equal(new Point2i(2, 2), image.Resolution());
+        Assert.Equal(new Point2i(2, 2), reference.Resolution());
 
         // Average the transmittance over the center pixels (the screen window
         // is [-1,1] for the 90 degree fov, and the camera is 3 from the

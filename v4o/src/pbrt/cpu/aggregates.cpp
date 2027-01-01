@@ -576,22 +576,13 @@ struct HotQuadMultiLeaf {
     int32_t numQuads;
 };
 
-enum : uint32_t {
-    HOT_INST_HAS_SCALE    = 1u << 1,
-    HOT_INST_SWAPS_HANDED = 1u << 2,
-};
-
-// Direct TLAS->BLAS affine instance (128B: cache line 0 = ray xform + BLAS ptr, line 1 = post-hit SI xform)
-struct alignas(64) HotInstance {
+// The transform is shared with the instance primitive. Only the first
+// instance in a leaf supplies its unquantized render-space bounds.
+struct HotInstance {
     const BVHAggregate *blas;
-    uint32_t flags;
-    uint32_t _pad0;
-    float objFromRender[3][4];  // mInv rows 0..2 (hot cache line 0 = 64B)
-    float renderFromObj[3][4];  // m rows 0..2 (cold cache line 1, hit-only)
     const Transform *renderFromObjPtr;
-    uint64_t _pad1;
+    Bounds3f leafBounds;
 };
-static_assert(sizeof(HotInstance) == 128, "HotInstance must be 128 bytes");
 
 struct HotInstanceMultiLeaf {
     int32_t firstInstance;
@@ -3933,28 +3924,13 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
 
         if (kind == NODE_KIND_INSTANCE) {
             int firstInst = int(cur.nHotInstances);
+            const Bounds3f bounds = leaf.Bounds();
             for (int i = 0; i < nPrims; ++i) {
                 int pi = primPerm ? primPerm[primPtr[i]] : primPtr[i];
                 const BVHAggregate *blas = nullptr;
                 const Transform *rfo = nullptr;
                 ExtractHotInstance(primitives[size_t(pi) - directSegCount], &blas, &rfo);
-                HotInstance hi{};
-                hi.blas = blas;
-                hi.flags = 0;
-                if (rfo->HasScale())
-                    hi.flags |= HOT_INST_HAS_SCALE;
-                if (rfo->SwapsHandedness())
-                    hi.flags |= HOT_INST_SWAPS_HANDED;
-                const SquareMatrix<4> &mInv = rfo->GetInverseMatrix();
-                const SquareMatrix<4> &m = rfo->GetMatrix();
-                for (int r = 0; r < 3; ++r) {
-                    for (int c = 0; c < 4; ++c) {
-                        hi.objFromRender[r][c] = float(mInv[r][c]);
-                        hi.renderFromObj[r][c] = float(m[r][c]);
-                    }
-                }
-                hi.renderFromObjPtr = rfo;
-                hotInstances[cur.nHotInstances++] = hi;
+                hotInstances[cur.nHotInstances++] = HotInstance{blas, rfo, bounds};
             }
             if (nPrims <= 15) {
                 outChild = firstInst;
@@ -4720,6 +4696,12 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectExtendedLeafMBVH
             first = il.firstInstance;
             cnt = il.numInstances;
         }
+        // A quantized leaf may overlap a nearer hit even though its original
+        // box did not. Recheck once before transforming the ray, preserving
+        // the order of hits within the leaf.
+        if (hit.kind != MBVH8_HIT_NONE &&
+            !IntersectLeafBounds(hotInstances[first].leafBounds, ray, curTMax))
+            return false;
         for (int i = 0; i < cnt; ++i) {
             const HotInstance &inst = hotInstances[first + i];
             Float dt;

@@ -201,6 +201,44 @@ TEST(BVHAggregate, NearTranslatedCurve) {
     }
 }
 
+TEST(BVHAggregate, InstanceLeafDistanceLimit) {
+    // The wider patch rounds its intersection below z. When the two centroids
+    // differ, the first hit at z closes the second leaf in the binary BVH.
+    const Float z = Float(1.9);
+    Ray ray({0, 0, 0}, {0, 0, 1});
+    Transform id;
+    for (int count : {2, 17}) {
+        for (Float x : {Float(1), Float(3)}) {
+            BilinearPatchMesh mesh(
+                id, false, {0, 1, 2, 3, 4, 5, 6, 7},
+                {{-1, -1, z}, {1, -1, z}, {-1, 1, z}, {1, 1, z},
+                 {-1, -3, z}, {x, -3, z}, {-1, 3, z}, {x, 3, z}},
+                {}, {}, {13, 19}, nullptr, Allocator());
+            auto patches = BilinearPatch::CreatePatches(&mesh, Allocator());
+            SimplePrimitive a(patches[0], nullptr), b(patches[1], nullptr);
+            BVHAggregate first({&a}), second({&b});
+            TransformedPrimitive left(&first, &id), right(&second, &id);
+            std::vector<Primitive> instances(count, &right);
+            instances.front() = &left;
+            // An off-axis instance gives the parent box a nonzero z range.
+            Transform move = Translate({-7, 0, -1});
+            TransformedPrimitive offAxis(&first, &move);
+            instances.push_back(&offAxis);
+            BVHAggregate bvh(std::move(instances), 1);
+            auto hit = bvh.Intersect(ray, Infinity);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(x == 1 ? 19 : 13, hit->intr.faceIndex);
+
+            // With no previous hit, the initial endpoint remains accessible.
+            auto atLimit = bvh.Intersect(ray, z);
+            ASSERT_TRUE(atLimit.has_value());
+            EXPECT_EQ(19, atLimit->intr.faceIndex);
+            EXPECT_LT(atLimit->tHit, z);
+            EXPECT_TRUE(bvh.IntersectP(ray, z));
+        }
+    }
+}
+
 TEST(BVHAggregate, InstanceParentParameter) {
     // The translated face at t=5 is behind the face at t=4.
 #ifdef PBRT_FLOAT_AS_DOUBLE

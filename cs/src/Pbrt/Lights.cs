@@ -1164,7 +1164,10 @@ public sealed class DiffuseAreaLight : LightBase
                 for (int x = 0; x < image.Resolution().x; ++x)
                 {
                     RGB rgb = image.GetRGB(new Point2i(x, y));
-                    phi += rgb.r + rgb.g + rgb.b;
+                    // Round after each channel as in the CPU light BVH.
+                    phi += rgb.r;
+                    phi += rgb.g;
+                    phi += rgb.b;
                 }
             phi /= 3 * image.Resolution().x * image.Resolution().y;
         }

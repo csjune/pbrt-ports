@@ -79,6 +79,20 @@ public class LightParityTests
     }
 
     [Fact]
+    public void AreaImageBoundAccumulatesChannelsInOrder()
+    {
+        // Each channel in the second pixel is half an ULP at 1. Adding the
+        // three together first would change the BVH light selection weight.
+        const float halfUlp = (float)MachineEpsilon;
+        Image map = new(new float[] { 1, 0, 0, halfUlp, halfUlp, halfUlp },
+                        new Point2i(2, 1), ["R", "G", "B"]);
+        Transform id = new();
+        Sphere sphere = new(id, id, false, 1, -1, 1, 360);
+        DiffuseAreaLight light = new(id, default, null, 1, sphere, null, map, RGBColorSpace.sRGB, false);
+        Assert.Equal(((Float)1 / 6) * (sphere.Area() * Pi), light.Bounds()!.Value.phi);
+    }
+
+    [Fact]
     public void AreaImagePowerAccumulatesChannelsInOrder()
     {
         // The non-square sRGB map and two-sided sphere from the image-light

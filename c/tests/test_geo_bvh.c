@@ -1509,6 +1509,40 @@ static void test_cwbvh8_coplanar_patches(void) {
             pbrt_bvh_destroy(&bvh);
             pbrt_bvh_builder_destroy(&bb);
         }
+
+        // Put the same two surfaces in separate object definitions. A local
+        // intersection must not bypass the parent leaf's distance limit.
+        PbrtBilinearPatchMesh parts[2] = {mesh, mesh};
+        PbrtBVH objects[2] = {}, tlas = {};
+        PbrtBVHBuilder top;
+        pbrt_bvh_builder_init(&top);
+        for (i32 i = 0; i < 2; ++i) {
+            parts[i].indices = indices + 4 * i;
+            parts[i].face_indices = faces + i;
+            parts[i].n_patches = 1;
+            PbrtBVHBuilder bb;
+            pbrt_bvh_builder_init(&bb);
+            pbrt_bvh_builder_add_blpmesh(&bb, &parts[i], 7, -1, -1, -1, -1);
+            EXPECT_TRUE(pbrt_bvh_build(&bb, &objects[i]));
+            pbrt_bvh_builder_destroy(&bb);
+            PbrtBVHInstance inst = {.blas = &objects[i], .render_from_obj = xf_identity(),
+                                    .material_override = -1, .area_light_override = -1};
+            for (i32 j = 0; j < (i ? cases[k].count - 1 : 1); ++j)
+                pbrt_bvh_builder_add_instance(&top, &inst);
+        }
+        EXPECT_TRUE(pbrt_bvh_build(&top, &tlas));
+        if (cases[k].count > 255) EXPECT_TRUE(tlas.n_multi_leaves == 1);
+        SurfaceInteraction si = {};
+        Float t = 0;
+        EXPECT_TRUE(pbrt_bvh_intersect(&tlas, ray, PBRT_INF, nullptr, nullptr, 0, &si, &t));
+        EXPECT_TRUE(si.face_index == cases[k].winner);
+        EXPECT_TRUE(t == (cases[k].winner == 1 ? z : second.t));
+        EXPECT_TRUE(pbrt_bvh_intersect(&tlas, ray, z, nullptr, nullptr, 0, &si, &t));
+        EXPECT_TRUE(si.face_index == 2 && t == second.t);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, ray, z, nullptr, nullptr, 0));
+        pbrt_bvh_destroy(&tlas);
+        pbrt_bvh_builder_destroy(&top);
+        for (i32 i = 0; i < 2; ++i) pbrt_bvh_destroy(&objects[i]);
     }
 }
 

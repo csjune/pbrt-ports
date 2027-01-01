@@ -2054,6 +2054,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             dst->has_medium_override = src->has_medium_override;
         }
         if (cnt <= 255u) {
+            bvh->hot_instances[first].leaf_bounds = n->bounds;
             *out_idx  = first;
             *out_kind = PBRT_LEAF_INSTANCE;
             *out_meta = (u8)cnt;
@@ -3672,6 +3673,14 @@ PBRT_NOINLINE static void bvh_leaf_ext_closest(
         if (cur_kind == PBRT_LEAF_INSTANCE_MULTI) {
             first = bvh->multi_leaves[cur_idx].first;
             count = bvh->multi_leaves[cur_idx].count;
+        }
+        /* A quantized box can admit a coplanar instance whose local hit
+         * rounds below the current distance. Check the original leaf once
+         * in render space, keeping the first hit and same-leaf ties intact. */
+        if (hit->kind != BVH_HIT_NONE) {
+            Bounds3f box = cur_kind == PBRT_LEAF_INSTANCE_MULTI ? bvh->multi_leaves[cur_idx].bounds
+                                                               : bvh->hot_instances[first].leaf_bounds;
+            if (!binary_leaf_hit(box, *ray, *cur_tmax, false)) return;
         }
         for (u32 i = 0; i < count; ++i) {
             const PbrtHotInstance *inst = &bvh->hot_instances[first + i];

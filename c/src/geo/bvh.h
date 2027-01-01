@@ -193,6 +193,7 @@ typedef struct PbrtHotInstance {
     i32            medium_outside;
     bool           has_medium_override;
     u8             _pad[3];
+    Bounds3f       leaf_bounds; /* Original binary bounds on the first instance of a leaf. */
 } PbrtHotInstance;
 #ifndef PBRT_FLOAT_AS_DOUBLE
 static_assert(sizeof(PbrtHotInstance) == 256, "PbrtHotInstance must be 256 bytes");

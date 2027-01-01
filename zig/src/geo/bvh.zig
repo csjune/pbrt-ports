@@ -260,6 +260,7 @@ pub const HotInstance = struct {
     medium_inside: i32 = -1,
     medium_outside: i32 = -1,
     has_medium_override: bool = false,
+    leaf_bounds: Bounds3 = Bounds3.empty(), // Original binary bounds on the first instance of a leaf.
 };
 
 // ============================================================================
@@ -2928,11 +2929,12 @@ fn emitCwLeaf(
                 fillHotInstance(dst, src, bvh.anim_xforms, &cur.n_anim_xforms);
             }
             if (cnt <= 255) {
+                bvh.hot_instances[first].leaf_bounds = n.bounds;
                 return .{ .idx = first, .kind = .instance, .meta = @intCast(cnt) };
             }
             const ml_idx = cur.n_multi_leaves;
             cur.n_multi_leaves += 1;
-            bvh.multi_leaves[ml_idx] = .{ .first = first, .count = cnt, .last_block_count = 0 };
+            bvh.multi_leaves[ml_idx] = .{ .first = first, .count = cnt, .last_block_count = 0, .bounds = n.bounds };
             return .{ .idx = ml_idx, .kind = .instance_multi, .meta = 0 };
         },
         .generic => {
@@ -4487,6 +4489,16 @@ fn bvhLeafExtClosest(
             if (cur_kind == .instance_multi) {
                 first = bvh.multi_leaves[cur_idx].first;
                 count = bvh.multi_leaves[cur_idx].count;
+            }
+            // A quantized box can admit a coplanar instance whose local hit
+            // rounds below the current distance. Check the original leaf once
+            // in render space, keeping the first hit and same-leaf ties intact.
+            if (hit.kind != .none) {
+                const box = if (cur_kind == .instance_multi)
+                    bvh.multi_leaves[cur_idx].bounds
+                else
+                    bvh.hot_instances[first].leaf_bounds;
+                if (!binaryLeafHit(box, ray.*, cur_tmax.*, false)) return;
             }
             for (0..count) |k| {
                 const inst = &bvh.hot_instances[first + @as(u32, @intCast(k))];
@@ -6267,6 +6279,37 @@ test "coplanar patches keep the binary leaf interval" {
             try t.expectEqual(second.t, bounded.t_hit);
             try t.expect(bvh.intersectP(ray, z, alphaEval, null, 0));
         }
+
+        // Put the same two surfaces in separate object definitions. A local
+        // intersection must not bypass the parent leaf's distance limit.
+        var parts = [_]BilinearPatchMesh{ mesh, mesh };
+        var objects: [2]BVH = undefined;
+        var built: usize = 0;
+        defer for (objects[0..built]) |*obj| obj.deinit(alloc);
+        var top = BVHBuilder.init();
+        defer top.deinit(alloc);
+        for (&parts, 0..) |*part, i| {
+            part.indices = idx[4 * i ..][0..4];
+            part.face_indices = faces[i..][0..1];
+            part.n_patches = 1;
+            var builder = BVHBuilder.init();
+            defer builder.deinit(alloc);
+            _ = try builder.addBlpmesh(alloc, part, 7, -1, -1, -1, -1);
+            objects[i] = try builder.build(alloc);
+            built += 1;
+            const copies = if (i == 0) 1 else c.count - 1;
+            for (0..copies) |_| _ = try top.addInstance(alloc, &.{ .blas = &objects[i] });
+        }
+        var tlas = try top.build(alloc);
+        defer tlas.deinit(alloc);
+        if (c.count > 255) try t.expectEqual(@as(usize, 1), tlas.multi_leaves.len);
+        const hit = tlas.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(c.winner, hit.si.face_index);
+        try t.expectEqual(if (c.winner == 1) z else second.t, hit.t_hit);
+        const bounded = tlas.intersect(ray, z, null, null, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(i32, 2), bounded.si.face_index);
+        try t.expectEqual(second.t, bounded.t_hit);
+        try t.expect(tlas.intersectP(ray, z, null, null, 0));
     }
 }
 

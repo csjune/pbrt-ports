@@ -22,6 +22,7 @@
 #include <pbrt/util/string.h>
 #include <pbrt/wavefront/wavefront.h>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -143,6 +144,11 @@ int main(int argc, char *argv[]) {
             std::vector<int> p = SplitStringToInts(pixel, ',');
             if (p.size() != 2) {
                 usage("Didn't find two values after --pixel");
+                return 1;
+            }
+            if (p[0] == std::numeric_limits<int>::max() ||
+                p[1] == std::numeric_limits<int>::max()) {
+                usage("Cannot represent the upper bound of --pixel");
                 return 1;
             }
             options.pixelBounds =

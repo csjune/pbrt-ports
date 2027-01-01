@@ -104,6 +104,12 @@ fn parseCsvInts(s: []const u8, out: []i32) bool {
     return idx == out.len;
 }
 
+fn parsePixel(s: []const u8) ?Bounds2i {
+    var px: [2]i32 = undefined;
+    if (!parseCsvInts(s, &px) or px[0] == std.math.maxInt(i32) or px[1] == std.math.maxInt(i32)) return null;
+    return Bounds2i.init(.{ .x = px[0], .y = px[1] }, .{ .x = px[0] + 1, .y = px[1] + 1 });
+}
+
 /// Match v4 normalizeArg. Only an option name may end at '='; a boolean
 /// value must match in full, including any additional '=' characters.
 fn matchNormalized(arg: []const u8, name: []const u8, out_eq: ?*?[]const u8) bool {
@@ -211,12 +217,10 @@ pub fn main(init: std.process.Init) !u8 {
             opts.pixel_bounds = Bounds2i.init(.{ .x = pb[0], .y = pb[2] }, .{ .x = pb[1], .y = pb[3] });
         } else if (matchFlag(arg, "pixel", &eq)) {
             const val = consumeValue(args, &arg_i, eq, "pixel") orelse return 1;
-            var px: [2]i32 = undefined;
-            if (!parseCsvInts(val, &px)) {
+            opts.pixel_bounds = parsePixel(val) orelse {
                 printUsage("invalid --pixel (expected x,y)");
                 return 1;
-            }
-            opts.pixel_bounds = Bounds2i.init(.{ .x = px[0], .y = px[1] }, .{ .x = px[0] + 1, .y = px[1] + 1 });
+            };
         } else if (matchFlag(arg, "spp", &eq)) {
             const val = consumeValue(args, &arg_i, eq, "spp") orelse return 1;
             const spp = lexer.parseI32(val) orelse {
@@ -603,4 +607,24 @@ test "pixel and crop lists accept signed limits and hex floats and require exact
     try t.expect(!parseCsvInts("4294967297,0", pixels[0..2]));
     try t.expect(!parseCsvInts("0,888888888888888888888888", pixels[0..2]));
     try t.expect(!parseCsvInts("0,1,-888888888888888888888888,2", &pixels));
+}
+
+test "single pixel exclusive bounds reject either maximum coordinate only for pixel" {
+    const t = std.testing;
+    const min = std.math.minInt(i32);
+    const max = std.math.maxInt(i32);
+    const corner = parsePixel("-2147483648,2147483646") orelse return error.TestUnexpectedResult;
+    try t.expect(corner.pmin.x == min and corner.pmax.x == min + 1);
+    try t.expect(corner.pmin.y == max - 1 and corner.pmax.y == max);
+    const other = parsePixel("2147483646,-1") orelse return error.TestUnexpectedResult;
+    try t.expect(other.pmin.x == max - 1 and other.pmax.x == max);
+    try t.expect(other.pmin.y == -1 and other.pmax.y == 0);
+    try t.expect(parsePixel("2147483647,0") == null);
+    try t.expect(parsePixel("0,2147483647") == null);
+    try t.expect(parsePixel("2147483647,2147483647") == null);
+    try t.expect(parsePixel("2") == null);
+    // --pixelmaterial and --pixelbounds have no implicit increment.
+    var values: [4]i32 = undefined;
+    try t.expect(parseCsvInts("2147483647,0", values[0..2]));
+    try t.expect(parseCsvInts("0,2147483647,0,2147483647", &values));
 }

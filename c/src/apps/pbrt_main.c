@@ -98,6 +98,13 @@ static bool parse_csv_ints(const char *s, i32 *out, i32 expected) {
     return *p == '\0';
 }
 
+static bool parse_pixel(const char *s, Bounds2i *bounds) {
+    i32 p[2];
+    if (!parse_csv_ints(s, p, 2) || p[0] == INT32_MAX || p[1] == INT32_MAX) return false;
+    *bounds = (Bounds2i){ { p[0], p[1] }, { p[0] + 1, p[1] + 1 } };
+    return true;
+}
+
 /* Match v4 normalizeArg. Only an option name may end at '='; a boolean
  * value must match in full, including any additional '=' characters. */
 static bool match_normalized(const char *arg, const char *name, const char **out_eq_val) {
@@ -268,13 +275,11 @@ int c_main(int argc, char **argv) {
             opts.pixel_bounds = (Bounds2i){ { p[0], p[2] }, { p[1], p[3] } };
         } else if (match_flag(arg, "pixel", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "pixel", &val)) return 1;
-            i32 p[2];
-            if (!parse_csv_ints(val, p, 2)) {
+            if (!parse_pixel(val, &opts.pixel_bounds)) {
                 pbrt_usage("invalid --pixel (expected x,y)");
                 return 1;
             }
             opts.has_pixel_bounds = true;
-            opts.pixel_bounds = (Bounds2i){ { p[0], p[1] }, { p[0] + 1, p[1] + 1 } };
         } else if (match_flag(arg, "spp", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "spp", &val)) return 1;
             if (!parse_csv_ints(val, &opts.spp_override, 1) || opts.spp_override <= 0) {

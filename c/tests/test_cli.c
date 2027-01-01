@@ -97,9 +97,28 @@ static void test_integrator_labels(void) {
     }
 }
 
+static void test_single_pixel_exclusive_bounds(void) {
+    Bounds2i bounds = {};
+    EXPECT_TRUE(parse_pixel("-2147483648,2147483646", &bounds));
+    EXPECT_TRUE(bounds.pmin.x == INT32_MIN && bounds.pmax.x == INT32_MIN + 1);
+    EXPECT_TRUE(bounds.pmin.y == INT32_MAX - 1 && bounds.pmax.y == INT32_MAX);
+    EXPECT_TRUE(parse_pixel("2147483646,-1", &bounds));
+    EXPECT_TRUE(bounds.pmin.x == INT32_MAX - 1 && bounds.pmax.x == INT32_MAX);
+    EXPECT_TRUE(bounds.pmin.y == -1 && bounds.pmax.y == 0);
+    EXPECT_TRUE(!parse_pixel("2147483647,0", &bounds));
+    EXPECT_TRUE(!parse_pixel("0,2147483647", &bounds));
+    EXPECT_TRUE(!parse_pixel("2147483647,2147483647", &bounds));
+    EXPECT_TRUE(!parse_pixel("2", &bounds));
+    /* --pixelmaterial and --pixelbounds have no implicit increment. */
+    i32 values[4];
+    EXPECT_TRUE(parse_csv_ints("2147483647,0", values, 2));
+    EXPECT_TRUE(parse_csv_ints("0,2147483647,0,2147483647", values, 4));
+}
+
 int c_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
+    TEST_RUN(single_pixel_exclusive_bounds);
     TEST_RUN(normalized_inline_values);
     TEST_RUN(option_value_cursor);
     TEST_RUN(csv_pixels_and_crop);

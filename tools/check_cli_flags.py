@@ -201,6 +201,33 @@ def check_numeric_crops(run, root, fp64):
     assert r.returncode == 1 and 'pixel bounds' in r.stderr and not out.exists(), r
 
 
+def check_integer_limits(run, port):
+    # --help stops after argument parsing. Even the largest valid bounds
+    # must be checked without allocating an image or starting workers.
+    valid = [
+        ('--pixel', '2147483646,-2147483648'),
+        ('--pixelbounds', '0,2147483647,0,1'),
+    ]
+    invalid = [
+        ('--pixel', '2147483647,0'),
+        ('--pixel', '0,2147483647'),
+        ('--pixel', '4294967297,0'),
+        ('--pixelbounds', '0,1,-2147483649,1'),
+        ('--spp', '4294967297'),
+        ('--nthreads', '4294967297'),
+        ('--seed', '-2147483649'),
+        ('--seed', ''),
+    ]
+    if port not in ('ll', 'minst'):
+        valid.append(('--pixelmaterial', '2147483647,0'))
+        invalid.append(('--pixelmaterial', '0,2147483648'))
+    for flag, value in valid:
+        run([flag, value, '--help'])
+    for flag, value in invalid:
+        result = run([flag, value, '--help'], check=False)
+        assert result.returncode > 0, (flag, value, result.returncode)
+
+
 def check_option_names(run, root):
     # Only normalize the option name. Both input and output paths contain
     # separators, upper-case letters and a second '='.
@@ -493,6 +520,7 @@ def run_cli_checks(exe, port, *, fp64=False):
         def run(args, check=True):
             return subprocess.run(command(exe) + args, capture_output=True, text=True, timeout=30, check=check)
 
+        check_integer_limits(run, port)
         check_camera_medium(run, root)
         check_shadow_medium(run, root)
         if port in ('cpp', 'cs', 'c', 'zig', 'll', 'minst') and sys.platform in ('linux', 'darwin'):

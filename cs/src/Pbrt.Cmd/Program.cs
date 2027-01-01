@@ -157,6 +157,11 @@ Reformatting options:
                     usage("Didn't find two values after --pixel");
                     return 1;
                 }
+                if (p[0] == int.MaxValue || p[1] == int.MaxValue)
+                {
+                    usage("Cannot represent the upper bound of --pixel");
+                    return 1;
+                }
                 options.pixelBounds = new Bounds2i(new Point2i(p[0], p[1]), new Point2i(p[0] + 1, p[1] + 1));
             }
             else if (ParseArg(args, ref iter, "pixelbounds", ref pixelBounds, onError))

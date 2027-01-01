@@ -2668,17 +2668,28 @@ pub const Sphere = struct {
         var ss = ShapeSample{};
         const a = self.area();
         if (!(a > 0.0)) return ss;
-        var p_obj = samp.sampleUniformSphere(u).scale(self.radius);
-        const d = p_obj.len();
-        if (d > 0.0) p_obj = p_obj.scale(self.radius / d);
+        var p_obj: Vec3 = undefined;
+        var phi: Float = undefined;
+        if (self.is_full_sphere) {
+            p_obj = samp.sampleUniformSphere(u).scale(self.radius);
+            const d = p_obj.len();
+            if (d > 0.0) p_obj = p_obj.scale(self.radius / d);
+            phi = m.cfAtan2(p_obj.y, p_obj.x);
+            if (phi < 0.0) phi += 2.0 * types.pi;
+        } else {
+            // Surface area is uniform in z and azimuth. Keep the sampled z at the cuts.
+            const z = types.flerp(u.x, self.z_max, self.z_min);
+            const r = m.cfSafeSqrt(self.radius * self.radius - z * z);
+            phi = if (r == 0) 0 else u.y * self.phi_max;
+            const sc = m.cfSincos(phi);
+            p_obj = Vec3.init(r * sc.c, r * sc.s, z);
+        }
         var p_obj_err = p_obj.abs().scale(vm.gamma(5));
 
         var n = self.render_from_obj.applyNormal(p_obj).norm();
         if (self.reverse_orientation) n = n.neg();
 
         const theta = m.cfSafeAcos(types.fclamp(p_obj.z / self.radius, -1.0, 1.0));
-        var phi = m.cfAtan2(p_obj.y, p_obj.x);
-        if (phi < 0.0) phi += 2.0 * types.pi;
         const dtheta = self.theta_z_max - self.theta_z_min;
         const uv = Vec2.init(phi / self.phi_max, if (dtheta != 0.0) ((theta - self.theta_z_min) / dtheta) else 0.0);
 
@@ -2701,6 +2712,7 @@ pub const Sphere = struct {
 
     pub fn sampleFromCtx(self: *const Sphere, ctx: *const ShapeSampleContext, u: Vec2) ShapeSample {
         const invalid = ShapeSample{};
+        if (!(self.area() > 0)) return invalid;
         const p_center = self.render_from_obj.applyPoint(Vec3.zero());
         const p_origin = ctx.offsetOrigin(p_center.sub(ctx.p));
         if (Vec3.distSq(p_origin, p_center) <= self.radius * self.radius) {
@@ -2739,6 +2751,23 @@ pub const Sphere = struct {
         const sampling_frame = Frame.fromZ(p_center.sub(ctx.p).norm());
         var n = sampling_frame.fromLocal(w.neg());
         const p = p_center.add(n.scale(self.radius));
+        if (!self.is_full_sphere) {
+            // Reject missing directions without resampling. The far root can be
+            // the first visible point when the near root is outside the cuts.
+            const wi = p.sub(ctx.p);
+            if (wi.lenSq() == 0) return invalid;
+            const ray = ctx.spawnRay(wi.norm());
+            const hit = self.intersect(ray, types.inf, null, null, -1, 0) orelse return invalid;
+            return .{
+                .p = hit.intr.p,
+                .p_err = hit.intr.p_err,
+                .n = hit.intr.n,
+                .uv = hit.intr.uv,
+                .time = ctx.time,
+                .pdf = 1.0 / (2.0 * types.pi * one_minus_cos_max),
+                .valid = true,
+            };
+        }
         if (self.reverse_orientation) n = n.neg();
 
         const p_obj = Transform.matApplyPoint(&self.render_from_obj.m_inv, p);
@@ -2761,6 +2790,7 @@ pub const Sphere = struct {
     }
 
     pub fn pdfFromCtx(self: *const Sphere, ctx: *const ShapeSampleContext, wi: Vec3) Float {
+        if (!(self.area() > 0)) return 0;
         const p_center = self.render_from_obj.applyPoint(Vec3.zero());
         const p_origin = ctx.offsetOrigin(p_center.sub(ctx.p));
         if (Vec3.distSq(p_origin, p_center) <= self.radius * self.radius) {
@@ -2769,6 +2799,8 @@ pub const Sphere = struct {
             return areaToSolidAnglePdf(1.0 / self.area(), hit.intr.n, wi, Vec3.distSq(ctx.p, hit.intr.p));
         }
 
+        if (!self.is_full_sphere and !self.intersectP(ctx.spawnRay(wi), types.inf, null, null, -1, 0))
+            return 0;
         const sin2_theta_max = (self.radius * self.radius) / Vec3.distSq(ctx.p, p_center);
         const cos_theta_max = m.cfSafeSqrt(1.0 - sin2_theta_max);
         var one_minus_cos_max = 1.0 - cos_theta_max;
@@ -3112,12 +3144,21 @@ pub const Disk = struct {
         var ss = ShapeSample{};
         const a = self.area();
         if (!(a > 0.0)) return ss;
-        // Matches v4 Disk::Sample: concentric mapping even for annuli/sectors.
-        const pd = samp.sampleUniformDiskConcentric(u);
-        const p_obj = Vec3.init(pd.x * self.radius, pd.y * self.radius, self.height);
-        var phi = m.cfAtan2(pd.y, pd.x);
-        if (phi < 0.0) phi += 2.0 * types.pi;
-        const r_s = m.cfSqrt(p_obj.x * p_obj.x + p_obj.y * p_obj.y);
+        var p_obj: Vec3 = undefined;
+        var phi: Float = undefined;
+        var r_s: Float = undefined;
+        if (self.inner_radius == 0 and self.phi_max >= 2.0 * types.pi) {
+            const pd = samp.sampleUniformDiskConcentric(u);
+            p_obj = Vec3.init(pd.x * self.radius, pd.y * self.radius, self.height);
+            phi = m.cfAtan2(pd.y, pd.x);
+            if (phi < 0.0) phi += 2.0 * types.pi;
+            r_s = m.cfSqrt(p_obj.x * p_obj.x + p_obj.y * p_obj.y);
+        } else {
+            r_s = m.cfSqrt(types.flerp(u.x, self.inner_radius * self.inner_radius, self.radius * self.radius));
+            phi = if (r_s == 0) 0 else u.y * self.phi_max;
+            const sc = m.cfSincos(phi);
+            p_obj = Vec3.init(r_s * sc.c, r_s * sc.s, self.height);
+        }
         const pe = self.render_from_obj.applyPointErr(p_obj, Vec3.zero());
         var n = self.render_from_obj.applyNormal(Vec3.init(0.0, 0.0, 1.0)).norm();
         if (self.reverse_orientation) n = n.neg();
@@ -3156,6 +3197,7 @@ pub const Disk = struct {
     }
 
     pub fn pdfFromCtx(self: *const Disk, ctx: *const ShapeSampleContext, wi: Vec3) Float {
+        if (!(self.area() > 0)) return 0;
         const ray = ctx.spawnRay(wi);
         const hit = self.intersect(ray, types.inf, null, null, -1, 0.0) orelse return 0.0;
         return areaToSolidAnglePdf(1.0 / self.area(), hit.intr.n, wi, Vec3.distSq(ctx.p, hit.intr.p));
@@ -5203,11 +5245,15 @@ test "quadrics use reciprocal clipped area and have zero density for empty surfa
     try t.expectApproxEqAbs(@as(Float, 1), s.pdf * 6 * types.pi, 1e-6);
     try t.expectApproxEqAbs(@as(Float, 1), c.pdf * 6 * types.pi, 1e-6);
     try t.expectApproxEqAbs(@as(Float, 1), d.pdf * 4 * types.pi, 1e-6);
-    try t.expectApproxEqAbs(@as(Float, 0), s.p.dist(Vec3.init(1, 0, 3)), 1e-6);
+    const xy = m.cfSqrt(15.0 / 8.0);
+    try t.expectApproxEqAbs(@as(Float, 0), s.p.dist(Vec3.init(1 + xy, -2 + xy, 2.5)), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 0.25), s.uv.x, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 0.6293540651172504), s.uv.y, 1e-6);
     try t.expectApproxEqAbs(@as(Float, -3), c.n.dot(c.p.sub(Vec3.init(1, -2, 3))), 1e-6);
     try t.expectEqual(Vec2.init(0.25, 0.5), c.uv);
-    try t.expectApproxEqAbs(@as(Float, 0), d.p.dist(Vec3.init(2.5, -2, 4)), 1e-6);
-    try t.expect(d.n.z == -1 and d.uv.y == 0.75);
+    try t.expectApproxEqAbs(@as(Float, 0), d.p.dist(Vec3.init(1, -2 + m.cfSqrt(7), 4)), 1e-6);
+    try t.expect(d.n.z == -1 and d.uv.x == 0.5);
+    try t.expectApproxEqAbs((3 - m.cfSqrt(7)) / 2, d.uv.y, 1e-6);
 
     const empty_s = Sphere.init(xf, false, 1, -1, 1, -10);
     const empty_c = Cylinder.init(xf, false, 1, 2, 2, 360);
@@ -5272,4 +5318,129 @@ test "varying width curve areas sum over subsegments and the arch hit requires s
     try t.expectApproxEqAbs(@as(Float, 6), hit.intr.dpdu.x, 1e-6);
     ray.o.y = 0;
     try t.expect(!bent.intersectP(ray, 3, null, null, -1, 0));
+}
+
+test "clipped quadrics sample only their support, skip missing roots and preserve the cone PDF" {
+    const t = std.testing;
+    const center = Vec3.init(2, -3, 4);
+    const xf = Transform.translate(center);
+    const x = Vec3.init(1, 0, 0);
+    const z = Vec3.init(0, 0, 1);
+    const band = Sphere.init(xf, true, 1, -0.5, 0.5, 90);
+    const disk = Disk.init(xf, false, 0, 3, 1, 90);
+    const inside = ShapeSampleContext{ .p = center, .time = 0.25 };
+    const above = ShapeSampleContext{ .p = center.add(z.scale(3)), .time = 0.5 };
+    for (0..8) |i| {
+        for (0..8) |j| {
+            const u = Vec2.init((@as(Float, @floatFromInt(i)) + 0.5) / 8, (@as(Float, @floatFromInt(j)) + 0.5) / 8);
+            const s = band.sampleFromCtx(&inside, u);
+            try t.expect(s.valid and s.time == inside.time);
+            const q = s.p.sub(center);
+            try t.expect(q.x > 0 and q.y > 0);
+            try t.expectApproxEqAbs(0.5 - u.x, q.z, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, -1), q.dot(s.n), 1e-6);
+            try t.expectApproxEqAbs(u.y, s.uv.x, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, 2 / types.pi), s.pdf, 2e-6);
+            try t.expectApproxEqAbs(s.pdf, band.pdfFromCtx(&inside, q.norm()), 2e-6);
+
+            const d = disk.sampleFromCtx(&above, u);
+            try t.expect(d.valid and d.time == above.time);
+            const p = d.p.sub(center);
+            try t.expect(p.x > 0 and p.y > 0 and p.z == 0);
+            try t.expectApproxEqAbs(1 + 8 * u.x, p.lenSq(), 5e-6);
+            try t.expectApproxEqAbs(u.y, d.uv.x, 1e-6);
+            try t.expectApproxEqAbs(d.pdf, disk.pdfFromCtx(&above, d.p.sub(above.p).norm()), 1e-5);
+        }
+    }
+    try t.expectEqual(@as(Float, 0), disk.pdfFromCtx(&above, z.neg()));
+    try t.expectEqual(@as(Float, 0), disk.pdfFromCtx(&above, Vec3.init(0, -2, -3).norm()));
+    try t.expectEqual(@as(Float, 0), band.pdfFromCtx(&inside, x.neg()));
+
+    // The axial proposal hits the far root on a quarter sphere, the
+    // near root on a full turn, and neither root when seen from above.
+    const side = ShapeSampleContext{ .p = center.sub(x.scale(3)), .time = 0.75 };
+    const axis = Vec2.init(0, 0.375);
+    const cone = 1 / (2 * types.pi * (1 - m.cfSqrt(8.0 / 9.0)));
+    const back = band.sampleFromCtx(&side, axis);
+    try t.expect(back.valid and back.time == side.time);
+    try t.expectApproxEqAbs(@as(Float, 0), back.p.dist(center.add(x)), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, -1), back.n.x, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 0.5), back.uv.y, 1e-6);
+    try t.expectApproxEqAbs(cone, back.pdf, 1e-5);
+    try t.expectApproxEqAbs(back.pdf, band.pdfFromCtx(&side, x), 1e-5);
+    try t.expect(!band.sampleFromCtx(&above, axis).valid);
+    try t.expectEqual(@as(Float, 0), band.pdfFromCtx(&above, z.neg()));
+    try t.expectEqual(@as(Float, 0), band.pdfFromCtx(&side, x.neg()));
+    const belt = Sphere.init(xf, false, 1, -0.5, 0.5, 360);
+    const front = belt.sampleFromCtx(&side, axis);
+    try t.expect(front.valid);
+    try t.expectApproxEqAbs(@as(Float, 0), front.p.dist(center.sub(x)), 1e-6);
+    try t.expectApproxEqAbs(cone, front.pdf, 1e-5);
+
+    const cap = Sphere.init(xf, false, 1, 0, 1, 90);
+    const sector = Disk.init(xf, false, 0, 1, 0, 90);
+    const pole = cap.sample(axis);
+    const origin = sector.sample(axis);
+    try t.expect(pole.valid and pole.uv.x == 0 and pole.uv.y == 1);
+    try t.expect(origin.valid and origin.uv.x == 0 and origin.uv.y == 1);
+    const empty = Sphere.init(xf, false, 1, 0, 0, 360);
+    const ring = Disk.init(xf, false, 0, 1, 1, 360);
+    try t.expect(!empty.sampleFromCtx(&side, axis).valid);
+    try t.expectEqual(@as(Float, 0), empty.pdfFromCtx(&side, x));
+    try t.expect(!ring.sampleFromCtx(&above, axis).valid);
+    try t.expectEqual(@as(Float, 0), ring.pdfFromCtx(&above, Vec3.init(1, 0, -3).norm()));
+
+    const full = Disk.init(Transform.identity(), false, 2, 3, 0, 360);
+    for ([_]Vec2{ axis, Vec2.init(0.5, 0.5), Vec2.init(0.625, 0.5) }) |u| {
+        const pd = samp.sampleUniformDiskConcentric(u);
+        try t.expectApproxEqAbs(@as(Float, 0), full.sample(u).p.dist(Vec3.init(3 * pd.x, 3 * pd.y, 2)), 1e-6);
+    }
+}
+
+test "clipped sphere handles surface origins, displaced rays and a grid of full cone proposals" {
+    const t = std.testing;
+    const band = Sphere.init(Transform.identity(), false, 1, -0.5, 0.5, 180);
+    const surface = ShapeSampleContext{ .p = Vec3.init(1, 0, 0), .time = 0.5 };
+    try t.expect(!band.sampleFromCtx(&surface, Vec2.init(0.5, 0)).valid);
+    try t.expectEqual(@as(Float, 0), band.pdfFromCtx(&surface, Vec3.init(1, 0, 0)));
+    const across = band.sampleFromCtx(&surface, Vec2.init(0.5, 0.5));
+    try t.expect(across.valid);
+    try t.expectApproxEqAbs(2 * m.cfSqrt(2) / types.pi, across.pdf, 1e-6);
+    try t.expectApproxEqAbs(across.pdf, band.pdfFromCtx(&surface, Vec3.init(-1, 1, 0).norm()), 2e-6);
+    const displaced = ShapeSampleContext{
+        .p = Vec3.init(0, -3, 0),
+        .p_err = Vec3.init(0.125, 0, 0),
+        .n = Vec3.init(1, 0, 0),
+        .time = 0.375,
+    };
+    const shifted = band.sampleFromCtx(&displaced, Vec2.init(0, 0.25));
+    try t.expect(shifted.valid and shifted.time == displaced.time);
+    try t.expectApproxEqAbs(@as(Float, 0.125), shifted.p.x, 2e-6);
+    try t.expectApproxEqAbs(m.cfSqrt(1 - 0.125 * 0.125), shifted.p.y, 2e-6);
+    try t.expectApproxEqAbs(shifted.pdf, band.pdfFromCtx(&displaced, Vec3.init(0, 1, 0)), 2e-6);
+
+    // Compare a grid of proposals with independent intersection queries.
+    const xf = Transform.translate(Vec3.init(2, -3, 4));
+    const half = Sphere.init(xf, true, 1, -0.5, 0.5, 180);
+    const full = Sphere.init(xf, true, 1, -1, 1, 360);
+    const ctx = ShapeSampleContext{ .p = Vec3.init(2, -6, 4), .time = 0.625 };
+    var accepted: usize = 0;
+    for (0..256) |i| {
+        const u = Vec2.init((@as(Float, @floatFromInt(i % 16)) + 0.5) / 16, (@as(Float, @floatFromInt(i / 16)) + 0.5) / 16);
+        const proposal = full.sampleFromCtx(&ctx, u);
+        const sample = half.sampleFromCtx(&ctx, u);
+        try t.expect(proposal.valid);
+        const wi = proposal.p.sub(ctx.p).norm();
+        const hit = half.intersect(ctx.spawnRay(wi), types.inf, null, null, -1, 0);
+        const pdf = half.pdfFromCtx(&ctx, wi);
+        try t.expectEqual(hit != null, sample.valid);
+        if (hit) |h| {
+            accepted += 1;
+            try t.expectApproxEqAbs(@as(Float, 0), sample.p.dist(h.intr.p), 2e-5);
+            try t.expectEqual(ctx.time, sample.time);
+            try t.expectEqual(proposal.pdf, sample.pdf);
+            try t.expectApproxEqAbs(sample.pdf, pdf, 5e-6);
+        } else try t.expectEqual(@as(Float, 0), pdf);
+    }
+    try t.expect(accepted > 0 and accepted < 256);
 }

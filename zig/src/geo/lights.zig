@@ -1218,6 +1218,7 @@ pub const LightShape = struct {
             .theta_z_max = s.theta_zmax,
             .phi_max = s.phimax,
             .reverse_orientation = self.reverse_orientation,
+            .is_full_sphere = s.zmin <= -s.radius and s.zmax >= s.radius and s.phimax == 2.0 * types.pi,
         };
     }
 
@@ -1379,8 +1380,6 @@ pub const LightShape = struct {
                 return ss;
             },
             .sphere => |*s| {
-                // Use Shape::Sample, including v4's full-surface mapping on cuts.
-                // The clipping parameters still enter the UVs and shape area.
                 const sph = self.sphereShape(s);
                 return LightShapeSample.fromShape(sph.sample(u));
             },
@@ -1626,6 +1625,17 @@ pub const LightShape = struct {
                 return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
             },
             .sphere => |*s| {
+                const sph = self.sphereShape(s);
+                if (!sph.is_full_sphere) {
+                    const sc = shapes.ShapeSampleContext{
+                        .p = ctx.p,
+                        .p_err = ctx.p_err,
+                        .n = ctx.n,
+                        .ns = ctx.ns,
+                        .time = ctx.time,
+                    };
+                    return sph.pdfFromCtx(&sc, wi);
+                }
                 const r = s.radius;
                 const pc = s.render_from_obj.applyPoint(Vec3.zero());
                 const p_org = if (ctx.n.lenSq() > 0.0)
@@ -6204,4 +6214,80 @@ test "direction cone unions with empty, orthogonal and opposite rays" {
     try t.expectApproxEqAbs(xy.cos_theta, xy.w.x, 1e-6);
     try t.expectApproxEqAbs(xy.cos_theta, xy.w.y, 1e-6);
     try t.expect(x.unionCone(DirectionCone.fromDir(x.w.neg())).cos_theta == -1);
+}
+
+test "clipped area lights sample both emission sides and keep the original cone density" {
+    const t = std.testing;
+    const xf = Transform.translate(Vec3.init(0, 0, 4));
+    const emitters = [_]LightShape{
+        LightShape.sphere(xf, 1, 0, 1, 90, false),
+        LightShape.disk(xf, 0, 1, 0.5, 90, false),
+        LightShape.sphere(xf, 1, 0, 0, 360, false),
+        LightShape.disk(xf, 0, 1, 1, 360, false),
+    };
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    const ctx = LightSampleContext.point(Vec3.zero(), 0);
+    const axis = Vec3.init(0, 0, 1);
+    const u = Vec2.init(0.625, 0.5);
+    for (emitters, 0..) |shape, i| {
+        var light = try Light.initDiffuseArea(t.allocator, xf, shape, SpecParam.constant(1), null, false, null, 1, true, -1, false, -1);
+        defer light.deinit(t.allocator);
+        if (i >= 2) {
+            try t.expect(!light.sampleLi(ctx, u, &swl, false, null, null).valid);
+            try t.expect(!light.sampleLe(u, u, &swl, 0, null, null).valid);
+            try t.expectEqual(@as(Float, 0), light.pdfLi(ctx, axis, false));
+            const pdf = light.pdfLePos(Vec3.init(0, 0, 4), axis, u, axis);
+            try t.expectEqual(@as(Float, 0), pdf.pdf_pos);
+            try t.expectApproxEqAbs(@as(Float, 0.5 / types.pi), pdf.pdf_dir, 1e-6);
+            continue;
+        }
+        for ([_]Float{ 0.25, 0.75 }) |side| {
+            const le = light.sampleLe(u, Vec2.init(side, 0.5), &swl, 0, null, null);
+            try t.expect(le.valid and le.has_surface_normal and le.L[0] == 1);
+            try t.expectApproxEqAbs(@as(Float, if (side < 0.5) 1 else -1), le.n_light.dot(le.ray.d), 1e-6);
+            try t.expectApproxEqAbs(1 / shape.area, le.pdf_pos, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, 0.5 / types.pi), le.pdf_dir, 1e-6);
+            const pdf = light.pdfLePos(le.p_light, le.n_light, le.uv_light, le.ray.d);
+            try t.expectApproxEqAbs(le.pdf_pos, pdf.pdf_pos, 1e-6);
+            try t.expectApproxEqAbs(le.pdf_dir, pdf.pdf_dir, 1e-6);
+            // A quarter turn maps u.y = 1/2 to phi = pi/4. The sphere has
+            // z = 3/8 and the annulus has squared radius 23/32.
+            const xy: Float = if (i == 0) 0.6555055301063447 else 0.5994789404140899;
+            try t.expectApproxEqAbs(xy, le.p_light.x, 2e-6);
+            try t.expectApproxEqAbs(xy, le.p_light.y, 2e-6);
+            try t.expectApproxEqAbs(@as(Float, if (i == 0) 4.375 else 4), le.p_light.z, 2e-6);
+            try t.expectApproxEqAbs(@as(Float, 0.5), le.uv_light.x, 2e-6);
+            try t.expectApproxEqAbs(@as(Float, if (i == 0) 0.244714587078246 else 0.304417504218683), le.uv_light.y, 2e-6);
+        }
+        if (i == 0) {
+            // Only one azimuth reaches the far quarter. Its density stays
+            // that of the original cone, without conditioning on acceptance.
+            const full = shapes.Sphere.init(xf, false, 1, -1, 1, 360);
+            const sc = shapes.ShapeSampleContext{};
+            for (0..4) |j| {
+                const v = Vec2.init(0.25, (@as(Float, @floatFromInt(j)) + 0.5) / 4);
+                const proposal = full.sampleFromCtx(&sc, v);
+                const wi = proposal.p.norm();
+                const li = light.sampleLi(ctx, v, &swl, false, null, null);
+                try t.expect(proposal.valid and li.valid == (j == 2));
+                const pdf = light.pdfLi(ctx, wi, false);
+                if (j != 2) {
+                    try t.expectEqual(@as(Float, 0), pdf);
+                    continue;
+                }
+                try t.expect(li.p_light.z > 4 and li.p_light.x > 0 and li.p_light.y > 0);
+                try t.expectApproxEqAbs(@as(Float, 0), li.wi.dist(wi), 2e-6);
+                try t.expectApproxEqAbs(proposal.pdf, li.pdf, 1e-6);
+                try t.expectApproxEqAbs(li.pdf, pdf, 1e-5);
+                try t.expectApproxEqAbs(li.pdf, light.pdfLi(ctx, li.wi, false), 1e-5);
+            }
+        } else {
+            try t.expectEqual(@as(Float, 0), light.pdfLi(ctx, axis, false));
+            const li = light.sampleLi(ctx, u, &swl, false, null, null);
+            try t.expect(li.valid);
+            const d2: Float = 16.0 + 23.0 / 32.0;
+            try t.expectApproxEqAbs(d2 * m.cfSqrt(d2) / (4 * shape.area), li.pdf, 1e-5);
+            try t.expectApproxEqAbs(li.pdf, light.pdfLi(ctx, li.wi, false), 1e-5);
+        }
+    }
 }

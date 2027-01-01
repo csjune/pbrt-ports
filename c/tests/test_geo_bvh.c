@@ -816,29 +816,30 @@ static void test_analytic_shapes_and_blp(void) {
         EXPECT_TRUE(si.dpdv.x == -2);
 
         PbrtDisk full = pbrt_disk_make(xf_identity(), false, 2, 3, 0, 360);
-        PbrtShapeSample hole = pbrt_disk_sample(&d, vec2(PBRT_F(.625), PBRT_F(.5)));
-        EXPECT_NEAR_F32(hole.p.x, PBRT_F(.75), PBRT_F(1e-6));
-        EXPECT_NEAR_F32(hole.uv.y, PBRT_F(1.125), PBRT_F(1e-6));
-        i32 missing = 0;
+        PbrtShapeSample annulus = pbrt_disk_sample(&d, vec2(PBRT_F(.625), PBRT_F(.5)));
+        EXPECT_TRUE(annulus.valid);
+        EXPECT_NEAR_F32(annulus.p.x, 0, PBRT_F(1e-6));
+        EXPECT_NEAR_F32(annulus.p.y, cf_sqrt(6), PBRT_F(1e-6));
+        EXPECT_NEAR_F32(annulus.uv.y, (3 - cf_sqrt(6)) / 2, PBRT_F(1e-6));
+        EXPECT_TRUE(pbrt_disk_pdf_from_ctx(&d, &ctx, v3_norm(vec3(0, -2, 4))) == 0);
+        EXPECT_TRUE(pbrt_disk_pdf_from_ctx(&d, &ctx, v3_norm(vec3(0, -4, 4))) == 0);
         for (i32 i = 0; i < 128; ++i) {
             Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
             PbrtShapeSample ss = pbrt_disk_sample_from_ctx(&d, &ctx, u);
             PbrtShapeSample all = pbrt_disk_sample_from_ctx(&full, &ctx, u);
             EXPECT_TRUE(ss.valid && ss.pdf > PBRT_F(0.0) && all.valid && all.pdf > PBRT_F(0.0));
-            EXPECT_NEAR_F32(v3_dist(ss.p, all.p), 0, PBRT_F(1e-6));
-            Vec3f wi = v3_norm(v3_sub(ss.p, ctx.p));
-            Float pdf_full = pbrt_disk_pdf_from_ctx(&full, &ctx, wi);
+            Vec2f pd = pbrt_sample_uniform_disk_concentric(u);
+            EXPECT_NEAR_F32(v3_dist(all.p, vec3(3 * pd.x, 3 * pd.y, 2)), 0, PBRT_F(1e-6));
+            Vec3f full_wi = v3_norm(v3_sub(all.p, ctx.p));
+            Float pdf_full = pbrt_disk_pdf_from_ctx(&full, &ctx, full_wi);
             EXPECT_NEAR_F32(all.pdf, pdf_full, PBRT_F(1e-3) * all.pdf + PBRT_F(1e-4));
+            EXPECT_TRUE(ss.p.y >= 0 && ss.uv.y >= 0 && ss.uv.y <= 1);
+            EXPECT_NEAR_F32(ss.uv.x, u.y, PBRT_F(1e-6));
+            EXPECT_NEAR_F32(ss.p.x * ss.p.x + ss.p.y * ss.p.y, 1 + 8 * u.x, PBRT_F(4e-6));
+            Vec3f wi = v3_norm(v3_sub(ss.p, ctx.p));
             Float pdf_c = pbrt_disk_pdf_from_ctx(&d, &ctx, wi);
-            if (ss.p.y < 0 || ss.p.x * ss.p.x + ss.p.y * ss.p.y < 1) {
-                /* v4 clips the inverse query, not the generated sample. */
-                EXPECT_TRUE(pdf_c == 0);
-                ++missing;
-            } else {
-                EXPECT_NEAR_F32(ss.pdf, pdf_c, PBRT_F(1e-3) * ss.pdf + PBRT_F(1e-4));
-            }
+            EXPECT_NEAR_F32(ss.pdf, pdf_c, PBRT_F(1e-3) * ss.pdf + PBRT_F(1e-4));
         }
-        EXPECT_TRUE(missing > 0 && missing < 128);
     }
 
     /* 2d. BilinearPatchMesh: planar rectangle (spherical rect sampling!) + twisted saddle quad */
@@ -2872,11 +2873,15 @@ static void test_quadric_area_density_limits(void) {
     EXPECT_NEAR_F64(s.pdf * 6 * PBRT_PI, 1, 1e-6);
     EXPECT_NEAR_F64(c.pdf * 6 * PBRT_PI, 1, 1e-6);
     EXPECT_NEAR_F64(d.pdf * 4 * PBRT_PI, 1, 1e-6);
-    EXPECT_NEAR_F64(v3_dist(s.p, vec3(1, 0, 3)), 0, 1e-6);
+    const Float xy = cf_sqrt(PBRT_F(15.0) / 8);
+    EXPECT_NEAR_F64(v3_dist(s.p, vec3(1 + xy, -2 + xy, 2.5)), 0, 1e-6);
+    EXPECT_NEAR_F64(s.uv.x, 0.25, 1e-6);
+    EXPECT_NEAR_F64(s.uv.y, 0.6293540651172504, 1e-6);
     EXPECT_NEAR_F64(v3_dot(c.n, v3_sub(c.p, vec3(1, -2, 3))), -3, 1e-6);
     EXPECT_TRUE(c.uv.x == 0.25 && c.uv.y == 0.5);
-    EXPECT_NEAR_F64(v3_dist(d.p, vec3(2.5, -2, 4)), 0, 1e-6);
-    EXPECT_TRUE(d.n.z == -1 && d.uv.y == 0.75);
+    EXPECT_NEAR_F64(v3_dist(d.p, vec3(1, -2 + cf_sqrt(7), 4)), 0, 1e-6);
+    EXPECT_TRUE(d.n.z == -1 && d.uv.x == 0.5);
+    EXPECT_NEAR_F64(d.uv.y, (3 - cf_sqrt(7)) / 2, 1e-6);
 
     sphere = pbrt_sphere_make(xf, false, 1, -1, 1, -10);
     cylinder = pbrt_cylinder_make(xf, false, 1, 2, 2, 360);
@@ -3072,9 +3077,125 @@ static void test_bvh_pending_hit_survives_stack_growth(void) {
     pbrt_bvh_builder_destroy(&builder);
 }
 
+static void test_clipped_quadric_samples_and_pdf(void) {
+    const Vec3f center = vec3(2, -3, 4);
+    const Transform xf = xf_translate(center);
+    const Vec3f x = vec3(1, 0, 0), z = vec3(0, 0, 1);
+    PbrtSphere band = pbrt_sphere_make(xf, true, 1, -0.5, 0.5, 90);
+    PbrtDisk disk = pbrt_disk_make(xf, false, 0, 3, 1, 90);
+    PbrtShapeSampleContext inside = { .p = center, .time = 0.25 };
+    PbrtShapeSampleContext above = { .p = v3_add(center, v3_scale(z, 3)), .time = 0.5 };
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            Vec2f u = vec2((i + PBRT_F(0.5)) / 8, (j + PBRT_F(0.5)) / 8);
+            PbrtShapeSample s = pbrt_sphere_sample_from_ctx(&band, &inside, u);
+            EXPECT_TRUE(s.valid && s.time == inside.time);
+            Vec3f q = v3_sub(s.p, center);
+            EXPECT_TRUE(q.x > 0 && q.y > 0);
+            EXPECT_NEAR_F64(q.z, 0.5 - u.x, 1e-6);
+            EXPECT_NEAR_F64(v3_dot(q, s.n), -1, 1e-6);
+            EXPECT_NEAR_F64(s.uv.x, u.y, 1e-6);
+            EXPECT_NEAR_F64(s.pdf, 2 / PBRT_PI, 2e-6);
+            EXPECT_NEAR_F64(pbrt_sphere_pdf_from_ctx(&band, &inside, v3_norm(q)), s.pdf, 2e-6);
+            PbrtShapeSample d = pbrt_disk_sample_from_ctx(&disk, &above, u);
+            EXPECT_TRUE(d.valid && d.time == above.time);
+            Vec3f p = v3_sub(d.p, center);
+            EXPECT_TRUE(p.x > 0 && p.y > 0 && p.z == 0);
+            EXPECT_NEAR_F64(v3_len_sq(p), 1 + 8 * u.x, 5e-6);
+            EXPECT_NEAR_F64(d.uv.x, u.y, 1e-6);
+            Vec3f wi = v3_norm(v3_sub(d.p, above.p));
+            EXPECT_NEAR_F64(pbrt_disk_pdf_from_ctx(&disk, &above, wi), d.pdf, 1e-5);
+        }
+    }
+    EXPECT_TRUE(pbrt_disk_pdf_from_ctx(&disk, &above, v3_neg(z)) == 0);
+    EXPECT_TRUE(pbrt_sphere_pdf_from_ctx(&band, &inside, v3_neg(x)) == 0);
+
+    // The axial proposal hits the far root on a quarter sphere, the
+    // near root on a full turn, and neither root when seen from above.
+    PbrtShapeSampleContext side = { .p = v3_sub(center, v3_scale(x, 3)), .time = 0.75 };
+    const Vec2f axis = vec2(0, 0.375);
+    const Float cone = 1 / (2 * PBRT_PI * (1 - cf_sqrt(PBRT_F(8.0) / 9)));
+    PbrtShapeSample back = pbrt_sphere_sample_from_ctx(&band, &side, axis);
+    EXPECT_TRUE(back.valid && back.time == side.time);
+    EXPECT_NEAR_F64(v3_dist(back.p, v3_add(center, x)), 0, 1e-6);
+    EXPECT_NEAR_F64(back.n.x, -1, 1e-6);
+    EXPECT_NEAR_F64(back.uv.y, 0.5, 1e-6);
+    EXPECT_NEAR_F64(back.pdf, cone, 1e-5);
+    EXPECT_NEAR_F64(pbrt_sphere_pdf_from_ctx(&band, &side, x), back.pdf, 1e-5);
+    EXPECT_TRUE(!pbrt_sphere_sample_from_ctx(&band, &above, axis).valid);
+    EXPECT_TRUE(pbrt_sphere_pdf_from_ctx(&band, &above, v3_neg(z)) == 0);
+    EXPECT_TRUE(pbrt_sphere_pdf_from_ctx(&band, &side, v3_neg(x)) == 0);
+    PbrtSphere belt = pbrt_sphere_make(xf, false, 1, -0.5, 0.5, 360);
+    PbrtShapeSample front = pbrt_sphere_sample_from_ctx(&belt, &side, axis);
+    EXPECT_TRUE(front.valid);
+    EXPECT_NEAR_F64(v3_dist(front.p, v3_sub(center, x)), 0, 1e-6);
+    EXPECT_NEAR_F64(front.pdf, cone, 1e-5);
+
+    PbrtSphere cap = pbrt_sphere_make(xf, false, 1, 0, 1, 90);
+    PbrtDisk sector = pbrt_disk_make(xf, false, 0, 1, 0, 90);
+    PbrtShapeSample pole = pbrt_sphere_sample(&cap, axis), origin = pbrt_disk_sample(&sector, axis);
+    EXPECT_TRUE(pole.valid && pole.uv.x == 0 && pole.uv.y == 1);
+    EXPECT_TRUE(origin.valid && origin.uv.x == 0 && origin.uv.y == 1);
+    PbrtSphere empty = pbrt_sphere_make(xf, false, 1, 0, 0, 360);
+    PbrtDisk ring = pbrt_disk_make(xf, false, 0, 1, 1, 360);
+    EXPECT_TRUE(!pbrt_sphere_sample_from_ctx(&empty, &side, axis).valid);
+    EXPECT_TRUE(pbrt_sphere_pdf_from_ctx(&empty, &side, x) == 0);
+    EXPECT_TRUE(!pbrt_disk_sample_from_ctx(&ring, &above, axis).valid);
+    EXPECT_TRUE(pbrt_disk_pdf_from_ctx(&ring, &above, v3_norm(vec3(1, 0, -3))) == 0);
+}
+
+static void test_clipped_sphere_surface_and_displaced_origins(void) {
+    PbrtSphere band = pbrt_sphere_make(xf_identity(), false, 1, -0.5, 0.5, 180);
+    PbrtShapeSampleContext surface = { .p = vec3(1, 0, 0), .time = 0.5 };
+    EXPECT_TRUE(!pbrt_sphere_sample_from_ctx(&band, &surface, vec2(0.5, 0)).valid);
+    EXPECT_TRUE(pbrt_sphere_pdf_from_ctx(&band, &surface, vec3(1, 0, 0)) == 0);
+    PbrtShapeSample across = pbrt_sphere_sample_from_ctx(&band, &surface, vec2(0.5, 0.5));
+    EXPECT_TRUE(across.valid);
+    EXPECT_NEAR_F64(across.pdf, 2 * cf_sqrt(2) / PBRT_PI, 1e-6);
+    EXPECT_NEAR_F64(pbrt_sphere_pdf_from_ctx(&band, &surface, v3_norm(vec3(-1, 1, 0))), across.pdf, 2e-6);
+
+    PbrtShapeSampleContext ctx = { .p = vec3(0, -3, 0), .p_err = vec3(0.125, 0, 0),
+                                   .n = vec3(1, 0, 0), .time = 0.375 };
+    PbrtShapeSample shifted = pbrt_sphere_sample_from_ctx(&band, &ctx, vec2(0, 0.25));
+    EXPECT_TRUE(shifted.valid && shifted.time == ctx.time);
+    EXPECT_NEAR_F64(shifted.p.x, 0.125, 2e-6);
+    EXPECT_NEAR_F64(shifted.p.y, cf_sqrt(1 - PBRT_F(0.125) * PBRT_F(0.125)), 2e-6);
+    EXPECT_NEAR_F64(pbrt_sphere_pdf_from_ctx(&band, &ctx, vec3(0, 1, 0)), shifted.pdf, 2e-6);
+
+    // Compare a grid of proposals with independent intersection queries.
+    Transform xf = xf_translate(vec3(2, -3, 4));
+    band = pbrt_sphere_make(xf, true, 1, -0.5, 0.5, 180);
+    PbrtSphere full = pbrt_sphere_make(xf, true, 1, -1, 1, 360);
+    ctx = (PbrtShapeSampleContext){ .p = vec3(2, -6, 4), .time = 0.625 };
+    int accepted = 0;
+    for (int i = 0; i < 256; ++i) {
+        Vec2f u = vec2((i % 16 + PBRT_F(0.5)) / 16, (i / 16 + PBRT_F(0.5)) / 16);
+        PbrtShapeSample proposal = pbrt_sphere_sample_from_ctx(&full, &ctx, u);
+        PbrtShapeSample sample = pbrt_sphere_sample_from_ctx(&band, &ctx, u);
+        EXPECT_TRUE(proposal.valid);
+        Vec3f wi = v3_norm(v3_sub(proposal.p, ctx.p));
+        SurfaceInteraction si;
+        bool hit = pbrt_sphere_intersect(&band, pbrt_ssc_spawn_ray(&ctx, wi), PBRT_INF,
+                                         nullptr, nullptr, -1, 0, &si, nullptr);
+        Float pdf = pbrt_sphere_pdf_from_ctx(&band, &ctx, wi);
+        EXPECT_TRUE(sample.valid == hit);
+        if (!hit) {
+            EXPECT_TRUE(pdf == 0);
+            continue;
+        }
+        ++accepted;
+        EXPECT_NEAR_F64(v3_dist(sample.p, si.p), 0, 2e-5);
+        EXPECT_TRUE(sample.time == ctx.time && sample.pdf == proposal.pdf);
+        EXPECT_NEAR_F64(pdf, sample.pdf, 5e-6);
+    }
+    EXPECT_TRUE(accepted > 0 && accepted < 256);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     c_printf("=== P3-A: C23 Geo Shapes & CWBVH8/Tri8/HotCurve Tests ===\n");
+    TEST_RUN(clipped_sphere_surface_and_displaced_origins);
+    TEST_RUN(clipped_quadric_samples_and_pdf);
     TEST_RUN(bvh_pending_hit_survives_stack_growth);
     TEST_RUN(rotated_centroids_and_coincident_edges);
     TEST_RUN(degenerate_triangles_and_probe_callbacks);

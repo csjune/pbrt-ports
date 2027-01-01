@@ -1855,17 +1855,29 @@ PbrtShapeSample pbrt_sphere_sample(const PbrtSphere *s, Vec2f u) {
     PbrtShapeSample ss = {0};
     Float area = pbrt_sphere_area(s);
     if (!(area > PBRT_F(0.0))) return ss;
-    Vec3f p_obj = v3_scale(pbrt_sample_uniform_sphere(u), s->radius);
-    Float d = v3_len(p_obj);
-    if (d > PBRT_F(0.0)) p_obj = v3_scale(p_obj, s->radius / d);
+    Vec3f p_obj;
+    Float phi;
+    if (s->is_full_sphere) {
+        p_obj = v3_scale(pbrt_sample_uniform_sphere(u), s->radius);
+        Float d = v3_len(p_obj);
+        if (d > PBRT_F(0.0)) p_obj = v3_scale(p_obj, s->radius / d);
+        phi = cf_atan2(p_obj.y, p_obj.x);
+        if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
+    } else {
+        // Surface area is uniform in z and azimuth. Keep the sampled z at the cuts.
+        Float z = cf_lerp(u.x, s->z_max, s->z_min);
+        Float r = cf_safe_sqrt(s->radius * s->radius - z * z);
+        phi = r == 0 ? 0 : u.y * s->phi_max;
+        Float sp, cp;
+        cf_sincos(phi, &sp, &cp);
+        p_obj = vec3(r * cp, r * sp, z);
+    }
     Vec3f p_obj_err = v3_scale(v3_abs(p_obj), pbrt_gamma(5));
 
     Vec3f n = v3_norm(xf_normal(&s->render_from_obj, p_obj));
     if (s->reverse_orientation) n = v3_neg(n);
 
     Float theta = cf_safe_acos(cf_clamp(p_obj.z / s->radius, -PBRT_F(1.0), PBRT_F(1.0)));
-    Float phi = cf_atan2(p_obj.y, p_obj.x);
-    if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
     Float dtheta = s->theta_z_max - s->theta_z_min;
     Vec2f uv = vec2(phi / s->phi_max, dtheta != PBRT_F(0.0) ? ((theta - s->theta_z_min) / dtheta) : PBRT_F(0.0));
 
@@ -1887,6 +1899,7 @@ Float pbrt_sphere_pdf(const PbrtSphere *s) {
 PbrtShapeSample pbrt_sphere_sample_from_ctx(const PbrtSphere *s,
                                             const PbrtShapeSampleContext *ctx, Vec2f u) {
     PbrtShapeSample invalid = {0};
+    if (!(pbrt_sphere_area(s) > 0)) return invalid;
     Vec3f p_center = xf_point(&s->render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));
     Vec3f p_origin = pbrt_ssc_offset_origin(ctx, v3_sub(p_center, ctx->p));
     if (v3_dist_sq(p_origin, p_center) <= s->radius * s->radius) {
@@ -1925,6 +1938,20 @@ PbrtShapeSample pbrt_sphere_sample_from_ctx(const PbrtSphere *s,
     Frame sampling_frame = frame_from_z(v3_norm(v3_sub(p_center, ctx->p)));
     Vec3f n = frame_from_local(sampling_frame, v3_neg(w));
     Vec3f p = v3_add(p_center, v3_scale(n, s->radius));
+    if (!s->is_full_sphere) {
+        // Reject missing directions without resampling. The far root can be
+        // the first visible point when the near root is outside the cuts.
+        Vec3f wi = v3_sub(p, ctx->p);
+        if (v3_len_sq(wi) == 0) return invalid;
+        Ray ray = pbrt_ssc_spawn_ray(ctx, v3_norm(wi));
+        SurfaceInteraction si;
+        if (!pbrt_sphere_intersect(s, ray, PBRT_INF, nullptr, nullptr, -1, 0, &si, nullptr))
+            return invalid;
+        return (PbrtShapeSample){
+            .p = si.p, .p_err = si.p_err, .n = si.n, .uv = si.uv, .time = ctx->time,
+            .pdf = PBRT_F(1.0) / (PBRT_F(2.0) * PBRT_PI * one_minus_cos_max), .valid = true,
+        };
+    }
     if (s->reverse_orientation) n = v3_neg(n);
 
     Vec3f p_obj = mat4_apply_point(&s->render_from_obj.m_inv, p);
@@ -1948,6 +1975,7 @@ PbrtShapeSample pbrt_sphere_sample_from_ctx(const PbrtSphere *s,
 
 Float pbrt_sphere_pdf_from_ctx(const PbrtSphere *s,
                              const PbrtShapeSampleContext *ctx, Vec3f wi) {
+    if (!(pbrt_sphere_area(s) > 0)) return 0;
     Vec3f p_center = xf_point(&s->render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));
     Vec3f p_origin = pbrt_ssc_offset_origin(ctx, v3_sub(p_center, ctx->p));
     if (v3_dist_sq(p_origin, p_center) <= s->radius * s->radius) {
@@ -1960,6 +1988,9 @@ Float pbrt_sphere_pdf_from_ctx(const PbrtSphere *s,
                                              v3_dist_sq(ctx->p, si.p));
     }
 
+    if (!s->is_full_sphere &&
+        !pbrt_sphere_intersect_p(s, pbrt_ssc_spawn_ray(ctx, wi), PBRT_INF, nullptr, nullptr, -1, 0))
+        return 0;
     Float sin2_theta_max = (s->radius * s->radius) / v3_dist_sq(ctx->p, p_center);
     Float cos_theta_max = cf_safe_sqrt(PBRT_F(1.0) - sin2_theta_max);
     Float one_minus_cos_max = PBRT_F(1.0) - cos_theta_max;
@@ -2261,13 +2292,21 @@ PbrtShapeSample pbrt_disk_sample(const PbrtDisk *d, Vec2f u) {
     PbrtShapeSample ss = {0};
     Float area = pbrt_disk_area(d);
     if (!(area > PBRT_F(0.0))) return ss;
-    /* As in v4 Disk::Sample, use the full concentric mapping even for
-       annuli and sectors. Intersection/PDF queries still honor cuts. */
-    Vec2f pd = pbrt_sample_uniform_disk_concentric(u);
-    Vec3f p_obj = vec3(pd.x * d->radius, pd.y * d->radius, d->height);
-    Float phi = cf_atan2(pd.y, pd.x);
-    if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
-    Float r_s = cf_sqrt(p_obj.x * p_obj.x + p_obj.y * p_obj.y);
+    Vec3f p_obj;
+    Float phi, r_s;
+    if (d->inner_radius == 0 && d->phi_max >= PBRT_F(2.0) * PBRT_PI) {
+        Vec2f pd = pbrt_sample_uniform_disk_concentric(u);
+        p_obj = vec3(pd.x * d->radius, pd.y * d->radius, d->height);
+        phi = cf_atan2(pd.y, pd.x);
+        if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
+        r_s = cf_sqrt(p_obj.x * p_obj.x + p_obj.y * p_obj.y);
+    } else {
+        r_s = cf_sqrt(cf_lerp(u.x, d->inner_radius * d->inner_radius, d->radius * d->radius));
+        phi = r_s == 0 ? 0 : u.y * d->phi_max;
+        Float sp, cp;
+        cf_sincos(phi, &sp, &cp);
+        p_obj = vec3(r_s * cp, r_s * sp, d->height);
+    }
     ss.p = xf_point_err(&d->render_from_obj, p_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), &ss.p_err);
     pbrt_round_hit_bounds(&ss.p, &ss.p_err);
     Vec3f n = v3_norm(xf_normal(&d->render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0))));
@@ -2304,6 +2343,7 @@ PbrtShapeSample pbrt_disk_sample_from_ctx(const PbrtDisk *d,
 
 Float pbrt_disk_pdf_from_ctx(const PbrtDisk *d,
                            const PbrtShapeSampleContext *ctx, Vec3f wi) {
+    if (!(pbrt_disk_area(d) > 0)) return 0;
     Ray ray = pbrt_ssc_spawn_ray(ctx, wi);
     SurfaceInteraction si;
     Float t_hit = PBRT_F(0.0);

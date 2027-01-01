@@ -1056,6 +1056,8 @@ static PbrtSphere lshape_sphere(const PbrtLightShape *sh) {
         .theta_z_min = sh->sphere.theta_zmin, .theta_z_max = sh->sphere.theta_zmax,
         .phi_max = sh->sphere.phimax,
         .reverse_orientation = sh->reverse_orientation,
+        .is_full_sphere = sh->sphere.zmin <= -sh->sphere.radius && sh->sphere.zmax >= sh->sphere.radius &&
+                          sh->sphere.phimax == PBRT_F(2.0) * PBRT_PI,
     };
 }
 
@@ -1205,8 +1207,6 @@ static LShapeSample lshape_sample_area(const PbrtLightShape *sh, Vec2f u) {
     }
 
     case PBRT_LSHAPE_SPHERE: {
-        /* Use Shape::Sample, including v4's full-surface mapping on cuts.
-           The clipping parameters still enter the UVs and shape area. */
         PbrtSphere sphere = lshape_sphere(sh);
         PbrtShapeSample s = pbrt_sphere_sample(&sphere, u);
         return (LShapeSample){s.p, s.p_err, s.n, s.uv, s.pdf, s.valid};
@@ -1450,6 +1450,11 @@ static Float lshape_pdf_from_ctx(const PbrtLightShape *sh, PbrtLightSampleCtx ct
     }
 
     case PBRT_LSHAPE_SPHERE: {
+        PbrtSphere sphere = lshape_sphere(sh);
+        if (!sphere.is_full_sphere) {
+            PbrtShapeSampleContext sc = {ctx.p, ctx.p_err, ctx.n, ctx.ns, ctx.time};
+            return pbrt_sphere_pdf_from_ctx(&sphere, &sc, wi);
+        }
         Float r = sh->sphere.radius;
         Vec3f pc = xf_point(&sh->sphere.render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));
         Vec3f p_org = (v3_len_sq(ctx.n) > PBRT_F(0.0))

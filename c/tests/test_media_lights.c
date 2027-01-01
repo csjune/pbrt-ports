@@ -2723,8 +2723,8 @@ static void test_diffuse_area_lights(void) {
         }
     }
 
-    /* v4 samples the complete unit sphere / concentric disk even on cuts.
-       The angular, z and inner-radius limits still enter UVs and Area(). */
+    /* A quarter turn maps u.y = 1/2 to phi = pi/4 on both emitters.
+       The sphere has z = 3/8 and the annulus has squared radius 23/32. */
     {
         Transform t = xf_translate(vec3(0, 0, 4));
         PbrtLightShape cut[2] = {
@@ -2738,10 +2738,12 @@ static void test_diffuse_area_lights(void) {
             PbrtLightLeSample le = pbrt_light_sample_le(&l, vec2(PBRT_F(0.625), PBRT_F(0.5)), vec2(PBRT_F(0.25), PBRT_F(0.5)),
                                                         &swl, 0, nullptr, nullptr);
             EXPECT_TRUE(le.valid);
-            EXPECT_NEAR_F32(le.p_light.x, i ? PBRT_F(0.25) : -PBRT_F(0.96824584), PBRT_F(2e-6));
-            EXPECT_NEAR_F32(le.p_light.z, i ? 4 : PBRT_F(3.75), PBRT_F(2e-6));
-            EXPECT_NEAR_F32(le.uv_light.x, i ? 0 : 2, PBRT_F(2e-6));
-            EXPECT_NEAR_F32(le.uv_light.y, i ? PBRT_F(1.5) : -PBRT_F(0.16086125), PBRT_F(2e-6));
+            Float xy = i ? PBRT_F(0.5994789404140899) : PBRT_F(0.6555055301063447);
+            EXPECT_NEAR_F32(le.p_light.x, xy, PBRT_F(2e-6));
+            EXPECT_NEAR_F32(le.p_light.y, xy, PBRT_F(2e-6));
+            EXPECT_NEAR_F32(le.p_light.z, i ? 4 : PBRT_F(4.375), PBRT_F(2e-6));
+            EXPECT_NEAR_F32(le.uv_light.x, PBRT_F(0.5), PBRT_F(2e-6));
+            EXPECT_NEAR_F32(le.uv_light.y, i ? PBRT_F(0.304417504218683) : PBRT_F(0.244714587078246), PBRT_F(2e-6));
             EXPECT_NEAR_F32(le.pdf_pos, i ? PBRT_F(1.6976527) : PBRT_F(0.63661975), PBRT_F(2e-6));
             pbrt_light_destroy(&l);
         }
@@ -4109,12 +4111,86 @@ static void test_nvdb_single_absorption_emission(void) {
     pbrt_medium_destroy(&med);
 }
 
+static void test_clipped_area_light_sampling(void) {
+    const Transform xf = xf_translate(vec3(0, 0, 4));
+    const PbrtLightShape shapes[] = {
+        pbrt_lshape_sphere(xf, 1, 0, 1, 90, false),
+        pbrt_lshape_disk(xf, 0, 1, PBRT_F(0.5), 90, false),
+        pbrt_lshape_sphere(xf, 1, 0, 0, 360, false),
+        pbrt_lshape_disk(xf, 0, 1, 1, 360, false),
+    };
+    const SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+    const PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), 0);
+    const Vec3f axis = vec3(0, 0, 1);
+    const Vec2f u = vec2(PBRT_F(0.625), PBRT_F(0.5));
+    for (int i = 0; i < 4; ++i) {
+        PbrtLight light;
+        pbrt_light_init_diffuse_area(&light, xf, shapes[i], pbrt_spec_param_const(1),
+                                     nullptr, false, nullptr, 1, true, -1, false, -1);
+        if (i >= 2) {
+            EXPECT_TRUE(!pbrt_light_sample_li(&light, ctx, u, &swl, false, nullptr, nullptr).valid);
+            EXPECT_TRUE(!pbrt_light_sample_le(&light, u, u, &swl, 0, nullptr, nullptr).valid);
+            EXPECT_TRUE(pbrt_light_pdf_li(&light, ctx, axis, false) == 0);
+            Float pos, dir;
+            pbrt_light_pdf_le_pos(&light, vec3(0, 0, 4), axis, u, axis, &pos, &dir);
+            EXPECT_TRUE(pos == 0);
+            EXPECT_NEAR_F64(dir, 0.5 / PBRT_PI, 1e-6);
+            pbrt_light_destroy(&light);
+            continue;
+        }
+        for (int side = 0; side < 2; ++side) {
+            Vec2f u_dir = vec2(side ? PBRT_F(0.75) : PBRT_F(0.25), PBRT_F(0.5));
+            PbrtLightLeSample le = pbrt_light_sample_le(&light, u, u_dir, &swl, 0, nullptr, nullptr);
+            EXPECT_TRUE(le.valid && le.has_surface_normal && le.L[0] == 1);
+            EXPECT_NEAR_F64(v3_dot(le.n_light, le.ray.d), side ? -1 : 1, 1e-6);
+            EXPECT_NEAR_F64(le.pdf_pos, 1 / shapes[i].area, 1e-6);
+            EXPECT_NEAR_F64(le.pdf_dir, 0.5 / PBRT_PI, 1e-6);
+            Float pos, dir;
+            pbrt_light_pdf_le_pos(&light, le.p_light, le.n_light, le.uv_light, le.ray.d, &pos, &dir);
+            EXPECT_NEAR_F64(pos, le.pdf_pos, 1e-6);
+            EXPECT_NEAR_F64(dir, le.pdf_dir, 1e-6);
+        }
+        if (i == 0) {
+            // Only one azimuth reaches the far quarter. Its density stays
+            // that of the original cone, without conditioning on acceptance.
+            PbrtSphere full = pbrt_sphere_make(xf, false, 1, -1, 1, 360);
+            const PbrtShapeSampleContext sc = {};
+            for (int j = 0; j < 4; ++j) {
+                Vec2f v = vec2(PBRT_F(0.25), (j + PBRT_F(0.5)) / 4);
+                PbrtShapeSample proposal = pbrt_sphere_sample_from_ctx(&full, &sc, v);
+                Vec3f wi = v3_norm(proposal.p);
+                PbrtLightLiSample li = pbrt_light_sample_li(&light, ctx, v, &swl, false, nullptr, nullptr);
+                EXPECT_TRUE(proposal.valid && li.valid == (j == 2));
+                Float pdf = pbrt_light_pdf_li(&light, ctx, wi, false);
+                if (j != 2) {
+                    EXPECT_TRUE(pdf == 0);
+                    continue;
+                }
+                EXPECT_TRUE(li.p_light.z > 4 && li.p_light.x > 0 && li.p_light.y > 0);
+                EXPECT_NEAR_F64(v3_dist(li.wi, wi), 0, 2e-6);
+                EXPECT_NEAR_F64(li.pdf, proposal.pdf, 1e-6);
+                EXPECT_NEAR_F64(pdf, li.pdf, 1e-5);
+                EXPECT_NEAR_F64(pbrt_light_pdf_li(&light, ctx, li.wi, false), li.pdf, 1e-5);
+            }
+        } else {
+            EXPECT_TRUE(pbrt_light_pdf_li(&light, ctx, axis, false) == 0);
+            PbrtLightLiSample li = pbrt_light_sample_li(&light, ctx, u, &swl, false, nullptr, nullptr);
+            EXPECT_TRUE(li.valid);
+            const Float d2 = PBRT_F(16.0) + PBRT_F(23.0) / 32;
+            EXPECT_NEAR_F64(li.pdf, d2 * cf_sqrt(d2) / (4 * shapes[i].area), 1e-5);
+            EXPECT_NEAR_F64(pbrt_light_pdf_li(&light, ctx, li.wi, false), li.pdf, 1e-5);
+        }
+        pbrt_light_destroy(&light);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
     (void)argv;
     c_printf("=== Media & Lights Test Suite ===\n");
 
+    TEST_RUN(clipped_area_light_sampling);
     TEST_RUN(nvdb_single_absorption_emission);
     TEST_RUN(medium_spectral_absorption_and_emission);
     TEST_RUN(deep_light_pmf_intervals);

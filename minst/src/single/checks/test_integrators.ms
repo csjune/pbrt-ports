@@ -295,7 +295,7 @@ fn function_case(text: usize, expected: usize, gaussian: bool, preview: bool) ->
 fn unknown_integrator() -> bool {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     scene.scene_init(sc)
-    var valid = read_scene(sc, mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"function\"\nIntegrator \"unknown-method\"\nWorldBegin\n"))
+    var valid = read_scene(sc, mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"function\"\n  Integrator \"unknown-method\"\nWorldBegin\n"))
     if valid {
         valid = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == -1
         let name = mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME)
@@ -305,7 +305,21 @@ fn unknown_integrator() -> bool {
         } else {
             valid = valid && ffi.lml_str_eq(name, mem.literal("unknown-method")) != 0
         }
+        let location = mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_LOCATION)
+        valid = valid && location != 0 && ffi.lml_str_eq(location, mem.literal("build/test_tmp/integrator.pbrt:3:3: ")) != 0
     }
+    scene.scene_free(sc)
+    scene.scene_init(sc)
+    valid = valid && read_scene(sc, mem.literal("Integrator \"unknown-method\"\nIntegrator \"volpath\"\nWorldBegin\n"))
+    valid = valid && mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 1
+    valid = valid && mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME) == 0
+    valid = valid && mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_LOCATION) == 0
+    scene.scene_free(sc)
+    scene.scene_init(sc)
+    mem.store_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT, 1)
+    valid = valid && read_scene(sc, mem.literal("Integrator \"unknown-method\"\nWorldBegin\n"))
+    valid = valid && mem.load_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT) == 1
+    valid = valid && mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == -1
     scene.scene_free(sc)
     return valid
 }

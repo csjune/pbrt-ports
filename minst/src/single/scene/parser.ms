@@ -8005,7 +8005,14 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
     if ok_value != 0 {
         ok_value = validate_integrator(ctx, scene_2)
     }
-    ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION))
+    // CPU dispatch diagnoses unknown names only after the final wavefront
+    // option is known. Pass ownership of the source prefix to the scene.
+    let location = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION)
+    if ok_value != 0 && location != 0 && mem.load_i32(scene_2 + layout.PBRT_SCENE_INTEGRATOR_KIND) < 0 {
+        mem.store_usize(scene_2 + layout.PBRT_SCENE_INTEGRATOR_LOCATION, location)
+    } else {
+        ffi.lml_free(location)
+    }
     let iw: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD)
     let ok_p: bool = ok_value != 0
     var final_ok: i32 = 0

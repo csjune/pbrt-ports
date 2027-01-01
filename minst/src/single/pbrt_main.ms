@@ -893,6 +893,10 @@ pub fn entry() -> i32 {
                                 wok = path.render_path(scene_2, out_ov)
                             }
                             _ => {
+                                let location = mem.load_usize(scene_2 + layout.PBRT_SCENE_INTEGRATOR_LOCATION)
+                                if location != 0 {
+                                    args_log.err_value(location)
+                                }
                                 let unknown = mem.load_usize(scene_2 + layout.PBRT_SCENE_INTEGRATOR_NAME)
                                 if unknown != 0 {
                                     args_log.err_value(unknown)

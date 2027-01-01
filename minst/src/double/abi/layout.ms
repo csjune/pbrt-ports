@@ -1312,7 +1312,8 @@ pub const PBRT_SCENE_INTEGRATOR_NAME: usize = 1088
 pub const PBRT_SCENE_FUNCTION_NAME: usize = 1096
 pub const PBRT_SCENE_FUNCTION_OUTPUT: usize = 1104
 pub const PBRT_SCENE_FUNCTION_IMAGE: usize = 1112
-pub const PBRT_SCENE_SIZE: usize = 1120
+pub const PBRT_SCENE_INTEGRATOR_LOCATION: usize = 1120
+pub const PBRT_SCENE_SIZE: usize = 1136
 
 pub const PBRT_SCENE_AUX_INSTANCES: usize = 0
 pub const PBRT_SCENE_AUX_N_INSTANCES: usize = 8

@@ -182,7 +182,8 @@
   ptr, ptr, float, float, ; 78-81: selected lens path, aperture, diameter, focus
   ptr, ; 82: pending camera transform over shutter interval
   i1, i1, ; 83-84: explicit sampler and SPPM seeds, including zero
-  i1, ptr ; 85-86: failed camera transform and source of the selected Camera
+  i1, ptr, ; 85-86: failed camera transform and source of the selected Camera
+  ptr ; 87: unrecognized name of the selected Integrator, if any
 }
 
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
@@ -9781,6 +9782,7 @@ declare void @lml_fmt_i64(ptr, i64)
 @k_function = private unnamed_addr constant [9 x i8] c"function\00"
 @k_imagefilename = private unnamed_addr constant [14 x i8] c"imagefilename\00"
 @k_skipbad = private unnamed_addr constant [8 x i8] c"skipbad\00"
+@err_int_unknown = private unnamed_addr constant [28 x i8] c": integrator type unknown.\0A\00"
 @err_int_function = private unnamed_addr constant [43 x i8] c": function for FunctionIntegrator unknown\0A\00"
 @err_int_sobol = private unnamed_addr constant [86 x i8] c"\22sobol\22 sampler should be replaced with \22paddedsobol\22 for the \22function\22 integrator.\0A\00"
 @function_names = private constant [6 x ptr] [ ptr @k_step, ptr @k_diagonal, ptr @k_disk, ptr @k_checkerboard, ptr @k_rotatedcheckerboard, ptr @k_gaussian ]
@@ -9790,7 +9792,7 @@ declare ptr @pbrt_scene_function_strings(ptr)
 
 ; Replacing a directive must release its previous parameters. Missing optional
 ; paths are represented by null, distinct from an explicit empty filename.
-define internal i1 @set_function_text(ptr %slot, ptr %value) nounwind {
+define internal i1 @replace_integrator_text(ptr %slot, ptr %value) nounwind {
 entry:
   %old = load ptr, ptr %slot, align 8
   call void @lml_free(ptr %old)
@@ -9817,9 +9819,9 @@ save:
   %image = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_imagefilename, ptr null)
   %out_p = getelementptr ptr, ptr %strings, i64 1
   %image_p = getelementptr ptr, ptr %strings, i64 2
-  %ok_n = call i1 @set_function_text(ptr %strings, ptr %name)
-  %ok_o = call i1 @set_function_text(ptr %out_p, ptr %out)
-  %ok_i = call i1 @set_function_text(ptr %image_p, ptr %image)
+  %ok_n = call i1 @replace_integrator_text(ptr %strings, ptr %name)
+  %ok_o = call i1 @replace_integrator_text(ptr %out_p, ptr %out)
+  %ok_i = call i1 @replace_integrator_text(ptr %image_p, ptr %image)
   %both = and i1 %ok_n, %ok_o
   %all = and i1 %both, %ok_i
   ret i1 %all
@@ -9921,6 +9923,22 @@ diagnose:
 ; Check the final Integrator before --quick and --spp can mask a bad budget.
 define internal i32 @validate_integrator(ptr %ctx, ptr %sc) nounwind {
 entry:
+  ; Wavefront supplies its own integrator. Its final selection can come
+  ; from a scene Option after the last Integrator or from the CLI.
+  %unsupported_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 87
+  %unsupported_name = load ptr, ptr %unsupported_p, align 8
+  %unrecognized = icmp ne ptr %unsupported_name, null
+  br i1 %unrecognized, label %check_backend, label %check_kind
+check_backend:
+  %wf_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  %wf = load i32, ptr %wf_p, align 4
+  %wavefront = icmp ne i32 %wf, 0
+  br i1 %wavefront, label %ok, label %bad_integrator
+bad_integrator:
+  %error = call i32 @integrator_error(ptr %ctx, ptr %unsupported_name)
+  call void @pbrt_err(ptr @err_int_unknown)
+  ret i32 %error
+check_kind:
   %kp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
   %kind = load i32, ptr %kp, align 4
   switch i32 %kind, label %ok [
@@ -11019,6 +11037,18 @@ read_int:
   %is_fn = call i32 @lml_str_eq(ptr %it_s, ptr @k_function)
   %bfn = icmp ne i32 %is_fn, 0
   %ik10 = select i1 %bfn, i32 10, i32 %ik_pm
+  ; Kind zero is also the existing Wavefront fallback. Keep a separate
+  ; owned copy only if the spelling was not "path". A later valid
+  ; Integrator clears that name before its parameter arena is released.
+  %int_is_zero = icmp eq i32 %ik10, 0
+  %int_path = call i32 @lml_str_eq(ptr %it_s, ptr @k_path)
+  %int_not_path = icmp eq i32 %int_path, 0
+  %int_unknown = and i1 %int_is_zero, %int_not_path
+  %int_unknown_name = select i1 %int_unknown, ptr %it_s, ptr null
+  %int_name_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 87
+  %int_kept = call i1 @replace_integrator_text(ptr %int_name_p, ptr %int_unknown_name)
+  br i1 %int_kept, label %int_store, label %cleanup_fail
+int_store:
   %sc_ik = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
   %sc_md = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
   %sc_ls = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 6
@@ -11878,6 +11908,9 @@ parse_done:
   %location_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 77
   %location = load ptr, ptr %location_p, align 8
   call void @lml_free(ptr %location)
+  %unsupported_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 87
+  %unsupported_name = load ptr, ptr %unsupported_p, align 8
+  call void @lml_free(ptr %unsupported_name)
 
   ; If parse succeeded but file lacked WorldBegin, still commit film/camera
   %iw_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 15

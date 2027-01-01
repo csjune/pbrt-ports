@@ -1253,6 +1253,8 @@ pub fn function_id(name: usize) -> i32 {
 }
 
 pub fn clear_integrator_strings(sc: usize) {
+    ffi.lml_free(mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_LOCATION))
+    mem.store_usize(sc + layout.PBRT_SCENE_INTEGRATOR_LOCATION, 0)
     ffi.lml_free(mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME))
     mem.store_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME, 0)
     ffi.lml_free(mem.load_usize(sc + layout.PBRT_SCENE_FUNCTION_NAME))

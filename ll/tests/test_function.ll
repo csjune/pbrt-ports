@@ -188,6 +188,64 @@ entry:
   ret void
 }
 
+@case_integrator = private unnamed_addr constant [31 x i8] c"integrators/unknown_integrator\00"
+@unknown_cpu = private unnamed_addr constant [123 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AIntegrator \22function\22\0A  Integrator \22unknown-method\22\0AWorldBegin\0A\00"
+@replaced_path = private unnamed_addr constant [114 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AIntegrator \22unsupported\22\0AIntegrator \22path\22\0AWorldBegin\0A\00"
+@replaced_volpath = private unnamed_addr constant [117 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AIntegrator \22unsupported\22\0AIntegrator \22volpath\22\0AWorldBegin\0A\00"
+@unknown_wf = private unnamed_addr constant [123 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AIntegrator \22unknown-method\22\0AOption \22wavefront\22 true\0AWorldBegin\0A\00"
+@unknown_cli = private unnamed_addr constant [99 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AIntegrator \22unknown-method\22\0AWorldBegin\0A\00"
+@unknown_force_cpu = private unnamed_addr constant [149 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AIntegrator \22discarded\22\0A  Integrator \22unknown-method\22\0AOption \22wavefront\22 false\0AWorldBegin\0A\00"
+
+; A scene Option may still change which backend consumes the Integrator.
+define internal i1 @integrator_case(ptr %source, i32 %initial_wf, i32 %expected_wf, i32 %expected_kind) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %len = call i32 @lml_str_len(ptr %source)
+  %size = zext i32 %len to i64
+  %written = call i32 @pbrt_write_entire_file(ptr @file, ptr %source, i64 %size)
+  %failed = icmp eq i32 %written, 0
+  br i1 %failed, label %fail, label %parse
+fail:
+  ret i1 false
+parse:
+  call void @pbrt_scene_init(ptr %sc)
+  %wf_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  store i32 %initial_wf, ptr %wf_p, align 4
+  %status = call i32 @pbrt_parse_scene_file(ptr @file, ptr %sc)
+  %removed = call i32 @lml_fs_remove(ptr @file)
+  %kind_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %kind = load i32, ptr %kind_p, align 4
+  %wf = load i32, ptr %wf_p, align 4
+  call void @pbrt_scene_free(ptr %sc)
+  %backend = icmp eq i32 %wf, %expected_wf
+  %match = icmp eq i32 %kind, %expected_kind
+  %rejected = icmp eq i32 %status, 0
+  %invalid = icmp slt i32 %expected_kind, 0
+  %accepted = xor i1 %rejected, true
+  %selected = and i1 %accepted, %match
+  %outcome = select i1 %invalid, i1 %rejected, i1 %selected
+  %ok = and i1 %backend, %outcome
+  ret i1 %ok
+}
+
+define internal void @unknown_integrator() nounwind {
+entry:
+  %a = call i1 @integrator_case(ptr @unknown_cpu, i32 0, i32 0, i32 -1)
+  %b = call i1 @integrator_case(ptr @replaced_path, i32 0, i32 0, i32 0)
+  %c = call i1 @integrator_case(ptr @replaced_volpath, i32 0, i32 0, i32 1)
+  %d = call i1 @integrator_case(ptr @unknown_wf, i32 0, i32 1, i32 0)
+  %e = call i1 @integrator_case(ptr @unknown_cli, i32 1, i32 1, i32 0)
+  %f = call i1 @integrator_case(ptr @unknown_force_cpu, i32 1, i32 0, i32 -1)
+  %ab = and i1 %a, %b
+  %cd = and i1 %c, %d
+  %ef = and i1 %e, %f
+  %abcd = and i1 %ab, %cd
+  %all = and i1 %abcd, %ef
+  %result = zext i1 %all to i32
+  call void @lml_test_record(ptr @case_integrator, i32 %result)
+  ret void
+}
+
 define internal i1 @parse_case(ptr %source, i1 %expected) nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
@@ -461,6 +519,7 @@ entry:
   call void @six_functions()
   call void @schedule()
   call void @decimal()
+  call void @unknown_integrator()
   %config = call i1 @parse_case(ptr @valid, i1 true)
   %unknown = call i1 @parse_case(ptr @bad_name, i1 false)
   %sobol = call i1 @parse_case(ptr @bad_sampler, i1 false)

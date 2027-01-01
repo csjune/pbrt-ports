@@ -423,7 +423,7 @@ inline int Log2Int(int32_t v) {
 PBRT_CPU_GPU
 inline int Log2Int(uint64_t v) {
 #ifdef PBRT_IS_GPU_CODE
-    return 64 - __clzll(v);
+    return 63 - __clzll(v);
 #elif defined(PBRT_HAS_INTRIN_H)
     unsigned long lz = 0;
 #if defined(_WIN64)
@@ -592,7 +592,7 @@ PBRT_CPU_GPU inline constexpr bool IsPowerOf2(T v) {
 
 template <typename T>
 PBRT_CPU_GPU inline bool IsPowerOf4(T v) {
-    return v == 1 << (2 * Log4Int(v));
+    return v > 0 && v == (T(1) << (2 * Log4Int(v)));
 }
 
 PBRT_CPU_GPU inline constexpr int32_t RoundUpPow2(int32_t v) {
@@ -619,7 +619,7 @@ inline constexpr int64_t RoundUpPow2(int64_t v) {
 
 template <typename T>
 PBRT_CPU_GPU inline T RoundUpPow4(T v) {
-    return IsPowerOf4(v) ? v : (1 << (2 * (1 + Log4Int(v))));
+    return IsPowerOf4(v) ? v : (T(1) << (2 * (1 + Log4Int(v))));
 }
 
 PBRT_CPU_GPU inline CompensatedFloat TwoProd(Float a, Float b) {

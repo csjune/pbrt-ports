@@ -282,6 +282,48 @@ TEST(Pow4, Basics) {
     }
 }
 
+template <typename T>
+static void CheckPow4Boundaries() {
+    constexpr int last = (std::numeric_limits<T>::digits - 1) / 2;
+    volatile T zero = 0;
+    EXPECT_FALSE(IsPowerOf4(zero));
+    if constexpr (std::numeric_limits<T>::is_signed) {
+        volatile T negative = -4;
+        EXPECT_FALSE(IsPowerOf4(negative));
+    }
+    T power = 1;
+    for (int exponent = 0; exponent <= last; ++exponent) {
+        // Force runtime inputs, independent of constant folding of shifts.
+        volatile T source = power;
+        T value = source;
+        EXPECT_EQ(2 * exponent, Log2Int(value));
+        EXPECT_EQ(exponent, Log4Int(value));
+        EXPECT_TRUE(IsPowerOf4(value));
+        EXPECT_EQ(power, RoundUpPow4(value));
+
+        if (exponent > 0) {
+            T below = value - 1;
+            EXPECT_FALSE(IsPowerOf4(below));
+            EXPECT_EQ(exponent - 1, Log4Int(below));
+            EXPECT_EQ(power, RoundUpPow4(below));
+        }
+        T above = value + 1;
+        EXPECT_FALSE(IsPowerOf4(above));
+        EXPECT_EQ(exponent, Log4Int(above));
+        if (exponent < last) {
+            power *= 4;
+            EXPECT_EQ(power, RoundUpPow4(above));
+        }
+    }
+}
+
+TEST(Pow4, SignedAndUnsignedBoundaries) {
+    CheckPow4Boundaries<int32_t>();
+    CheckPow4Boundaries<uint32_t>();
+    CheckPow4Boundaries<int64_t>();
+    CheckPow4Boundaries<uint64_t>();
+}
+
 TEST(NextPrime, Basics) {
     EXPECT_EQ(3, NextPrime(2));
     EXPECT_EQ(11, NextPrime(10));

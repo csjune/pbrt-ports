@@ -12,7 +12,7 @@ import re
 import struct
 from tempfile import TemporaryDirectory
 
-from run import digest, difference, render, select
+from run import digest, difference, reference_env, render, same_renderer, select
 
 
 # Validate the root and all world assets, including landscape geometry
@@ -151,9 +151,9 @@ def exercise(case, inputs, renderer, reference, timeout):
         with (root / 'scene.pbrt').open('x', encoding='utf-8') as scene:
             scene.write(variant(case, header, world))
 
-        def frame(exe):
+        def frame(exe, env=None):
             flags = ('--quiet', '--wavefront') if case.wavefront else ('--quiet',)
-            return render(exe, root, 1, *case.size, seed=case.seed, flags=flags, timeout=timeout)
+            return render(exe, root, 1, *case.size, seed=case.seed, flags=flags, timeout=timeout, env=env)
 
         try:
             image = frame(renderer)
@@ -165,7 +165,7 @@ def exercise(case, inputs, renderer, reference, timeout):
             if len(set(middle)) < 2 or sum(max(pixel) > 0 for pixel in middle) < len(middle) // 8:
                 raise ValueError('Empty or constant central view')
             if reference:
-                error = difference(frame(reference), image, w, h)
+                error = difference(frame(reference, env=reference_env(root)), image, w, h)
                 if error:
                     raise ValueError(error)
         except Exception as exc:
@@ -189,7 +189,7 @@ def main():
     scenes = args.scenes.resolve(strict=True)
     renderer = args.renderer.resolve(strict=True)
     reference = args.reference and args.reference.resolve(strict=True)
-    if reference and reference.samefile(renderer):
+    if reference and same_renderer(renderer, reference):
         parser.error('reference and candidate must be distinct')
     if (args.manifest.parent.resolve().is_relative_to(scenes) or
             args.manifest.resolve().is_relative_to(scenes)):

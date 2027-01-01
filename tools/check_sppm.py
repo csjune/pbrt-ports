@@ -49,11 +49,12 @@ def command(exe):
     return ['dotnet', exe] if Path(exe).suffix.lower() == '.dll' else [exe]
 
 
-def render(exe, root, threads, width=24, height=16, *, seed=0, allow_black=False, timeout=60, flags=()):
+def render(exe, root, threads, width=24, height=16, *, seed=0, allow_black=False, timeout=60, flags=(),
+           env=None):
     src, dst = root / 'scene.pbrt', root / 'out.pfm'
     dst.unlink(missing_ok=True)
     subprocess.run([*command(exe), *flags, '--nthreads', str(threads), '--seed', str(seed), '--outfile', dst, src],
-                   cwd=root, check=True, stdout=subprocess.DEVNULL, timeout=timeout)
+                   cwd=root, check=True, stdout=subprocess.DEVNULL, timeout=timeout, env=env)
     return decode_pfm(dst.read_bytes(), width, height, allow_black=allow_black)
 
 

@@ -16,7 +16,7 @@ to test correctness, including their extra controls, replays, and seed checks.
 [run.py](run.py) invokes the renderer once per primary case and seed in
 [render_cases.py](../render_cases.py), with one render thread per process.
 It checks the data window, payload length, finite values, expected masks and
-nonblack output (with the same shutter exceptions as the parity suite).
+nonblack output for every primary frame.
 The manifest records a SHA-256 digest of the decoded little-endian RGB
 payload of each PFM, preserving signed zeros. Matching `rgb_sha256` values
 for the same precision check case names, seeds, dimensions and all RGB
@@ -43,7 +43,7 @@ The results appear in the manifest separately from the primary frame count.
 
 - Check PFM precision at normal and high radiance and reject spectral SPPM
   with or without illumination.
-- Validate a grid with an exact 100-pixel mask through compressed input,
+- Validate a grid with an exact 400-pixel mask through compressed input,
   formatting, v3 material upgrade, and export of 200 triangles to PLY.
 - Decode RGB, G-buffer and spectral EXR files in half and float formats.
   Check the channel layout, finite values and independent texture readback.

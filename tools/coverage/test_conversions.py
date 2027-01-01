@@ -23,19 +23,23 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(set(indices), set(range(121)))
 
     def test_roundtrips(self):
-        pixels = b''.join(struct.pack('<3f', *([float(3 <= x < 13 and 1 <= y < 11)] * 3))
-                          for y in range(12) for x in range(16))
+        pixels = b''.join(struct.pack('<3f', *([float(6 <= x < 26 and 2 <= y < 22)] * 3))
+                          for y in range(24) for x in range(32))
         seen = []
+        count = 200
+        format_text = True
 
         def translate(cmd, cwd, **kwargs):
             option = cmd[-2]
             text = cmd[-1].read_text()
+            if option == '--format' and format_text:
+                text = text.replace('Film    ', 'Film ')
             if option == '--upgrade':
                 self.assertIn('"matte" "rgb Kd"', text)
                 text = grid()
             if option == '--toply':
                 self.assertNotIn('PLY_PREFIX', kwargs['env'])
-                (cwd / 'mesh_00001.ply').touch()
+                (cwd / 'mesh_00001.ply').write_bytes(f'ply\nelement face {count}\nend_header\n'.encode())
                 text = 'Shape "plymesh" "string filename" "mesh_00001.ply"'
             seen.append(option)
             return subprocess.CompletedProcess(cmd, 0, text.encode(), b'')
@@ -49,10 +53,16 @@ class ConversionTests(unittest.TestCase):
 
         with patch('conversions.subprocess.run', side_effect=translate):
             with patch('conversions.render', side_effect=render):
-                self.assertEqual(convert('pbrt', 2)['hits'], 100)
+                self.assertEqual(convert('pbrt', 2)['hits'], 400)
                 self.assertEqual(seen, ['gzip', '--format', '--upgrade', '--toply'])
+                count = 100
+                with self.assertRaisesRegex(ValueError, '200 faces'):
+                    convert('pbrt', 2)
+                format_text = False
+                with self.assertRaisesRegex(ValueError, 'unchanged'):
+                    convert('pbrt', 2)
             with patch('conversions.render', side_effect=[pixels, bytes(len(pixels))]):
-                with self.assertRaisesRegex(ValueError, 'gzip: 100/192 pixels differ'):
+                with self.assertRaisesRegex(ValueError, 'gzip: 400/768 pixels differ'):
                     convert('pbrt', 2)
 
     def test_spectral_rejection(self):

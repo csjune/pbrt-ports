@@ -125,6 +125,21 @@ class OutputTests(unittest.TestCase):
                 self.assertEqual(len(data['functions']), 6)
                 self.assertEqual([r['bits'] for r in data['roundtrip']], [16, 32])
 
+    def test_reject_half_values_in_float_channels(self):
+        self.fp64 = False
+
+        def rounded(argv, **kwargs):
+            result = self.fake_renderer(argv, **kwargs)
+            if argv[-2].name == 'rgb-32.exr':
+                # All coordinates are multiples of 1/100. This FP32 file
+                # differs from the HALF image but only contains integers.
+                argv[-2].write_bytes(exr(scale=100))
+            return result
+
+        with patch.object(outputs.subprocess, 'run', side_effect=rounded):
+            with self.assertRaisesRegex(ValueError, 'only half precision'):
+                outputs.diagnostics('renderer.dll', False, 17)
+
     def test_roundtrip_rejects_wrong_texels_and_ignored_texture(self):
         self.fp64 = False
         for target, message in [('expected-16.exr', 'Equivalent scene'), ('white.exr', 'Negative control')]:

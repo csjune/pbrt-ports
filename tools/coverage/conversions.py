@@ -19,7 +19,7 @@ def grid():
     vertices = '  '.join(f'{x / 4:g} {y / 4:g} 2' for y in range(-5, 6) for x in range(-5, 6))
     offsets = (11 * y + x for y in range(10) for x in range(10))
     indices = '  '.join(f'{i} {i+11} {i+12}  {i} {i+12} {i+1}' for i in offsets)
-    return f'''Film "rgb" "integer xresolution" 16 "integer yresolution" 12
+    return f'''Film    "rgb" "integer xresolution" 32 "integer yresolution" 24
 PixelFilter "box"
 Camera "orthographic" "float screenwindow" [-2 2 -1.5 1.5]
 Sampler "independent" "integer pixelsamples" 1
@@ -40,14 +40,15 @@ def convert(renderer, timeout):
 
         def frame(text):
             source.write_text(text, encoding='utf-8')
-            return render(renderer, root, 1, 16, 12, flags=flags, timeout=timeout)
+            return render(renderer, root, 1, 32, 24, flags=flags, timeout=timeout)
 
         reference = frame(original)
-        # 1/4 unit per pixel. The grid covers exactly the central 10 x 10.
-        check_mask(reference, '0' * 16 + ('000' + '1' * 10 + '000') * 10 + '0' * 16)
+        # Four samples per cell, one strictly inside each of its triangles.
+        # One center sample per cell would lie on the shared diagonal.
+        check_mask(reference, '0' * 64 + ('0' * 6 + '1' * 20 + '0' * 6) * 20 + '0' * 64)
 
         def check(mode, text):
-            mismatch = difference(reference, frame(text), 16, 12)
+            mismatch = difference(reference, frame(text), 32, 24)
             if mismatch:
                 raise ValueError(f'{mode}: {mismatch}')
 
@@ -67,6 +68,8 @@ def convert(renderer, timeout):
             if proc.returncode or not proc.stdout:
                 raise ValueError(f'{flag}: exit {proc.returncode}, stderr={proc.stderr[-512:]!r}')
             result = proc.stdout.decode('utf-8')
+            if flag == '--format' and original.strip() in result:
+                raise ValueError('Formatter left input unchanged')
             if flag == '--upgrade' and ('"rgb reflectance"' not in result or '"matte"' in result
                                          or 'WorldEnd' in result):
                 raise ValueError('Incomplete v3 material upgrade')
@@ -74,5 +77,10 @@ def convert(renderer, timeout):
                 files = list(root.glob('*.ply'))
                 if len(files) != 1 or '"plymesh"' not in result or files[0].name not in result:
                     raise ValueError('Expected one external PLY mesh')
+                with files[0].open('rb') as ply:
+                    header, end, _ = ply.read(4096).partition(b'end_header')
+                faces = [row.split() for row in header.splitlines() if row.split()[:2] == [b'element', b'face']]
+                if not end or faces != [[b'element', b'face', b'200']]:
+                    raise ValueError('Expected a PLY header with 200 faces')
             check(flag, result)
-        return dict(rgb_sha256=sha256(reference).hexdigest(), hits=100, triangles=200)
+        return dict(rgb_sha256=sha256(reference).hexdigest(), hits=400, triangles=200)

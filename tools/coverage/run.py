@@ -5,17 +5,41 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_render_parity import (FEATURE_CONTROLS, SHUTTER_CASES, check_feature_response,
+from check_render_parity import (FEATURE_CONTROLS, check_feature_response,
                                  check_mask, difference, preview_replay, select)
 from check_sppm import render
 from render_cases import additional_cases, baseline_cases, cases, write_maps
 
 SUITES = {'all': cases, 'baseline': baseline_cases, 'additional': additional_cases}
+
+
+def same_renderer(renderer, reference):
+    # Both the .NET apphost and "dotnet Pbrt.Cmd.dll" run the adjacent DLL.
+    def entry(path):
+        if path.name.lower() in ('pbrt.cmd', 'pbrt.cmd.exe'):
+            dll = path.with_name('Pbrt.Cmd.dll')
+            if dll.is_file():
+                return dll
+        return path
+
+    return renderer.samefile(reference) or entry(renderer).samefile(entry(reference))
+
+
+def reference_env(root):
+    # Never change the parent environment shared by concurrent candidate runs.
+    profiles = {'LLVM_PROFILE_FILE': '%m.profraw', 'PBRT_COVERAGE': 'profile.raw',
+                'IR_COVERAGE_DIR': '.'}
+    active = [key for key in profiles if os.environ.get(key)]
+    if not active:
+        return None
+    directory = Path(mkdtemp(prefix='reference-', dir=root)).resolve()
+    return {**os.environ, **{key: str(directory / profiles[key]) for key in active}}
 
 
 def exercise(case, renderer, reference, timeout):
@@ -26,17 +50,17 @@ def exercise(case, renderer, reference, timeout):
             (root / name).write_bytes(data if isinstance(data, bytes) else data.encode('utf-8'))
         rows = []
         for seed in case.seeds:
-            def frame(exe, threads=1, scene=case.text, flags=case.flags):
+            def frame(exe, threads=1, scene=case.text, flags=case.flags, env=None):
                 (root / 'scene.pbrt').write_text(scene, encoding='utf-8')
                 return render(exe, root, threads, *case.size, seed=seed, flags=('--quiet', *flags),
-                              allow_black=case.name.startswith(SHUTTER_CASES), timeout=timeout)
+                              timeout=timeout, env=env)
 
             try:
                 image = frame(renderer)
                 if case.mask:
                     check_mask(image, case.mask)
                 if reference:
-                    error = difference(frame(reference), image, *case.size)
+                    error = difference(frame(reference, env=reference_env(root)), image, *case.size)
                     if error:
                         raise ValueError(error)
                 if case.name.startswith(FEATURE_CONTROLS) and case.control and case.contrast:
@@ -90,7 +114,7 @@ def main():
         parser.error('jobs and timeout must be positive')
     renderer = args.renderer.resolve(strict=True)
     reference = args.reference and args.reference.resolve(strict=True)
-    if reference and reference.samefile(renderer):
+    if reference and same_renderer(renderer, reference):
         parser.error('reference and candidate must be distinct')
     if args.manifest.resolve() in (renderer, reference):
         parser.error('the manifest must be distinct from both executables')

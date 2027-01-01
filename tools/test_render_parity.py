@@ -494,6 +494,14 @@ class OutputTests(unittest.TestCase):
             check_feature_response(pupil, pixel(1), pixel(1), pixel(2))
         check_feature_response(pupil, pixel(1), pixel(1), pixel(0))
 
+    def test_ptex_requires_independent_color_order(self):
+        mesh = Case('ptex/ply/mixed', '', size=(2, 1), mask='11')
+        red, green = struct.pack('<fff', 1, 0, 0), struct.pack('<fff', 0, 1, 0)
+        check_feature_response(mesh, green + red, green + red, red + green)
+        for image, contrast in ((red + green, green + red), (green + red, red + red)):
+            with self.assertRaisesRegex(ValueError, 'Ptex color'):
+                check_feature_response(mesh, image, image, contrast)
+
     def test_reject_bad_frames(self):
         header = b'PF\n1 1\n-1.0\n'
         data = pixel(1)

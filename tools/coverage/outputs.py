@@ -126,10 +126,11 @@ def diagnostics(renderer, fp64, timeout):
                 films.append(dict(film=kind, bits=bits, channels=names, sha256=sha256(raw).hexdigest()))
                 if kind == 'rgb':
                     sources[bits] = path, rgb
-                if bits == 16:
-                    half = rgb
-                elif rgb == half:
-                    raise ValueError(f'{kind}: FP32 pixels have only half precision')
+                if bits == 32:
+                    if not any(abs(value) > 65504 or
+                               struct.unpack('<e', struct.pack('<e', value))[0] != value
+                               for (value,) in struct.iter_unpack('<f', rgb)):
+                        raise ValueError(f'{kind}: FP32 pixels have only half precision')
 
         curves = {}
         for name, (sampler, *_) in CASES.items():

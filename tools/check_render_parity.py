@@ -114,6 +114,14 @@ def check_feature_response(case, image, control, contrast):
         if case.name.startswith('ptex/'):
             if image == contrast:
                 raise ValueError('Changing face indices did not change the colors')
+            if case.name.startswith('ptex/ply/'):
+                # Reversing both palette and indices preserves a wrong face
+                # permutation too. Check the quad and triangle independently.
+                for data, expected in ((image, (1, 0)), (contrast, (0, 1))):
+                    colors = tuple(struct.iter_unpack('<3f', data))
+                    for rgb, channel in zip(colors, expected, strict=True):
+                        if rgb[channel] <= max(rgb[1-channel], rgb[2], 0):
+                            raise ValueError('Incorrect Ptex color for mixed PLY face')
         elif hit_mask(contrast) == case.mask:
             raise ValueError('Changing the boundary did not affect the hit mask')
     elif image == contrast:

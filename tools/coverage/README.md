@@ -146,3 +146,23 @@ python3 tools/coverage/host.py "$port" "$bits" "$RENDERER" "$work/combined" \
 Each report includes the preceding stages. Each manifest describes only
 the current stage. Compare the four digests separately at each precision.
 The external variants require their own invocation even with `--suite all`.
+
+## Find remaining gaps
+
+Compare two cumulative reports from the same build. For the example above,
+run the following command to print a Markdown table and the eight files
+with the most newly covered and unexecuted lines or blocks.
+
+```sh
+python3 tools/coverage/compare.py "$work/base/coverage.json" "$work/combined/coverage.json"
+```
+
+The native collectors use `"$work/coverage.json" "$work/combined.json"`.
+The LL and Minst collectors use `"$work/base.json" "$work/combined.json"`.
+Pass `--limit 0` to print only totals. The comparison checks the build
+identity, source inventory, denominators and per-file counts. For C#,
+keep `coverlet.json` next to each report and run in the original checkout.
+The command recounts methods and checks individual line and branch hits.
+For the other collectors, counts alone cannot show which individual hits
+were retained. Merge the original profiles as described above and compare
+the image manifests separately.

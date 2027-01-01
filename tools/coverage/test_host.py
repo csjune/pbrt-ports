@@ -114,6 +114,8 @@ class CoverletTest(unittest.TestCase):
             self.assertEqual(report['totals']['branches']['count'], 4)
 
     def test_recount_preserves_raw_data_and_file_counts(self):
+        from compare import compare_files
+
         paths = [self.stage('base', (0, 0)), self.stage('extra', (1, 1), (1, 1))]
         original = {p: p.read_bytes() for folder in paths for p in folder.iterdir()}
         args = ['host.py', 'recount-cs', *map(str, paths)]
@@ -124,6 +126,9 @@ class CoverletTest(unittest.TestCase):
         self.assertEqual(after['totals']['functions'], host.coverage(1, 1))
         self.assertEqual(after['totals']['lines'], host.coverage(2, 2))
         self.assertEqual(after['totals']['branches'], host.coverage(2, 2))
+        table = compare_files(*(folder / 'coverage.json' for folder in paths))
+        self.assertIn('| functions | 0/1 | 1/1 | 1 | 0 |', table)
+        self.assertIn('| branches | 1/2 | 2/2 | 1 | 0 |', table)
         self.assertEqual(original, {p: p.read_bytes() for folder in paths for p in folder.iterdir()})
 
     def test_recount_checks_identity_and_previous_hits(self):

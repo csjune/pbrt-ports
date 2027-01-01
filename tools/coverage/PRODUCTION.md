@@ -58,7 +58,8 @@ python3 -B tools/coverage/production.py "$DOUBLE_RENDERER" --scenes "$SCENES" \
     --manifest "$work/production-double.json" --fp64 --case 'production/bunny-cloud/*'
 ```
 
-Use `--fp64` with an FP64 binary. The flag labels the manifest. The optional
+Use `--fp64` with an FP64 binary. The driver checks the selected precision
+against [available build metadata](README.md#shared-workload). The optional
 `--reference` compares all decoded RGB values byte for byte with a separate
 renderer using the same precision and settings. The manifest uses the same
 keys and sorted-row digest as [run.py](run.py). Repeated `--case` patterns

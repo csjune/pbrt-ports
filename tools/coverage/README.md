@@ -47,6 +47,24 @@ python3 tools/coverage/run.py "$RENDERER" --suite baseline --manifest images.jso
 python3 tools/coverage/run.py "$DOUBLE_RENDERER" --suite baseline --manifest double.json --fp64
 ```
 
+To compare saved manifests from the same scene and test revisions, put
+the v4 reference first. All subsequent files must have the same precision,
+case names, seeds, dimensions, pixel hashes and diagnostic results. The
+comparison recomputes the sorted-row digest and reports the first changed
+case and seed. The manifests hold hashes, so pixel coordinates still
+require a live `--reference` comparison.
+
+```sh
+python3 tools/coverage/verify.py --suite baseline v4.json cpp.json cs.json
+python3 tools/coverage/verify.py --suite production v4-scenes.json cpp-scenes.json
+```
+
+Use `--suite` to require the full inventory for `baseline`, `additional`,
+`production`, `transport` or `all` (the three in-tree suites). Omit it for
+subsets selected with `--case`. A shared digest alone cannot distinguish
+two identical but incomplete selections. Run the same diagnostics on both
+sides when comparing them. Primary frame hashes exclude diagnostic data.
+
 Add `--diagnostics` to exercise the following paths once per invocation.
 The results appear in the manifest separately from the primary frame count.
 

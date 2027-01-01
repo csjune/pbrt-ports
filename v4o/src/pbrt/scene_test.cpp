@@ -1056,3 +1056,206 @@ TEST(Light, PortalWithDefaultEmission) {
 }
 
 }  // namespace
+
+TEST(SceneBuilder, BuildTexturesAndMaterials) {
+    const std::string path = TestPath("constant.pfm");
+    ASSERT_FALSE(FileExists(path));
+    Image source(PixelFormat::Float, {4, 4}, {"R", "G", "B"});
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+            source.SetChannels({x, y}, {.25f, .5f, .75f});
+    ASSERT_TRUE(source.Write(path));
+    struct ClearImages {
+        ~ClearImages() { ImageTextureBase::ClearCache(); }
+    } clearImages;
+    ParsedTestScene parsed(StringPrintf(R"(
+        Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        WorldBegin
+        Texture "checks" "float" "checkerboard" "float tex1" .25 "float tex2" .75
+        Texture "img" "spectrum" "imagemap" "string filename" "%s"
+        Texture "imgf" "float" "imagemap" "string filename" "%s"
+        Texture "mixed" "spectrum" "mix" "texture tex1" "img" "rgb tex2" [1 0 0]
+            "texture amount" "checks"
+        MakeNamedMaterial "red" "string type" "diffuse" "rgb reflectance" [1 0 0]
+        MakeNamedMaterial "glass" "string type" "dielectric"
+        Material "conductor" "texture roughness" "imgf"
+        Material "diffuse" "texture reflectance" "mixed"
+        Material "mix" "string materials" ["red" "glass"] "texture amount" "checks"
+        Material "interface"
+    )", path, path));
+    NamedTextures textures = parsed.scene.CreateTextures();
+    EXPECT_TRUE(RemoveFile(path));
+    ASSERT_EQ(2u, textures.floatTextures.size());
+    ASSERT_TRUE(textures.floatTextures["checks"].Is<FloatCheckerboardTexture>());
+    ASSERT_TRUE(textures.floatTextures["imgf"].Is<FloatImageTexture>());
+    EXPECT_NEAR(textures.floatTextures["imgf"].Evaluate({}), .5f, 1e-6);
+    for (auto *table : {&textures.albedoSpectrumTextures,
+                        &textures.unboundedSpectrumTextures,
+                        &textures.illuminantSpectrumTextures}) {
+        ASSERT_EQ(2u, table->size());
+        EXPECT_TRUE((*table)["img"].Is<SpectrumImageTexture>());
+        EXPECT_TRUE((*table)["mixed"].Is<SpectrumMixTexture>());
+    }
+    std::map<std::string, Material> named;
+    std::vector<Material> materials;
+    parsed.scene.CreateMaterials(textures, &named, &materials);
+    ASSERT_EQ(named.size(), 2u);
+    EXPECT_TRUE(named["red"].Is<DiffuseMaterial>());
+    EXPECT_TRUE(named["glass"].Is<DielectricMaterial>());
+    ASSERT_EQ(materials.size(), 5u);
+    EXPECT_TRUE(materials[0].Is<DiffuseMaterial>());
+    EXPECT_TRUE(materials[1].Is<ConductorMaterial>());
+    EXPECT_TRUE(materials[2].Is<DiffuseMaterial>());
+    ASSERT_TRUE(materials[3].Is<MixMaterial>());
+    auto mix = materials[3].Cast<MixMaterial>();
+    EXPECT_EQ(mix->GetMaterial(0), named["red"]);
+    EXPECT_EQ(mix->GetMaterial(1), named["glass"]);
+    EXPECT_FALSE(materials[4]);
+}
+
+TEST(SceneBuilder, SharedLinearNormalMap) {
+    const std::string path = TestPath("normalmap.png");
+    ASSERT_FALSE(FileExists(path));
+    Image source(PixelFormat::U256, {2, 2}, {"R", "G", "B"}, ColorEncoding::Linear);
+    source.SetChannels({1, 1}, {1, .5f, 0});
+    ASSERT_TRUE(source.Write(path));
+    ParsedTestScene parsed(StringPrintf(R"(
+        Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        WorldBegin
+        Material "diffuse" "string normalmap" "%s"
+        MakeNamedMaterial "second" "string type" "diffuse" "string normalmap" "%s"
+    )", path, path));
+    std::map<std::string, Material> named;
+    std::vector<Material> materials;
+    parsed.scene.CreateMaterials(parsed.scene.CreateTextures(), &named, &materials);
+    EXPECT_TRUE(RemoveFile(path));
+    ASSERT_EQ(materials.size(), 2u);
+    ASSERT_TRUE(materials[1].Is<DiffuseMaterial>());
+    ASSERT_TRUE(named["second"].Is<DiffuseMaterial>());
+    const Image *normal = materials[1].GetNormalMap();
+    ASSERT_NE(normal, nullptr);
+    EXPECT_EQ(normal, named["second"].GetNormalMap());
+    ASSERT_EQ(normal->NChannels(), 3);
+    EXPECT_EQ(normal->GetChannel({1, 1}, 0), 1);
+    EXPECT_NEAR(normal->GetChannel({1, 1}, 1), Float(128) / 255, 1e-6);
+    EXPECT_EQ(normal->GetChannel({1, 1}, 2), 0);
+}
+
+TEST(SceneBuilder, LightsAndMediumInterfacesReachTheAggregate) {
+    ParsedTestScene parsed(R"(
+        Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        WorldBegin
+        MakeNamedMedium "fog" "string type" "homogeneous"
+        LightSource "point" "rgb I" [1 1 1]
+        LightSource "infinite"
+        AttributeBegin
+            MediumInterface "fog" ""
+            Translate 0 0 3
+            AreaLightSource "diffuse" "rgb L" [1 2 3]
+            Shape "sphere"
+            Material "interface"
+            Translate 3 0 0
+            Shape "disk"
+        AttributeEnd
+        AttributeBegin
+            Translate 6 0 3
+            AreaLightSource "diffuse" "blackbody L" 5000
+            Shape "trianglemesh" "point3 P" [0 0 0 1 0 0 1 1 0 0 1 0]
+                "integer indices" [0 1 2 0 2 3] "float alpha" 0
+        AttributeEnd
+    )");
+    BasicScene &scene = parsed.scene;
+    auto media = scene.CreateMedia();
+    ASSERT_EQ(media.size(), 1u);
+    ASSERT_TRUE(media["fog"].Is<HomogeneousMedium>());
+    auto textures = scene.CreateTextures();
+    struct ShapeLights {
+        std::map<int, pstd::vector<Light> *> byShape;
+        ~ShapeLights() {
+            for (auto &entry : byShape)
+                delete entry.second;
+        }
+    } area;
+    auto lights = scene.CreateLights(textures, &area.byShape);
+    ASSERT_EQ(lights.size(), 5u);
+    ASSERT_EQ(area.byShape.size(), 2u);
+    ASSERT_TRUE(area.byShape[0] && area.byShape[2]);
+    ASSERT_EQ(area.byShape[0]->size(), 1u);
+    ASSERT_EQ(area.byShape[2]->size(), 2u);
+    EXPECT_EQ((*area.byShape[0])[0], lights[0]);
+    EXPECT_EQ(lights[0].Type(), LightType::Area);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ((*area.byShape[2])[i], lights[1 + i]);
+        EXPECT_TRUE(lights[1 + i].Is<DiffuseAreaLight>());
+        EXPECT_EQ(lights[1 + i].Type(), LightType::DeltaPosition);
+    }
+    EXPECT_TRUE(lights[3].Is<PointLight>());
+    EXPECT_TRUE(lights[4].Is<UniformInfiniteLight>());
+    std::map<std::string, Material> named;
+    std::vector<Material> materials;
+    scene.CreateMaterials(textures, &named, &materials);
+    Primitive aggregate = scene.CreateAggregate(textures, area.byShape, media, named,
+                                                materials);
+    ASSERT_TRUE(bool(aggregate));
+    Vector3f w(0, 0, 1);
+    auto sphere = aggregate.Intersect(Ray({.5f, 0, 0}, w, .25f), 5);
+    ASSERT_TRUE(sphere.has_value());
+    EXPECT_NEAR(sphere->tHit, 3 - std::sqrt(Float(.75)), 2e-6);
+    EXPECT_EQ(sphere->intr.areaLight, lights[0]);
+    EXPECT_TRUE(sphere->intr.material.Is<DiffuseMaterial>());
+    EXPECT_EQ(sphere->intr.SpawnRay(w).medium, media["fog"]);
+    EXPECT_FALSE(sphere->intr.SpawnRay(-w).medium);
+    EXPECT_EQ(sphere->intr.SpawnRay(w).time, .25f);
+    auto disk = aggregate.Intersect(Ray({3, 0, 0}, w), 4);
+    ASSERT_TRUE(disk.has_value());
+    EXPECT_EQ(disk->tHit, 3);
+    EXPECT_FALSE(disk->intr.areaLight);
+    EXPECT_FALSE(disk->intr.material);
+    Ray masked({6.75f, .25f, 0}, w);
+    EXPECT_FALSE(aggregate.IntersectP(masked, 4));
+    EXPECT_FALSE(aggregate.Intersect(masked, 4));
+}
+
+TEST(SceneBuilder, AnimatedInstanceIntersectsAtShutterTime) {
+    ParsedTestScene parsed(R"(
+        Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        TransformTimes 0 2
+        WorldBegin
+        MakeNamedMaterial "glass" "string type" "dielectric"
+        ObjectBegin "pair"
+            NamedMaterial "glass"
+            Translate 0 0 4
+            Shape "sphere" "float radius" .5
+            Translate 3 0 0
+            Shape "sphere" "float radius" .5
+        ObjectEnd
+        ActiveTransform EndTime
+        Translate 2 0 0
+        ActiveTransform All
+        ObjectInstance "pair"
+    )");
+    BasicScene &scene = parsed.scene;
+    auto media = scene.CreateMedia();
+    auto textures = scene.CreateTextures();
+    std::map<int, pstd::vector<Light> *> area;
+    EXPECT_TRUE(scene.CreateLights(textures, &area).empty());
+    std::map<std::string, Material> named;
+    std::vector<Material> materials;
+    scene.CreateMaterials(textures, &named, &materials);
+    ASSERT_TRUE(named["glass"].Is<DielectricMaterial>());
+    Primitive aggregate = scene.CreateAggregate(textures, area, media, named, materials);
+    ASSERT_TRUE(bool(aggregate));
+    for (Float time : {0.f, .5f, 1.f, 2.f}) {
+        for (Float dx : {0.f, 3.f}) {
+            Ray ray({dx + time, 0, 0}, {0, 0, 1}, time);
+            auto hit = aggregate.Intersect(ray, 5);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_NEAR(hit->tHit, 3.5f, 2e-6);
+            EXPECT_EQ(hit->intr.time, time);
+            EXPECT_EQ(hit->intr.material, named["glass"]);
+            EXPECT_FALSE(aggregate.IntersectP(ray, 3));
+            EXPECT_TRUE(aggregate.IntersectP(ray, 4));
+        }
+        EXPECT_FALSE(aggregate.IntersectP(Ray({time + 1, 0, 0}, {0, 0, 1}, time), 5));
+    }
+}

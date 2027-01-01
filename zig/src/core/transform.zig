@@ -451,13 +451,13 @@ pub const Transform = struct {
         const pe = t.applyPointErr(si.p, si.p_err);
         r.p = pe.p;
         r.p_err = pe.err;
-        r.n = t.applyNormal(si.n).norm();
-        r.wo = t.applyVec(si.wo).norm();
+        r.n = t.applyNormal(si.n).interactionNorm();
+        r.wo = t.applyVec(si.wo).interactionNorm();
         r.dpdu = t.applyVec(si.dpdu);
         r.dpdv = t.applyVec(si.dpdv);
         r.dndu = t.applyNormal(si.dndu);
         r.dndv = t.applyNormal(si.dndv);
-        r.shading.n = t.applyNormal(si.shading.n).norm();
+        r.shading.n = t.applyNormal(si.shading.n).interactionNorm();
         r.shading.dpdu = t.applyVec(si.shading.dpdu);
         r.shading.dpdv = t.applyVec(si.shading.dpdv);
         r.shading.dndu = t.applyNormal(si.shading.dndu);
@@ -883,5 +883,24 @@ test "inverse surface interaction restores derivatives, media and identifiers" {
     try t.expect(back.p_err.x >= si.p_err.x and back.p_err.y >= si.p_err.y and back.p_err.z >= si.p_err.z);
     inline for (.{ "uv", "time", "dudx", "dvdx", "dudy", "dvdy", "material_id", "area_light_id", "medium_inside", "medium_outside", "face_index", "shape_id", "prim_id" }) |field| {
         try t.expectEqual(@field(si, field), @field(back, field));
+    }
+}
+
+test "transformed interaction directions remain unit length at extreme scales" {
+    const large: Float = if (Float == f32) 0x1p75 else 0x1p538;
+    const si = SurfaceInteraction{
+        .n = Vec3.init(0, 1, 0),
+        .shading = .{ .n = Vec3.init(0, 1, 0) },
+        .wo = Vec3.init(0, -1, 0),
+    };
+    // Squared lengths may overflow, underflow, or round to a nonzero subnormal.
+    for ([_]Float{ large, large / 3 }) |scale| {
+        const xf = Transform.scale(1, scale, 1);
+        for ([_]Transform{ xf, xf.invert() }) |tr| {
+            const hit = tr.applySurfaceInteraction(&si);
+            try std.testing.expectEqual(si.n, hit.n);
+            try std.testing.expectEqual(si.shading.n, hit.shading.n);
+            try std.testing.expectEqual(si.wo, hit.wo);
+        }
     }
 }

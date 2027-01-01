@@ -2701,10 +2701,27 @@ static void test_surface_interaction_inverse(void) {
     EXPECT_TRUE(back.face_index == 16 && back.shape_id == 17 && back.prim_id == 18);
 }
 
+static void test_interaction_directions_at_extreme_scales(void) {
+    const Float large = sizeof(Float) == 4 ? 0x1p75f : 0x1p538;
+    SurfaceInteraction si = {.n = {0, 1, 0}, .shading.n = {0, 1, 0}, .wo = {0, -1, 0}};
+    /* Squared lengths may overflow, underflow, or round to a nonzero subnormal. */
+    for (i32 i = 0; i < 2; ++i) {
+        Transform t = xf_scale(1, i == 0 ? large : large / 3, 1);
+        for (i32 direction = 0; direction < 2; ++direction) {
+            SurfaceInteraction hit = xf_surface_interaction(&t, &si);
+            EXPECT_TRUE(hit.n.x == 0 && hit.n.y == 1 && hit.n.z == 0);
+            EXPECT_TRUE(hit.shading.n.x == 0 && hit.shading.n.y == 1 && hit.shading.n.z == 0);
+            EXPECT_TRUE(hit.wo.x == 0 && hit.wo.y == -1 && hit.wo.z == 0);
+            t = xf_invert(t);
+        }
+    }
+}
+
 int c_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     c_printf("=== P2-A Core Optics Unit & Parity Test Suite ===\n");
+    TEST_RUN(interaction_directions_at_extreme_scales);
     TEST_RUN(surface_interaction_inverse);
     TEST_RUN(permutation_element_valid);
     TEST_RUN(permutation_element_uniform);

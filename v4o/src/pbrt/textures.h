@@ -121,11 +121,18 @@ class SphericalMapping {
         // Compute $\partial\,s/\partial\,\pt{}$ and $\partial\,t/\partial\,\pt{}$ for
         // spherical mapping
         Float x2y2 = Sqr(pt.x) + Sqr(pt.y);
+        // The axis has no unique azimuth or tangent gradient. Use its
+        // polar angle and a finite equatorial fallback at the origin.
+        if (x2y2 == 0) {
+            Float s = pt.z > 0 ? 0 : (pt.z < 0 ? 1 : .5f);
+            return TexCoord2D{{s, 0}, 0, 0, 0, 0};
+        }
         Float sqrtx2y2 = std::sqrt(x2y2);
-        Vector3f dsdp = Vector3f(-pt.y, pt.x, 0) / (2 * Pi * x2y2);
-        Vector3f dtdp =
+        // s is theta / pi and t is phi / (2 pi).
+        Vector3f dsdp =
             1 / (Pi * (x2y2 + Sqr(pt.z))) *
             Vector3f(pt.x * pt.z / sqrtx2y2, pt.y * pt.z / sqrtx2y2, -sqrtx2y2);
+        Vector3f dtdp = Vector3f(-pt.y, pt.x, 0) / (2 * Pi * x2y2);
 
         // Compute texture coordinate differentials for spherical mapping
         Vector3f dpdx = textureFromRender(ctx.dpdx);
@@ -157,8 +164,9 @@ class CylindricalMapping {
         Point3f pt = textureFromRender(ctx.p);
         // Compute texture coordinate differentials for cylinder $(u,v)$ mapping
         Float x2y2 = Sqr(pt.x) + Sqr(pt.y);
-        Vector3f dsdp = Vector3f(-pt.y, pt.x, 0) / (2 * Pi * x2y2),
-                 dtdp = Vector3f(0, 0, 1);
+        Vector3f dsdp = x2y2 == 0 ? Vector3f(0, 0, 0)
+                                  : Vector3f(-pt.y, pt.x, 0) / (2 * Pi * x2y2);
+        Vector3f dtdp(0, 0, 1);
         Vector3f dpdx = textureFromRender(ctx.dpdx), dpdy = textureFromRender(ctx.dpdy);
         Float dsdx = Dot(dsdp, dpdx), dsdy = Dot(dsdp, dpdy);
         Float dtdx = Dot(dtdp, dpdx), dtdy = Dot(dtdp, dpdy);

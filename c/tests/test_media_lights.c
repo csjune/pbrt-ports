@@ -3995,6 +3995,45 @@ static void test_deep_light_pmf_intervals(void) {
     }
 }
 
+static void test_infinite_emission_transformed_direction(void) {
+    f32 pixels[12] = {};
+    pixels[9] = 1;
+    pixels[10] = 0.5f;
+    pixels[11] = 0.25f;
+    CImage img = { .width = 2, .height = 2, .n_channels = 3, .fmt = CIMG_FMT_FLOAT,
+                   .colorspace = CIMG_CS_SRGB, .pixels_f32 = pixels };
+    PbrtLight light;
+    const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+    bool ok = pbrt_light_init_image_infinite(&light, xf_rotate_y(90), img, false, cs, 2);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    SampledWavelengths swl = make_fixed_swl(0.5);
+    SampledSpectrum expected = pbrt_rgb_illuminant_sample(cs, vec3(1, 0.5, 0.25), &swl);
+    Ray ray = ray_make(vec3(1, 2, 3), vec3(4, 1, -1), 0, -1);
+    SampledSpectrum lit = pbrt_light_le(&light, ray, &swl);
+    ray.d = vec3(4, 1, 1);
+    SampledSpectrum dark = pbrt_light_le(&light, ray, &swl);
+    for (int j = 0; j < 4; ++j) {
+        EXPECT_TRUE(lit[j] == 2 * expected[j] && lit[j] > 0);
+        EXPECT_TRUE(dark[j] == 0);
+    }
+    pbrt_light_destroy(&light);
+}
+
+static void test_direction_cone_identity_and_opposites(void) {
+    PbrtDirCone empty = pbrt_dir_cone_empty();
+    PbrtDirCone x = pbrt_dir_cone_make(vec3(2, 0, 0), 1);
+    PbrtDirCone y = pbrt_dir_cone_make(vec3(0, 1, 0), 1);
+    EXPECT_TRUE(pbrt_dir_cone_is_empty(pbrt_dir_cone_union(empty, empty)));
+    EXPECT_TRUE(pbrt_dir_cone_union(x, empty).w.x == 1);
+    EXPECT_TRUE(pbrt_dir_cone_union(empty, y).w.y == 1);
+    PbrtDirCone xy = pbrt_dir_cone_union(x, y);
+    EXPECT_NEAR_F64(xy.cos_theta, 0.7071067811865475, 1e-6);
+    EXPECT_NEAR_F64(xy.w.x, xy.cos_theta, 1e-6);
+    EXPECT_NEAR_F64(xy.w.y, xy.cos_theta, 1e-6);
+    EXPECT_TRUE(pbrt_dir_cone_union(x, pbrt_dir_cone_make(vec3(-1, 0, 0), 1)).cos_theta == -1);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
@@ -4002,6 +4041,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== Media & Lights Test Suite ===\n");
 
     TEST_RUN(deep_light_pmf_intervals);
+    TEST_RUN(infinite_emission_transformed_direction);
+    TEST_RUN(direction_cone_identity_and_opposites);
     TEST_RUN(fog_spectra);
     TEST_RUN(homogeneous_medium);
     TEST_RUN(cloud_medium);

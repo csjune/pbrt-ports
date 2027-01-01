@@ -2511,3 +2511,88 @@ test "measured material patch coordinates and CDF storage match CPU v4" {
         try std.testing.expectEqual(@as(Float, 0x1.211f980000000p+0), eval);
     }
 }
+
+test "permutation elements cover every index exactly once for lengths through 1023" {
+    for (1..1024) |length| {
+        const n: u32 = @intCast(length);
+        for (1..11) |seed| {
+            var seen: [1024]bool = @splat(false);
+            const key: u32 = @truncate(vm.mixBits(seed));
+            for (0..n) |i| {
+                const j = vm.permutationElement(@intCast(i), n, key);
+                try std.testing.expect(j >= 0 and j < n);
+                const index: usize = @intCast(j);
+                try std.testing.expect(!seen[index]);
+                seen[index] = true;
+            }
+        }
+    }
+}
+
+test "permutation elements spread each input uniformly over non-power-of-two lengths" {
+    for ([_]u32{ 3, 5, 9 }) |n| {
+        var count: [9][9]u32 = @splat(@splat(0));
+        for (0..60000 * n) |seed| {
+            const key: u32 = @truncate(vm.mixBits(seed));
+            for (0..n) |i| {
+                const j = vm.permutationElement(@intCast(i), n, key);
+                try std.testing.expect(j >= 0 and j < n);
+                count[i][@intCast(j)] += 1;
+            }
+        }
+        // Each input visits each output within 3% of its expected count.
+        for (0..n) |i| {
+            for (0..n) |j| try std.testing.expect(count[i][j] >= 58200 and count[i][j] <= 61800);
+        }
+    }
+}
+
+test "bilinear grid normalization, zero edges and complementary MIS weights" {
+    const weights = [_][4]Float{
+        .{ 0, 0, 0, 0 }, .{ 0, 0, 1, 1 }, .{ 0, 1, 0, 0 }, .{ 1, 1, 1, 1 }, .{ 11, 0.25, 1, 20 },
+    };
+    const tol: Float = if (Float == f32) 1e-6 else 1e-13;
+    const edge = sampleBilinear(Vec2.init(0.375, 0), weights[1]);
+    try std.testing.expect(edge.x == 0.375 and edge.y == 0);
+    for (weights) |w| {
+        var mass: f64 = 0;
+        var marginal: f64 = 0;
+        for (0..32) |y| {
+            const v = (@as(Float, @floatFromInt(y)) + 0.5) / 32;
+            marginal += linearPdf(v, w[0] + w[1], w[2] + w[3]);
+            for (0..32) |x| {
+                const u = Vec2.init((@as(Float, @floatFromInt(x)) + 0.5) / 32, v);
+                const p = sampleBilinear(u, w);
+                const back = invertBilinearSample(p, w);
+                try std.testing.expectApproxEqAbs(u.x, back.x, tol);
+                try std.testing.expectApproxEqAbs(u.y, back.y, tol);
+                const f = bilinearPdf(u, w);
+                const g = linearPdf(u.x, 2, 3);
+                mass += f;
+                try std.testing.expectApproxEqAbs(@as(Float, 1), balanceHeuristic(2, f, 3, g) + balanceHeuristic(3, g, 2, f), tol);
+                try std.testing.expectApproxEqAbs(@as(Float, 1), powerHeuristic(2, f, 3, g) + powerHeuristic(3, g, 2, f), tol);
+            }
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, 1), marginal / 32, tol);
+        try std.testing.expectApproxEqAbs(@as(f64, 1), mass / 1024, tol);
+        try std.testing.expect(bilinearPdf(Vec2.init(0, -0.5), w) == 0);
+    }
+}
+
+test "exponential and trimmed logistic PDFs integrate to the analytic interval mass" {
+    for ([_]Float{ 0.25, 1, 4 }) |s| {
+        var exp_mass: f64 = 0;
+        var trimmed_mass: f64 = 0;
+        for (0..2048) |i| {
+            const u = (@as(Float, @floatFromInt(i)) + 0.5) / 2048;
+            exp_mass += exponentialPdf(4 * u, s);
+            trimmed_mass += trimmedLogisticPdf(5 * u - 2, s, -2, 3);
+            const q = sampleTrimmedLogistic(u, s, -2, 3);
+            try std.testing.expect(q >= -2 and q <= 3);
+            try std.testing.expectEqual(logisticPdf(q, s), logisticPdf(-q, s));
+        }
+        // Midpoint rule on [0,4] and [-2,3], respectively.
+        try std.testing.expectApproxEqAbs(1 - @exp(-4 * @as(f64, s)), exp_mass * 4 / 2048, 3e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 1), trimmed_mass * 5 / 2048, 3e-6);
+    }
+}

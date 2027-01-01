@@ -1039,3 +1039,32 @@ test "bulk float and int array scanners (stack + heap spill)" {
     try t.expectEqual(std.math.maxInt(i32), iarr[1]);
     try t.expectEqual(@as(i32, 297), iarr[299]);
 }
+
+test "lookahead preserves escaped strings, source locations and EOF" {
+    const t = std.testing;
+    var err: ParseError = .{};
+    var lex = try Lexer.initMemory(t.allocator, "# ignored\n  \"a\\tb\" [ ]", "look.pbrt", &err);
+    defer lex.deinit();
+    for (0..2) |_| {
+        const tok = lex.peek();
+        try t.expect(tok.eql("a\tb"));
+        try t.expectEqual(2, tok.loc.line);
+        try t.expectEqual(3, tok.loc.column);
+    }
+    const saved = lex.next();
+    try t.expectEqual(TokenKind.string, saved.kind);
+    lex.unget(saved);
+    try t.expect(lex.next().eql("a\tb"));
+    try t.expectEqual(TokenKind.lbrack, lex.next().kind);
+    try t.expectEqual(TokenKind.rbrack, lex.next().kind);
+    try t.expectEqual(TokenKind.eof, lex.peek().kind);
+    try t.expectEqual(TokenKind.eof, lex.next().kind);
+}
+
+test "CLI hex floats and range checks are distinct from scene tokens" {
+    const t = std.testing;
+    try t.expectEqual(@as(Float, -12), parseCliFloat("-0x1.8p+3").?);
+    try t.expect(parseFloat("-0x1.8p+3") == null);
+    for ([_][]const u8{ "0x", "0x1p", "0x1.2.3", "0x1p9999", "1e9999", "NaN", "123junk" }) |bad|
+        try t.expect(parseCliFloat(bad) == null);
+}

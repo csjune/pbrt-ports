@@ -7681,3 +7681,127 @@ test "unknown color space preserves the current selection and later directives s
     try t.expect(std.mem.indexOf(u8, err.message(), "expected quoted string") != null);
     try t.expectEqual(2, err.line);
 }
+
+test "named coordinate systems survive table growth, redefinition and transform scopes" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\AttributeEnd
+        \\Translate 2 0 0
+        \\CoordinateSystem "anchor"
+        \\CoordinateSystem "n1"
+        \\CoordinateSystem "n2"
+        \\CoordinateSystem "n3"
+        \\CoordinateSystem "n4"
+        \\CoordinateSystem "n5"
+        \\CoordinateSystem "n6"
+        \\CoordinateSystem "n7"
+        \\CoordinateSystem "n8"
+        \\Translate 3 0 0
+        \\CoordinateSystem "n1"
+        \\TransformBegin
+        \\  CoordSysTransform "anchor"
+        \\  CoordSysTransform "missing"
+        \\  Shape "sphere" "float radius" 0.5
+        \\TransformEnd
+        \\Shape "sphere" "float radius" 0.25
+        \\Identity
+        \\CoordSysTransform "n1"
+        \\Translate 0 3 0
+        \\Shape "sphere" "float radius" 0.5
+    ;
+    var scene = try loadSceneString(t.allocator, src, "coords.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expectEqual(3, scene.n_shapes);
+    const probes = [_][3]Float{ .{ 2, 0, 4.5 }, .{ 5, 0, 4.75 }, .{ 5, 3, 4.5 } };
+    for (probes) |p| {
+        const ray = Ray.init(Vec3.init(p[0], p[1], -5), Vec3.init(0, 0, 1), 0, -1);
+        const hit = scene.intersect(ray, 10) orelse return error.TestUnexpectedResult;
+        try t.expectApproxEqAbs(p[2], hit.t_hit, 1e-6);
+    }
+    const miss = Ray.init(Vec3.init(2, 3, -5), Vec3.init(0, 0, 1), 0, -1);
+    try t.expect(!scene.intersectP(miss, 10));
+}
+
+test "curve batching preserves material changes and nonuniform width" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\MakeNamedMaterial "a" "string type" "diffuse"
+        \\MakeNamedMaterial "b" "string type" "dielectric"
+        \\Scale 10 1 1
+        \\NamedMaterial "a"
+        \\Shape "curve" "string type" "cylinder" "float width" 1 "point3 P" [0 -2 0 0 -1 0 0 1 0 0 2 0]
+        \\NamedMaterial "a"
+        \\Shape "curve" "string type" "cylinder" "float width" 1 "point3 P" [2 -2 0 2 -1 0 2 1 0 2 2 0]
+        \\NamedMaterial "b"
+        \\Shape "curve" "string type" "cylinder" "float width" 1 "point3 P" [4 -2 0 4 -1 0 4 1 0 4 2 0]
+    ;
+    var scene = try loadSceneString(t.allocator, src, "curves.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expectEqual(2, scene.n_shapes);
+    for (0..3) |i| {
+        var ray = Ray.init(Vec3.init(@floatFromInt(20 * i + 3), 0, -5), Vec3.init(0, 0, 1), 0, -1);
+        const hit = scene.intersect(ray, 10) orelse return error.TestUnexpectedResult;
+        const mat = scene.materials.get(hit.si.material_id) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(material.MaterialKind, if (i < 2) .diffuse else .dielectric), mat.kind());
+        ray.o.x += 3;
+        try t.expect(!scene.intersectP(ray, 10));
+    }
+}
+
+test "shared Ptex, point-filtered images and measured data have one owner per asset" {
+    const t = std.testing;
+    const src =
+        \\Option "disabletexturefiltering" true
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\Texture "a" "float" "ptex" "string filename" "../ll/tests/data/test.ptx"
+        \\Texture "b" "spectrum" "ptex" "string filename" "../ll/tests/data/test.ptx"
+        \\Texture "pt" "spectrum" "imagemap" "string filename" "../ll/tests/data/tex8.png" "string filter" "point"
+        \\Texture "pt2" "float" "imagemap" "string filename" "../ll/tests/data/tex8.png" "string filter" "point"
+        \\Material "measured" "string filename" "../ll/tests/data/measured.bsdf"
+        \\Shape "sphere"
+        \\Translate 3 0 0
+        \\Material "measured" "string filename" "../ll/tests/data/measured.bsdf"
+        \\Shape "sphere"
+    ;
+    var scene = try loadSceneString(t.allocator, src, "assets.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expectEqual(1, scene.textures.ptexs.items.len);
+    try t.expectEqual(1, scene.textures.mipmaps.items.len);
+    try t.expect(scene.textures.mipmaps.items[0].filter_mode == .point);
+    try t.expectEqual(1, scene.materials.owned_measured.items.len);
+    var measured: usize = 0;
+    for (scene.materials.materials.items) |mat| {
+        if (mat.data != .measured) continue;
+        try t.expect(mat.data.measured.data == scene.materials.owned_measured.items[0]);
+        measured += 1;
+    }
+    try t.expectEqual(2, measured);
+}
+
+test "function integrator diagnostics identify the directive before integration" {
+    const t = std.testing;
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "halton", "invalid-function", "invalid-function: function for FunctionIntegrator unknown" },
+        .{ "sobol", "step", "paddedsobol" },
+    };
+    for (cases) |case| {
+        var buf: [320]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+            \\Sampler "{s}"
+            \\  Integrator "function" "string function" "{s}"
+            \\WorldBegin
+        , .{ case[0], case[1] });
+        var err: ParseError = .{};
+        try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, src, "func.pbrt", .{ .quiet = true }, &err));
+        try t.expect(std.mem.indexOf(u8, err.message(), case[2]) != null);
+        try t.expectEqualStrings("func.pbrt", err.filename());
+        try t.expectEqual(3, err.line);
+        try t.expectEqual(3, err.column);
+    }
+}

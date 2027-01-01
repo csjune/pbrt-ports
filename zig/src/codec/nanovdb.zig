@@ -1561,3 +1561,57 @@ test "NanoVDB majorants include inactive leaf and tile values, and background on
         try t.expectEqual(@as(f32, @floatFromInt(7 + i)), value[0]);
     }
 }
+
+test "scene shares a density grid across media and clips the majorant walk to its bounds" {
+    const t = std.testing;
+    const scene_mod = @import("../scene/scene.zig");
+    const raw = try syntheticGridBytes(t.allocator);
+    defer t.allocator.free(raw);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = fs.defaultIo();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fog.nvdb", .data = raw });
+    var path: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path);
+    const name = try std.fs.path.join(t.allocator, &.{ path[0..n], "grids.pbrt" });
+    defer t.allocator.free(name);
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\MakeNamedMedium "a" "string type" "nanovdb" "string filename" "fog.nvdb"
+        \\MakeNamedMedium "b" "string type" "nanovdb" "string filename" "fog.nvdb" "float scale" 2
+    ;
+    var scene = try scene_mod.loadSceneString(t.allocator, src, name, .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expectEqual(1, scene.owned_nvdb_grids.len);
+    try t.expectEqual(2, scene.media.items.items.len);
+    const swl = scene_mod.SampledWavelengths{ .lambda = .{ 410, 510, 610, 710 } };
+    const point = scene_mod.Vec3.init(1, 2, 3);
+    const ray = scene_mod.Ray.init(scene_mod.Vec3.init(-1, 2, 3), scene_mod.Vec3.init(1, 0, 0), 0, -1);
+    for (scene.media.items.items, 1..) |*medium, i| {
+        try t.expect(medium.* == .nanovdb and !medium.isEmissive());
+        const props = medium.samplePoint(point, &swl);
+        // The fixture's field is x + 2y + 3z, scaled independently for each medium.
+        const density: Float = @floatFromInt(14 * i);
+        inline for (0..4) |lane| {
+            try t.expectApproxEqAbs(density, props.sigma_a[lane], 1e-6);
+            try t.expectApproxEqAbs(density, props.sigma_s[lane], 1e-6);
+        }
+        var it = medium.sampleRay(ray, 5, &swl);
+        var end: Float = 1;
+        var checked = false;
+        while (it.next()) |seg| {
+            try t.expectApproxEqAbs(end, seg.t_min, 2e-6);
+            try t.expect(seg.t_max >= seg.t_min and seg.t_max <= 5);
+            if (seg.t_min <= 2 and 2 < seg.t_max) {
+                try t.expect(seg.sigma_maj[0] >= 2 * density);
+                checked = true;
+            }
+            end = seg.t_max;
+        }
+        try t.expect(checked);
+        try t.expectApproxEqAbs(@as(Float, 5), end, 2e-6);
+        var clipped = medium.sampleRay(ray, 0.5, &swl);
+        try t.expect(clipped.next() == null);
+    }
+}

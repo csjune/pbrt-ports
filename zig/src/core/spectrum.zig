@@ -1107,3 +1107,58 @@ test "cached D65 bins use the same pre-scaled knots as scalar samples" {
         try std.testing.expectEqual(illuminantEval(cs, lam), illuminantSample(cs, &bins)[0]);
     }
 }
+
+test "spectral interpolation clamps endpoints and preserves independent lane math" {
+    const t = std.testing;
+    const knots = [_]Float{ 420, 0.25, 500, 1, 700, 0.5 };
+    try t.expect(evalPairsClamped(&knots, 360) == 0.25);
+    try t.expect(evalPairsClamped(&knots, 460) == 0.625);
+    try t.expect(evalPairsClamped(&knots, 500) == 1);
+    try t.expect(evalPairsClamped(&knots, 550) == 0.875);
+    try t.expect(evalPairsClamped(&knots, 830) == 0.5);
+    const v = SampledSpectrum{ -2, 0, 1, -4 };
+    try t.expect(specMinComp(v) == -4);
+    const ratio = specSafeDiv(specExp(v), .{ 0, 2, 1, -2 });
+    try t.expect(ratio[0] == 0 and ratio[1] == 0.5);
+    try t.expectApproxEqAbs(@as(Float, 2.718281828459045), ratio[2], 3e-7);
+    try t.expectApproxEqAbs(@as(Float, -0.00915781944436709), ratio[3], 2e-9);
+}
+
+test "continuous sRGB transfer and every encoded byte round trip" {
+    const t = std.testing;
+    try t.expectApproxEqAbs(@as(Float, 0.01292), linearToSrgb(0.001), 1e-8);
+    try t.expectApproxEqAbs(@as(Float, 0.21404114048223255), srgbToLinear(0.5), 5e-8);
+    try t.expectApproxEqAbs(@as(Float, 0.73535698305244945), linearToSrgb(0.5), 1e-7);
+    for (0..256) |i| {
+        const v = @as(Float, @floatFromInt(i)) / 255;
+        try t.expectApproxEqAbs(v, linearToSrgb(srgbToLinear(v)), 2e-7);
+        try t.expectEqual(@as(u8, @intCast(i)), linearToSrgb8(srgb8ToLinear(@intCast(i))));
+    }
+}
+
+test "CIE sensor and Bradford white balance in all four spaces" {
+    // Product of v4's rounded Bradford matrices, computed in decimal for equal whites.
+    const equal = Mat3{ .m = .{
+        .{ 0.9999999058, 4.407e-7, 3.528e-7 },
+        .{ -3.882e-8, 0.9999994648, 4.52e-9 },
+        .{ 3.2174e-8, -5.6724e-8, 1.000000311684 },
+    } };
+    const tol: Float = if (Float == f32) 1e-6 else 1e-13;
+    const d65_to_d50 = whiteBalanceMat(Vec2.init(0.3127, 0.3290), Vec2.init(0.34567, 0.35850));
+    const adapted = d65_to_d50.mulVec(Vec3.init(0.25, 0.75, 1.5));
+    try std.testing.expectApproxEqAbs(@as(Float, 0.20389564085639972), adapted.x, tol);
+    try std.testing.expectApproxEqAbs(@as(Float, 0.7246577644621902), adapted.y, tol);
+    try std.testing.expectApproxEqAbs(@as(Float, 1.1369061606280064), adapted.z, tol);
+    const t = std.testing;
+    for ([_]ColorSpaceId{ .srgb, .dci_p3, .rec2020, .aces2065_1 }) |id| {
+        const cs = getColorSpace(id);
+        const sensor = PixelSensor.init("cie1931", cs, 0, 1) orelse return error.TestUnexpectedResult;
+        const wb = whiteBalanceRgb(cs.w, cs);
+        const rgb = Vec3.init(0.125, 0.75, 1.5);
+        const xyz = cs.xyz_from_rgb.mulVec(rgb);
+        const result = sensor.toOutputRgb(cs, xyz);
+        try t.expectApproxEqAbs(@as(Float, 0), result.sub(rgb).len(), 1e-6);
+        const ref = cs.rgb_from_xyz.mulVec(equal.mulVec(xyz));
+        try t.expectApproxEqAbs(@as(Float, 0), wb.mulVec(rgb).sub(ref).len(), tol);
+    }
+}

@@ -6170,3 +6170,38 @@ test "deep BVH light PMF intervals recover every leaf including high trail bits"
         try t.expect((trails >> @intCast(32 + k)) != 0);
     }
 }
+
+test "image infinite emission transforms and normalizes the ray before choosing a texel" {
+    const t = std.testing;
+    var pixels: [12]f32 = @splat(0);
+    pixels[9..12].* = .{ 1, 0.5, 0.25 };
+    const img = Image{ .width = 2, .height = 2, .n_channels = 3, .fmt = .float, .colorspace = .srgb, .pixels_f32 = &pixels };
+    const cs = spec.getColorSpace(.srgb);
+    var light = try Light.initImageInfinite(t.allocator, Transform.rotateY(90), img, false, cs, 2);
+    defer light.deinit(t.allocator);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    const expected = spec.rgbIlluminantSample(cs, Vec3.init(1, 0.5, 0.25), &swl);
+    var ray = Ray.init(Vec3.init(1, 2, 3), Vec3.init(4, 1, -1), 0, -1);
+    const lit = light.le(ray, &swl);
+    ray.d = Vec3.init(4, 1, 1);
+    const dark = light.le(ray, &swl);
+    inline for (0..4) |j| {
+        try t.expect(lit[j] == 2 * expected[j] and lit[j] > 0);
+        try t.expectEqual(@as(Float, 0), dark[j]);
+    }
+}
+
+test "direction cone unions with empty, orthogonal and opposite rays" {
+    const t = std.testing;
+    const empty = DirectionCone.empty();
+    const x = DirectionCone.fromDir(Vec3.init(2, 0, 0));
+    const y = DirectionCone.fromDir(Vec3.init(0, 1, 0));
+    try t.expect(empty.unionCone(empty).isEmpty());
+    try t.expect(x.unionCone(empty).w.x == 1);
+    try t.expect(empty.unionCone(y).w.y == 1);
+    const xy = x.unionCone(y);
+    try t.expectApproxEqAbs(@as(Float, 0.7071067811865475), xy.cos_theta, 1e-6);
+    try t.expectApproxEqAbs(xy.cos_theta, xy.w.x, 1e-6);
+    try t.expectApproxEqAbs(xy.cos_theta, xy.w.y, 1e-6);
+    try t.expect(x.unionCone(DirectionCone.fromDir(x.w.neg())).cos_theta == -1);
+}

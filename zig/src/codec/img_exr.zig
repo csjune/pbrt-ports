@@ -3063,3 +3063,92 @@ test "EXR chroma impulse reconstructs both axes at an odd data window origin" {
         try t.expectApproxEqAbs(response[dx] * response[dy], actual, 1e-7);
     }
 }
+
+fn testYcaImage(allocator: std.mem.Allocator, xy: ?*const [8]f32) ![]u8 {
+    var data: std.ArrayList(u8) = .empty;
+    errdefer data.deinit(allocator);
+    try ebPushU32(&data, allocator, 0x01312f76);
+    try ebPushU32(&data, allocator, 2);
+    var channels: std.ArrayList(u8) = .empty;
+    defer channels.deinit(allocator);
+    for ([_][]const u8{ "A", "BY", "RY", "Y" }) |name| {
+        try channels.appendSlice(allocator, name);
+        try channels.append(allocator, 0);
+        const stride: i32 = if (name.len == 2) 2 else 1;
+        for ([_]i32{ 2, 0, stride, stride }) |v| try ebPushI32(&channels, allocator, v);
+    }
+    try channels.append(allocator, 0);
+    try ebPushAttr(&data, allocator, "channels", "chlist", channels.items);
+    try ebPushAttr(&data, allocator, "compression", "compression", &.{0});
+    const bounds = [_]i32{ 0, 0, 31, 31 };
+    try ebPushAttr(&data, allocator, "dataWindow", "box2i", std.mem.asBytes(&bounds));
+    try ebPushAttr(&data, allocator, "displayWindow", "box2i", std.mem.asBytes(&bounds));
+    if (xy) |chroma| try ebPushAttr(&data, allocator, "chromaticities", "chromaticities", std.mem.asBytes(chroma));
+    try data.append(allocator, 0);
+    const table = data.items.len;
+    try data.appendNTimes(allocator, 0, 32 * 8);
+    for (0..32) |y| {
+        wrU64(data.items[table + 8 * y ..], data.items.len);
+        try ebPushI32(&data, allocator, @intCast(y));
+        try ebPushI32(&data, allocator, if (y % 2 == 0) 96 * 4 else 64 * 4);
+        for (0..32) |x| try ebPushU32(&data, allocator, @bitCast(@as(f32, @floatFromInt(x)) / 32));
+        if (y % 2 == 0) {
+            // One negative BY impulse and one positive RY impulse.
+            for ([_]f32{ -0.25, 0.5 }) |value| {
+                for (0..16) |x| try ebPushU32(&data, allocator, @bitCast(if (y == 16 and x == 8) value else @as(f32, 0)));
+            }
+        }
+        for (0..32) |_| try ebPushU32(&data, allocator, @bitCast(@as(f32, 1)));
+    }
+    return data.toOwnedSlice(allocator);
+}
+
+test "EXR YCA decoding preserves luminance, alpha and independently sampled chroma" {
+    const t = std.testing;
+    const rec2020 = [8]f32{ 0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290 };
+    const zero_white: [8]f32 = @splat(0);
+    const singular = [8]f32{ 0, 0, 0, 0, 0, 0, 0.3127, 0.3290 };
+    const response = [_]f32{
+        1, 0.627123, 0, -0.186077, 0, 0.087929, 0, -0.043159,
+        0, 0.019597, 0, -0.007540, 0, 0.002128, 0, 0, 0,
+    };
+    for ([_]?*const [8]f32{ null, &rec2020, &zero_white, &singular }, 0..) |xy, i| {
+        const data = try testYcaImage(t.allocator, xy);
+        defer t.allocator.free(data);
+        var img = try readMem(t.allocator, data);
+        defer img.deinit(t.allocator);
+        try t.expectEqual(@as(ctypes.ImgColorSpace, if (i == 1) .rec2020 else .srgb), img.colorspace);
+        try t.expect(img.width == 32 and img.height == 32 and img.n_channels == 4 and img.has_alpha);
+        const kr: f32 = if (i == 1) 0.2627002 else 0.212639;
+        const kb: f32 = if (i == 1) 0.0593017 else 0.072192;
+        for (0..32) |y| {
+            for (0..32) |x| {
+                const impulse = response[if (x < 16) 16 - x else x - 16] * response[if (y < 16) 16 - y else y - 16];
+                const p = img.pixels_f32.?[(y * 32 + x) * 4 ..][0..4];
+                try t.expectApproxEqAbs(1 + 0.5 * impulse, p[0], 1e-7);
+                try t.expectApproxEqAbs(1 - 0.25 * impulse, p[2], 1e-7);
+                try t.expectApproxEqAbs(@as(f32, 1), p[0] * kr + p[1] * (1 - kr - kb) + p[2] * kb, 5e-7);
+                try t.expectEqual(@as(f32, @floatFromInt(x)) / 32, p[3]);
+            }
+        }
+        try t.expectError(error.DecompressFailed, readMem(t.allocator, data[0 .. data.len - 1]));
+    }
+}
+
+test "EXR file output keeps negative and HDR values in half and float channels" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(fs.defaultIo(), &dir);
+    const path = try std.fs.path.join(t.allocator, &.{ dir[0..n], "tiny.exr" });
+    defer t.allocator.free(path);
+    var pixels = [_]f32{ -0.25, 0.5, 4, 1, 0, 0.125, 16, 0.5 };
+    const src = ctypes.Image{ .width = 2, .height = 1, .n_channels = 4, .has_alpha = true, .fmt = .float, .pixels_f32 = &pixels };
+    for ([_]bool{ false, true }) |half| {
+        try writeFile(t.allocator, path, &src, half);
+        var img = try readTestExr(path, 2, 1, 4);
+        defer img.deinit(t.allocator);
+        try t.expectEqualSlices(f32, &pixels, img.pixels_f32.?);
+    }
+}

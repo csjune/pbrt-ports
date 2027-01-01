@@ -1413,3 +1413,84 @@ pub inline fn frameFromShading(dpdu: Vec3, ns: Vec3) Frame {
     const f = Frame.fromXZ(x, ns);
     return if (f.y.lenSq() > 0.0) f else Frame.fromZ(ns);
 }
+
+test "PCG reference draws, bounded rejection and signed advance" {
+    const t = std.testing;
+    const draws = [_]u32{ 0xa15c02b7, 0x7b47f409, 0xba1d3330, 0x83d2f293, 0xbfa4784b, 0xcbed606e };
+    var rng = PbrtRNG.init(54, 42);
+    for (draws) |x| try t.expectEqual(x, rng.nextU32());
+    rng.advance(-6);
+    try t.expectEqual(@as(f32, @floatFromInt(draws[0])) * 0x1p-32, rng.nextF32());
+    try t.expectEqual(@as(f64, @floatFromInt(0x7b47f409ba1d3330)) * 0x1p-64, rng.nextF64());
+    rng.setSequence(54, 42);
+    try t.expectEqual(0, rng.nextU32Bounded(1));
+    // This bound rejects draw 1 and accepts draw 2.
+    try t.expectEqual(draws[2] - 0x80000001, rng.nextU32Bounded(0x80000001));
+    rng.advance(0x100000003);
+    rng.advance(-0x100000003);
+    try t.expectEqual(draws[3], rng.nextU32());
+    const pair = [_]u64{ 0x100000000, 0x0706050403020100 };
+    try t.expectEqual(murmurHash64A(std.mem.asBytes(&pair), 0), hashU64Pair(pair[0], pair[1]));
+    try t.expect(hashU64Pair(pair[0], pair[1]) != hashU64Pair(pair[1], pair[0]));
+    try t.expectEqual(0x4000000080000001, reverseBits64(0x8000000100000002));
+    try t.expect(!isPow2(0) and !isPow2(3) and isPow2(0x80000000));
+}
+
+test "bounds intersections distinguish touching and separated faces" {
+    const t = std.testing;
+    const a = Bounds2i.init(Point2i.init(5, -1), Point2i.init(-3, 7));
+    const b = Bounds2i.init(Point2i.init(1, 2), Point2i.init(9, 8));
+    try t.expectEqual(64, a.area());
+    try t.expectEqual(20, a.intersect(b).area());
+    try t.expectEqual(0, a.intersect(Bounds2i.empty()).area());
+    const box = Bounds3.init(Vec3.init(6, -1, 4), Vec3.init(-2, 3, 0));
+    var face = Bounds3.init(Vec3.init(6, 1, 2), Vec3.init(7, 4, 3));
+    try t.expect(box.overlaps(face));
+    const overlap = box.intersect(face);
+    try t.expectEqual(Vec3.init(6, 1, 2), overlap.pmin);
+    try t.expectEqual(Vec3.init(6, 3, 3), overlap.pmax);
+    face.pmin.x = nextFloatUp(6);
+    try t.expect(!box.overlaps(face));
+    const u = Vec3.init(0.25, 0.5, 0.75);
+    const p = box.lerp(u);
+    try t.expectEqual(Vec3.init(0, 1, 3), p);
+    try t.expectEqual(u, box.offset(p));
+}
+
+test "vector products, spherical angles and frame conversion" {
+    const t = std.testing;
+    const p = Vec2.init(-3, 4);
+    try t.expectEqual(Vec2.init(-9, -16), p.mul(p.neg()));
+    try t.expectEqual(@as(Float, 7), p.dot(p.abs()));
+    const a = Vec3.init(0, -3, 4);
+    const w = a.normYFirst();
+    try t.expectApproxEqAbs(@as(Float, 5), a.dotYFirst(w), 1e-6);
+    try t.expectEqual(@as(Float, -6), a.mul(Vec3.init(1, 2, 3)).minComp());
+    try t.expectApproxEqAbs(@as(Float, 0.75), tanTheta(w), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 1), sin2Phi(w), 1e-6);
+    try t.expectEqual(@as(Float, 0), cos2Phi(w));
+    const q = Vec4.init(-2, 3, 4, 1);
+    try t.expectEqual(@as(Float, 30), q.dot(q));
+    const mat = Mat3{ .m = .{ .{ 1, 2, 3 }, .{ 4, 5, 6 }, .{ 7, 8, 9 } } };
+    try t.expectEqual(Vec3.init(16, 17, 18), mat.transpose().mulVec(a));
+    const frame = Frame.identity();
+    try t.expectEqual(a, frame.fromLocal(frame.toLocal(a)));
+}
+
+test "interval duplicate keys, compensated products and Bessel branches" {
+    const t = std.testing;
+    var xs: [41]f32 = undefined;
+    for (&xs, 0..) |*x, i| x.* = @floatFromInt(i / 2);
+    for (0..23) |j| {
+        const i = @as(i32, @intCast(j)) - 1;
+        const expected: usize = @intCast(@min(39, @max(0, 2 * i + 1)));
+        try t.expectEqual(expected, findInterval(f32, &xs, @floatFromInt(i)));
+    }
+    try t.expect(safeDiv(3, 0) == 0 and safeDiv(3, 2) == 1.5);
+    try t.expect(poly2(-2, 1, 2, 3) == 9);
+    try t.expect(diffOfProductsD(1 + 0x1p-52, 1 - 0x1p-52, 1, 1) == -0x1p-104);
+    try t.expect(besselI0(0) == 1 and logBesselI0(0) == 0);
+    try t.expectApproxEqAbs(@as(Float, 2.279585302336067), besselI0(-2), 5e-7);
+    try t.expectApproxEqAbs(@as(Float, 0.823993541482956), logBesselI0(2), 5e-7);
+    try t.expectApproxEqAbs(@as(Float, 13.698673355675437), logBesselI0(16), 1e-6);
+}

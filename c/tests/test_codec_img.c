@@ -1299,6 +1299,125 @@ static void test_iss51_codec_gamma_and_exr_u8(void) {
 // Entry Point (Zero-CRT c_main)
 // ============================================================================
 
+static void test_qoi_opcodes_and_gamma(void) {
+    // RGBA, DIFF (including wraparound), LUMA, RGB, two repeated pixels and INDEX.
+    static const u8 data[] = {
+        'q', 'o', 'i', 'f', 0, 0, 0, 7, 0, 0, 0, 1, 4, 1,
+        0xff, 255, 0, 128, 64, 0x76, 0xa3, 0x94, 0xfe, 10, 20, 30, 0xc1, 61,
+        0, 0, 0, 0, 0, 0, 0, 1
+    };
+    static const u8 expected[][4] = {
+        {255, 0, 128, 64}, {0, 255, 128, 64}, {4, 2, 127, 64}, {10, 20, 30, 64},
+        {10, 20, 30, 64}, {10, 20, 30, 64}, {255, 0, 128, 64}
+    };
+    for (int gamma = 0; gamma <= 1; ++gamma) {
+        CImage img = {};
+        bool ok = gamma ? c_qoi_read_mem_gamma(data, sizeof(data), CIMG_ENC_GAMMA, 2, &img)
+                        : c_qoi_read_mem(data, sizeof(data), CIMG_ENC_AUTO, &img);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        EXPECT_TRUE(img.width == 7 && img.height == 1 && img.n_channels == 4 && img.has_alpha);
+        for (usize i = 0; i < ARRAY_LEN(expected); ++i) {
+            for (int c = 0; c < 4; ++c) {
+                f32 x = expected[i][c] / 255.f;
+                EXPECT_NEAR_F32(img.pixels_f32[4 * i + c], gamma && c < 3 ? x * x : x, 1e-7f);
+            }
+        }
+        c_image_free(&img);
+    }
+    CImage truncated = {};
+    EXPECT_TRUE(!c_qoi_read_mem(data, sizeof(data) - 1, CIMG_ENC_AUTO, &truncated));
+    EXPECT_TRUE(truncated.pixels_f32 == nullptr);
+}
+
+static void exr_test_attr(u8 *dst, usize *pos, const char *name, const char *type,
+                          const void *bytes, u32 size) {
+    usize n = strlen(name) + 1, t = strlen(type) + 1;
+    memcpy(dst + *pos, name, n); *pos += n;
+    memcpy(dst + *pos, type, t); *pos += t;
+    memcpy(dst + *pos, &size, 4); *pos += 4;
+    memcpy(dst + *pos, bytes, size); *pos += size;
+}
+
+// A 32x32 uncompressed scanline image. Only the central chroma sample is nonzero.
+static usize make_yca_image(u8 *dst, const f32 *xy) {
+    const u32 prefix[] = { 0x01312f76u, 2 };
+    memcpy(dst, prefix, sizeof(prefix));
+    usize pos = sizeof(prefix);
+    const char *names[] = { "A", "BY", "RY", "Y" };
+    u8 channels[80];
+    usize count = 0;
+    for (int c = 0; c < 4; ++c) {
+        usize n = strlen(names[c]) + 1;
+        memcpy(channels + count, names[c], n); count += n;
+        i32 stride = (c == 1 || c == 2) ? 2 : 1;
+        const i32 desc[] = { 2, 0, stride, stride }; // FLOAT
+        memcpy(channels + count, desc, sizeof(desc)); count += sizeof(desc);
+    }
+    channels[count++] = 0;
+    const i32 bounds[] = { 0, 0, 31, 31 };
+    exr_test_attr(dst, &pos, "channels", "chlist", channels, (u32)count);
+    exr_test_attr(dst, &pos, "compression", "compression", "", 1);
+    exr_test_attr(dst, &pos, "dataWindow", "box2i", bounds, sizeof(bounds));
+    exr_test_attr(dst, &pos, "displayWindow", "box2i", bounds, sizeof(bounds));
+    if (xy) exr_test_attr(dst, &pos, "chromaticities", "chromaticities", xy, 32);
+    dst[pos++] = 0;
+    usize table = pos;
+    pos += 32 * 8;
+    for (i32 y = 0; y < 32; ++y) {
+        u64 offset = pos;
+        memcpy(dst + table + y * 8, &offset, 8);
+        f32 row[96];
+        i32 n = 0;
+        for (i32 x = 0; x < 32; ++x) row[n++] = (f32)x / 32;
+        if (!(y & 1)) {
+            for (i32 x = 0; x < 32; x += 2) row[n++] = x == 16 && y == 16 ? -0.25f : 0;
+            for (i32 x = 0; x < 32; x += 2) row[n++] = x == 16 && y == 16 ? 0.5f : 0;
+        }
+        for (i32 x = 0; x < 32; ++x) row[n++] = 1;
+        const i32 header[] = { y, 4 * n };
+        memcpy(dst + pos, header, 8); pos += 8;
+        memcpy(dst + pos, row, 4 * n); pos += 4 * n;
+    }
+    return pos;
+}
+
+static void test_exr_yca_chromaticities_and_upsampling(void) {
+    // OpenEXR's separable 14-tap impulse response at distances 0 through 16.
+    static const f32 response[17] = {
+        1, 0.627123f, 0, -0.186077f, 0, 0.087929f, 0, -0.043159f,
+        0, 0.019597f, 0, -0.007540f, 0, 0.002128f, 0, 0, 0
+    };
+    static const f32 rec2020[] = { 0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f, 0.3127f, 0.3290f };
+    static const f32 zero_white[8] = {};
+    static const f32 singular[8] = { 0, 0, 0, 0, 0, 0, 0.3127f, 0.3290f };
+    const f32 *xy[] = { nullptr, rec2020, zero_white, singular };
+    u8 data[12288];
+    for (usize i = 0; i < ARRAY_LEN(xy); ++i) {
+        usize len = make_yca_image(data, xy[i]);
+        CImage img = {};
+        bool ok = c_exr_read_mem(data, len, &img);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        EXPECT_EQ_I64(img.colorspace, i == 1 ? CIMG_CS_REC2020 : CIMG_CS_SRGB);
+        EXPECT_TRUE(img.width == 32 && img.height == 32 && img.n_channels == 4 && img.has_alpha);
+        const f32 kr = i == 1 ? 0.2627002f : 0.212639f;
+        const f32 kb = i == 1 ? 0.0593017f : 0.072192f;
+        for (i32 y = 0; y < 32; ++y) {
+            for (i32 x = 0; x < 32; ++x) {
+                f32 t = response[x < 16 ? 16 - x : x - 16] * response[y < 16 ? 16 - y : y - 16];
+                const f32 *p = img.pixels_f32 + (y * 32 + x) * 4;
+                EXPECT_NEAR_F32(p[0], 1 + 0.5f * t, 1e-7f);
+                EXPECT_NEAR_F32(p[2], 1 - 0.25f * t, 1e-7f);
+                EXPECT_NEAR_F32(p[0] * kr + p[1] * (1 - kr - kb) + p[2] * kb, 1, 5e-7f);
+                EXPECT_NEAR_F32(p[3], (f32)x / 32, 0);
+            }
+        }
+        c_image_free(&img);
+        EXPECT_TRUE(!c_exr_read_mem(data, len - 1, &img));
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     for (int i = 1; i < argc; ++i) {
@@ -1309,6 +1428,8 @@ int c_main(int argc, char **argv) {
     sys_parallel_init(4);
 
     c_printf("=== C23 Zero-CRT Codec & Image Test Suite ===\n");
+    TEST_RUN(qoi_opcodes_and_gamma);
+    TEST_RUN(exr_yca_chromaticities_and_upsampling);
     TEST_RUN(crc_adler);
     TEST_RUN(deflate_zlib_gzip);
     TEST_RUN(png_synthetic_and_encodings);

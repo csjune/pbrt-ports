@@ -4181,3 +4181,144 @@ test "include cycle detection, import hook, gzip, and toply roundtrip" {
 test "lexer subtests" {
     std.testing.refAllDecls(lexer);
 }
+
+test "an empty scene sends only the end of files callback" {
+    const Capture = struct {
+        fn eof(user: ?*anyopaque) void {
+            const count: *usize = @ptrCast(@alignCast(user.?));
+            count.* += 1;
+        }
+    };
+    var count: usize = 0;
+    var target = ParserTarget{ .user = &count, .on_end_of_files = Capture.eof };
+    var err: ParseError = .{};
+    try std.testing.expect(parseString(std.testing.allocator, "", "empty.pbrt", &target, &err));
+    try std.testing.expectEqual(1, count);
+}
+
+test "vector2 accessor preserves pairs and rejects wrong types and odd counts" {
+    const Capture = struct {
+        fn shape(user: ?*anyopaque, _: []const u8, pl: *const ParamList, _: FileLoc) void {
+            const ok: *bool = @ptrCast(@alignCast(user.?));
+            const v = pl.getVector2s("du") orelse return;
+            ok.* = v.len == 2 and v[0].x == -1 and v[0].y == 0.5 and v[1].x == 4 and v[1].y == 2 and
+                pl.getVector2s("point") == null and pl.getVector2s("odd") == null;
+        }
+    };
+    const src =
+        \\Shape "sphere" "vector2 du" [-1 .5 4 2] "point2 point" [1 2] "vector2 odd" [1 2 3]
+    ;
+    var ok = false;
+    var target = ParserTarget{ .user = &ok, .on_shape = Capture.shape };
+    var err: ParseError = .{};
+    try std.testing.expect(parseString(std.testing.allocator, src, "pairs.pbrt", &target, &err));
+    try std.testing.expect(ok);
+}
+
+test "malformed directives report the failing token and preserve the source location" {
+    const t = std.testing;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "Identity\nShape sphere", "expected quoted string" },
+        .{ "Identity\n\"Shape\"", "expected directive" },
+        .{ "Identity\nActiveTransform Middle", "unknown ActiveTransform mode" },
+        .{ "Identity\nConcatTransform 1 0 0 0", "expected '[' for 4x4 matrix" },
+        .{ "Identity\nTransform [1 0 0 0 0 1 0 0 0 0 1 0 3 4 5 1 0]", "expected ']' after 16 matrix values" },
+        .{ "Identity\nTranslate \"1\" 2 3", "expected floating-point value" },
+        .{ "Identity\nTranslate 1 2", "premature end of file" },
+        .{ "Identity\nShape \"sphere\" \"\" 1", "missing type declaration" },
+        .{ "Identity\nShape \"sphere\" \"float \" 1", "missing name" },
+        .{ "Identity\nShape \"sphere\" \"integer n\" \"1\"", "expected 32-bit integer value" },
+        .{ "Identity\nShape \"sphere\" \"spectrum Kd\" true", "expected string or floating-point value for spectrum" },
+        .{ "Identity\nShape \"sphere\" \"bool b\" [true false 0]", "expected boolean value" },
+        .{ "Identity\nShape \"sphere\" \"string tag\" [\"a\" 1]", "expected string value" },
+        .{ "Identity\nShape \"sphere\" \"vector2 uv\" ]", "unexpected ']'" },
+        .{ "Identity\nShape \"sphere\" \"integer n\" [[1]]", "expected integer value" },
+        .{ "Identity\nShape \"sphere\" \"bool a\" []", "empty parameter array" },
+        .{ "Identity\nShape \"sphere\" \"string a\" []", "empty parameter array" },
+        .{ "Identity\nShape \"sphere\" \"integer a\" []", "empty integer parameter array" },
+        .{ "Identity\nShape \"sphere\" \"spectrum a\" []", "empty parameter array" },
+        .{ "Identity\nShape \"sphere\" \"float a\" [1", "premature EOF before closing ']'" },
+        .{ "Identity\nShape \"sphere", "premature EOF" },
+    };
+    for (cases) |case| {
+        var target = ParserTarget{};
+        var err: ParseError = .{};
+        try t.expect(!parseString(t.allocator, case[0], "broken.pbrt", &target, &err));
+        try t.expect(err.has_error);
+        try t.expectEqualStrings("broken.pbrt", err.filename());
+        try t.expectEqual(2, err.line);
+        if (std.mem.indexOf(u8, err.message(), case[1]) == null) {
+            std.debug.print("{s}: expected '{s}', got '{s}'\n", .{ case[0], case[1], err.message() });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "format preserves transforms, named objects, media and unexpanded file references" {
+    const src =
+        \\Option "integer seed" 17
+        \\Option "string rendercoordsys" "world"
+        \\ColorSpace "rec2020"
+        \\Accelerator "kdtree"
+        \\TransformTimes 0.25 0.75
+        \\ActiveTransform StartTime
+        \\Identity
+        \\Translate -1 0.5 2
+        \\ActiveTransform EndTime
+        \\Scale 2 3 -4
+        \\Rotate 60 0 1 0
+        \\ActiveTransform All
+        \\Transform [ 1 0 0 0 0 1 0 0 0 0 1 0 2 3 4 1 ]
+        \\ConcatTransform [ 2 0 0 0 0 2 0 0 0 0 2 0 0 0 0 1 ]
+        \\CoordinateSystem "named"
+        \\CoordSysTransform "named"
+        \\MakeNamedMedium "mist"
+        \\    "string type" [ "homogeneous" ]
+        \\
+        \\WorldBegin
+        \\
+        \\MediumInterface "mist" ""
+        \\Attribute "shape" "float alpha" [ 0.75 ]
+        \\MakeNamedMaterial "clay"
+        \\    "string type" [ "diffuse" ]
+        \\ObjectBegin "unit"
+        \\NamedMaterial "clay"
+        \\ReverseOrientation
+        \\Shape "sphere"
+        \\ObjectEnd
+        \\ObjectInstance "unit"
+        \\LightSource "point"
+        \\    "rgb I" [ 1 2 3 ]
+        \\Include "sub/a.pbrt"
+        \\Import "../other.pbrt"
+        \\
+    ;
+    var fmt = try FormatTarget.init(std.testing.allocator, .{ .capture_to_buf = true });
+    defer fmt.deinit();
+    var target: ParserTarget = undefined;
+    fmt.attach(&target);
+    var err: ParseError = .{};
+    try std.testing.expect(parseString(std.testing.allocator, src, "format.pbrt", &target, &err));
+    try std.testing.expectEqualStrings(src, fmt.output());
+}
+
+test "upgrading uber removes a zero specular lobe and retains roughness otherwise" {
+    const src =
+        \\Material "uber" "rgb Kd" [0.25 0.5 1] "rgb Ks" [0 0 0] "float roughness" 0.5 "rgb opacity" [1 1 1]
+        \\Material "uber" "rgb Ks" [0 0.125 0] "float roughness" 0.25
+    ;
+    const expected =
+        \\Material "diffuse"
+        \\    "rgb reflectance" [ 0.25 0.5 1 ]
+        \\Material "coateddiffuse"
+        \\    "float roughness" [ 0.25 ]
+        \\
+    ;
+    var fmt = try FormatTarget.init(std.testing.allocator, .{ .upgrade = true, .capture_to_buf = true });
+    defer fmt.deinit();
+    var target: ParserTarget = undefined;
+    fmt.attach(&target);
+    var err: ParseError = .{};
+    try std.testing.expect(parseString(std.testing.allocator, src, "upgrade.pbrt", &target, &err));
+    try std.testing.expectEqualStrings(expected, fmt.output());
+}

@@ -2424,10 +2424,257 @@ static void test_iss90_simd_optics(void) {
                 sq[2] == PBRT_F(0.5) && sq[3] == PBRT_F(3.0));
 }
 
+static void test_pcg_reference_and_signed_advance(void) {
+    // PCG32 reference stream for seed 42 and sequence 54.
+    const u32 draws[] = { 0xa15c02b7, 0x7b47f409, 0xba1d3330, 0x83d2f293, 0xbfa4784b, 0xcbed606e };
+    PbrtRNG rng = pbrt_rng_make(54, 42);
+    for (usize i = 0; i < ARRAY_LEN(draws); ++i)
+        EXPECT_EQ_I64(pbrt_rng_u32(&rng), draws[i]);
+    pbrt_rng_advance(&rng, -6);
+    EXPECT_TRUE(pbrt_rng_f32(&rng) == (f32)draws[0] * 0x1p-32f);
+    EXPECT_TRUE(pbrt_rng_f64(&rng) == (f64)0x7b47f409ba1d3330ull * 0x1p-64);
+    pbrt_rng_set_sequence(&rng, 54, 42);
+    EXPECT_EQ_I64(pbrt_rng_u32_bounded(&rng, 1), 0);
+    // This bound rejects draw 1 and accepts draw 2.
+    EXPECT_EQ_I64(pbrt_rng_u32_bounded(&rng, 0x80000001u), draws[2] - 0x80000001u);
+    pbrt_rng_advance(&rng, 0x100000003ll);
+    pbrt_rng_advance(&rng, -0x100000003ll);
+    EXPECT_EQ_I64(pbrt_rng_u32(&rng), draws[3]);
+    const u64 pair[] = { 0x100000000ull, 0x0706050403020100ull };
+    EXPECT_TRUE(pbrt_hash_u64(pair[0], pair[1]) == pbrt_murmur_hash64a(pair, sizeof(pair), 0));
+    EXPECT_TRUE(pbrt_hash_u64(pair[0], pair[1]) != pbrt_hash_u64(pair[1], pair[0]));
+    EXPECT_TRUE(pbrt_reverse_bits64(0x8000000100000002ull) == 0x4000000080000001ull);
+    EXPECT_TRUE(!pbrt_is_pow2(0) && !pbrt_is_pow2(3) && pbrt_is_pow2(0x80000000u));
+}
+
+static void test_bounds_intersection_and_interpolation(void) {
+    Bounds2i a = bounds2i_make(pt2i(5, -1), pt2i(-3, 7));
+    Bounds2i b = bounds2i_make(pt2i(1, 2), pt2i(9, 8));
+    EXPECT_EQ_I64(bounds2i_area(a), 64);
+    EXPECT_EQ_I64(bounds2i_area(bounds2i_intersect(a, b)), 20);
+    EXPECT_EQ_I64(bounds2i_area(bounds2i_intersect(a, bounds2i_empty())), 0);
+    Bounds3f box = bounds3f_make(vec3(6, -1, 4), vec3(-2, 3, 0));
+    Bounds3f face = bounds3f_make(vec3(6, 1, 2), vec3(7, 4, 3));
+    EXPECT_TRUE(bounds3f_overlaps(box, face));
+    Bounds3f overlap = bounds3f_intersect(box, face);
+    EXPECT_TRUE(overlap.pmin.x == 6 && overlap.pmax.x == 6);
+    EXPECT_TRUE(overlap.pmin.y == 1 && overlap.pmax.y == 3);
+    EXPECT_TRUE(overlap.pmin.z == 2 && overlap.pmax.z == 3);
+    face.pmin.x = pbrt_next_float_up(6);
+    EXPECT_TRUE(!bounds3f_overlaps(box, face));
+    Vec3f p = bounds3f_lerp(box, vec3(0.25, 0.5, 0.75));
+    EXPECT_TRUE(p.x == 0 && p.y == 1 && p.z == 3);
+    Vec3f t = bounds3f_offset(box, p);
+    EXPECT_TRUE(t.x == 0.25 && t.y == 0.5 && t.z == 0.75);
+}
+
+static void test_vector_products_and_frames(void) {
+    Vec2f p = vec2(-3, 4);
+    Vec2f squared = v2_mul(p, v2_neg(p));
+    EXPECT_TRUE(squared.x == -9 && squared.y == -16 && v2_dot(p, v2_abs(p)) == 7);
+    Vec3f a = vec3(0, -3, 4);
+    Vec3f w = v3_norm_y_first(a);
+    EXPECT_NEAR_F64(v3_dot_y_first(a, w), 5, 1e-6);
+    EXPECT_TRUE(v3_min_comp(v3_mul(a, vec3(1, 2, 3))) == -6);
+    EXPECT_NEAR_F64(pbrt_tan_theta(w), 0.75, 1e-6);
+    EXPECT_NEAR_F64(pbrt_sin2_phi(w), 1, 1e-6);
+    EXPECT_TRUE(pbrt_cos2_phi(w) == 0);
+    Vec4f q = vec4(-2, 3, 4, 1);
+    Vec4f r = v4_sub(v4_scale(q, 3), v4_add(q, q));
+    EXPECT_TRUE(v4_dot(r, q) == 30 && r.w == 1);
+    Mat3 m = { .m = { {1, 2, 3}, {4, 5, 6}, {7, 8, 9} } };
+    Vec3f prod = mat3_mul_vec(mat3_transpose(m), a);
+    EXPECT_TRUE(prod.x == 16 && prod.y == 17 && prod.z == 18);
+    Frame f = frame_identity();
+    Vec3f back = frame_from_local(f, frame_to_local(f, a));
+    EXPECT_TRUE(back.x == 0 && back.y == -3 && back.z == 4);
+}
+
+static void test_axis_rotation_inverse(void) {
+    const Transform rotation[] = { xf_rotate_x(90), xf_rotate_y(90), xf_rotate_z(90) };
+    const Vec3f basis[] = { {1, 0, 0}, {0, 1, 0}, {0, 0, 1} };
+    for (usize i = 0; i < 3; ++i) {
+        Vec3f src = basis[(i + 1) % 3], dst = basis[(i + 2) % 3];
+        Vec3f result = xf_vec(&rotation[i], src);
+        EXPECT_NEAR_F64(v3_len(v3_sub(result, dst)), 0, 1e-6);
+        EXPECT_NEAR_F64(v3_len(v3_sub(xf_inv_vec(&rotation[i], dst), src)), 0, 1e-6);
+    }
+}
+
+static void test_interval_duplicates_and_compensation(void) {
+    f32 xs[41];
+    for (int i = 0; i < 41; ++i) xs[i] = (f32)(i / 2);
+    for (int i = -1; i <= 21; ++i) {
+        usize expected = (usize)i32_clamp(2 * i + 1, 0, 39);
+        EXPECT_EQ_I64(pbrt_find_interval_f32(41, xs, (f32)i), expected);
+    }
+    EXPECT_TRUE(pbrt_safe_div(3, 0) == 0 && pbrt_safe_div(3, 2) == 1.5);
+    EXPECT_TRUE(pbrt_poly2(-2, 1, 2, 3) == 9);
+    EXPECT_TRUE(pbrt_diff_of_products_d(1 + 0x1p-52, 1 - 0x1p-52, 1, 1) == -0x1p-104);
+    EXPECT_TRUE(pbrt_i0(0) == 1 && pbrt_log_i0(0) == 0);
+    EXPECT_NEAR_F64(pbrt_i0(-2), 2.279585302336067, 5e-7);
+    EXPECT_NEAR_F64(pbrt_log_i0(2), 0.823993541482956, 5e-7);
+    // Above 12, pbrt switches to the asymptotic expansion.
+    EXPECT_NEAR_F64(pbrt_log_i0(16), 13.698673355675437, 1e-6);
+}
+
+static void test_spectrum_clamping_and_lane_math(void) {
+    const Float knots[] = { 420, 0.25, 500, 1, 700, 0.5 };
+    EXPECT_TRUE(pbrt_eval_pairs_clamped(knots, 6, 360) == 0.25);
+    EXPECT_TRUE(pbrt_eval_pairs_clamped(knots, 6, 460) == 0.625);
+    EXPECT_TRUE(pbrt_eval_pairs_clamped(knots, 6, 500) == 1);
+    EXPECT_TRUE(pbrt_eval_pairs_clamped(knots, 6, 550) == 0.875);
+    EXPECT_TRUE(pbrt_eval_pairs_clamped(knots, 6, 830) == 0.5);
+    SampledSpectrum v = { -2, 0, 1, -4 };
+    EXPECT_TRUE(spec_min_comp(v) == -4);
+    SampledSpectrum e = spec_exp(v);
+    SampledSpectrum ratio = spec_safe_div(e, (SampledSpectrum){ 0, 2, 1, -2 });
+    EXPECT_TRUE(ratio[0] == 0 && ratio[1] == 0.5);
+    EXPECT_NEAR_F64(ratio[2], 2.718281828459045, 3e-7);
+    EXPECT_NEAR_F64(ratio[3], -0.00915781944436709, 2e-9);
+}
+
+static void test_srgb_transfer_and_byte_round_trip(void) {
+    EXPECT_NEAR_F64(pbrt_linear_to_srgb(0.001), 0.01292, 1e-8);
+    EXPECT_NEAR_F64(pbrt_srgb_to_linear(0.5), 0.21404114048223255, 5e-8);
+    EXPECT_NEAR_F64(pbrt_linear_to_srgb(0.5), 0.73535698305244945, 1e-7);
+    for (int i = 0; i <= 255; ++i) {
+        Float v = (Float)i / 255;
+        EXPECT_NEAR_F64(pbrt_linear_to_srgb(pbrt_srgb_to_linear(v)), v, 2e-7);
+        EXPECT_EQ_I64(pbrt_linear_to_srgb8(pbrt_srgb8_to_linear((u8)i)), i);
+    }
+}
+
+static void test_cie_sensor_and_white_balance(void) {
+    /* Product of v4's rounded Bradford matrices, computed in decimal for equal whites. */
+    const Mat3 equal = {{
+        { PBRT_F(0.9999999058), PBRT_F(4.407e-7), PBRT_F(3.528e-7) },
+        { -PBRT_F(3.882e-8), PBRT_F(0.9999994648), PBRT_F(4.52e-9) },
+        { PBRT_F(3.2174e-8), -PBRT_F(5.6724e-8), PBRT_F(1.000000311684) },
+    }};
+    const double tol = sizeof(Float) == 4 ? 1e-6 : 1e-13;
+    Mat3 d65_to_d50 = pbrt_white_balance_mat(vec2(PBRT_F(0.3127), PBRT_F(0.3290)),
+                                             vec2(PBRT_F(0.34567), PBRT_F(0.35850)));
+    Vec3f adapted = mat3_mul_vec(d65_to_d50, vec3(0.25, 0.75, 1.5));
+    EXPECT_NEAR_F64(adapted.x, 0.20389564085639972, tol);
+    EXPECT_NEAR_F64(adapted.y, 0.7246577644621902, tol);
+    EXPECT_NEAR_F64(adapted.z, 1.1369061606280064, tol);
+    for (i32 i = 0; i < 4; ++i) {
+        const RGBColorSpace *cs = pbrt_colorspace_get((PbrtColorSpaceId)i);
+        PixelSensor sensor;
+        EXPECT_TRUE(pbrt_pixel_sensor_init(&sensor, "cie1931", cs, 0, 1));
+        Mat3 wb = pbrt_white_balance_rgb(cs->w, cs);
+        Vec3f rgb = vec3(0.125, 0.75, 1.5);
+        Vec3f xyz = mat3_mul_vec(cs->xyz_from_rgb, rgb);
+        Vec3f result = pbrt_pixel_sensor_to_output_rgb(&sensor, cs, xyz);
+        EXPECT_NEAR_F64(v3_len(v3_sub(result, rgb)), 0, 1e-6);
+        Vec3f ref = mat3_mul_vec(cs->rgb_from_xyz, mat3_mul_vec(equal, xyz));
+        EXPECT_NEAR_F64(v3_len(v3_sub(mat3_mul_vec(wb, rgb), ref)), 0, tol);
+    }
+}
+
+static void test_permutation_element_valid(void) {
+    for (u32 n = 1; n < 1024; ++n) {
+        for (u32 seed = 1; seed <= 10; ++seed) {
+            bool seen[1024] = {};
+            u32 key = (u32)pbrt_mix_bits(seed);
+            for (u32 i = 0; i < n; ++i) {
+                i32 j = pbrt_permutation_element(i, n, key);
+                EXPECT_TRUE(j >= 0 && (u32)j < n);
+                if (j < 0 || (u32)j >= n) return;
+                EXPECT_TRUE(!seen[j]);
+                seen[j] = true;
+            }
+        }
+    }
+}
+
+static void test_permutation_element_uniform(void) {
+    const u32 lengths[] = {3, 5, 9};
+    for (i32 k = 0; k < 3; ++k) {
+        u32 n = lengths[k], count[9][9] = {};
+        for (u32 seed = 0; seed < 60000 * n; ++seed) {
+            u32 key = (u32)pbrt_mix_bits(seed);
+            for (u32 i = 0; i < n; ++i) {
+                i32 j = pbrt_permutation_element(i, n, key);
+                EXPECT_TRUE(j >= 0 && (u32)j < n);
+                if (j < 0 || (u32)j >= n) return;
+                ++count[i][j];
+            }
+        }
+        /* Each input visits each output within 3% of its expected count. */
+        for (u32 i = 0; i < n; ++i)
+            for (u32 j = 0; j < n; ++j)
+                EXPECT_NEAR_F64(count[i][j], 60000, 1800);
+    }
+}
+
+static void test_bilinear_grid_and_zero_edges(void) {
+    const Float weights[][4] = {{0, 0, 0, 0}, {0, 0, 1, 1}, {0, 1, 0, 0},
+                                {1, 1, 1, 1}, {11, 0.25, 1, 20}};
+    const double tol = sizeof(Float) == 4 ? 1e-6 : 1e-13;
+    Vec2f edge = pbrt_sample_bilinear(vec2(0.375, 0), weights[1]);
+    EXPECT_TRUE(edge.x == 0.375 && edge.y == 0);
+    for (i32 k = 0; k < 5; ++k) {
+        const Float *w = weights[k];
+        double mass = 0, marginal = 0;
+        for (i32 y = 0; y < 32; ++y) {
+            Float v = ((Float)y + PBRT_F(0.5)) / 32;
+            marginal += pbrt_linear_pdf(v, w[0] + w[1], w[2] + w[3]);
+            for (i32 x = 0; x < 32; ++x) {
+                Vec2f u = vec2(((Float)x + PBRT_F(0.5)) / 32, v);
+                Vec2f p = pbrt_sample_bilinear(u, w);
+                Vec2f back = pbrt_invert_bilinear_sample(p, w);
+                EXPECT_NEAR_F64(back.x, u.x, tol);
+                EXPECT_NEAR_F64(back.y, u.y, tol);
+                Float f = pbrt_bilinear_pdf(u, w);
+                Float g = pbrt_linear_pdf(u.x, 2, 3);
+                mass += f;
+                EXPECT_NEAR_F64(pbrt_balance_heuristic(2, f, 3, g) + pbrt_balance_heuristic(3, g, 2, f), 1, tol);
+                EXPECT_NEAR_F64(pbrt_power_heuristic(2, f, 3, g) + pbrt_power_heuristic(3, g, 2, f), 1, tol);
+            }
+        }
+        EXPECT_NEAR_F64(marginal / 32, 1, tol);
+        EXPECT_NEAR_F64(mass / 1024, 1, tol);
+        EXPECT_TRUE(pbrt_bilinear_pdf(vec2(0, -0.5), w) == 0);
+    }
+}
+
+static void test_continuous_pdf_integrals(void) {
+    const Float scales[] = {0.25, 1, 4};
+    for (i32 k = 0; k < 3; ++k) {
+        Float s = scales[k];
+        double exp_mass = 0, trimmed_mass = 0;
+        for (i32 i = 0; i < 2048; ++i) {
+            Float u = ((Float)i + PBRT_F(0.5)) / 2048;
+            exp_mass += pbrt_exponential_pdf(4 * u, s);
+            trimmed_mass += pbrt_trimmed_logistic_pdf(5 * u - 2, s, -2, 3);
+            Float q = pbrt_sample_trimmed_logistic(u, s, -2, 3);
+            EXPECT_TRUE(q >= -2 && q <= 3);
+            EXPECT_NEAR_F64(pbrt_logistic_pdf(q, s), pbrt_logistic_pdf(-q, s), 0);
+        }
+        /* Midpoint rule on [0,4] and [-2,3], respectively. */
+        EXPECT_NEAR_F64(exp_mass * 4 / 2048, 1 - c_exp(-4 * (double)s), 3e-6);
+        EXPECT_NEAR_F64(trimmed_mass * 5 / 2048, 1, 3e-6);
+    }
+}
+
 int c_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     c_printf("=== P2-A Core Optics Unit & Parity Test Suite ===\n");
+    TEST_RUN(permutation_element_valid);
+    TEST_RUN(permutation_element_uniform);
+    TEST_RUN(bilinear_grid_and_zero_edges);
+    TEST_RUN(continuous_pdf_integrals);
+    TEST_RUN(pcg_reference_and_signed_advance);
+    TEST_RUN(bounds_intersection_and_interpolation);
+    TEST_RUN(vector_products_and_frames);
+    TEST_RUN(axis_rotation_inverse);
+    TEST_RUN(interval_duplicates_and_compensation);
+    TEST_RUN(spectrum_clamping_and_lane_math);
+    TEST_RUN(srgb_transfer_and_byte_round_trip);
+    TEST_RUN(cie_sensor_and_white_balance);
 #ifdef PBRT_FLOAT_AS_DOUBLE
     TEST_RUN(binary64_kernels);
 #endif

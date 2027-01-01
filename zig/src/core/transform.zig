@@ -812,3 +812,15 @@ test "instance ray projection keeps the parameter across extreme scales" {
         try std.testing.expectEqual(normal.o.z, hit.o.z * s);
     }
 }
+
+test "right-handed quarter turns and their inverses permute the axes" {
+    const t = std.testing;
+    const rotations = [_]Transform{ Transform.rotateX(90), Transform.rotateY(90), Transform.rotateZ(90) };
+    const basis = [_]Vec3{ Vec3.init(1, 0, 0), Vec3.init(0, 1, 0), Vec3.init(0, 0, 1) };
+    for (&rotations, 0..) |*rotation, i| {
+        const src = basis[(i + 1) % 3];
+        const dst = basis[(i + 2) % 3];
+        try t.expectApproxEqAbs(@as(Float, 0), rotation.applyVec(src).sub(dst).len(), 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 0), rotation.applyInvVec(dst).sub(src).len(), 1e-6);
+    }
+}

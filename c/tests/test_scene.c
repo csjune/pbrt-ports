@@ -9,6 +9,7 @@
  *      medium/Ptex/instancing verification, timings, clean destroy).
  */
 #include "scene/scene.h"
+#include "nanovdb_fixture.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
 #include "sys/mem.h"
@@ -2262,6 +2263,198 @@ static void test_unknown_color_space_preserves_selection(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_named_coordinate_system_scopes(void) {
+    // Grow the name table, replace n1, then look up a name from before the rehash.
+    const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+        "WorldBegin\n"
+        "AttributeEnd\n"
+        "Translate 2 0 0\n"
+        "CoordinateSystem \"anchor\"\n"
+        "CoordinateSystem \"n1\"\n"
+        "CoordinateSystem \"n2\"\n"
+        "CoordinateSystem \"n3\"\n"
+        "CoordinateSystem \"n4\"\n"
+        "CoordinateSystem \"n5\"\n"
+        "CoordinateSystem \"n6\"\n"
+        "CoordinateSystem \"n7\"\n"
+        "CoordinateSystem \"n8\"\n"
+        "Translate 3 0 0\n"
+        "CoordinateSystem \"n1\"\n"
+        "TransformBegin\n"
+        "  CoordSysTransform \"anchor\"\n"
+        "  CoordSysTransform \"missing\"\n"
+        "  Shape \"sphere\" \"float radius\" 0.5\n"
+        "TransformEnd\n"
+        "Shape \"sphere\" \"float radius\" 0.25\n"
+        "Identity\n"
+        "CoordSysTransform \"n1\"\n"
+        "Translate 0 3 0\n"
+        "Shape \"sphere\" \"float radius\" 0.5\n";
+    PbrtScene scene = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "coords.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(scene.n_shapes, 3);
+    const struct { Float x, y, t; } probes[] = { {2, 0, 4.5}, {5, 0, 4.75}, {5, 3, 4.5} };
+    for (usize i = 0; i < ARRAY_LEN(probes); ++i) {
+        Ray ray = ray_make(vec3(probes[i].x, probes[i].y, -5), vec3(0, 0, 1), 0, -1);
+        SurfaceInteraction si;
+        Float t = 0;
+        EXPECT_TRUE(pbrt_scene_intersect(&scene, ray, 10, 0, &si, &t));
+        EXPECT_NEAR_F64(t, probes[i].t, 1e-6);
+    }
+    Ray miss = ray_make(vec3(2, 3, -5), vec3(0, 0, 1), 0, -1);
+    EXPECT_TRUE(!pbrt_scene_intersect_p(&scene, miss, 10, 0));
+    pbrt_scene_destroy(&scene);
+}
+
+static void test_curve_batches_preserve_materials(void) {
+    const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+        "WorldBegin\n"
+        "MakeNamedMaterial \"a\" \"string type\" \"diffuse\"\n"
+        "MakeNamedMaterial \"b\" \"string type\" \"dielectric\"\n"
+        "Scale 10 1 1\n"
+        "NamedMaterial \"a\"\n"
+        "Shape \"curve\" \"string type\" \"cylinder\" \"float width\" 1 \"point3 P\" [0 -2 0 0 -1 0 0 1 0 0 2 0]\n"
+        "NamedMaterial \"a\"\n"
+        "Shape \"curve\" \"string type\" \"cylinder\" \"float width\" 1 \"point3 P\" [2 -2 0 2 -1 0 2 1 0 2 2 0]\n"
+        "NamedMaterial \"b\"\n"
+        "Shape \"curve\" \"string type\" \"cylinder\" \"float width\" 1 \"point3 P\" [4 -2 0 4 -1 0 4 1 0 4 2 0]\n";
+    PbrtScene scene = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "curves.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(scene.n_shapes, 2);
+    for (int i = 0; i < 3; ++i) {
+        Ray r = ray_make(vec3(20 * i + 3, 0, -5), vec3(0, 0, 1), 0, -1);
+        SurfaceInteraction si;
+        Float t;
+        bool hit = pbrt_scene_intersect(&scene, r, 10, 0, &si, &t);
+        EXPECT_TRUE(hit);
+        if (hit) {
+            const PbrtMaterial *mat = pbrt_mat_store_get(&scene.materials, si.material_id);
+            EXPECT_TRUE(mat && mat->kind == (i < 2 ? PBRT_MAT_DIFFUSE : PBRT_MAT_DIELECTRIC));
+        }
+        r.o.x += 3;
+        EXPECT_TRUE(!pbrt_scene_intersect_p(&scene, r, 10, 0));
+    }
+    pbrt_scene_destroy(&scene);
+}
+
+static void test_shared_texture_and_measured_assets(void) {
+    const char src[] =
+        "Option \"disabletexturefiltering\" true\n"
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+        "WorldBegin\n"
+        "Texture \"a\" \"float\" \"ptex\" \"string filename\" \"../ll/tests/data/test.ptx\"\n"
+        "Texture \"b\" \"spectrum\" \"ptex\" \"string filename\" \"../ll/tests/data/test.ptx\"\n"
+        "Texture \"pt\" \"spectrum\" \"imagemap\" \"string filename\" \"../ll/tests/data/tex8.png\" \"string filter\" \"point\"\n"
+        "Texture \"pt2\" \"float\" \"imagemap\" \"string filename\" \"../ll/tests/data/tex8.png\" \"string filter\" \"point\"\n"
+        "Material \"measured\" \"string filename\" \"../ll/tests/data/measured.bsdf\"\n"
+        "Shape \"sphere\"\n"
+        "Translate 3 0 0\n"
+        "Material \"measured\" \"string filename\" \"../ll/tests/data/measured.bsdf\"\n"
+        "Shape \"sphere\"\n";
+    PbrtScene scene = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "assets.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(scene.textures.n_ptexs, 1);
+    EXPECT_EQ_I64(scene.textures.n_mipmaps, 1);
+    if (scene.textures.n_mipmaps == 1)
+        EXPECT_EQ_I64(scene.textures.mipmaps[0].filter_mode, PBRT_FILTER_POINT);
+    const MeasuredBxDFData *data = nullptr;
+    i32 measured = 0, owners = 0;
+    for (i32 i = 0; i < scene.materials.n_materials; ++i) {
+        const PbrtMaterial *mat = &scene.materials.materials[i];
+        if (mat->kind != PBRT_MAT_MEASURED) continue;
+        if (measured == 0) data = mat->measured.data;
+        EXPECT_TRUE(data && mat->measured.data == data);
+        owners += mat->measured.owns_data;
+        ++measured;
+    }
+    EXPECT_EQ_I64(measured, 2);
+    EXPECT_EQ_I64(owners, 1);
+    pbrt_scene_destroy(&scene);
+}
+
+static void test_shared_nanovdb_density(void) {
+    const char *name = sizeof(Float) == 4 ? "scene-grid32.nvdb" : "scene-grid64.nvdb";
+    char path[128], src[640];
+    test_tmp_path(path, sizeof(path), name);
+    usize size = 0;
+    u8 *raw = make_synth_nvdb_grid(1, 0, 1, 6, 3, &size);
+    memcpy(raw + 40, "density", 8);
+    bool written = sys_write_entire_file(path, raw, size);
+    sys_free(raw);
+    EXPECT_TRUE(written);
+    if (!written) return;
+    c_snprintf(src, sizeof(src),
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\n"
+        "MakeNamedMedium \"a\" \"string type\" \"nanovdb\" \"string filename\" \"%s\"\n"
+        "MakeNamedMedium \"b\" \"string type\" \"nanovdb\" \"string filename\" \"%s\" \"float scale\" 2\n",
+        path, path);
+    PbrtScene scene = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "grids.pbrt", &opts, &scene, &err);
+    sys_unlink(path);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(scene.n_owned_nvdb_grids, 1);
+    EXPECT_EQ_I64(scene.media.count, 2);
+    if (scene.n_owned_nvdb_grids == 1) {
+        CNanoVdbAccessor acc;
+        c_nanovdb_accessor_init(&acc, scene.owned_nvdb_grids[0]);
+        const Float p[] = { 1.5, 3, 4.5 }; // Index (1,2,3) in the half-scale translated map.
+        EXPECT_NEAR_F64(c_nanovdb_sample_world_acc(&acc, p), 6, 0);
+        EXPECT_NEAR_F64(c_nanovdb_sample_world_acc(&acc, (Float[]){1.75, 3, 4.5}), 3, 0);
+    }
+    const SampledWavelengths swl = pbrt_swl_sample_visible(0.5);
+    for (i32 i = 0; i < scene.media.count; ++i) {
+        const PbrtMedium *medium = &scene.media.items[i];
+        EXPECT_TRUE(!pbrt_medium_is_emissive(medium));
+        PbrtMediumProps props = pbrt_medium_sample_point(medium, vec3(1.5, 3, 4.5), &swl);
+        for (int j = 0; j < 4; ++j) {
+            EXPECT_NEAR_F64(props.sigma_a[j], 6 * (i + 1), 1e-6);
+            EXPECT_NEAR_F64(props.sigma_s[j], 6 * (i + 1), 1e-6);
+        }
+    }
+    pbrt_scene_destroy(&scene);
+}
+
+static void test_function_integrator_diagnostics(void) {
+    const struct { const char *sampler, *function, *message; } cases[] = {
+        { "halton", "invalid-function", "invalid-function: function for FunctionIntegrator unknown" },
+        { "sobol", "step", "paddedsobol" }
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        char src[320];
+        c_snprintf(src, sizeof(src),
+            "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nSampler \"%s\"\n"
+            "  Integrator \"function\" \"string function\" \"%s\"\nWorldBegin\n",
+            cases[i].sampler, cases[i].function);
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        PbrtParseError err = {};
+        EXPECT_TRUE(!pbrt_scene_build_string(src, strlen(src), "func.pbrt", &opts, &scene, &err));
+        EXPECT_TRUE(err.has_error && c_strstr(err.message, cases[i].message));
+        EXPECT_TRUE(err.loc.filename && c_streq(err.loc.filename, "func.pbrt"));
+        EXPECT_EQ_I64(err.loc.line, 3);
+        EXPECT_EQ_I64(err.loc.column, 3);
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
@@ -2270,6 +2463,11 @@ int c_main(int argc, char **argv) {
 
     if (!filter || c_streq(filter, "synth")) {
         TEST_RUN(unknown_color_space_preserves_selection);
+        TEST_RUN(named_coordinate_system_scopes);
+        TEST_RUN(curve_batches_preserve_materials);
+        TEST_RUN(shared_texture_and_measured_assets);
+        TEST_RUN(shared_nanovdb_density);
+        TEST_RUN(function_integrator_diagnostics);
         TEST_RUN(synthetic_cornell_and_queries);
         TEST_RUN(area_light_zero_alpha);
         TEST_RUN(bilinear_emission_distribution);

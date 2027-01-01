@@ -1065,3 +1065,29 @@ test "tga and hdr in-memory decode" {
     try std.testing.expectEqual(@as(f32, 1.0), tga_rle.pixels_f32.?[2]);
     try std.testing.expectEqual(@as(f32, 1.0), tga_rle.pixels_f32.?[5]);
 }
+
+test "QOI opcode sequence wraps byte differences and leaves alpha linear under gamma" {
+    const t = std.testing;
+    // RGBA, DIFF, LUMA, RGB, two repeated pixels and INDEX.
+    const data = [_]u8{
+        'q', 'o', 'i', 'f', 0, 0, 0, 7, 0, 0, 0, 1, 4, 1,
+        0xff, 255, 0, 128, 64, 0x76, 0xa3, 0x94, 0xfe, 10, 20, 30, 0xc1, 61,
+        0, 0, 0, 0, 0, 0, 0, 1,
+    };
+    const expected = [_][4]u8{
+        .{ 255, 0, 128, 64 }, .{ 0, 255, 128, 64 }, .{ 4, 2, 127, 64 }, .{ 10, 20, 30, 64 },
+        .{ 10, 20, 30, 64 }, .{ 10, 20, 30, 64 }, .{ 255, 0, 128, 64 },
+    };
+    for ([_]bool{ false, true }) |gamma| {
+        var img = if (gamma) try readQoiMemGamma(t.allocator, &data, .gamma, 2) else try readQoiMem(t.allocator, &data, .auto);
+        defer img.deinit(t.allocator);
+        try t.expect(img.width == 7 and img.height == 1 and img.n_channels == 4 and img.has_alpha);
+        for (expected, 0..) |pixel, i| {
+            for (pixel, 0..) |byte, c| {
+                const x = @as(f32, @floatFromInt(byte)) / 255;
+                try t.expectApproxEqAbs(if (gamma and c < 3) x * x else x, img.pixels_f32.?[4 * i + c], 1e-7);
+            }
+        }
+    }
+    try t.expectError(error.InvalidQoi, readQoiMem(t.allocator, data[0 .. data.len - 1], .auto));
+}

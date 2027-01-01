@@ -1,5 +1,6 @@
 // c/tests/test_parser.c — Zero-CRT C23 unit & 19-scene production smoke tests for PBRT lexer/parser.
 #include "codec/codec.h"
+#include "scene/number.h"
 #include "scene/parser.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
@@ -1061,6 +1062,177 @@ static void test_iss33_worldend_and_include_error_loc(void) {
     (void)sys_rmdir(dir);
 }
 
+static void test_lexer_lookahead_and_empty_input(void) {
+    PbrtParseError err = {};
+    PbrtLexer lex;
+    const char src[] = "# ignored\n  \"a\\tb\" [ ]";
+    EXPECT_TRUE(pbrt_lexer_init_memory(&lex, src, sizeof(src) - 1, "look.pbrt", &err));
+    for (int i = 0; i < 2; ++i) {
+        PbrtToken t = pbrt_lexer_peek(&lex);
+        EXPECT_TRUE(pbrt_tok_eq(t, "a\tb"));
+        EXPECT_EQ_I64(t.loc.line, 2);
+        EXPECT_EQ_I64(t.loc.column, 3);
+    }
+    PbrtToken saved = pbrt_lexer_next(&lex);
+    EXPECT_EQ_I64(saved.kind, PBRT_TOK_STRING);
+    pbrt_lexer_unget(&lex, saved);
+    EXPECT_TRUE(pbrt_tok_eq(pbrt_lexer_next(&lex), "a\tb"));
+    EXPECT_EQ_I64(pbrt_lexer_next(&lex).kind, PBRT_TOK_LBRACK);
+    EXPECT_EQ_I64(pbrt_lexer_next(&lex).kind, PBRT_TOK_RBRACK);
+    EXPECT_EQ_I64(pbrt_lexer_peek(&lex).kind, PBRT_TOK_EOF);
+    EXPECT_EQ_I64(pbrt_lexer_next(&lex).kind, PBRT_TOK_EOF);
+    pbrt_lexer_close(&lex);
+
+    CountStats stats;
+    PbrtParserTarget target;
+    init_counting_target(&target, &stats);
+    EXPECT_TRUE(pbrt_parse_string("", 0, "empty.pbrt", &target, &err));
+    EXPECT_EQ_I64(stats.end_of_files, 1);
+    EXPECT_EQ_I64(stats.directives, 0);
+}
+
+static void test_cli_hex_float_and_range(void) {
+    Float value;
+    f64 decimal;
+    const char *hex = "-0x1.8p+3";
+    EXPECT_TRUE(pbrt_parse_cli_float(hex, strlen(hex), &value));
+    EXPECT_TRUE(value == -12);
+    EXPECT_TRUE(!pbrt_lex_parse_f64(hex, strlen(hex), &decimal));
+    const char *bad[] = { "0x", "0x1p", "0x1.2.3", "0x1p9999", "1e9999", "NaN", "123junk" };
+    for (usize i = 0; i < ARRAY_LEN(bad); ++i)
+        EXPECT_TRUE(!pbrt_parse_cli_float(bad[i], strlen(bad[i]), &value));
+}
+
+static void capture_vector2s(void *user, const char *name, const PbrtParamList *pl, PbrtFileLoc loc) {
+    (void)name;
+    (void)loc;
+    ++*(int *)user;
+    u32 n = 0;
+    const Vec2f *v = pbrt_param_get_vector2s(pl, "du", &n);
+    EXPECT_EQ_I64(n, 2);
+    EXPECT_TRUE(v && n == 2 && v[0].x == -1 && v[0].y == 0.5 && v[1].x == 4 && v[1].y == 2);
+    EXPECT_TRUE(!pbrt_param_get_vector2s(pl, "point", &n));
+    EXPECT_TRUE(!pbrt_param_get_vector2s(pl, "odd", &n));
+}
+
+static void test_vector2_typed_pairs(void) {
+    const char src[] = "Shape \"sphere\" \"vector2 du\" [-1 .5 4 2] "
+                       "\"point2 point\" [1 2] \"vector2 odd\" [1 2 3]";
+    int calls = 0;
+    PbrtParserTarget target = { .user = &calls, .on_shape = capture_vector2s };
+    PbrtParseError err = {};
+    EXPECT_TRUE(pbrt_parse_string(src, sizeof(src) - 1, "pairs.pbrt", &target, &err));
+    EXPECT_EQ_I64(calls, 1);
+}
+
+static void test_directive_diagnostics(void) {
+    static const struct { const char *src, *message; } cases[] = {
+        { "Identity\nShape sphere", "expected quoted string" },
+        { "Identity\n\"Shape\"", "expected directive" },
+        { "Identity\nActiveTransform Middle", "unknown ActiveTransform mode" },
+        { "Identity\nConcatTransform 1 0 0 0", "expected '[' for 4x4 matrix" },
+        { "Identity\nTransform [1 0 0 0 0 1 0 0 0 0 1 0 3 4 5 1 0]", "expected ']' after 16 matrix values" },
+        { "Identity\nTranslate \"1\" 2 3", "expected floating-point value" },
+        { "Identity\nTranslate 1 2", "premature end of file" },
+        { "Identity\nShape \"sphere\" \"\" 1", "missing type declaration" },
+        { "Identity\nShape \"sphere\" \"float \" 1", "missing name" },
+        { "Identity\nShape \"sphere\" \"integer n\" \"1\"", "expected 32-bit integer value" },
+        { "Identity\nShape \"sphere\" \"spectrum Kd\" true", "expected string or floating-point value for spectrum" },
+        { "Identity\nShape \"sphere\" \"bool b\" [true false 0]", "expected boolean value" },
+        { "Identity\nShape \"sphere\" \"string tag\" [\"a\" 1]", "expected string value" },
+        { "Identity\nShape \"sphere\" \"vector2 uv\" ]", "unexpected ']'" },
+        { "Identity\nShape \"sphere\" \"integer n\" [[1]]", "expected integer value" },
+        { "Identity\nShape \"sphere\" \"bool a\" []", "empty parameter array" },
+        { "Identity\nShape \"sphere\" \"string a\" []", "empty parameter array" },
+        { "Identity\nShape \"sphere\" \"integer a\" []", "empty integer parameter array" },
+        { "Identity\nShape \"sphere\" \"spectrum a\" []", "empty parameter array" },
+        { "Identity\nShape \"sphere\" \"float a\" [1", "premature EOF before closing ']'" },
+        { "Identity\nShape \"sphere", "premature EOF" },
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        PbrtParseError err = {};
+        PbrtParserTarget target = {};
+        const char *src = cases[i].src;
+        EXPECT_TRUE(!pbrt_parse_string(src, strlen(src), "broken.pbrt", &target, &err));
+        EXPECT_TRUE(err.has_error && c_streq(err.loc.filename, "broken.pbrt"));
+        EXPECT_EQ_I64(err.loc.line, 2);
+        if (!c_strstr(err.message, cases[i].message)) {
+            c_eprintf("    %s: expected '%s', got '%s'\n", src, cases[i].message, err.message);
+            g_cur_failed = true;
+        }
+    }
+}
+
+static void test_format_transforms_objects_and_includes(void) {
+    static const char src[] =
+        "Option \"integer seed\" 17\n"
+        "Option \"string rendercoordsys\" \"world\"\n"
+        "ColorSpace \"rec2020\"\n"
+        "Accelerator \"kdtree\"\n"
+        "TransformTimes 0.25 0.75\n"
+        "ActiveTransform StartTime\n"
+        "Identity\n"
+        "Translate -1 0.5 2\n"
+        "ActiveTransform EndTime\n"
+        "Scale 2 3 -4\n"
+        "Rotate 60 0 1 0\n"
+        "ActiveTransform All\n"
+        "Transform [ 1 0 0 0 0 1 0 0 0 0 1 0 2 3 4 1 ]\n"
+        "ConcatTransform [ 2 0 0 0 0 2 0 0 0 0 2 0 0 0 0 1 ]\n"
+        "CoordinateSystem \"named\"\n"
+        "CoordSysTransform \"named\"\n"
+        "MakeNamedMedium \"mist\"\n"
+        "    \"string type\" [ \"homogeneous\" ]\n"
+        "\n"
+        "WorldBegin\n"
+        "\n"
+        "MediumInterface \"mist\" \"\"\n"
+        "Attribute \"shape\" \"float alpha\" [ 0.75 ]\n"
+        "MakeNamedMaterial \"clay\"\n"
+        "    \"string type\" [ \"diffuse\" ]\n"
+        "ObjectBegin \"unit\"\n"
+        "NamedMaterial \"clay\"\n"
+        "ReverseOrientation\n"
+        "Shape \"sphere\"\n"
+        "ObjectEnd\n"
+        "ObjectInstance \"unit\"\n"
+        "LightSource \"point\"\n"
+        "    \"rgb I\" [ 1 2 3 ]\n"
+        "Include \"sub/a.pbrt\"\n"
+        "Import \"../other.pbrt\"\n";
+    PbrtParserTarget target = {};
+    PbrtFormatConfig cfg = { .capture_to_buf = true };
+    PbrtFormatState *st = pbrt_format_target_init(&target, &cfg);
+    EXPECT_TRUE(st != nullptr);
+    if (!st) return;
+    PbrtParseError err = {};
+    EXPECT_TRUE(pbrt_parse_string(src, sizeof(src) - 1, "format.pbrt", &target, &err));
+    usize len = 0;
+    const char *out = pbrt_format_target_output(st, &len);
+    EXPECT_EQ_I64(len, sizeof(src) - 1);
+    EXPECT_TRUE(out && c_streq(src, out));
+    pbrt_format_target_destroy(st);
+}
+
+static void test_upgrade_uber_specular(void) {
+    const char src[] =
+        "Material \"uber\" \"rgb Kd\" [0.25 0.5 1] \"rgb Ks\" [0 0 0] "
+        "\"float roughness\" 0.5 \"rgb opacity\" [1 1 1]\n"
+        "Material \"uber\" \"rgb Ks\" [0 0.125 0] \"float roughness\" 0.25\n";
+    PbrtParserTarget target = {};
+    PbrtFormatConfig cfg = { .capture_to_buf = true, .upgrade = true };
+    PbrtFormatState *st = pbrt_format_target_init(&target, &cfg);
+    EXPECT_TRUE(st != nullptr);
+    if (!st) return;
+    PbrtParseError err = {};
+    EXPECT_TRUE(pbrt_parse_string(src, sizeof(src) - 1, "upgrade.pbrt", &target, &err));
+    usize len = 0;
+    const char *out = pbrt_format_target_output(st, &len);
+    EXPECT_TRUE(out && c_streq(out, "Material \"diffuse\"\n    \"rgb reflectance\" [ 0.25 0.5 1 ]\n"
+                                  "Material \"coateddiffuse\"\n    \"float roughness\" [ 0.25 ]\n"));
+    pbrt_format_target_destroy(st);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     if (argc > 1 && c_streq(argv[1], "--stdin")) {
@@ -1080,6 +1252,12 @@ int c_main(int argc, char **argv) {
     }
     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT PBRT-v4 Lexer & Parser Tests ===\n");
+    TEST_RUN(lexer_lookahead_and_empty_input);
+    TEST_RUN(cli_hex_float_and_range);
+    TEST_RUN(vector2_typed_pairs);
+    TEST_RUN(directive_diagnostics);
+    TEST_RUN(format_transforms_objects_and_includes);
+    TEST_RUN(upgrade_uber_specular);
     TEST_RUN(lexer_basics_and_errors);
     TEST_RUN(issue556_numbers_and_int_min);
     TEST_RUN(issue556_type_mismatches);

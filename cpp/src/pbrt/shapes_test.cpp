@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/cpu/aggregates.h>
+#include <pbrt/testparams.h>
 #include <pbrt/pbrt.h>
 
 #include <pbrt/bssrdf.h>
@@ -1642,4 +1644,177 @@ TEST(DiffuseAreaLight, ClippedQuadricsEmitOnlyFromTheirSurface) {
         if (!isDisk)
             EXPECT_FALSE(light.SampleLi(above, {0, .25f}, lambda, false));
     }
+}
+
+TEST(ShapeSampleContext, SurfaceAndMediumOrigins) {
+    Point3f p(1, 2, 3);
+    SurfaceInteraction si(Point3fi(p, Vector3f(.125f, .25f, .5f)), {}, {0, 0, 1},
+                          {1, 0, 0}, {0, 1, 0}, {}, {}, .625f, false);
+    si.shading.n = Normalize(Normal3f(1, 0, 1));
+    ShapeSampleContext surface(si);
+    EXPECT_EQ(surface.p(), p);
+    EXPECT_EQ(surface.n, Normal3f(0, 0, 1));
+    EXPECT_EQ(surface.ns, si.shading.n);
+    EXPECT_EQ(surface.pi.Error(), si.pi.Error());
+    MediumInteraction mi(p, {0, 0, 1}, .25f, nullptr, nullptr);
+    ShapeSampleContext medium(mi);
+    EXPECT_EQ(medium.n, Normal3f(0, 0, 0));
+    EXPECT_EQ(medium.ns, Normal3f(0, 0, 0));
+    for (Float sign : {-1.f, 1.f}) {
+        Vector3f w(1, 0, sign);
+        Ray a = surface.SpawnRay(w), b = medium.SpawnRay(w);
+        EXPECT_EQ(a.d, w);
+        EXPECT_EQ(a.time, si.time);
+        EXPECT_EQ(a.o, surface.OffsetRayOrigin(p + w));
+        EXPECT_EQ(a.o.x, p.x);
+        EXPECT_EQ(a.o.y, p.y);
+        EXPECT_GT(sign * (a.o.z - p.z), .5f);
+        EXPECT_EQ(b.d, w);
+        EXPECT_EQ(b.time, mi.time);
+        EXPECT_EQ(b.o, p);
+    }
+}
+
+TEST(Cylinder, ClippedFactoryAndSampling) {
+    Transform t = Translate({2, -1, 3}), inv = Inverse(t);
+    pstd::pmr::monotonic_buffer_resource arena;
+    for (bool reverse : {false, true}) {
+        SceneParameters p;
+        p.Floats("float", "radius", {2});
+        p.Floats("float", "zmin", {3});
+        p.Floats("float", "zmax", {-1});
+        p.Floats("float", "phimax", {180});
+        auto shapes = Shape::Create("cylinder", &t, &inv, reverse, p.Dict(), {},
+                                    nullptr, Allocator(&arena));
+        ASSERT_EQ(shapes.size(), 1u);
+        Shape cylinder = shapes[0];
+        ASSERT_TRUE(cylinder.Is<Cylinder>());
+        EXPECT_EQ(cylinder.Area(), 8 * Pi);
+        EXPECT_EQ(cylinder.NormalBounds().cosTheta, -1);
+        ShapeSampleContext ctx(Point3f(2, -1, 3), {}, {}, .375f);
+        Point2f u(.25f, .5f);
+        auto area = cylinder.Sample(u), solid = cylinder.Sample(ctx, u);
+        ASSERT_TRUE(area && solid);
+        EXPECT_NEAR(Distance(area->intr.p(), Point3f(2, 1, 3)), 0, 1e-6);
+        EXPECT_EQ(area->intr.uv, Point2f(.5f, .25f));
+        EXPECT_NEAR(area->intr.n.y, reverse ? -1 : 1, 1e-6);
+        EXPECT_EQ(area->pdf, 1 / (8 * Pi));
+        EXPECT_EQ(cylinder.PDF(area->intr), area->pdf);
+        EXPECT_EQ(solid->intr.time, ctx.time);
+        EXPECT_NEAR(solid->pdf, 1 / (2 * Pi), 1e-6);
+        EXPECT_NEAR(cylinder.PDF(ctx, {0, 1, 0}), solid->pdf, 1e-6);
+        EXPECT_EQ(cylinder.PDF(ctx, {0, -1, 0}), 0);
+        EXPECT_EQ(cylinder.PDF(ctx, Normalize(Vector3f(0, 1, 2))), 0);
+        Ray ray({2, -5, 3}, {0, 2, 0});
+        EXPECT_FALSE(cylinder.IntersectP(ray, 2));
+        auto hit = cylinder.Intersect(ray, 4);
+        ASSERT_TRUE(hit.has_value());
+        EXPECT_NEAR(hit->tHit, 3, 1e-6);
+        EXPECT_NEAR(hit->intr.n.y, reverse ? -1 : 1, 1e-6);
+    }
+}
+
+TEST(Sphere, InverseShearCancellation) {
+    SquareMatrix<4> m;
+    m[1][2] = -1;
+    m[1][3] = -4;
+    m[2][3] = 8;
+    Transform t(m), inv = Inverse(t);
+    Sphere sphere(&t, &inv, false, 1, -1, 1, 360);
+    Ray ray({0, Float(.6), 4}, {0, -1, 1});
+    auto hit = sphere.Intersect(ray, 10);
+    ASSERT_TRUE(hit.has_value());
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ(hit->tHit, 0x1.999999999999ap+1);
+    EXPECT_EQ(hit->intr.n.y, 0x1.e5b9d136c6d96p-1);
+#else
+    EXPECT_EQ(hit->tHit, 0x1.99999cp+1f);
+    EXPECT_EQ(hit->intr.n.y, 0x1.e5b9d6p-1f);
+#endif
+}
+
+TEST(Shape, ProjectedOriginWhenInverseWRoundsDown) {
+    Transform t(Scale(107, 1, 1).GetMatrix()), inv = Inverse(t);
+    ASSERT_EQ(inv.GetMatrix()[3][3], NextFloatDown(Float(1)));
+    Sphere sphere(&t, &inv, false, 1, -1, 1, 360);
+    Cylinder cylinder(&t, &inv, false, 1, -1, 1, 360);
+    Disk disk(&t, &inv, false, 0, 1, 0, 360);
+    Ray ray({0, 1.625f, .5f}, {0, -1, 0}), axial({0, .5f, 1.625f}, {0, 0, -1});
+    auto ball = sphere.Intersect(ray, 2), side = cylinder.Intersect(ray, 2);
+    auto face = disk.Intersect(axial, 2);
+    ASSERT_TRUE(ball && side && face);
+    EXPECT_EQ(ball->tHit, Float(1.625) - std::sqrt(Float(.75)));
+    EXPECT_EQ(side->tHit, .625f);
+    EXPECT_EQ(face->tHit, 1.625f);
+}
+
+TEST(Curve, SplitBvhKeepsParentFrameAndShadowThreshold) {
+    Transform id;
+    Point3f cp[] = {{-1, 0, 0}, {-.4f, .35f, .3f}, {.4f, -.2f, -.1f}, {1, 0, .2f}};
+    for (CurveType type : {CurveType::Flat, CurveType::Cylinder}) {
+        CurveCommon common({cp, 4}, .25f, .08f, type, {}, &id, &id, false);
+        Curve curves[] = {{&common, 0, .25f}, {&common, .25f, .5f},
+                          {&common, .5f, .75f}, {&common, .75f, 1}};
+        SimplePrimitive a(&curves[0], nullptr), b(&curves[1], nullptr),
+            c(&curves[2], nullptr), d(&curves[3], nullptr);
+        BVHAggregate tree({&a, &b, &c, &d});
+        for (int i = 0; i < 8; ++i) {
+            Ray ray({-.37f, .14f + i * .025f, -1.5f}, {.17f, -.08f, 1.2f});
+            auto hit = tree.Intersect(ray, 10);
+            ASSERT_EQ(hit.has_value(), i < 6);
+            EXPECT_EQ(tree.IntersectP(ray, 10), i < 6);
+            if (!hit)
+                continue;
+            auto direct = curves[1].Intersect(ray, 10);
+            ASSERT_TRUE(direct.has_value());
+            EXPECT_EQ(hit->tHit, direct->tHit);
+            EXPECT_EQ(hit->intr.uv, direct->intr.uv);
+            EXPECT_EQ(hit->intr.dpdu, direct->intr.dpdu);
+            EXPECT_EQ(hit->intr.dpdv, direct->intr.dpdv);
+            EXPECT_FALSE(tree.IntersectP(ray, direct->tHit - 1e-5f));
+            EXPECT_TRUE(tree.IntersectP(ray, direct->tHit + 1e-5f));
+        }
+    }
+}
+
+TEST(Curve, FactorySplitsBezierAndBSplineBases) {
+    Transform id;
+    pstd::pmr::monotonic_buffer_resource arena;
+    for (bool bezier : {false, true})
+        for (int degree : {2, 3})
+            for (const char *type : {"flat", "cylinder", "ribbon"}) {
+                SceneParameters p;
+                p.Add("integer", "degree").AddInt(degree);
+                p.Add("integer", "splitdepth").AddInt(2);
+                p.Add("string", "basis").AddString(bezier ? "bezier" : "bspline");
+                p.Add("string", "type").AddString(type);
+                p.Floats("float", "width0", {.25f});
+                p.Floats("float", "width1", {.75f});
+                if (degree == 2)
+                    p.Floats("point3", "P", {0, 0, 0, 1, 0, 0, 2, 0, 0});
+                else
+                    p.Floats("point3", "P", {0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0});
+                if (type[0] == 'r')
+                    p.Floats("normal", "N", {0, -.5f, 1, 0, .5f, 1});
+                auto curves = Shape::Create("curve", &id, &id, false, p.Dict(), {},
+                                            nullptr, Allocator(&arena));
+                ASSERT_EQ(curves.size(), 4u);
+                Float length = bezier ? Float(degree) : 1;
+                Float x0 = bezier ? 0 : (degree - 1) * .5f;
+                for (int i = 0; i < 4; ++i) {
+                    Shape piece = curves[i];
+                    ASSERT_TRUE(piece.Is<Curve>());
+                    Float u = (i + .5f) * .25f, x = x0 + u * length;
+                    EXPECT_NEAR(piece.Area(), length * (.25f + .5f * u) * .25f, 1e-6);
+                    EXPECT_EQ(piece.NormalBounds().cosTheta, -1);
+                    Ray ray({x, 0, -2}, {0, 0, 1});
+                    auto hit = piece.Intersect(ray, 3);
+                    ASSERT_TRUE(hit.has_value());
+                    EXPECT_NEAR(hit->tHit, 2, 1e-6);
+                    EXPECT_NEAR(hit->intr.uv.x, u, 1e-6);
+                    EXPECT_NEAR(hit->intr.uv.y, .5f, 1e-6);
+                    EXPECT_NEAR(hit->intr.dpdu.x, length, 2e-6);
+                    EXPECT_FALSE(piece.IntersectP(ray, 1));
+                }
+            }
 }

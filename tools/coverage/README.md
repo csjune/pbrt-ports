@@ -34,8 +34,8 @@ does not set up instrumentation on its own. Use it within the appropriate
 collector.
 
 ```sh
-python3 tools/coverage/run.py "$RENDERER" --manifest images.json --jobs 2
-python3 tools/coverage/run.py "$DOUBLE_RENDERER" --manifest double.json --fp64
+python3 tools/coverage/run.py "$RENDERER" --suite baseline --manifest images.json --jobs 2
+python3 tools/coverage/run.py "$DOUBLE_RENDERER" --suite baseline --manifest double.json --fp64
 ```
 
 Add `--diagnostics` to exercise the following paths once per invocation.
@@ -96,10 +96,31 @@ dotnet build cs/src/Pbrt.Cmd/Pbrt.Cmd.csproj -c Release -o "$work/build" \
 python3 tools/coverage/host.py cs "$bits" "$work/build/Pbrt.Cmd" "$work/base" --jobs 2 --suite baseline
 ```
 
-The report includes only `Pbrt.dll` and `Pbrt.Cmd.dll`. It follows
-Coverlet's line, branch and method counts from the release PDBs. Several
-methods on the same line may contribute separately. Use the original
-`coverlet.json` for individual missed sequence points and branch paths.
+The report includes only `Pbrt.dll` and `Pbrt.Cmd.dll`. File summaries
+preserve Coverlet's release PDB counts. A method with sequence points in
+multiple files, such as a partial type's static constructor, contributes to
+each file. The overall `functions` metric counts each assembly, type and
+method signature once. A hit on any of its lines in any file covers it.
+Methods without lines contribute only their recorded branches. Lines and
+branches retain their source document and method identity. For example,
+separate lambdas can have identical IL offsets in different files.
+
+To recount saved C# profiles, run this command from the original checkout.
+Pass cumulative stages of one build in order, each containing the original
+`coverlet.json` and `coverage.json`. A single stage also works.
+
+```sh
+python3 -B tools/coverage/host.py recount-cs "$work/base" "$work/extended" "$work/combined"
+```
+
+The command writes a JSON array of corrected totals to standard output
+and leaves all files intact. It checks the build, precision and per-file
+summaries. Both this command and `--merge` accept older per-file method
+totals and require every cumulative stage to retain the same sequence
+points and branch paths and all earlier hits. Keep the original
+`coverlet.json` files for this check.
+
+## Combined reports
 
 Both collectors write `coverage.json` with file-level counts and
 `manifest.json` with the images rendered in that invocation. To add

@@ -41,13 +41,16 @@ Discard the profile after a failed run because early exits also record hits.
 extra=()
 if [[ $bits == 64 ]]; then extra=(--fp64); fi
 PBRT_COVERAGE="$work/base.raw" python3 -B tools/coverage/run.py "$build/pbrt" \
-    --manifest "$work/manifest.json" --jobs 2 "${extra[@]}"
+    --suite baseline --manifest "$work/manifest.json" --jobs 2 "${extra[@]}"
 python3 -B tools/coverage/native/report.py "$build" "$work/base.raw" \
     -o "$work/coverage.json" --gaps "$work/gaps.json"
 ```
 
-Use `--case 'camera/*'` on `run.py` for a smaller workload. To measure an
-additional scene and compute the union, keep the same build and use a new file.
+Use `--case 'camera/*'` on `run.py` for a smaller workload. To collect the
+additional suite, use `--suite additional --diagnostics` with a new profile
+and manifest. The default `--suite all` already includes the additional
+primary cases. For any additional scene, keep the same build and use a new
+file, then report the union.
 
 ```bash
 PBRT_COVERAGE="$work/scene.raw" "$build/pbrt" --nthreads 1 --seed 0 \

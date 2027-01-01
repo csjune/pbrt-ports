@@ -17,31 +17,77 @@ def coverage(count, covered):
     return dict(count=count, covered=covered, percent=100 * covered / count if count else 0)
 
 
-def coverlet_summary(documents):
+def coverlet_summary(documents, points=None):
     if set(documents) != {'Pbrt.Cmd.dll', 'Pbrt.dll'}:
         raise ValueError(f'Expected the renderer and CLI assemblies, found {list(documents)}')
-    files = []
-    for sources in documents.values():
+    files, methods_hit = [], {}
+    for module, sources in documents.items():
         for source, types in sources.items():
             # Coverlet counts sequence-point lines within each method. Different
             # methods on the same source line can therefore contribute separately.
             lines, branches, functions = [], [], []
-            for methods in types.values():
-                for body in methods.values():
-                    hits = body['Lines'].values()
-                    lines.extend(n > 0 for n in hits)
-                    branches.extend(b['Hits'] > 0 for b in body['Branches'])
-                    if hits:
-                        functions.append(any(n > 0 for n in hits))
+            for type_name, methods in types.items():
+                for signature, body in methods.items():
+                    method = module, type_name, signature
+                    for number, n in body['Lines'].items():
+                        lines.append(n > 0)
+                        if points is not None:
+                            points[source, method, number] = n > 0
+                    for b in body['Branches']:
+                        branches.append(b['Hits'] > 0)
+                        if points is not None:
+                            # Lambdas can share IL offsets under a single constructor.
+                            edge = (source, method, b['Line'], b['Offset'], b['EndOffset'],
+                                    b['Path'], b['Ordinal'])
+                            if edge in points:
+                                raise ValueError(f'Duplicate Coverlet branch: {edge}')
+                            points[edge] = b['Hits'] > 0
+                    if body['Lines']:
+                        hit = any(n > 0 for n in body['Lines'].values())
+                        functions.append(hit)
+                        # A partial type can initialize fields in several files.
+                        methods_hit[method] = methods_hit.get(method, False) or hit
             summary = {k: coverage(len(v), sum(v)) for k, v in
                        [('lines', lines), ('branches', branches), ('functions', functions)]}
             filename = Path(source).relative_to(ROOT).as_posix()
             files.append(dict(filename=filename, summary=summary))
-    totals = {}
-    for key in ('lines', 'branches', 'functions'):
+    totals = {'functions': coverage(len(methods_hit), sum(methods_hit.values()))}
+    for key in ('lines', 'branches'):
         values = [f['summary'][key] for f in files]
         totals[key] = coverage(sum(v['count'] for v in values), sum(v['covered'] for v in values))
     return dict(totals=totals, files=files)
+
+
+def read_coverlet(directory, previous=None, saved=None):
+    def files(data):
+        return sorted(data['files'], key=lambda entry: entry['filename'])
+
+    points = {}
+    report = coverlet_summary(json.loads((directory / 'coverlet.json').read_text()), points)
+    if saved is not None and files(saved) != files(report):
+        raise ValueError(f'Coverlet file summaries disagree with coverage.json in {directory}')
+    if previous is not None:
+        if points.keys() != previous.keys():
+            raise ValueError('Coverlet sequence points or branches changed between stages')
+        if any(hit and not points[key] for key, hit in previous.items()):
+            raise ValueError('Coverlet merge lost previously covered lines or branches')
+    return report, points
+
+
+def recount_cs(directories):
+    """Recount an existing cumulative series without changing the original reports."""
+    previous = build = None
+    results = []
+    for directory in directories:
+        saved = json.loads((directory / 'coverage.json').read_text())
+        identity = saved['bits'], saved['build']
+        if saved['port'] != 'cs' or (build is not None and identity != build):
+            raise ValueError('Expected stages of the same C# build and precision')
+        build = identity
+        report, previous = read_coverlet(directory, previous, saved)
+        results.append(dict(stage=directory.name, port='cs', bits=saved['bits'],
+                            build=saved['build'], totals=report['totals']))
+    return results
 
 
 def clang_summary(port, exe, out, previous):
@@ -65,12 +111,16 @@ def clang_summary(port, exe, out, previous):
 
 def run(args, cmd):
     out, exe, previous = args.out, args.renderer, args.merge
+    previous_points = None
     inputs = [exe] if args.port != 'cs' else [exe.with_name(f'Pbrt{x}.dll') for x in ('', '.Cmd')]
     identity = [sha256(file.read_bytes()).hexdigest() for file in inputs]
     if previous:
         old = json.loads((previous / 'coverage.json').read_text())
         if (old['port'], old['bits'], old['build']) != (args.port, args.bits, identity):
             raise ValueError('Can only merge results for the same renderer build and precision')
+        if args.port == 'cs':
+            # Recompute older summaries that counted methods once per file.
+            old, previous_points = read_coverlet(previous, saved=old)
     out.mkdir(parents=True, exist_ok=False)
     if args.port == 'cs':
         profile = out / 'coverlet.json'
@@ -80,7 +130,7 @@ def run(args, cmd):
                         '--format', 'json', '--output', profile, *merge,
                         '--target', sys.executable, '--targetargs', subprocess.list2cmdline(cmd)],
                        check=True)
-        report = coverlet_summary(json.loads(profile.read_text()))
+        report, _ = read_coverlet(out, previous_points)
         if identity != [sha256(file.read_bytes()).hexdigest() for file in inputs]:
             raise ValueError('Coverlet did not restore the input assemblies')
     else:
@@ -103,7 +153,14 @@ def run(args, cmd):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     epilog='Recount C# profiles: %(prog)s recount-cs DIR [DIR ...]')
+    if sys.argv[1:2] == ['recount-cs']:
+        parser.add_argument('command', choices=['recount-cs'])
+        parser.add_argument('stages', type=Path, nargs='+',
+                            help='cumulative C# profiles in measurement order')
+        print(json.dumps(recount_cs(parser.parse_args().stages), indent=2))
+        return
     parser.add_argument('port', choices=('v4', 'v4o', 'cs'))
     parser.add_argument('bits', type=int, choices=(32, 64))
     parser.add_argument('renderer', type=Path)

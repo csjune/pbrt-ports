@@ -44,15 +44,17 @@ the build.
 ```sh
 build="$work/ll32"
 IR_COVERAGE_DIR="$work/base" python3 -B tools/coverage/run.py "$build/pbrt" \
-    --case 'shadow/quad/path/bvh/*' --manifest "$work/base-images.json" --reference "$build/control"
+    --suite baseline --manifest "$work/base-images.json" --reference "$build/control"
 IR_COVERAGE_DIR="$work/extra" python3 -B tools/coverage/run.py "$build/pbrt" \
-    --case 'shadow/quad/path/kdtree/*' --manifest "$work/extra-images.json" --reference "$build/control"
+    --suite additional --diagnostics --manifest "$work/extra-images.json" --reference "$build/control"
 python3 -B "$tool/report.py" "$build" "$work/base" -o "$work/base.json"
 python3 -B "$tool/report.py" "$build" "$work/base" "$work/extra" --details -o "$work/combined.json"
 ```
 
-Omit `--case` to run the full shared workload. Pass `--fp64` to `run.py`
-for a 64-bit build.
+Pass `--fp64` to both `run.py` commands for a 64-bit build. Use a fresh
+pair of profile directories for each precision. The default `--suite all`
+combines the two primary workloads. To restrict the baseline to a subset,
+add a filter such as `--case 'shadow/quad/path/bvh/*'`.
 
 Each launch adds hits to a file keyed by port, precision, input IR, lockfile
 and map. Start with a new directory for an independent measurement. Linux

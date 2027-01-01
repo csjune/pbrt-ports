@@ -3959,12 +3959,49 @@ static void test_iss64_nvdb_specialized_tracking(void) {
  * Zero-CRT Test Entrypoint
  * ============================================================================ */
 
+static void test_deep_light_pmf_intervals(void) {
+    // v4 DeepBitTrail, plus a larger tree that needs bit 33 even after the
+    // depth-30 median split. The light array is already in traversal order.
+    const i32 sizes[] = { 35, 39 };
+    for (usize k = 0; k < ARRAY_LEN(sizes); ++k) {
+        i32 n = sizes[k];
+        PbrtLight lights[39];
+        Float x = k == 0 ? PBRT_F(0x1p-51) : PBRT_F(0x1p-57);
+        for (i32 i = 0; i < n; ++i) {
+            pbrt_light_init_point(&lights[i], xf_translate(vec3(x, x, 0)),
+                                  pbrt_spec_param_const(1), i == 1 ? 2 : 1, -1);
+            x *= 8;
+        }
+        PbrtLightSampler ls;
+        pbrt_light_sampler_init(&ls, PBRT_LSAMPLER_BVH, lights, n);
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, x / 8), 0);
+        Float sum = 0;
+        u64 trails = 0;
+        for (i32 i = 0; i < n; ++i) {
+            Float pmf = pbrt_light_sampler_pmf(&ls, ctx, i);
+            EXPECT_TRUE(pmf > 0);
+            i32 selected = -1;
+            Float pdf = 0;
+            EXPECT_TRUE(pbrt_light_sampler_sample(&ls, ctx, sum + pmf / 2, &selected, &pdf));
+            EXPECT_EQ_I64(selected, i);
+            EXPECT_NEAR_F64(pdf, pmf, 1e-6);
+            sum += pmf;
+            trails |= ls.light_bit_trails[i];
+        }
+        EXPECT_NEAR_F64(sum, 1, 1e-5);
+        EXPECT_TRUE((trails >> (32 + k)) != 0);
+        pbrt_light_sampler_destroy(&ls);
+        for (i32 i = 0; i < n; ++i) pbrt_light_destroy(&lights[i]);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
     (void)argv;
     c_printf("=== Media & Lights Test Suite ===\n");
 
+    TEST_RUN(deep_light_pmf_intervals);
     TEST_RUN(fog_spectra);
     TEST_RUN(homogeneous_medium);
     TEST_RUN(cloud_medium);

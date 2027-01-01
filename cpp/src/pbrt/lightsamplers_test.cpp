@@ -23,21 +23,21 @@
 
 using namespace pbrt;
 
-TEST(BVHLightSampling, DeepBitTrail) {
+static void CheckDeepBitTrail(int count, int exponent) {
     // With a factor of eight between centroids, all but the last light land
     // in buckets 0 and 1 on both axes. Each split peels off one right leaf,
-    // leaving the two innermost lights at depth 34 (right turn at bit 33).
+    // leaving the two innermost lights at depth count - 1.
     ConstantSpectrum one(1);
     std::vector<std::unique_ptr<PointLight>> points;
     std::vector<Light> lights;
-    for (int i = 0; i < 35; ++i) {
-        Float x = std::ldexp(Float(1), 3 * i - 51);
+    for (int i = 0; i < count; ++i) {
+        Float x = std::ldexp(Float(1), 3 * i - exponent);
         points.push_back(std::make_unique<PointLight>(
             Translate(Vector3f(x, x, 0)), MediumInterface(), &one, i == 1 ? 2 : 1));
         lights.push_back(points.back().get());
     }
     BVHLightSampler sampler(lights, Allocator());
-    Interaction ctx(Point3f(0, 0, std::ldexp(Float(1), 51)), 0, Medium(nullptr));
+    Interaction ctx(Point3f(0, 0, std::ldexp(Float(1), exponent)), 0, Medium(nullptr));
     Float sum = 0;
     for (Light light : lights) {
         Float pmf = sampler.PMF(ctx, light);
@@ -49,6 +49,15 @@ TEST(BVHLightSampling, DeepBitTrail) {
         sum += pmf;
     }
     EXPECT_NEAR(1, sum, 1e-5);
+}
+
+TEST(BVHLightSampling, DeepBitTrail) {
+    // The right turn at bit 33 requires more than a 32-bit trail.
+    CheckDeepBitTrail(35, 51);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    // Double precision also permits a finite squared distance at depth 64.
+    CheckDeepBitTrail(65, 96);
+#endif
 }
 
 TEST(BVHLightSampling, TiedChildrenAfterPartition) {

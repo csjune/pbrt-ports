@@ -6139,3 +6139,34 @@ test "clipped sphere light skips the nearer root and rejects missing directions"
     try t.expectEqual(@as(Float, 0), shape.pdfFromCtx(ctx, x.neg()));
     try t.expectEqual(@as(Float, 0), shape.pdfFromCtx(ctx, Vec3.init(0, 0, 1)));
 }
+
+test "deep BVH light PMF intervals recover every leaf including high trail bits" {
+    const t = std.testing;
+    // v4 DeepBitTrail, then a larger tree that needs bit 33 even when the
+    // depth-30 split is balanced. The array is in traversal order.
+    for ([_]usize{ 35, 39 }, 0..) |n, k| {
+        var points: [39]Light = undefined;
+        var x: Float = if (k == 0) 0x1p-51 else 0x1p-57;
+        for (points[0..n], 0..) |*light, i| {
+            light.* = Light.initPoint(Transform.translate(Vec3.init(x, x, 0)), SpecParam.constant(1), if (i == 1) 2 else 1, -1);
+            x *= 8;
+        }
+        defer for (points[0..n]) |*l| l.deinit(t.allocator);
+        var sampler = try BVHLightSampler.init(t.allocator, points[0..n]);
+        defer sampler.deinit(t.allocator);
+        const ctx = LightSampleContext.point(Vec3.init(0, 0, x / 8), 0);
+        var sum: Float = 0;
+        var trails: u64 = 0;
+        for (0..n) |i| {
+            const pmf = sampler.pmf(ctx, @intCast(i));
+            try t.expect(pmf > 0);
+            const leaf = sampler.sample(ctx, sum + pmf / 2) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(@as(i32, @intCast(i)), leaf.light_idx);
+            try t.expectApproxEqAbs(pmf, leaf.pmf, 1e-6);
+            sum += pmf;
+            trails |= sampler.light_bit_trails[i];
+        }
+        try t.expectApproxEqAbs(@as(Float, 1), sum, 1e-5);
+        try t.expect((trails >> @intCast(32 + k)) != 0);
+    }
+}

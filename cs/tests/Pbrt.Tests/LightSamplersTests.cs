@@ -91,6 +91,36 @@ public class LightSamplersTests
         Assert.Contains(lights[2], sampled);
     }
 
+    [Theory]
+    [InlineData(35, 51)]
+#if PBRT_FLOAT_AS_DOUBLE
+    [InlineData(65, 96)]
+#endif
+    public void DeepLightTreePmfIntervalsSelectEveryLight(int count, int exponent)
+    {
+        Light[] lights = new Light[count];
+        for (int i = 0; i < lights.Length; ++i)
+        {
+            Float x = Float.ScaleB(1, 3 * i - exponent);
+            lights[i] = new PointLight(Translate(new Vector3f(x, x, 0)), default,
+                                       new ConstantSpectrum(1), i == 1 ? 2 : 1);
+        }
+        BVHLightSampler sampler = new(lights);
+        Assert.Equal(count - 1, sampler.MaxDepth);
+        Interaction ctx = new(new Point3f(0, 0, Float.ScaleB(1, exponent)), 0, (Medium?)null);
+        Float sum = 0;
+        foreach (Light light in lights)
+        {
+            Float pmf = sampler.PMF(ctx, light);
+            Assert.True(pmf > 0);
+            Assert.True(sampler.TrySample(ctx, sum + pmf / 2, out SampledLight sample));
+            Assert.Same(light, sample.light);
+            Assert.Equal(pmf, sample.p);
+            sum += pmf;
+        }
+        Assert.InRange(Math.Abs(sum - 1), 0, 1e-5);
+    }
+
     [Fact]
     public void ZeroPowerIsNotInfinite()
     {

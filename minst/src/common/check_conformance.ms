@@ -4,6 +4,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use checks.scene_files
+use common.check_environment
 use common.check_instance_frame
 use common.check_lanes
 use common.check_parameters
@@ -197,6 +198,7 @@ pub fn run() {
     rgb2spec_init.colorspace_init_builtins()
     check_parameters.run()
     check_lanes.run()
+    check_environment.run()
     ffi.lml_test_record(mem.literal("lights/deep_bit_trail"), deep_light_tree() as i32)
     ffi.lml_test_record(mem.literal("intersection/instance_frame_round_trip"), check_instance_frame.round_trip() as i32)
     ffi.lml_test_record(mem.literal("intersection/curve_instances"), scene.check_curve_instances() as i32)

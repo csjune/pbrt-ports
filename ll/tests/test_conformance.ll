@@ -161,6 +161,11 @@ declare i32 @pbrt_proto_add_curve(ptr, ptr)
 declare i32 @pbrt_scene_add_instance(ptr, ptr, ptr, i32)
 declare i32 @pbrt_scene_finalize(ptr)
 
+declare %struct.Vec2f @pbrt_pc2d_sample(ptr, %struct.Vec2f, ptr)
+declare float @pbrt_pc2d_pdf(ptr, %struct.Vec2f)
+declare void @pbrt_light_free(ptr)
+declare void @pbrt_image_convert_to_srgb(ptr)
+
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
 declare void @pbrt_film_free(ptr)
 declare void @pbrt_film_set_sensor(ptr, ptr)
@@ -980,6 +985,177 @@ free:
   %result = phi i1 [ false, %entry ], [ false, %build ], [ false, %finalize ], [ false, %inspect ], [ %ok, %trace ]
   call void @pbrt_scene_free(ptr %sc)
   ret i1 %result
+}
+
+define internal i1 @distribution_sample(ptr %table, %struct.Vec2f %u, %struct.Vec2f %expected, float %density) nounwind {
+entry:
+  %pdf = alloca float, align 4
+  store float -1.0, ptr %pdf, align 4
+  %p = call %struct.Vec2f @pbrt_pc2d_sample(ptr %table, %struct.Vec2f %u, ptr %pdf)
+  %x = extractvalue %struct.Vec2f %p, 0
+  %y = extractvalue %struct.Vec2f %p, 1
+  %ex = extractvalue %struct.Vec2f %expected, 0
+  %ey = extractvalue %struct.Vec2f %expected, 1
+  %dx = fsub float %x, %ex
+  %dy = fsub float %y, %ey
+  %ax = call float @llvm.fabs.f32(float %dx)
+  %ay = call float @llvm.fabs.f32(float %dy)
+  %xok = fcmp olt float %ax, f0x358637BD
+  %yok = fcmp olt float %ay, f0x358637BD
+  %mass = load float, ptr %pdf, align 4
+  %rev = call float @pbrt_pc2d_pdf(ptr %table, %struct.Vec2f %p)
+  %forward = fcmp oeq float %mass, %density
+  %reverse = fcmp oeq float %rev, %mass
+  %ok1 = and i1 %xok, %yok
+  %ok2 = and i1 %ok1, %forward
+  %ok3 = and i1 %ok2, %reverse
+  ret i1 %ok3
+}
+
+; Clipping negative channels before averaging gives weights 5 and 1.
+; The opposite alpha pattern must not contribute to radiance.
+define internal i1 @environment(i32 %format) nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 16
+  %light = alloca %struct.PbrtLight, align 16
+  %rc = call i32 @pbrt_image_init(ptr %img, i32 128, i32 128, i32 4, i32 %format, i32 0)
+  %valid = icmp ne i32 %rc, 0
+  br i1 %valid, label %fill, label %fail
+fail:
+  ret i1 false
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %fill ]
+  %x = and i32 %i, 127
+  %y = lshr i32 %i, 7
+  %left = icmp ult i32 %x, 64
+  %top = icmp ult i32 %y, 64
+  %bright = and i1 %left, %top
+  %r = select i1 %bright, float 4.0, float -2.0
+  %g = select i1 %bright, float 5.0, float 1.0
+  %b = select i1 %bright, float 6.0, float 2.0
+  %a = select i1 %bright, float 0.0, float 1.0
+  call void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 0, float %r)
+  call void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 1, float %g)
+  call void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 2, float %b)
+  call void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 3, float %a)
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, 16384
+  br i1 %more, label %fill, label %build
+build:
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 16
+  store i32 5, ptr %light, align 4
+  %rgb = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 2
+  %scale = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 3
+  %aux = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 11
+  %fp = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
+  %cp = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  store %struct.Vec3f { float 1.0, float 1.0, float 1.0 }, ptr %rgb, align 4
+  store float 1.0, ptr %scale, align 4
+  store ptr %img, ptr %aux, align 8
+  call void @pbrt_light_preprocess(ptr %light, ptr null, %struct.Bounds3f { %struct.Vec3f zeroinitializer, %struct.Vec3f { float 2.0, float 2.0, float 2.0 } })
+  %full = load ptr, ptr %fp, align 8
+  %comp = load ptr, ptr %cp, align 8
+  %f = icmp ne ptr %full, null
+  %c = icmp ne ptr %comp, null
+  %both = and i1 %f, %c
+  %distinct = icmp ne ptr %full, %comp
+  %ready = and i1 %both, %distinct
+  br i1 %ready, label %sample, label %cleanup
+sample:
+  ; (2.5 + 3 * 0.5) / 4 = 1. Compensation removes all dark texels.
+  %high = call i1 @distribution_sample(ptr %full, %struct.Vec2f { float 0.625, float 0.375 }, %struct.Vec2f { float 0.375, float 0.25 }, float 2.5)
+  %low = call i1 @distribution_sample(ptr %full, %struct.Vec2f { float 0.9375, float 0.875 }, %struct.Vec2f { float 0.9375, float 0.75 }, float 0.5)
+  %only = call i1 @distribution_sample(ptr %comp, %struct.Vec2f { float 0.5, float 0.5 }, %struct.Vec2f { float 0.25, float 0.25 }, float 4.0)
+  %dark = call float @pbrt_pc2d_pdf(ptr %comp, %struct.Vec2f { float 0.9375, float 0.75 })
+  %zero = fcmp oeq float %dark, 0.0
+  %all = and i1 %high, %low
+  %filtered = and i1 %only, %zero
+  %correct = and i1 %all, %filtered
+  br label %cleanup
+cleanup:
+  %result = phi i1 [ false, %build ], [ %correct, %sample ]
+  call void @pbrt_light_free(ptr %light)
+  call void @pbrt_image_free(ptr %img)
+  ret i1 %result
+}
+
+define internal i1 @compensated_environment() nounwind {
+entry:
+  call void @lml_parallel_init(i32 2)
+  %full = call i1 @environment(i32 2)
+  %half = call i1 @environment(i32 1)
+  call void @lml_parallel_cleanup()
+  %both = and i1 %full, %half
+  ret i1 %both
+}
+
+define internal i1 @rgb_primary(ptr %img, i32 %coord, %struct.Vec3f %expected, float %alpha) nounwind {
+entry:
+  %v0 = call float @pbrt_image_get_channel(ptr %img, i32 %coord, i32 %coord, i32 0, i32 0)
+  %e0 = extractvalue %struct.Vec3f %expected, 0
+  %d0 = fsub float %v0, %e0
+  %a0 = call float @llvm.fabs.f32(float %d0)
+  %ch0 = fcmp olt float %a0, f0x358637BD
+  %v1 = call float @pbrt_image_get_channel(ptr %img, i32 %coord, i32 %coord, i32 1, i32 0)
+  %e1 = extractvalue %struct.Vec3f %expected, 1
+  %d1 = fsub float %v1, %e1
+  %a1 = call float @llvm.fabs.f32(float %d1)
+  %ch1 = fcmp olt float %a1, f0x358637BD
+  %v2 = call float @pbrt_image_get_channel(ptr %img, i32 %coord, i32 %coord, i32 2, i32 0)
+  %e2 = extractvalue %struct.Vec3f %expected, 2
+  %d2 = fsub float %v2, %e2
+  %a2 = call float @llvm.fabs.f32(float %d2)
+  %ch2 = fcmp olt float %a2, f0x358637BD
+  %v3 = call float @pbrt_image_get_channel(ptr %img, i32 %coord, i32 %coord, i32 3, i32 0)
+  %ch3 = fcmp oeq float %v3, %alpha
+  %ok1 = and i1 %ch0, %ch1
+  %ok2 = and i1 %ok1, %ch2
+  %ok3 = and i1 %ok2, %ch3
+  ret i1 %ok3
+}
+
+define internal i1 @convert_image(i32 %space, i32 %size, %struct.Vec3f %red, %struct.Vec3f %blue) nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 16
+  %rc = call i32 @pbrt_image_init(ptr %img, i32 %size, i32 %size, i32 4, i32 2, i32 0)
+  %valid = icmp ne i32 %rc, 0
+  br i1 %valid, label %fill, label %fail
+fail:
+  ret i1 false
+fill:
+  %end = sub nsw i32 %size, 1
+  %tag = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 5
+  store i32 %space, ptr %tag, align 4
+  call void @pbrt_image_set_channel(ptr %img, i32 0, i32 0, i32 0, float 1.0)
+  call void @pbrt_image_set_channel(ptr %img, i32 0, i32 0, i32 3, float 0.25)
+  call void @pbrt_image_set_channel(ptr %img, i32 %end, i32 %end, i32 2, float 1.0)
+  call void @pbrt_image_set_channel(ptr %img, i32 %end, i32 %end, i32 3, float 0.75)
+  call void @pbrt_image_convert_to_srgb(ptr %img)
+  %value = load i32, ptr %tag, align 4
+  %srgb = icmp eq i32 %value, 1
+  %r = call i1 @rgb_primary(ptr %img, i32 0, %struct.Vec3f %red, float 0.25)
+  %b = call i1 @rgb_primary(ptr %img, i32 %end, %struct.Vec3f %blue, float 0.75)
+  call void @pbrt_image_convert_to_srgb(ptr %img)
+  %r2 = call i1 @rgb_primary(ptr %img, i32 0, %struct.Vec3f %red, float 0.25)
+  %b2 = call i1 @rgb_primary(ptr %img, i32 %end, %struct.Vec3f %blue, float 0.75)
+  call void @pbrt_image_free(ptr %img)
+  %ok1 = and i1 %srgb, %r
+  %ok2 = and i1 %ok1, %b
+  %ok3 = and i1 %ok2, %r2
+  %ok4 = and i1 %ok3, %b2
+  ret i1 %ok4
+}
+
+define internal i1 @convert_primaries() nounwind {
+entry:
+  call void @lml_parallel_init(i32 2)
+  %p3 = call i1 @convert_image(i32 2, i32 2, %struct.Vec3f { float f0x3F9CC984, float f0xBD2C4AAC, float f0xBCA0EE22 }, %struct.Vec3f { float f0x00000000, float f0x00000000, float f0x3F8C950C })
+  %rec2020 = call i1 @convert_image(i32 3, i32 128, %struct.Vec3f { float f0x3FD486AF, float f0xBDFF1B4E, float f0xBC94BD5C }, %struct.Vec3f { float f0xBD9523DC, float f0xBC08C536, float f0x3F8F337B })
+  %aces = call i1 @convert_image(i32 4, i32 2, %struct.Vec3f { float f0x4023B56F, float f0xBE8E54AA, float f0xBC8CB1F5 }, %struct.Vec3f { float f0xBEC892C0, float f0xBDBF76F3, float f0x3F8A66FF })
+  call void @lml_parallel_cleanup()
+  %ok1 = and i1 %p3, %rec2020
+  %ok2 = and i1 %ok1, %aces
+  ret i1 %ok2
 }
 
 @sensor_nikon = private unnamed_addr constant [11 x i8] c"nikon_d850\00"
@@ -2327,6 +2503,8 @@ free:
 @name_spherical_differentials = private unnamed_addr constant [29 x i8] c"core/spherical_differentials\00"
 @name_star_stop = private unnamed_addr constant [17 x i8] c"camera/star_stop\00"
 @name_curve_instances = private unnamed_addr constant [29 x i8] c"intersection/curve_instances\00"
+@name_compensated_environment = private unnamed_addr constant [31 x i8] c"lights/compensated_environment\00"
+@name_convert_primaries = private unnamed_addr constant [21 x i8] c"io/convert_primaries\00"
 @name_box_sensor_splats = private unnamed_addr constant [23 x i8] c"film/box_sensor_splats\00"
 @name_instance_frame_round_trip = private unnamed_addr constant [39 x i8] c"intersection/instance_frame_round_trip\00"
 @name_hair_absorption = private unnamed_addr constant [25 x i8] c"material/hair_absorption\00"
@@ -2392,6 +2570,12 @@ entry:
   %curve_instances = call i1 @curve_instances()
   %curve_instances.ok = zext i1 %curve_instances to i32
   call void @lml_test_record(ptr @name_curve_instances, i32 %curve_instances.ok)
+  %compensated_environment = call i1 @compensated_environment()
+  %compensated_environment.ok = zext i1 %compensated_environment to i32
+  call void @lml_test_record(ptr @name_compensated_environment, i32 %compensated_environment.ok)
+  %convert_primaries = call i1 @convert_primaries()
+  %convert_primaries.ok = zext i1 %convert_primaries to i32
+  call void @lml_test_record(ptr @name_convert_primaries, i32 %convert_primaries.ok)
   %box_sensor_splats = call i1 @box_sensor_splats()
   %box_sensor_splats.ok = zext i1 %box_sensor_splats to i32
   call void @lml_test_record(ptr @name_box_sensor_splats, i32 %box_sensor_splats.ok)

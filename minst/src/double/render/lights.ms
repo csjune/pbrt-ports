@@ -669,7 +669,7 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: us
 // hits. BDPT uses the same incident proposal but the full infinite-light PDF
 // and carries the sampled endpoint normal into its reverse path densities.
 pub fn path_sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f64, lams: rec.F64x4) -> rec.LightLiSample {
-    let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, 1, true, 0, 0)
+    let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, 1, true, 0, 0, 0)
     return r
 }
 
@@ -685,7 +685,7 @@ pub fn gonio_value(img: usize, wl: rec.Vec3f) -> f64 {
 }
 
 pub fn light_sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f64, lams: rec.F64x4, allow_inc: i32) -> rec.LightLiSample {
-    let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, allow_inc, false, 0, 0)
+    let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, allow_inc, false, 0, 0, 0)
     return r
 }
 
@@ -694,14 +694,18 @@ pub fn light_sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec
 pub fn volpath_sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f64, lams: rec.F64x4, out_n: usize, out_err: usize) -> rec.LightLiSample {
     codec.write_vec3f(out_err, rec.zero_vec3f())
     codec.write_vec3f(out_n, rec.zero_vec3f())
-    let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, 1, true, out_n, out_err)
+    let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, 1, true, out_n, out_err, 0)
     return r
 }
 
 pub fn bdpt_sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f64, lams: rec.F64x4, out_n: usize, out_err: usize) -> rec.LightLiSample {
+    return bdpt_sample_li_uv(light, meshes, ref_p, ref_n, u, u_tri, lams, out_n, out_err, 0)
+}
+
+pub fn bdpt_sample_li_uv(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f64, lams: rec.F64x4, out_n: usize, out_err: usize, out_uv: usize) -> rec.LightLiSample {
     codec.write_vec3f(out_err, rec.zero_vec3f())
     codec.write_vec3f(out_n, rec.zero_vec3f())
-    let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, 0, true, out_n, out_err)
+    let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, 0, true, out_n, out_err, out_uv)
     return r
 }
 
@@ -716,7 +720,7 @@ pub fn spot_falloff(ct: f64, a: f64, b: f64) -> f64 {
     return (t * t) * (3.0 as f64 - 2.0 as f64 * t)
 }
 
-fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f64, lams: rec.F64x4, allow_inc: i32, incident: bool, out_n: usize, out_err: usize) -> rec.LightLiSample {
+fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f64, lams: rec.F64x4, allow_inc: i32, incident: bool, out_n: usize, out_err: usize, out_uv: usize) -> rec.LightLiSample {
     let pt_a: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let pn_a: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let err_a: usize = mem.stack(layout.VEC3F_SIZE, 8)
@@ -836,6 +840,9 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
             let nz01: bool = nz0 || nz1
             if !(nz01 || (nz2 || nz3)) {
                 return rec.zero_light_li_sample()
+            }
+            if out_uv != 0 {
+                codec.write_vec2f(out_uv, uv_val_a)
             }
             let ra0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), L_a)
             let ra1: rec.LightLiSample = vec.with_light_li_sample_1(ra0, wi_a)

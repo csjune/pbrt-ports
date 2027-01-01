@@ -1362,7 +1362,7 @@ entry:
   ret void
 }
 
-; Disk::PDF and Cylinder::PDF intersect the light with -si.wo. In vacuum
+; Disk, cylinder and bilinear patch PDFs trace -si.wo. In vacuum
 ; normalization can change that direction, and a null surface can shift
 ; the traced ray. Keep the launch origin across transparent boundaries.
 define dso_local float @pbrt_wavefront_area_pdf(ptr %light, ptr %meshes, ptr %si, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %origin, %struct.Vec3f %wi) nounwind {
@@ -1376,7 +1376,9 @@ kind:
   %tag = load i32, ptr %shape, align 4
   %disk = icmp eq i32 %tag, 1
   %cylinder = icmp eq i32 %tag, 2
-  %query = or i1 %disk, %cylinder
+  %patch = icmp eq i32 %tag, 3
+  %quadric = or i1 %disk, %cylinder
+  %query = or i1 %quadric, %patch
   br i1 %query, label %intersect, label %eval
 intersect:
   %ok = call i32 @pbrt_shape_intersect(ptr %shape, i32 -1, %struct.Vec3f %origin, %struct.Vec3f %wi, float f0x7F800000, ptr %hit)

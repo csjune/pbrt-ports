@@ -145,7 +145,7 @@ fn enqueue_shadow(queue: usize, count: usize, pid: i32, depth: i32, o: rec.Vec3f
     mem.store_i32(item + layout.WF_SHADOW_ITEM_IS_DELTA, delta)
 }
 
-// Disk::PDF and Cylinder::PDF intersect the light with -si.wo. In vacuum
+// Disk, cylinder and bilinear patch PDFs trace -si.wo. In vacuum
 // normalization can change that direction, and a null surface can shift
 // the traced ray. Keep the launch origin across transparent boundaries.
 pub fn area_pdf(light: usize, meshes: usize, si: usize, p: rec.Vec3f, ns: rec.Vec3f, origin: rec.Vec3f, wi: rec.Vec3f) -> f64 {
@@ -153,7 +153,7 @@ pub fn area_pdf(light: usize, meshes: usize, si: usize, p: rec.Vec3f, ns: rec.Ve
     var sample = si
     if shape != 0 {
         let kind = mem.load_i32(shape + layout.PBRT_SHAPE_KIND)
-        if kind == 1 || kind == 2 {
+        if kind == 1 || kind == 2 || kind == 3 {
             sample = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
             if shapes.shape_intersect(shape, -1, origin, wi, mem.f64_from_bits(0x7ff0000000000000), sample) == 0 {
                 return 0.0 as f64

@@ -2602,7 +2602,8 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                 let lt1: usize = lights1 + lid1 as i64 as usize * layout.PBRT_LIGHT_SIZE
                 let pt1_p: rec.Vec3f = bdpt_light_origin(sc, pt_1, lams)
                 let pt1_ns: rec.Vec3f = codec.read_vec3f(pt_1 + layout.BDPT_VERTEX_SHADING_NORMAL)
-                let ls1: rec.LightLiSample = lights.bdpt_sample_li(lt1, meshes1, pt1_p, pt1_ns, u_l2, u_lt1, lams, nl_a, err_a)
+                mem.fill(sampled, 0, layout.BDPT_VERTEX_SIZE as i64 as usize)
+                let ls1: rec.LightLiSample = lights.bdpt_sample_li_uv(lt1, meshes1, pt1_p, pt1_ns, u_l2, u_lt1, lams, nl_a, err_a, sampled + layout.BDPT_VERTEX_UV)
                 let ls1_L: rec.F64x4 = ls1.radiance
                 let ls1_wi: rec.Vec3f = ls1.wi
                 let ls1_pdf: f64 = ls1.pdf
@@ -2611,7 +2612,6 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                 if !direct_sample_valid(lt1, pt_1, ls1, nl1) {
                     return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
                 }
-                mem.fill(sampled, 0, layout.BDPT_VERTEX_SIZE as i64 as usize)
                 let kind1: i32 = mem.load_i32(lt1)
                 let is_inf1: i32 = light_is_infinite(lt1)
                 let perr1: rec.Vec3f = codec.read_vec3f(err_a)

@@ -2723,13 +2723,13 @@ penumbra:
 
 define dso_local %struct.LightLiSample @pbrt_path_sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams) nounwind {
 entry:
-  %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 1, i1 true, ptr null, ptr null)
+  %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 1, i1 true, ptr null, ptr null, ptr null)
   ret %struct.LightLiSample %r
 }
 
 define dso_local %struct.LightLiSample @pbrt_light_sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 %allow_inc) nounwind {
 entry:
-  %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 %allow_inc, i1 false, ptr null, ptr null)
+  %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 %allow_inc, i1 false, ptr null, ptr null, ptr null)
   ret %struct.LightLiSample %r
 }
 
@@ -2739,19 +2739,25 @@ define dso_local %struct.LightLiSample @pbrt_volpath_sample_li(ptr %light, ptr %
 entry:
   store %struct.Vec3f zeroinitializer, ptr %out_err, align 4
   store %struct.Vec3f zeroinitializer, ptr %out_n, align 4
-  %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 1, i1 true, ptr %out_n, ptr %out_err)
+  %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 1, i1 true, ptr %out_n, ptr %out_err, ptr null)
   ret %struct.LightLiSample %r
 }
 
 define dso_local %struct.LightLiSample @pbrt_bdpt_sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, ptr captures(none) %out_n, ptr captures(none) %out_err) nounwind {
 entry:
-  store %struct.Vec3f zeroinitializer, ptr %out_err, align 4
-  store %struct.Vec3f zeroinitializer, ptr %out_n, align 4
-  %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 0, i1 true, ptr %out_n, ptr %out_err)
+  %r = tail call %struct.LightLiSample @pbrt_bdpt_sample_li_uv(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, ptr %out_n, ptr %out_err, ptr null)
   ret %struct.LightLiSample %r
 }
 
-define internal %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 %allow_inc, i1 %incident, ptr captures(none) %out_n, ptr captures(none) %out_err) nounwind {
+define dso_local %struct.LightLiSample @pbrt_bdpt_sample_li_uv(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, ptr captures(none) %out_n, ptr captures(none) %out_err, ptr captures(none) %out_uv) nounwind {
+entry:
+  store %struct.Vec3f zeroinitializer, ptr %out_err, align 4
+  store %struct.Vec3f zeroinitializer, ptr %out_n, align 4
+  %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 0, i1 true, ptr %out_n, ptr %out_err, ptr %out_uv)
+  ret %struct.LightLiSample %r
+}
+
+define internal %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 %allow_inc, i1 %incident, ptr captures(none) %out_n, ptr captures(none) %out_err, ptr captures(none) %out_uv) nounwind {
 entry:
   %pt_a = alloca %struct.Vec3f, align 4
   %pn_a = alloca %struct.Vec3f, align 4
@@ -2986,6 +2992,12 @@ area_radiance:
   %la_nz = or i1 %nz01, %nz23
   br i1 %la_nz, label %sa_emit, label %fail
 sa_emit:
+  %save_uv = icmp ne ptr %out_uv, null
+  br i1 %save_uv, label %sa_uv, label %sa_result
+sa_uv:
+  store %struct.Vec2f %uv_val_a, ptr %out_uv, align 4
+  br label %sa_result
+sa_result:
   %ra0 = insertvalue %struct.LightLiSample poison, <4 x float> %L_a, 0
   %ra1 = insertvalue %struct.LightLiSample %ra0, %struct.Vec3f %wi_a, 1
   %ra2 = insertvalue %struct.LightLiSample %ra1, float %pdf_a, 2

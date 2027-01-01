@@ -3103,6 +3103,7 @@ done:
 }
 
 @t_camera_motion = private unnamed_addr constant [30 x i8] c"phase6/identity_camera_motion\00"
+declare float @pbrt_wavefront_area_pdf(ptr, ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Ray @pbrt_wavefront_transform_camera_ray(ptr, %struct.Ray)
 
 define internal void @t_p6_camera_motion() nounwind {
@@ -5560,6 +5561,77 @@ done:
   ret void
 }
 
+define internal %struct.Vec2f @patch_map_sample(ptr %ctx) nounwind memory(none) {
+entry:
+  ret %struct.Vec2f { float 0.5, float 0.75 }
+}
+
+; Connect an isotropic medium vertex to the first square at (0.75, 0.75).
+; With a delta camera and one candidate, the only competing density is the
+; phase function. The sampled cell gives 2 per steradian, not 1 at (0, 0).
+define internal void @check_patch_connection(ptr %sc, ptr %light) nounwind {
+entry:
+  %cam = alloca [2 x %struct.BDPTVertex], align 32
+  %le = alloca %struct.BDPTVertex, align 32
+  %ls = alloca %struct.PbrtLightSampler, align 16
+  %raster = alloca %struct.Vec2f, align 8
+  %has_raster = alloca i32, align 4
+  store [2 x %struct.BDPTVertex] zeroinitializer, ptr %cam, align 32
+  store %struct.BDPTVertex zeroinitializer, ptr %le, align 32
+  store %struct.PbrtLightSampler zeroinitializer, ptr %ls, align 16
+  %count = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 1
+  store i32 1, ptr %count, align 4
+  %delta = getelementptr %struct.BDPTVertex, ptr %cam, i64 0, i32 1
+  %camera_p = getelementptr %struct.BDPTVertex, ptr %cam, i64 0, i32 7
+  %vertex = getelementptr %struct.BDPTVertex, ptr %cam, i64 1
+  %beta = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 4
+  %fwd = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 5
+  %p = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 7
+  %wo = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 9
+  store i32 1, ptr %delta, align 4
+  store %struct.Vec3f { float 1.5, float 1.5, float 3.0 }, ptr %camera_p, align 4
+  store i32 3, ptr %vertex, align 4
+  store <4 x float> splat (float 1.0), ptr %beta, align 16
+  store float 1.0, ptr %fwd, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %wo, align 4
+  %ref = call %struct.Vec3f @pbrt_vec3_make(float 1.5, float 1.5, float 2.0)
+  store %struct.Vec3f %ref, ptr %p, align 4
+
+  ; The cached hit lies in an empty cell. Wavefront must intersect the
+  ; query ray again and use its UV, or return zero if it missed the patch.
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %shape_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %shape = load ptr, ptr %shape_p, align 8
+  %wi = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %hit = call i32 @pbrt_shape_intersect(ptr %shape, i32 -1, %struct.Vec3f { float 0.5, float 1.5, float 2.0 }, %struct.Vec3f %wi, float 4.0, ptr %si)
+  %cached = icmp ne i32 %hit, 0
+  call void @p6_check(i1 %cached)
+  %pdf = call float @pbrt_wavefront_area_pdf(ptr %light, ptr null, ptr %si, %struct.Vec3f %ref, %struct.Vec3f zeroinitializer, %struct.Vec3f %ref, %struct.Vec3f %wi)
+  %outside = call %struct.Vec3f @pbrt_vec3_make(float 2.5, float 1.5, float 2.0)
+  %miss = call float @pbrt_wavefront_area_pdf(ptr %light, ptr null, ptr %si, %struct.Vec3f %outside, %struct.Vec3f zeroinitializer, %struct.Vec3f %outside, %struct.Vec3f %wi)
+  %pdf_ok = fcmp oeq float %pdf, 2.0
+  %miss_ok = fcmp oeq float %miss, 0.0
+  call void @p6_check(i1 %pdf_ok)
+  call void @p6_check(i1 %miss_ok)
+
+  %u = call %struct.Vec2f @patch_map_sample(ptr null)
+  %draw = call %struct.LightLiSample @pbrt_path_sample_li(ptr %light, ptr null, %struct.Vec3f %ref, %struct.Vec3f zeroinitializer, %struct.Vec2f %u, float 0.5, <4 x float> splat (float 500.0))
+  %radiance = extractvalue %struct.LightLiSample %draw, 0
+  %L = extractelement <4 x float> %radiance, i32 0
+  %actual = call <4 x float> @pbrt_bdpt_connect_ex(ptr %sc, ptr %ls, <4 x float> splat (float 500.0), ptr %le, ptr %cam, i32 1, i32 2, ptr null, ptr @mis_unit_sample, ptr @patch_map_sample, ptr %raster, ptr %has_raster, i32 0)
+  %value = extractelement <4 x float> %actual, i32 0
+  %b = fdiv float 0.25, f0x40490FDB
+  %numerator = fmul float %L, %b
+  %denominator = fadd float %b, 2.0
+  %expected = fdiv float %numerator, %denominator
+  %positive = fcmp ogt float %expected, 0.0
+  %eps = fmul float %expected, f0x36800000
+  %equal = call i1 @p6_near(float %value, float %expected, float %eps)
+  call void @p6_check(i1 %positive)
+  call void @p6_check(i1 %equal)
+  ret void
+}
+
 define internal void @t_p6_patch_map() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -5648,6 +5720,7 @@ lamp:
   %lower_ok = fcmp oeq float %lower, 0.25
   call void @p6_check(i1 %dark_ok)
   call void @p6_check(i1 %lower_ok)
+  call void @check_patch_connection(ptr %sc, ptr %first)
   call void @check_patch_light(ptr %first, float 1.5, float 4.0)
   call void @check_patch_light(ptr %second, float 4.625, float 7.0)
   br label %free

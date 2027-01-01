@@ -249,7 +249,7 @@ declare <4 x float> @pbrt_light_le(ptr, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_portal_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>, i1) memory(read)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
-declare %struct.LightLiSample @pbrt_bdpt_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr)
+declare %struct.LightLiSample @pbrt_bdpt_sample_li_uv(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr, ptr)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f) memory(read)
 declare float @pbrt_light_infinite_origin_pdf(ptr, %struct.Vec3f, %struct.Vec3f) memory(read)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
@@ -4341,7 +4341,11 @@ s1_samp_go:
   %pt1_nsp = getelementptr %struct.BDPTVertex, ptr %pt_1, i64 0, i32 11
   %pt1_p = call %struct.Vec3f @pbrt_bdpt_light_origin(ptr %sc, ptr %pt_1, <4 x float> %lams)
   %pt1_ns = load %struct.Vec3f, ptr %pt1_nsp, align 4
-  %ls1 = call %struct.LightLiSample @pbrt_bdpt_sample_li(ptr %lt1, ptr %meshes1, %struct.Vec3f %pt1_p, %struct.Vec3f %pt1_ns, %struct.Vec2f %u_l2, float %u_lt1, <4 x float> %lams, ptr %nl_a, ptr %err_a)
+  %sz_vp_s1 = getelementptr %struct.BDPTVertex, ptr null, i64 1
+  %sz_v_s1 = ptrtoint ptr %sz_vp_s1 to i64
+  call void @llvm.memset.p0.i64(ptr align 16 %sampled, i8 0, i64 %sz_v_s1, i1 false)
+  %sv_s1_uv = getelementptr %struct.BDPTVertex, ptr %sampled, i64 0, i32 13
+  %ls1 = call %struct.LightLiSample @pbrt_bdpt_sample_li_uv(ptr %lt1, ptr %meshes1, %struct.Vec3f %pt1_p, %struct.Vec3f %pt1_ns, %struct.Vec2f %u_l2, float %u_lt1, <4 x float> %lams, ptr %nl_a, ptr %err_a, ptr %sv_s1_uv)
   %ls1_L = extractvalue %struct.LightLiSample %ls1, 0
   %ls1_wi = extractvalue %struct.LightLiSample %ls1, 1
   %ls1_pdf = extractvalue %struct.LightLiSample %ls1, 2
@@ -4350,9 +4354,6 @@ s1_samp_go:
   %s1_g = call i1 @pbrt_bdpt_direct_sample_valid(ptr %lt1, ptr %pt_1, %struct.LightLiSample %ls1, %struct.Vec3f %nl1)
   br i1 %s1_g, label %s1_eval, label %ret_zero
 s1_eval:
-  %sz_vp_s1 = getelementptr %struct.BDPTVertex, ptr null, i64 1
-  %sz_v_s1 = ptrtoint ptr %sz_vp_s1 to i64
-  call void @llvm.memset.p0.i64(ptr align 16 %sampled, i8 0, i64 %sz_v_s1, i1 false)
   %kind1 = load i32, ptr %lt1, align 4
   %area1 = icmp eq i32 %kind1, 3
   %hn1 = zext i1 %area1 to i32

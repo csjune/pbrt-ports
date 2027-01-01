@@ -2453,6 +2453,52 @@ fn t_p6_hot_blp() {
     p6_end()
 }
 
+fn patch_map_sample(ctx: usize) -> rec.Vec2f {
+    return rec.Vec2f { x: 0.5, y: 0.75 }
+}
+
+// Connect an isotropic medium vertex to the first square at (0.75, 0.75).
+// With a delta camera and one candidate, the only competing density is the
+// phase function. The sampled cell gives 2 per steradian, not 1 at (0, 0).
+fn check_patch_connection(sc: usize, light: usize) {
+    let cam = mem.stack(416, 32) // 2 * BDPT_VERTEX_SIZE
+    let le = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
+    let ls = mem.stack(layout.PBRT_LIGHT_SAMPLER_SIZE, 16)
+    let raster = mem.stack(layout.VEC2F_SIZE, 8)
+    let has_raster = mem.stack(4, 4)
+    mem.fill(cam, 0, 2 * layout.BDPT_VERTEX_SIZE)
+    mem.fill(le, 0, layout.BDPT_VERTEX_SIZE)
+    mem.fill(ls, 0, layout.PBRT_LIGHT_SAMPLER_SIZE)
+    mem.store_i32(ls + layout.PBRT_LIGHT_SAMPLER_N_LIGHTS, 1)
+    mem.store_i32(cam + layout.BDPT_VERTEX_DELTA, 1)
+    codec.write_vec3f(cam + layout.BDPT_VERTEX_POSITION, linalg_shims.vec3_make(1.5, 1.5, 3.0))
+    let vertex = cam + layout.BDPT_VERTEX_SIZE
+    mem.store_i32(vertex, 3)
+    codec.write_f32x4(vertex + layout.BDPT_VERTEX_BETA, rec.F32x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 })
+    mem.store_f32(vertex + layout.BDPT_VERTEX_PDF_FORWARD, 1.0)
+    codec.write_vec3f(vertex + layout.BDPT_VERTEX_WO, linalg_shims.vec3_make(0.0, 0.0, 1.0))
+    let ref = linalg_shims.vec3_make(1.5, 1.5, 2.0)
+    codec.write_vec3f(vertex + layout.BDPT_VERTEX_POSITION, ref)
+
+    // The cached hit lies in an empty cell. Wavefront must intersect the
+    // query ray again and use its UV, or return zero if it missed the patch.
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let shape = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
+    let wi = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+    let cached = linalg_shims.vec3_make(0.5, 1.5, 2.0)
+    let outside = linalg_shims.vec3_make(2.5, 1.5, 2.0)
+    p6_check(shapes.shape_intersect(shape, -1, cached, wi, 4.0, si) != 0)
+    p6_check(wavefront.area_pdf(light, 0, si, ref, rec.zero_vec3f(), ref, wi) == 2.0)
+    p6_check(wavefront.area_pdf(light, 0, si, outside, rec.zero_vec3f(), outside, wi) == 0.0)
+
+    let lams = rec.F32x4 { x: 500.0, y: 500.0, z: 500.0, w: 500.0 }
+    let draw = lights.path_sample_li(light, 0, ref, rec.zero_vec3f(), patch_map_sample(0), 0.5, lams)
+    let actual = bdpt.bdpt_connect_ex(sc, ls, lams, le, cam, 1, 2, 0, mem.function(mis_unit_sample), mem.function(patch_map_sample), raster, has_raster, 0)
+    let b: f32 = 0.25 as f32 / 3.14159265358979323846 as f32
+    let expected = draw.radiance.x * b / (2.0 as f32 + b)
+    p6_check(expected > 0.0 && p6_near(actual.x, expected, expected * 3.814697265625e-6))
+}
+
 // A square and a trapezoid share a map. The upper left texel has no
 // weight, the upper right twice the mean. PFM stores the bottom row first.
 fn t_p6_patch_map() {
@@ -2496,6 +2542,7 @@ fn t_p6_patch_map() {
         p6_check(mem.load_i32(b2 + layout.BILINEAR_PATCH_DATA_HAS_UV) == 1 && mem.load_usize(b2 + layout.BILINEAR_PATCH_DATA_DISTRIBUTION) == 0)
         p6_check(mem.load_usize(b3 + layout.BILINEAR_PATCH_DATA_DISTRIBUTION) == 0)
         let emitters = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        check_patch_connection(sc, emitters)
         let lamp = mem.load_usize(emitters + layout.PBRT_LIGHT_AUX)
         p6_check(lamp != 0 && mem.load_i32(lamp + layout.PBRT_IMAGE_WIDTH) == 1)
         let plain = emitters + 3 as usize * layout.PBRT_LIGHT_SIZE

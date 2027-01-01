@@ -3,7 +3,7 @@
 [production.py](production.py) adds six small workloads derived from three
 [pbrt-v4-scenes inputs](https://github.com/mmp/pbrt-v4-scenes/tree/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572).
 They supplement the [synthetic workload](README.md). The original
-[19-scene accuracy results](../../docs/CPU_ACCURACY_199.md) keep their
+[19-scene accuracy results](../../docs/CPU_PARITY.md#eight-renderer-scene-comparison) keep their
 published resolutions, sampling budgets and settings. Record these six
 variants separately.
 

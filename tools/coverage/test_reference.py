@@ -18,6 +18,43 @@ from render_cases import Case
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_image_builds_include_the_renderer_behind_each_launcher(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe, ref = root / 'pbrt', root / 'Pbrt.Cmd.exe'
+            for f in (exe, ref, root / 'Pbrt.Cmd.dll', root / 'Pbrt.dll',
+                      root / 'instrumented', root / 'profile'):
+                f.write_bytes(f.name.encode())
+            out = root / 'images.json'
+            builds = run.image_builds(exe, ref, out)
+            self.assertNotIn(tmp, json.dumps(builds))
+            self.assertEqual(builds['renderer'], {
+                'entry': sha256(b'pbrt').hexdigest(),
+                'instrumented': sha256(b'instrumented').hexdigest()})
+            self.assertEqual(builds['reference'], {
+                'entry': sha256(b'Pbrt.Cmd.exe').hexdigest(),
+                'command': sha256(b'Pbrt.Cmd.dll').hexdigest(),
+                'library': sha256(b'Pbrt.dll').hexdigest()})
+            for name in ('instrumented', 'Pbrt.Cmd.dll', 'Pbrt.dll'):
+                with self.assertRaisesRegex(ValueError, 'distinct'):
+                    run.image_builds(exe, ref, root / name)
+            library = root / 'Pbrt.dll'
+            before = run.image_builds(root / 'Pbrt.Cmd.dll', None, out)
+            library.write_bytes(b'rebuilt')
+            self.assertNotEqual(before, run.image_builds(root / 'Pbrt.Cmd.dll', None, out))
+
+    def test_changed_binary_does_not_replace_a_good_manifest(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe, out = root / 'pbrt', root / 'images.json'
+            exe.write_bytes(b'first')
+            out.write_bytes(b'previous result')
+            builds = run.image_builds(exe, None, out)
+            exe.write_bytes(b'next')
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                run.write_manifest(out, exe, None, builds, {})
+            self.assertEqual(out.read_bytes(), b'previous result')
+
     def test_precision_from_native_and_ir_builds(self):
         with TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'pbrt'

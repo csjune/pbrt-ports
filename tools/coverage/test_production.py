@@ -119,8 +119,10 @@ class ProductionTest(unittest.TestCase):
                 prod.main()
             self.assertEqual([call.args[0] for call in run.call_args_list], [renderer, reference])
         rows = [[case.name, case.seed, *case.size, sha256(pixels).hexdigest()]]
-        self.assertEqual(json.loads(manifest.read_text()), dict(precision=64, cases=1, frames=1,
-                                                               images=rows, rgb_sha256=prod.digest(rows)))
+        build = {'entry': sha256(b'').hexdigest()}
+        self.assertEqual(json.loads(manifest.read_text()), dict(
+            precision=64, cases=1, frames=1, images=rows, rgb_sha256=prod.digest(rows),
+            builds={'renderer': build, 'reference': build}))
         for name in ('scene.pbrt', 'out.pfm'):
             self.assertEqual((self.source.parent / name).read_bytes(), b'original')
         with patch.object(sys, 'argv', [*args[:-1], str(self.source)]), contextlib.redirect_stderr(io.StringIO()):

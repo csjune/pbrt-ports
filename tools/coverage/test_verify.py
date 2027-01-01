@@ -40,6 +40,16 @@ class VerifyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'FP32.*FP64'):
             compare(self.ref, validate(manifest(self.rows, 64)))
 
+    def test_build_identifiers_are_validated_but_independent_of_pixels(self):
+        for label in ('a', 'b'):
+            data = dict(manifest(self.rows), builds={'renderer': {'entry': label * 64}})
+            compare(self.ref, validate(data))
+        for bad in (None, {}, {'reference': {'entry': 'b' * 64}},
+                    {'renderer': 'bad'}, {'renderer': {'entry': 'stale'}},
+                    {'renderer': {'entry': 'a' * 64, 'library': 'bad'}}):
+            with self.subTest(builds=bad), self.assertRaisesRegex(ValueError, 'build'):
+                validate(dict(manifest(self.rows), builds=bad))
+
     def test_bad_counts_duplicates_and_stale_digest(self):
         for key, value in [('frames', 1), ('cases', 2), ('cases', True),
                            ('precision', 16), ('rgb_sha256', '0' * 64), ('images', [])]:

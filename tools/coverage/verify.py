@@ -59,6 +59,16 @@ def validate(data, suite=None):
     bits = data['precision']
     if type(bits) is not int or bits not in (32, 64):
         raise ValueError('Expected precision 32 or 64')
+    if 'builds' in data:
+        builds = data['builds']
+        if (not isinstance(builds, dict) or 'renderer' not in builds
+                or builds.keys() - {'renderer', 'reference'}):
+            raise ValueError('Missing or unknown build identifiers')
+        for files in builds.values():
+            if (not isinstance(files, dict) or 'entry' not in files
+                    or files.keys() - {'entry', 'command', 'library', 'instrumented'}
+                    or not all(map(is_digest, files.values()))):
+                raise ValueError('Invalid build hashes')
     rows = data['images']
     if not isinstance(rows, list) or not rows:
         raise ValueError('No image rows')

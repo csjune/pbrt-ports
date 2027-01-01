@@ -68,6 +68,15 @@ When present, diagnostics are checked separately for the full set of EXR
 formats and channels, both texture readbacks, all six numerical curves
 and the conversion results before comparing them with the reference.
 
+Both workload drivers record file SHA-256 values in `builds.renderer` and,
+when supplied, `builds.reference`. These identify the executable and any
+separate renderer payloads, including the .NET assemblies or an instrumented
+IR binary. The drivers recheck the hashes before replacing a manifest.
+Keep the source revision and build settings with each run. A file hash
+identifies a binary but does not recover its compiler options. Earlier
+manifests remain readable. Build hashes are independent of the pixel digest
+so that different renderers can agree on an identical set of frames.
+
 Add `--diagnostics` to exercise the following paths once per invocation.
 The results appear in the manifest separately from the primary frame count.
 

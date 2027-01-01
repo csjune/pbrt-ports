@@ -21,16 +21,61 @@ SUITES = {'all': cases, 'baseline': baseline_cases, 'additional': additional_cas
           'transport': transport_cases}
 
 
-def same_renderer(renderer, reference):
+def command_file(path):
     # Both the .NET apphost and "dotnet Pbrt.Cmd.dll" run the adjacent DLL.
-    def entry(path):
-        if path.name.lower() in ('pbrt.cmd', 'pbrt.cmd.exe'):
-            dll = path.with_name('Pbrt.Cmd.dll')
-            if dll.is_file():
-                return dll
-        return path
+    if path.name.lower() in ('pbrt.cmd', 'pbrt.cmd.exe'):
+        dll = path.with_name('Pbrt.Cmd.dll')
+        if dll.is_file():
+            return dll
+    return path
 
-    return renderer.samefile(reference) or entry(renderer).samefile(entry(reference))
+
+def same_renderer(renderer, reference):
+    return renderer.samefile(reference) or command_file(renderer).samefile(command_file(reference))
+
+
+def file_digest(path):
+    hasher = sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def image_builds(renderer, reference, manifest):
+    """Identify what runs, including separate payloads, without storing local paths."""
+    builds = {}
+    destination = manifest.resolve()
+    for role, exe in (('renderer', renderer), ('reference', reference)):
+        if exe is None:
+            continue
+        files = {'entry': exe}
+        command = command_file(exe)
+        if command != exe:
+            files['command'] = command
+        if command.name.lower() == 'pbrt.cmd.dll':
+            library = command.with_name('Pbrt.dll')
+            if library.is_file():
+                files['library'] = library
+        elif exe.name == 'pbrt' and exe.with_name('profile').is_file():
+            # LL and Minst use a launcher that sets the profile directory.
+            binary = exe.with_name('instrumented')
+            if binary.is_file():
+                files['instrumented'] = binary
+        if any(destination == path.resolve() for path in files.values()):
+            raise ValueError('the manifest must be distinct from all renderer files')
+        builds[role] = {key: file_digest(path) for key, path in files.items()}
+    return builds
+
+
+def write_manifest(path, renderer, reference, builds, data):
+    if image_builds(renderer, reference, path) != builds:
+        raise ValueError('A renderer changed during the image run')
+    # Atomic replacement leaves the previous result intact after a failed run.
+    with TemporaryDirectory(dir=path.parent) as temp:
+        output = Path(temp) / 'manifest.json'
+        output.write_text(json.dumps(dict(data, builds=builds), indent=2) + '\n', encoding='utf-8')
+        output.replace(path)
 
 
 def check_precision(exe, fp64):
@@ -67,7 +112,7 @@ def check_precision(exe, fp64):
                 and 'build_id' in data):
             hashes = data.get('build')
             if (not isinstance(hashes, list) or not hashes
-                    or sha256(exe.read_bytes()).hexdigest() != hashes[0]):
+                    or file_digest(exe) != hashes[0]):
                 raise ValueError(f'Executable does not match {build}')
             bits = data.get('bits')
             if bits not in (32, 64):
@@ -166,9 +211,8 @@ def main():
     reference = args.reference and args.reference.resolve(strict=True)
     if reference and same_renderer(renderer, reference):
         parser.error('reference and candidate must be distinct')
-    if args.manifest.resolve() in (renderer, reference):
-        parser.error('the manifest must be distinct from both executables')
     try:
+        builds = image_builds(renderer, reference, args.manifest)
         check_precision(renderer, args.fp64)
         if reference:
             check_precision(reference, args.fp64)
@@ -201,10 +245,7 @@ def main():
     manifest = dict(summary, images=sorted(rows))
     if args.diagnostics:
         manifest['diagnostics'] = diagnostics(renderer, args.fp64, args.timeout)
-    with TemporaryDirectory(dir=args.manifest.parent) as temp:
-        output = Path(temp) / 'manifest.json'
-        output.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-        output.replace(args.manifest)
+    write_manifest(args.manifest, renderer, reference, builds, manifest)
     print(json.dumps(summary), flush=True)
 
 

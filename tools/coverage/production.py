@@ -12,7 +12,8 @@ import re
 import struct
 from tempfile import TemporaryDirectory
 
-from run import check_precision, digest, difference, reference_env, render, same_renderer, select
+from run import (check_precision, digest, difference, image_builds, reference_env, render,
+                 same_renderer, select, write_manifest)
 
 
 # Validate the root and all world assets, including landscape geometry
@@ -198,9 +199,8 @@ def main():
     if (args.manifest.parent.resolve().is_relative_to(scenes) or
             args.manifest.resolve().is_relative_to(scenes)):
         parser.error('write the manifest outside the scene tree')
-    if args.manifest.resolve() in (renderer, reference):
-        parser.error('the manifest must be distinct from both executables')
     try:
+        builds = image_builds(renderer, reference, args.manifest)
         check_precision(renderer, args.fp64)
         if reference:
             check_precision(reference, args.fp64)
@@ -216,11 +216,7 @@ def main():
         rows = sorted(pool.map(run, selected))
     summary = dict(precision=64 if args.fp64 else 32, cases=len(selected), frames=len(rows),
                    rgb_sha256=digest(rows))
-    # Replace the manifest entry atomically, without following an existing link.
-    with TemporaryDirectory(dir=args.manifest.parent) as temp:
-        output = Path(temp) / 'manifest.json'
-        output.write_text(json.dumps(dict(summary, images=rows), indent=2) + '\n', encoding='utf-8')
-        output.replace(args.manifest)
+    write_manifest(args.manifest, renderer, reference, builds, dict(summary, images=rows))
     print(json.dumps(summary), flush=True)
 
 

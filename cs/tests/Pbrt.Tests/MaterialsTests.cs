@@ -273,6 +273,87 @@ public class MaterialsTests
         Assert.Equal(expected.z, si.shading.n.z, 1e-3f);
     }
 
+    [Theory]
+    [InlineData("diffuse")]
+    [InlineData("diffusetransmission")]
+    [InlineData("dielectric")]
+    [InlineData("thindielectric")]
+    [InlineData("conductor")]
+    [InlineData("coateddiffuse")]
+    [InlineData("coatedconductor")]
+    [InlineData("hair")]
+    [InlineData("measured")]
+    [InlineData("subsurface")]
+    public void MaterialScatteringAgreesAcrossRepresentations(string name)
+    {
+        Material material = name switch
+        {
+            "measured" => Create(name, null, S("string", "filename",
+                Path.Combine(AppContext.BaseDirectory, "Data", "measured.bsdf")))!,
+            "subsurface" => Create(name, null, S("string", "name", "Ketchup"))!,
+            "dielectric" or "conductor" => Create(name, null, P("float", "roughness", .08f))!,
+            _ => Create(name)!,
+        };
+        UniversalTextureEvaluator eval = new();
+        Assert.True(material.CanEvaluateTextures(eval));
+        Assert.Null(material.GetNormalMap());
+        Assert.Null(material.GetDisplacement());
+        Assert.False(material.NeedsDifferentials);
+        Assert.False(material.NeedsTextureEvalContext);
+        Assert.Equal(name == "subsurface", material.HasSubsurfaceScattering());
+
+        MaterialEvalContext ctx = new(Si(material));
+        SampledWavelengths a = SampledWavelengths.SampleUniform(.375f), b = a, c = a;
+        BxDF boxed = material.GetBxDF(eval, ctx, ref a)!;
+        BSDF bsdf = material.GetBSDF(eval, ctx, ref b);
+        Assert.True(material.TryGetInlineBxDF(eval, ctx, ref c, out var inline));
+        Assert.Equal(boxed.GetType(), bsdf.GetBxDF()!.GetType());
+        Assert.Equal(boxed.GetType(), inline.ToBxDF()!.GetType());
+        Assert.Equal(boxed.Flags(), bsdf.Flags());
+        Assert.Equal(boxed.Flags(), inline.Flags());
+        Assert.True(boxed.Flags() != 0);
+        Assert.Equal(a.PDF(), b.PDF());
+        Assert.Equal(a.PDF(), c.PDF());
+
+        // The test surface uses the identity shading frame. Compare local
+        // and render-space values on both sides before and after regularizing.
+        Vector3f wo = Normalize(new Vector3f(.21f, .13f, 1));
+        Point2f u = new(.375f, .6875f);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            if (pass == 1)
+            {
+                boxed.Regularize();
+                inline.Regularize();
+                bsdf.Regularize();
+            }
+            foreach (int side in new[] { 1, -1 })
+            {
+                Vector3f wi = Normalize(new Vector3f(-.35f, .08f, side));
+                const TransportMode mode = TransportMode.Radiance;
+                SampledSpectrum value = boxed.f_and_pdf(wo, wi, mode, out Float pdf);
+                Assert.True(Float.IsFinite(pdf) && pdf >= 0);
+                Assert.Equal(value, inline.f_and_pdf(wo, wi, mode, out Float inlinePdf));
+                Assert.Equal(pdf, inlinePdf);
+                Assert.Equal(value, bsdf.f_and_pdf(wo, wi, out Float bsdfPdf));
+                Assert.Equal(pdf, bsdfPdf);
+                Assert.Equal(boxed.f(wo, wi, mode), inline.f(wo, wi, mode));
+                Assert.Equal(boxed.PDF(wo, wi, mode), inline.PDF(wo, wi, mode));
+                for (int i = 0; i < NSpectrumSamples; ++i)
+                    Assert.True(Float.IsFinite(value[i]) && value[i] >= 0);
+            }
+            BSDFSample? expected = boxed.Sample_f(wo, .375f, u);
+            Assert.Equal(expected.HasValue, inline.TrySample_f(wo, .375f, u, out var sample));
+            if (expected is { } actual)
+            {
+                Assert.Equal(actual.wi, sample.wi);
+                Assert.Equal(actual.pdf, sample.pdf);
+                Assert.Equal(actual.flags, sample.flags);
+                Assert.Equal(actual.f, sample.f);
+            }
+        }
+    }
+
     [Fact]
     public void UnknownMaterial()
     {

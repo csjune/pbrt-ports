@@ -1066,6 +1066,85 @@ failed:
   ret i1 false
 }
 
+; At beta_n=0.5 the HairBxDF denominator is 5.50928125. Compare the
+; color parameter with sigma_a=(log(color)/5.50928125)^2 at normal incidence.
+define internal %struct.Vec2f @hair_response(ptr %mat, i32 %source, float %value) nounwind {
+entry:
+  %pdf = alloca float, align 8
+  %mode = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  %color = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 5
+  store i32 %source, ptr %mode, align 4
+  %r = insertvalue %struct.Vec3f poison, float %value, 0
+  %rg = insertvalue %struct.Vec3f %r, float %value, 1
+  %rgb = insertvalue %struct.Vec3f %rg, float %value, 2
+  store %struct.Vec3f %rgb, ptr %color, align 4
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %t = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %uv = insertvalue %struct.Vec2f { float 0.5, float poison }, float 0.5, 1
+  %wi = insertvalue %struct.Vec3f zeroinitializer, float -1.0, 2
+  %wl = insertelement <4 x float> <float 420.0, float 505.0, float 590.0, float poison>, float 675.0, i32 3
+  store float -1.0, ptr %pdf, align 8
+  %f = call <4 x float> @pbrt_bsdf_f_and_pdf_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl, i32 0, ptr %pdf)
+  %p = load float, ptr %pdf, align 8
+  %x = extractelement <4 x float> %f, i32 0
+  %neutral = call i1 @all_channels(<4 x float> %f, float %x)
+  %value0 = insertvalue %struct.Vec2f poison, float %x, 0
+  %value1 = insertvalue %struct.Vec2f %value0, float %p, 1
+  %out = select i1 %neutral, %struct.Vec2f %value1, %struct.Vec2f zeroinitializer
+  ret %struct.Vec2f %out
+}
+
+define internal i1 @hair_absorption() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 32
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 32
+  store i32 7, ptr %mat, align 4
+  %bm = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 7
+  %bn = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 8
+  %eta = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
+  store float 0.25, ptr %bm, align 4
+  store float 0.5, ptr %bn, align 4
+  store float 1.5, ptr %eta, align 4
+  %grey.color = call %struct.Vec2f @hair_response(ptr %mat, i32 2, float 0.5)
+  %grey.sigma = call %struct.Vec2f @hair_response(ptr %mat, i32 1, float f0x3C81AC66)
+  %grey.f = extractvalue %struct.Vec2f %grey.color, 0
+  %grey.f.ref = extractvalue %struct.Vec2f %grey.sigma, 0
+  %grey.f.positive = fcmp ogt float %grey.f, 0.0
+  %grey.f.delta = fsub float %grey.f, %grey.f.ref
+  %grey.f.error = call float @llvm.fabs.f32(float %grey.f.delta)
+  %grey.f.matches = fcmp olt float %grey.f.error, f0x3727C5AC
+  %grey.pdf = extractvalue %struct.Vec2f %grey.color, 1
+  %grey.pdf.ref = extractvalue %struct.Vec2f %grey.sigma, 1
+  %grey.pdf.positive = fcmp ogt float %grey.pdf, 0.0
+  %grey.pdf.delta = fsub float %grey.pdf, %grey.pdf.ref
+  %grey.pdf.error = call float @llvm.fabs.f32(float %grey.pdf.delta)
+  %grey.pdf.matches = fcmp olt float %grey.pdf.error, f0x3727C5AC
+  %dark.color = call %struct.Vec2f @hair_response(ptr %mat, i32 2, float 0.25)
+  %dark.sigma = call %struct.Vec2f @hair_response(ptr %mat, i32 1, float f0x3D81AC66)
+  %dark.f = extractvalue %struct.Vec2f %dark.color, 0
+  %dark.f.ref = extractvalue %struct.Vec2f %dark.sigma, 0
+  %dark.f.positive = fcmp ogt float %dark.f, 0.0
+  %dark.f.delta = fsub float %dark.f, %dark.f.ref
+  %dark.f.error = call float @llvm.fabs.f32(float %dark.f.delta)
+  %dark.f.matches = fcmp olt float %dark.f.error, f0x3727C5AC
+  %dark.pdf = extractvalue %struct.Vec2f %dark.color, 1
+  %dark.pdf.ref = extractvalue %struct.Vec2f %dark.sigma, 1
+  %dark.pdf.positive = fcmp ogt float %dark.pdf, 0.0
+  %dark.pdf.delta = fsub float %dark.pdf, %dark.pdf.ref
+  %dark.pdf.error = call float @llvm.fabs.f32(float %dark.pdf.delta)
+  %dark.pdf.matches = fcmp olt float %dark.pdf.error, f0x3727C5AC
+  %attenuated = fcmp ogt float %grey.f, %dark.f
+  %ok1 = and i1 %attenuated, %grey.f.positive
+  %ok2 = and i1 %ok1, %grey.f.matches
+  %ok3 = and i1 %ok2, %grey.pdf.positive
+  %ok4 = and i1 %ok3, %grey.pdf.matches
+  %ok5 = and i1 %ok4, %dark.f.positive
+  %ok6 = and i1 %ok5, %dark.f.matches
+  %ok7 = and i1 %ok6, %dark.pdf.positive
+  %ok8 = and i1 %ok7, %dark.pdf.matches
+  ret i1 %ok8
+}
+
 define internal i1 @neutral_albedo() nounwind {
 entry:
   %wl = fadd <4 x float> zeroinitializer, <float 438.25, float 504.5, float 575.0, float 620.5>
@@ -1278,6 +1357,76 @@ remove:
   ret i1 %ok
 failed:
   ret i1 false
+}
+
+; The random walk hashes every bit of each vector. Use the reference
+; direction pairs for the active precision before transforming to local space.
+define internal %struct.Vec3f @layer_direction(i1 %wide, %struct.Vec3f %single, <3 x double> %precise) nounwind {
+entry:
+  %v = fptrunc <3 x double> %precise to <3 x float>
+  %x = extractelement <3 x float> %v, i32 0
+  %y = extractelement <3 x float> %v, i32 1
+  %z = extractelement <3 x float> %v, i32 2
+  %r0 = insertvalue %struct.Vec3f poison, float %x, 0
+  %r1 = insertvalue %struct.Vec3f %r0, float %y, 1
+  %r2 = insertvalue %struct.Vec3f %r1, float %z, 2
+  %r = select i1 %wide, %struct.Vec3f %r2, %struct.Vec3f %single
+  ret %struct.Vec3f %r
+}
+
+define internal i1 @layer_roulette() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  store i32 4, ptr %mat, align 4
+  %tid = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  store i32 -1, ptr %tid, align 4
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %t = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %uv = insertvalue %struct.Vec2f { float 0.5, float poison }, float 0.5, 1
+  %wl = insertelement <4 x float> <float 420.0, float 505.0, float 590.0, float poison>, float 675.0, i32 3
+  %eta = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
+  store float 1.5, ptr %eta, align 4
+  %size = ptrtoint ptr getelementptr (float, ptr null, i64 1) to i64
+  %wide = icmp eq i64 %size, 8
+  %base = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 4
+  %coat = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 6
+  %thickness = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 10
+  %seed = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 19
+  %samples = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 20
+  %depth = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 21
+  store %struct.Vec3f { float 0.5, float 0.5, float 0.5 }, ptr %base, align 4
+  store %struct.Vec3f { float 0.5, float 0.5, float 0.5 }, ptr %coat, align 4
+  %tenth = fdiv float 1.0, 10.0
+  store float %tenth, ptr %thickness, align 4
+  store i32 7, ptr %seed, align 4
+  store i32 1, ptr %samples, align 4
+  store i32 10, ptr %depth, align 4
+  %tol = select i1 %wide, double 1.0e-14, double 1.0e-7
+  %wo0 = call %struct.Vec3f @layer_direction(i1 %wide, %struct.Vec3f { float f0x3DADEC17, float f0xBF28FEEA, float f0x3F3F0F46 }, <3 x double> <double f0x3FB637AF37BCDE69, double f0xBFD682ECEDBC4D8D, double f0x3FEDD37B28D31C74>)
+  %wi0 = call %struct.Vec3f @layer_direction(i1 %wide, %struct.Vec3f { float f0x3F6AE04D, float f0xBE63956D, float f0x3EA8E720 }, <3 x double> <double f0xBFD808533339DB00, double f0x3FE70A6B8D2BC712, double f0x3FE2ACA97321F832>)
+  %wo1 = call %struct.Vec3f @layer_direction(i1 %wide, %struct.Vec3f { float f0xBE77DB2D, float f0xBF591D16, float f0x3EF15074 }, <3 x double> <double f0x3FD95607C909B13A, double f0xBFD6007AD5EDF2B1, double f0x3FEB3FB5607C6B78>)
+  %wi1 = call %struct.Vec3f @layer_direction(i1 %wide, %struct.Vec3f { float f0x3CB3B997, float f0xBE881F88, float f0x3F76B902 }, <3 x double> <double f0x3FB3514FF5A975A9, double f0xBFEF2394BDEC1DAE, double f0x3FCBDDBB6049E68A>)
+  %f0 = call <4 x float> @pbrt_bsdf_f_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %wo0, %struct.Vec3f %wi0, <4 x float> %wl, i32 0)
+  %x0 = extractelement <4 x float> %f0, i32 0
+  %neutral0 = call i1 @all_channels(<4 x float> %f0, float %x0)
+  %y0 = fpext float %x0 to double
+  %expected0 = select i1 %wide, double 0.26892937432621961, double 0.20665577054023743
+  %delta0 = fsub double %y0, %expected0
+  %abs0 = call double @llvm.fabs.f64(double %delta0)
+  %matches0 = fcmp olt double %abs0, %tol
+  %f1 = call <4 x float> @pbrt_bsdf_f_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %wo1, %struct.Vec3f %wi1, <4 x float> %wl, i32 1)
+  %x1 = extractelement <4 x float> %f1, i32 0
+  %neutral1 = call i1 @all_channels(<4 x float> %f1, float %x1)
+  %y1 = fpext float %x1 to double
+  %expected1 = select i1 %wide, double 0.16490733964122928, double 0.21382820606231689
+  %delta1 = fsub double %y1, %expected1
+  %abs1 = call double @llvm.fabs.f64(double %delta1)
+  %matches1 = fcmp olt double %abs1, %tol
+  %ok1 = and i1 %neutral0, %matches0
+  %ok2 = and i1 %ok1, %neutral1
+  %ok3 = and i1 %ok2, %matches1
+  ret i1 %ok3
 }
 
 @measured_file = private unnamed_addr constant [25 x i8] c"tests/data/measured.bsdf\00"
@@ -1719,11 +1868,13 @@ entry:
 @name_star_stop = private unnamed_addr constant [17 x i8] c"camera/star_stop\00"
 @name_box_sensor_splats = private unnamed_addr constant [23 x i8] c"film/box_sensor_splats\00"
 @name_instance_frame_round_trip = private unnamed_addr constant [39 x i8] c"intersection/instance_frame_round_trip\00"
+@name_hair_absorption = private unnamed_addr constant [25 x i8] c"material/hair_absorption\00"
 @name_neutral_albedo = private unnamed_addr constant [24 x i8] c"spectrum/neutral_albedo\00"
 @name_bilerp_channels = private unnamed_addr constant [19 x i8] c"io/bilerp_channels\00"
 @name_filmic_fit = private unnamed_addr constant [14 x i8] c"io/filmic_fit\00"
 @name_dwa_dc = private unnamed_addr constant [10 x i8] c"io/dwa_dc\00"
 @name_ply_attributes = private unnamed_addr constant [18 x i8] c"io/ply_attributes\00"
+@name_layer_roulette = private unnamed_addr constant [27 x i8] c"integrators/layer_roulette\00"
 @name_measured_normal = private unnamed_addr constant [25 x i8] c"material/measured_normal\00"
 @name_projection = private unnamed_addr constant [16 x i8] c"math/projection\00"
 @name_cpu_helpers = private unnamed_addr constant [17 x i8] c"math/cpu_helpers\00"
@@ -1780,6 +1931,9 @@ entry:
   %instance_frame_round_trip = call i1 @instance_frame_round_trip()
   %instance_frame_round_trip.ok = zext i1 %instance_frame_round_trip to i32
   call void @lml_test_record(ptr @name_instance_frame_round_trip, i32 %instance_frame_round_trip.ok)
+  %hair_absorption = call i1 @hair_absorption()
+  %hair_absorption.ok = zext i1 %hair_absorption to i32
+  call void @lml_test_record(ptr @name_hair_absorption, i32 %hair_absorption.ok)
   %neutral_albedo = call i1 @neutral_albedo()
   %neutral_albedo.ok = zext i1 %neutral_albedo to i32
   call void @lml_test_record(ptr @name_neutral_albedo, i32 %neutral_albedo.ok)
@@ -1795,6 +1949,9 @@ entry:
   %ply_attributes = call i1 @ply_attributes()
   %ply_attributes.ok = zext i1 %ply_attributes to i32
   call void @lml_test_record(ptr @name_ply_attributes, i32 %ply_attributes.ok)
+  %layer_roulette = call i1 @layer_roulette()
+  %layer_roulette.ok = zext i1 %layer_roulette to i32
+  call void @lml_test_record(ptr @name_layer_roulette, i32 %layer_roulette.ok)
   %measured_normal = call i1 @measured_normal()
   %measured_normal.ok = zext i1 %measured_normal to i32
   call void @lml_test_record(ptr @name_measured_normal, i32 %measured_normal.ok)

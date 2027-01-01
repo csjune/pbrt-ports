@@ -59,3 +59,42 @@ pub fn check_thin_sheet() -> bool {
     codec.write_vec2f(mat + layout.PBRT_MATERIAL_ETA, rec.Vec2f { x: 1.0, y: 0.0 })
     return smooth == 1 && rough == 0 && dielectric_is_smooth(mat) == 1
 }
+
+// At beta_n=0.5 the HairBxDF denominator is 5.50928125. Compare the
+// color parameter with sigma_a=(log(color)/5.50928125)^2 at normal incidence.
+fn hair_response(mode: i32, color: rec.Vec3f) -> rec.Vec2f {
+    let mat = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+    var m = rec.zero_pbrt_material()
+    m.kind = 7
+    m.texture0 = mode
+    m.rgb1 = color
+    m.eta = 1.5
+    m.roughness_u = 0.25
+    m.roughness_v = 0.5
+    codec.write_pbrt_material(mat, m)
+    let n = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    let t = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let wi = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
+    let uv = rec.Vec2f { x: 0.5, y: 0.5 }
+    let out = mem.stack(layout.VEC2F_SIZE, 8)
+    codec.write_vec2f(out, rec.Vec2f { x: -1.0, y: -1.0 })
+    let wl = spectrum.swl_sample_visible(0.25).lambda
+    let f = bsdf_f_and_pdf_full(mat, 0, 0, rec.zero_vec3f(), 3, n, t, uv, n, wi, wl, 0, out)
+    if f.y != f.x || f.z != f.x || f.w != f.x {
+        return rec.zero_vec2f()
+    }
+    return rec.Vec2f { x: f.x, y: codec.read_vec2f(out).x }
+}
+
+fn hair_matches(a: rec.Vec2f, b: rec.Vec2f) -> bool {
+    return a.x > 0.0 && a.y > 0.0 &&
+    ffi.fabs_f64((a.x - b.x) as f64) < 1e-5 && ffi.fabs_f64((a.y - b.y) as f64) < 1e-5
+}
+
+pub fn check_hair_absorption() -> bool {
+    let grey = hair_response(2, rec.Vec3f { x: 0.5, y: 0.5, z: 0.5 })
+    let a = hair_response(1, rec.Vec3f { x: 0.015829275381012833, y: 0.015829275381012833, z: 0.015829275381012833 })
+    let dark = hair_response(2, rec.Vec3f { x: 0.25, y: 0.25, z: 0.25 })
+    let b = hair_response(1, rec.Vec3f { x: 0.06331710152405133, y: 0.06331710152405133, z: 0.06331710152405133 })
+    return grey.x > dark.x && hair_matches(grey, a) && hair_matches(dark, b)
+}

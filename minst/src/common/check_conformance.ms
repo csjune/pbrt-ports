@@ -195,6 +195,7 @@ pub fn run() {
     ffi.lml_test_record(mem.literal("intersection/instance_frame_round_trip"), check_instance_frame.round_trip() as i32)
     ffi.lml_test_record(mem.literal("material/measured_normal"), bssrdf.check_measured_normal() as i32)
     ffi.lml_test_record(mem.literal("material/bump_maps"), materials.check_bump_maps() as i32)
+    ffi.lml_test_record(mem.literal("material/hair_absorption"), bxdf.check_hair_absorption() as i32)
     ffi.lml_test_record(mem.literal("bsdf/diffuse_dispatch"), bxdf.check_diffuse_dispatch() as i32)
     ffi.lml_test_record(mem.literal("bsdf/thin_sheet"), bxdf.check_thin_sheet() as i32)
     ffi.lml_test_record(mem.literal("bsdf/transport_modes"), bdpt.check_transport_modes() as i32)

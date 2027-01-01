@@ -131,6 +131,9 @@ PBRT_LIB_SRCS = [
 ]
 
 PBRT_TEST_SRCS = [
+    'src/pbrt/cmd/cyhair2pbrt_test.cpp',
+    'src/pbrt/cmd/imgtool_test.cpp',
+    'src/pbrt/cmd/pspec_test.cpp',
     'src/pbrt/cmd/pbrt_test.cpp',
     'src/pbrt/bsdfs_test.cpp',
     'src/pbrt/cameras_test.cpp',
@@ -186,7 +189,7 @@ APPS = {
 
 TESTS = {
     'test_zstd': {'extra': ['tests/test_zstd.cpp'], 'use_pbrt_lib': False},
-    'pbrt_test': {'extra': PBRT_TEST_SRCS + [RGB2SPEC_FULL], 'use_pbrt_lib': True},
+    'pbrt_test': {'extra': PBRT_TEST_SRCS + [FLIP_CXX_SRC, SKY_C_SRC, RGB2SPEC_FULL], 'use_pbrt_lib': True},
 }
 
 TARGETS = {

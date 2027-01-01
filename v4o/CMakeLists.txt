@@ -1252,6 +1252,9 @@ set_property (TARGET cyhair2pbrt PROPERTY FOLDER "cmd")
 # Unit tests
 
 set (PBRT_TEST_SOURCE
+  src/pbrt/cmd/cyhair2pbrt_test.cpp
+  src/pbrt/cmd/imgtool_test.cpp
+  src/pbrt/cmd/pspec_test.cpp
   src/pbrt/bsdfs_test.cpp
   src/pbrt/cameras_test.cpp
   src/pbrt/film_test.cpp
@@ -1294,7 +1297,9 @@ set (PBRT_TEST_SOURCE
 
 add_executable (pbrt_test src/pbrt/cmd/pbrt_test.cpp ${PBRT_TEST_SOURCE})
 
-target_link_libraries (pbrt_test PRIVATE ${ALL_PBRT_LIBS} pbrt_opt pbrt_warnings)
+set_source_files_properties (src/pbrt/cmd/imgtool_test.cpp PROPERTIES
+  INCLUDE_DIRECTORIES "${FLIP_INCLUDE}")
+target_link_libraries (pbrt_test PRIVATE ${ALL_PBRT_LIBS} pbrt_opt pbrt_warnings sky_lib flip_lib)
 target_compile_definitions (pbrt_test PRIVATE ${PBRT_DEFINITIONS})
 target_include_directories (pbrt_test PRIVATE src src/ext ${DOUBLE_CONVERSION_INCLUDE})
 target_compile_options(pbrt_test PUBLIC ${PBRT_CXX_FLAGS})

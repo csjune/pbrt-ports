@@ -36,21 +36,22 @@ static_assert(alignof(PbrtCWBVH8Node) == 64, "PbrtCWBVH8Node must be 64-byte ali
 
 /* Isolate fatal paths before worker creation. Raw Linux syscalls. */
 static void test_bvh_allocation_guards(void) {
-    /* Two overlapping children per level keep one pending item per descent,
-     * exhausting both inline stacks. The second child is an empty subtree. */
-    constexpr i32 depth = 140;
-    PbrtCWBVH8Node nodes[depth + 1] = {};
+    /* Seven pending children per level force both traversal stacks past
+     * 4096 entries. Even the smaller stack then needs a fresh mapping,
+     * independent of the allocator's 32 KiB cache and earlier tests. */
+    constexpr i32 depth = 600;
+    static PbrtCWBVH8Node nodes[depth + 1];
     for (i32 i = 0; i < depth; ++i) {
-        nodes[i].valid_mask = nodes[i].imask = 3;
+        nodes[i].valid_mask = nodes[i].imask = 0xff;
 #ifdef PBRT_FLOAT_AS_DOUBLE
-        for (i32 j = 0; j < 2; ++j) {
+        for (i32 j = 0; j < 8; ++j) {
             nodes[i].bmax_x[j] = nodes[i].bmax_y[j] = nodes[i].bmax_z[j] = 2.0;
             nodes[i].leaf_kind[j] = PBRT_LEAF_INTERIOR;
             nodes[i].leaf_idx[j] = j ? depth : i + 1;
         }
 #else
         nodes[i].e[0] = nodes[i].e[1] = nodes[i].e[2] = 127;
-        for (i32 j = 0; j < 2; ++j) {
+        for (i32 j = 0; j < 8; ++j) {
             nodes[i].qmax_x[j] = nodes[i].qmax_y[j] = nodes[i].qmax_z[j] = 2;
             nodes[i].leaf_kind[j] = PBRT_LEAF_INTERIOR;
             nodes[i].leaf_idx[j] = j ? depth : i + 1;

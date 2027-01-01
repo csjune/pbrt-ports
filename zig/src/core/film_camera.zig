@@ -5541,6 +5541,58 @@ test "film aperture masks preserve energy, polygon orientation and Gaussian fall
     }
 }
 
+test "Realistic minimum footprint needs a complete aperture probe" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const path = try std.fs.path.join(t.allocator, &.{ dir, "differentials.pfm" });
+    defer t.allocator.free(path);
+
+    // A single transparent texel admits an off-center primary ray.
+    const header = "Pf\n512 1\n-1\n";
+    var pfm = @as([header.len + 512 * 4]u8, @splat(0));
+    @memcpy(pfm[0..header.len], header);
+    @memcpy(pfm[header.len + 257 * 4 ..][0..4], "\x00\x00\x80\x3f");
+    try fs.writeFile(path, &pfm);
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const id = AnimatedTransform.static(Transform.identity());
+    const lens = [_]Float{ 50, 5, 1.5, 20, -50, 2, 1, 20, 0, 45, 0, 16 };
+    for ([_][2]i32{ .{ 1, 1 }, .{ 1, 128 }, .{ 16, 16 } }) |size| {
+        const cfg = FilmConfig.default(size[0], size[1]);
+        var film = try Film.init(t.allocator, &cfg, &box);
+        defer film.deinit(t.allocator);
+        var cam = try Camera.initRealistic(t.allocator, &id, &film, 0, 1, -1, &lens, 2, 16, path);
+        defer cam.deinit(t.allocator);
+        const w: Float = @floatFromInt(size[0]);
+        const h: Float = @floatFromInt(size[1]);
+        var sample = CameraSample{ .p_film = .{}, .p_lens = Vec2.init(0.5, 0.5), .time = 0.5 };
+        var rd: RayDiff = .{};
+        var complete: usize = 0;
+        var partial: usize = 0;
+        for (0..512) |i| {
+            const u = @as(Float, @floatFromInt(i)) / 511;
+            sample.p_film = Vec2.init(u * w, u * h);
+            if (cam.generateRayDifferential(sample, null, &rd) <= 0) continue;
+            if (rd.has_diffs) complete += 1 else partial += 1;
+        }
+        const d = cam.approximateDpDxy(Vec3.init(0, 0, 2), Vec3.init(0, 0, 1), 0.5, 1);
+        if (size[0] == 1) {
+            try t.expectEqual(0, complete);
+            try t.expectEqual(@as(usize, if (size[1] == 1) 16 else 0), partial);
+            sample.p_film = Vec2.init(0.5, 0.5 * h);
+            sample.p_lens = Vec2.init(257.0 / 512.0, 0.5);
+            try t.expect(cam.generateRayDifferential(sample, null, &rd) > 0 and !rd.has_diffs);
+            try t.expect(d.dpdx.len() == 0 and d.dpdy.len() == 0);
+        } else {
+            try t.expect(complete > 0 and partial > 0);
+            try t.expect(std.math.isFinite(d.dpdx.len()) and d.dpdx.len() > 0);
+            try t.expect(std.math.isFinite(d.dpdy.len()) and d.dpdy.len() > 0);
+        }
+    }
+}
+
 test "Realistic curved lens matches front cap area, cached density and square stop" {
     const t = std.testing;
     const box = Filter.initBox(Vec2.init(0.5, 0.5));
@@ -5552,6 +5604,9 @@ test "Realistic curved lens matches front cap area, cached density and square st
     const lens = [_]Float{ 50, 5, 1.5, 20, -50, 2, 1, 20, 0, 45, 0, 16 };
     var cam = try Camera.initRealistic(t.allocator, &id, &film, 0.125, 0.625, 7, &lens, 2, 16, "square");
     defer cam.deinit(t.allocator);
+    const footprint = cam.approximateDpDxy(Vec3.init(0, 0, 2), Vec3.init(0, 0, 1), 0.25, 1);
+    try t.expect(std.math.isFinite(footprint.dpdx.len()) and footprint.dpdx.len() > 0);
+    try t.expect(std.math.isFinite(footprint.dpdy.len()) and footprint.dpdy.len() > 0);
     const r: Float = 0.05;
     const a: Float = 0.01;
     const area = 2 * types.pi * r * (r - m.cfSqrt(r * r - a * a));

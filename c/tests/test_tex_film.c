@@ -2034,6 +2034,66 @@ static void test_realistic_aperture_mask(void) {
     pbrt_film_destroy(&film);
 }
 
+static void test_minimum_aperture_differentials(void) {
+    // One transparent texel admits a primary ray at a noncentral pupil sample.
+    const char *lens = "50 5 1.5 20\n-50 2 1 20\n0 45 0 16\n";
+    const char header[] = "Pf\n512 1\n-1\n";
+    u8 pfm[sizeof(header) - 1 + 512 * 4] = {};
+    memcpy(pfm, header, sizeof(header) - 1);
+    memcpy(pfm + sizeof(header) - 1 + 257 * 4, "\0\0\x80\x3f", 4);
+    char lens_path[128], mask_path[128];
+    test_tmp_path(lens_path, sizeof(lens_path), "differentials.dat");
+    test_tmp_path(mask_path, sizeof(mask_path), "differentials.pfm");
+    EXPECT_TRUE(sys_write_entire_file(lens_path, lens, strlen(lens)));
+    EXPECT_TRUE(sys_write_entire_file(mask_path, pfm, sizeof(pfm)));
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(.5f, .5f));
+    PbrtAnimatedTransform id = pbrt_anim_xf_static(xf_identity());
+    const i32 sizes[][2] = {{1, 1}, {1, 128}, {16, 16}};
+    for (int k = 0; k < 3; ++k) {
+        i32 w = sizes[k][0], h = sizes[k][1];
+        PbrtFilmConfig cfg = pbrt_film_config_default(w, h);
+        PbrtFilm film;
+        EXPECT_TRUE(pbrt_film_init(&film, &cfg, &box));
+        PbrtCamera cam;
+        bool ok = pbrt_camera_init_realistic_with_aperture(&cam, &id, &film, 0, 1, -1,
+                                                           lens_path, 2, 16, mask_path);
+        EXPECT_TRUE(ok);
+        if (ok) {
+            SampledWavelengths swl = pbrt_swl_sample_visible(.5f);
+            PbrtCameraSample sample = {vec2(0, 0), vec2(.5f, .5f), .5f, 1};
+            RayDiff rd;
+            int complete = 0, partial = 0;
+            for (int i = 0; i < 512; ++i) {
+                Float t = (Float)i / 511;
+                sample.p_film = vec2(t * w, t * h);
+                if (pbrt_camera_generate_ray_diff(&cam, sample, &swl, &rd) <= 0) continue;
+                if (rd.has_diffs) ++complete;
+                else ++partial;
+            }
+            Vec3f dx, dy;
+            pbrt_camera_approximate_dp_dxy(&cam, vec3(0, 0, 2), vec3(0, 0, 1), .5f, 1, &dx, &dy);
+            if (w == 1) {
+                EXPECT_EQ_I64(complete, 0);
+                EXPECT_EQ_I64(partial, h == 1 ? 16 : 0);
+                sample.p_film = vec2(.5f, .5f * h);
+                sample.p_lens = vec2(257.f / 512, .5f);
+                EXPECT_TRUE(pbrt_camera_generate_ray_diff(&cam, sample, &swl, &rd) > 0 && !rd.has_diffs);
+                EXPECT_TRUE(v3_len_sq(dx) == 0 && v3_len_sq(dy) == 0);
+            } else {
+                EXPECT_TRUE(complete > 0 && partial > 0);
+                EXPECT_TRUE(cf_isfinite(v3_len(dx)) && v3_len(dx) > 0);
+                EXPECT_TRUE(cf_isfinite(v3_len(dy)) && v3_len(dy) > 0);
+            }
+            pbrt_camera_destroy(&cam);
+        }
+        pbrt_film_destroy(&film);
+    }
+    pbrt_filter_destroy(&box);
+    (void)sys_unlink(lens_path);
+    (void)sys_unlink(mask_path);
+}
+
 static void test_reverse_masked_lens(void) {
     PbrtFilter box;
     pbrt_filter_init_box(&box, vec2(.5f, .5f));
@@ -2052,6 +2112,10 @@ static void test_reverse_masked_lens(void) {
     (void)sys_unlink(path);
     EXPECT_TRUE(ok);
     if (ok) {
+        Vec3f dx, dy;
+        pbrt_camera_approximate_dp_dxy(&cam, vec3(0, 0, 2), vec3(0, 0, 1), .25f, 1, &dx, &dy);
+        EXPECT_TRUE(cf_isfinite(v3_len(dx)) && v3_len(dx) > 0);
+        EXPECT_TRUE(cf_isfinite(v3_len(dy)) && v3_len(dy) > 0);
         Float r = PBRT_F(0.05), a = PBRT_F(0.01);
         Float area = 2 * PBRT_PI * r * (r - cf_sqrt(r * r - a * a));
         Float we = (Float)(f32)PBRT_PI / (cf_sqr(film.diagonal_m) * 2 / 5);
@@ -2664,6 +2728,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(reverse_filter_support);
     TEST_RUN(realistic_aperture_mask);
     TEST_RUN(reverse_masked_lens);
+    TEST_RUN(minimum_aperture_differentials);
     TEST_RUN(realistic_camera);
     TEST_RUN(iss49_trilinear_base_blend);
 

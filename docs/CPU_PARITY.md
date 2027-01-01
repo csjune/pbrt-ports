@@ -1,8 +1,12 @@
 # CPU correctness follow-up: shared paths and port-specific defects
 
-See the [19-scene CPU accuracy report](CPU_ACCURACY_199.md) for the later non-PGO snapshot, full per-port tables and controlled high-error comparisons.
-
-This follows the [seven-renderer preflight](CPU_PREFLIGHT.md). It is **not** a timing run. The baseline is `28fdbfc`; the CPU reference for that run was `00e1cdb` (tests only since `25a92cf`). Native profile training and official measurements remain separate. Use the [reference policy](V4_REFERENCE.md) and the [parity test index](V4_PARITY_TESTS.md).
+The [eight-renderer scene comparison](#eight-renderer-scene-comparison) covers
+the 19 production scenes in FP32 and FP64. For the earlier measurements,
+see the [seven-renderer preflight](CPU_PREFLIGHT.md) and the
+[seven-renderer accuracy report](CPU_ACCURACY_199.md). The original
+follow-up used `28fdbfc` with CPU reference `00e1cdb` (test changes only
+since `25a92cf`). See the [reference policy](V4_REFERENCE.md) and the
+[parity test index](V4_PARITY_TESTS.md) for new checks.
 
 ## Reproducing current comparisons
 
@@ -20,6 +24,68 @@ v4o with the pinned v4, cpp with v4o, and C#, C, Zig, LL and Minst with cpp.
 The [generated scenes](V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork)
 require exact RGB per seed. These checks are separate from the scene
 measurements below and from the seven-renderer timing plan.
+
+## Eight-renderer scene comparison
+
+The Linux x86-64 CPU checks through [5a810b6b](https://github.com/csjune/pbrt-ports/commit/5a810b6b222555812f61ce4187707ab076671259)
+used the [v4 fork](https://github.com/csjune/pbrt-v4/tree/417f2ddabf2d297f677d182f6a6e3d5180538930)
+as the reference for each precision. **All 364 port outputs matched** across
+682,988,880 compared RGB pixels. Each of the 416 images, including 52
+references, had the expected EXR data window, display window and sample
+count. All decoded RGB values were finite.
+
+| Renderer | FP32 | FP64 | Rerendered | Reused |
+|---|---:|---:|---:|---:|
+| v4 | 26 refs | 26 refs | 10 | 42 |
+| v4o | 26/26 | 26/26 | 10 | 42 |
+| cpp | 26/26 | 26/26 | 10 | 42 |
+| C# | 26/26 | 26/26 | 40 | 12 |
+| C | 26/26 | 26/26 | 22 | 30 |
+| Zig | 26/26 | 26/26 | 22 | 30 |
+| LL | 26/26 | 26/26 | 32 | 20 |
+| Minst | 26/26 | 26/26 | 10 | 42 |
+
+The final set includes 156 new renders and 260 earlier results for unchanged
+code paths and settings. All eight renderers reran both Barcelona Pavilion
+scenes and `sportscar` after the measured BSDF fixes. Further checks covered
+GGX sampling, instance traversal and bilinear intersections in the affected
+ports. A separate comparison of the `kroken` G-buffer found exact agreement
+in all 25 channels at both precisions.
+
+### Reproducing the scene comparison
+
+Use [pbrt-v4-scenes at 30cf4a03](https://github.com/mmp/pbrt-v4-scenes/tree/30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572)
+and the 19 paths and sample counts in [`SCENES`](https://github.com/csjune/pbrt-ports/blob/5a810b6b222555812f61ce4187707ab076671259/tools/bench.py#L28-L48).
+Use the scene's own crop, including the nonzero origins in `head` and
+`sanmiguel`. Run each command from the scene's directory with a distinct
+EXR output. Set `PBRT` and `EXR` to absolute paths, `PORT` to the renderer
+name, `SCENE` to the input basename, `SPP` to the listed sample count and
+`SEED` to the value for this run.
+
+```bash
+mesh=()
+if [[ "$PORT" != v4 ]]; then
+    mesh=(--compact-meshes)
+fi
+"$PBRT" --quiet --nthreads 16 --seed "$SEED" "${mesh[@]}" \
+    --spp "$SPP" --outfile "$EXR" "$SCENE"
+```
+
+For each precision, render every input at seed 0. Repeat `head`,
+`pavilion-day` and `pavilion-night` at that seed. Also render `explosion` and
+`ganesha` at seeds 1 and 2. Each repeat matched its first render. Every
+alternate seed changed the image and matched v4 at that seed.
+
+To check the complete set, decode each EXR as row-major interleaved RGB,
+using little-endian binary32 components even for an FP64 render. Compute
+SHA-256 over these bytes for each frame. Sort by relative scene path,
+then numeric seed, with the repeat after the first render. Hash the
+concatenation of the 26 raw 32-byte digests in this order with no separators.
+
+| Precision | SHA-256 across 26 frames per renderer |
+|---|---|
+| FP32 | `48cd82d08e4dc309df1e3f678be73dd21d66f2e35464d488db9e6a5f81044c4c` |
+| FP64 | `b02ef04ac5f23a84c8942fc96a95db7dc8cca80f6884524dbfe8a011fda34ad8` |
 
 ## Isolated real-scene comparisons
 

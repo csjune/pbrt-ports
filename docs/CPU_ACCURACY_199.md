@@ -1,5 +1,8 @@
 # CPU accuracy on 19 scenes before PGO (#199)
 
+This report records the earlier seven-renderer FP32 study. For the later
+FP32 and FP64 results, see the [eight-renderer scene comparison](CPU_PARITY.md#eight-renderer-scene-comparison).
+
 The largest **shared** pixel errors are in `hair`, while the largest **port-specific** outlier against the other ports on `sssdragon` is Zig. The largest absolute scene mean shift is LL on `villa`. These are different problems: a small signed mean can hide large differences of opposite sign. See [controlled comparisons](#controlled-comparisons) below.
 
 ## Scope and checks

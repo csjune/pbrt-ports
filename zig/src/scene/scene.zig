@@ -8040,3 +8040,76 @@ test "a curve and its translated instances share one prototype and keep midpoint
         try t.expect(!scene.intersectP(ray, 10));
     }
 }
+
+test "infinite lights read named, blackbody, piecewise and RGB emission with the requested scale" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+        \\WorldBegin
+        \\LightSource "infinite"
+        \\LightSource "infinite" "spectrum L" "stdillum-D65"
+        \\LightSource "infinite" "blackbody L" 6500
+        \\LightSource "infinite" "blackbody L" [6500 2]
+        \\LightSource "infinite" "blackbody L" [6500 2] "float scale" 0.5
+        \\LightSource "infinite" "spectrum L" [440 0 450 1 460 1 470 0]
+        \\LightSource "infinite" "rgb L" [0.25 0.5 1]
+    ;
+    var scene = try loadSceneString(t.allocator, src, "emission.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expectEqual(7, scene.lights.len);
+    try t.expectEqual(7, scene.infinite_lights.len);
+    const swl = SampledWavelengths{ .lambda = .{ 440, 445, 455, 470 }, .pdf = spec.specSplat(1) };
+    const ray = Ray.init(Vec3.zero(), Vec3.init(0, 0, 1), 0, -1);
+    var le: [7]spec.SampledSpectrum = undefined;
+    for (scene.lights, 0..) |*light, i| {
+        try t.expect(light.* == .uniform_infinite and light.uniform_infinite.scale > 0);
+        le[i] = light.le(ray, &swl);
+    }
+    const cs = spec.getColorSpace(.srgb);
+    const daylight_scale = spec.specSplat(scene.lights[0].uniform_infinite.scale);
+    const lamp_scale = spec.specSplat(scene.lights[2].uniform_infinite.scale);
+    try t.expectEqual(spec.namedSpectrumSample(cs.illuminant_id, &swl) * daylight_scale, le[0]);
+    try t.expectEqual(le[0], le[1]);
+    try t.expectEqual(spec.blackbodySample(6500, true, &swl) * lamp_scale, le[2]);
+    try t.expectEqual(spec.specSplat(2) * le[2], le[3]);
+    try t.expectEqual(le[2], le[4]);
+    try t.expect(le[5][0] == 0 and le[5][3] == 0 and le[5][2] > 0 and 2 * le[5][1] == le[5][2]);
+    const rgb = spec.rgbIlluminantSample(cs, Vec3.init(0.25, 0.5, 1), &swl);
+    try t.expectEqual(rgb * daylight_scale, le[6]);
+}
+
+test "film white balance and gain from ISO, shutter exposure and scale with default and explicit spherical mappings" {
+    const t = std.testing;
+    const Case = struct { mapping: []const u8, scale: []const u8, expected: fc.SphericalMapping, gain: Float };
+    const cases = [_]Case{
+        .{ .mapping = "", .scale = "", .expected = .equal_area, .gain = 2 },
+        .{ .mapping = " \"string mapping\" \"equalarea\"", .scale = " \"float scale\" 0.5", .expected = .equal_area, .gain = 1 },
+        .{ .mapping = " \"string mapping\" \"equirectangular\"", .scale = " \"float scale\" 2", .expected = .equirectangular, .gain = 4 },
+    };
+    const srgb = spec.getColorSpace(.srgb);
+    const reference = spec.PixelSensor.init("cie1931", srgb, 0, 1).?;
+    const src_white = spec.xyToXyz(spec.xyzToXy(spec.daylightXyz(5000)), 1);
+    const dst_white = spec.xyToXyz(srgb.w, 1);
+    for (cases) |case| {
+        var buf: [512]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\Film "rgb" "integer xresolution" 8 "integer yresolution" 4 "float iso" 400 "float whitebalance" 5000{s}
+            \\Camera "spherical" "float shutteropen" 0.25 "float shutterclose" 0.75{s}
+            \\WorldBegin
+        , .{ case.scale, case.mapping });
+        var scene = try loadSceneString(t.allocator, src, "exposure.pbrt", .{ .quiet = true }, null);
+        defer scene.deinit();
+        try t.expectEqual(fc.CameraKind.spherical, scene.camera.kind);
+        try t.expectEqual(case.expected, scene.camera.spherical_mapping);
+        const sensor = &scene.film.sensor;
+        const corrected = sensor.xyz_from_sensor_rgb.mulVec(src_white);
+        try t.expect(corrected.sub(dst_white).len() < 2e-6);
+        for ([_]Float{ 0.125, 0.25, 0.375, 0.75 }) |u| {
+            const swl = spec.sampleVisibleWavelengths(u);
+            const L = spec.illuminantSample(srgb, &swl);
+            const normal = reference.toSensorRgb(L, &swl);
+            try t.expect(normal.x > 0 and normal.y > 0 and normal.z > 0);
+            try t.expectEqual(normal.scale(case.gain), sensor.toSensorRgb(L, &swl));
+        }
+    }
+}

@@ -2685,6 +2685,95 @@ static void test_curve_prototype_and_translated_instances(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_infinite_emission_parameters(void) {
+    static const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n"
+        "WorldBegin\n"
+        "LightSource \"infinite\"\n"
+        "LightSource \"infinite\" \"spectrum L\" \"stdillum-D65\"\n"
+        "LightSource \"infinite\" \"blackbody L\" 6500\n"
+        "LightSource \"infinite\" \"blackbody L\" [6500 2]\n"
+        "LightSource \"infinite\" \"blackbody L\" [6500 2] \"float scale\" 0.5\n"
+        "LightSource \"infinite\" \"spectrum L\" [440 0 450 1 460 1 470 0]\n"
+        "LightSource \"infinite\" \"rgb L\" [0.25 0.5 1]\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "emission.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok && !err.has_error && scene.n_lights == 7 && scene.n_infinite_lights == 7);
+    if (ok && scene.n_lights == 7) {
+        const SampledWavelengths swl = { .lambda = {440, 445, 455, 470}, .pdf = {1, 1, 1, 1} };
+        const Ray ray = { vec3(0, 0, 0), vec3(0, 0, 1), 0, -1 };
+        SampledSpectrum le[7];
+        for (int i = 0; i < 7; ++i) {
+            EXPECT_TRUE(scene.lights[i].kind == PBRT_LIGHT_UNIFORM_INFINITE && scene.lights[i].scale > 0);
+            le[i] = pbrt_light_le(&scene.lights[i], ray, &swl);
+        }
+        const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+        const SampledSpectrum day = pbrt_illuminant_sample(cs, &swl) * spec_splat(scene.lights[0].scale);
+        const SampledSpectrum bb = pbrt_blackbody_sample(6500, true, &swl) * spec_splat(scene.lights[2].scale);
+        const SampledSpectrum rgb = pbrt_rgb_illuminant_sample(cs, vec3(0.25, 0.5, 1), &swl) *
+                                    spec_splat(scene.lights[0].scale);
+        for (int ch = 0; ch < 4; ++ch) {
+            EXPECT_TRUE(le[0][ch] == le[1][ch] && le[0][ch] == day[ch]);
+            EXPECT_TRUE(le[2][ch] == bb[ch] && le[3][ch] == 2 * le[2][ch] && le[4][ch] == le[2][ch]);
+            EXPECT_TRUE(le[6][ch] == rgb[ch]);
+        }
+        EXPECT_TRUE(le[5][0] == 0 && le[5][3] == 0 && le[5][2] > 0 && 2 * le[5][1] == le[5][2]);
+    }
+    pbrt_scene_destroy(&scene);
+}
+
+static void test_film_white_balance_and_shutter_exposure(void) {
+    static const struct {
+        const char *mapping;
+        const char *scale;
+        PbrtSphericalMapping expected;
+        Float gain;
+    } cases[] = {
+        { "", "", PBRT_SPHERICAL_EQUAL_AREA, 2 },
+        { " \"string mapping\" \"equalarea\"", " \"float scale\" 0.5", PBRT_SPHERICAL_EQUAL_AREA, 1 },
+        { " \"string mapping\" \"equirectangular\"", " \"float scale\" 2", PBRT_SPHERICAL_EQUIRECTANGULAR, 4 },
+    };
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    PixelSensor reference;
+    EXPECT_TRUE(pbrt_pixel_sensor_init(&reference, "cie1931", srgb, 0, 1));
+    Vec3f src_white = pbrt_xy_to_xyz(pbrt_xyz_to_xy(pbrt_daylight_xyz(5000)), 1);
+    Vec3f dst_white = pbrt_xy_to_xyz(srgb->w, 1);
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char src[512];
+        c_snprintf(src, sizeof(src),
+                   "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 4 "
+                   "\"float iso\" 400 \"float whitebalance\" 5000%s\n"
+                   "Camera \"spherical\" \"float shutteropen\" 0.25 \"float shutterclose\" 0.75%s\n"
+                   "WorldBegin\n", cases[i].scale, cases[i].mapping);
+        PbrtScene scene = {};
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, strlen(src), "exposure.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(ok && !err.has_error);
+        if (ok) {
+            EXPECT_TRUE(scene.camera.kind == PBRT_CAM_SPHERICAL);
+            EXPECT_TRUE(scene.camera.spherical_mapping == cases[i].expected);
+            const PixelSensor *sensor = &scene.film.sensor;
+            Vec3f corrected = mat3_mul_vec(sensor->xyz_from_sensor_rgb, src_white);
+            EXPECT_TRUE(v3_len(v3_sub(corrected, dst_white)) < PBRT_F(2e-6));
+            const Float samples[] = { .125f, .25f, .375f, .75f };
+            for (i32 j = 0; j < 4; ++j) {
+                SampledWavelengths swl = pbrt_swl_sample_visible(samples[j]);
+                SampledSpectrum L = pbrt_illuminant_sample(srgb, &swl);
+                Vec3f normal = pbrt_pixel_sensor_to_sensor_rgb(&reference, L, &swl);
+                Vec3f measured = pbrt_pixel_sensor_to_sensor_rgb(sensor, L, &swl);
+                EXPECT_TRUE(normal.x > 0 && normal.y > 0 && normal.z > 0);
+                EXPECT_TRUE(v3_len_sq(v3_sub(measured, v3_scale(normal, cases[i].gain))) == 0);
+            }
+        }
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
@@ -2692,6 +2781,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== P4-B C23 Scene Builder, Asset Loader & Real-Scene Test Suite ===\n");
 
     if (!filter || c_streq(filter, "synth")) {
+        TEST_RUN(film_white_balance_and_shutter_exposure);
+        TEST_RUN(infinite_emission_parameters);
         TEST_RUN(curve_prototype_and_translated_instances);
         TEST_RUN(portal_default_illuminant);
         TEST_RUN(zsobol_integer_sample_count);

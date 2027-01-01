@@ -63,6 +63,35 @@ class FetchTest(unittest.TestCase):
                  for p in self.scenes.rglob('*') if p.is_file()}
         self.assertEqual(files, self.files)
 
+    def test_offline_checks_sibling_assets_before_rendering(self):
+        for relative in (self.root, self.include):
+            path = self.scenes / relative
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(self.files[relative])
+        with self.assertRaisesRegex(ValueError, 'landscape/mesh 1.ply'):
+            fetcher.fetch(self.scenes, [], inputs=['ganesha'], offline=True)
+        self.assertFalse(self.requests)
+        self.assertFalse((self.scenes / self.mesh).exists())
+        self.assertEqual(fetcher.fetch(self.scenes, [], inputs=['ganesha']), (3, 1))
+        self.assertEqual(self.requests, [self.mesh])
+        self.assertEqual(fetcher.fetch(self.scenes, self.cases, offline=True), (3, 0))
+        (self.scenes / self.mesh).write_bytes(b'another file')
+        with self.assertRaisesRegex(ValueError, 'asset SHA-256'):
+            fetcher.fetch(self.scenes, [], inputs=['ganesha'], offline=True)
+        self.assertEqual(self.requests, [self.mesh])
+
+    def test_night_assets_can_be_checked_separately_from_variants(self):
+        self.assertNotIn('pavilion-night', {c.scene for c in production.CASES})
+        self.assertIn('pavilion-night', production.SOURCES)
+        sibling = 'ganesha/night.pbrt'
+        self.files[sibling] = self.files[self.root]
+        signature = production.SOURCES['ganesha'][1:]
+        with patch.dict(production.SOURCES, {'pavilion-night': (sibling, *signature)}):
+            inputs = ['pavilion-night', 'ganesha']
+            self.assertEqual(fetcher.fetch(self.scenes, [], inputs=inputs), (4, 4))
+            self.assertCountEqual(self.requests, self.files)
+            self.assertEqual(fetcher.fetch(self.scenes, [], inputs=inputs, offline=True), (4, 0))
+
     def test_corrupt_download_not_published(self):
         for name, error in [(self.root, 'root scene SHA-256'), (self.mesh, 'asset SHA-256')]:
             with self.subTest(name=name), patch.dict(self.files, {name: b'bad payload'}):

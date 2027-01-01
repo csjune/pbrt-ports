@@ -16,7 +16,8 @@ from run import check_precision, digest, difference, reference_env, render, same
 
 
 # Validate the root and all world assets, including landscape geometry
-# and textures reached through the Barcelona pavilion includes.
+# and textures reached through the Barcelona pavilion includes. The night
+# root is for full-resolution verification only, outside the six variants.
 REVISION = '30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572'
 SOURCES = {
     'ganesha': ('ganesha/ganesha.pbrt',
@@ -28,6 +29,9 @@ SOURCES = {
     'pavilion-day': ('barcelona-pavilion/pavilion-day.pbrt',
                      '94f863e7885c12a0a65bfc5af9b9a726a99000f882de2e0565fd1f191e7193c1',
                      '5bdbff4dfb126b1164a411bd051581644bde05483bc40fed890d873288ff114d'),
+    'pavilion-night': ('barcelona-pavilion/pavilion-night.pbrt',
+                       'ef24f82116858679ca1cd1ca5729121762469b82b023bf3dbdb6cfd215901373',
+                       '964170095c6fa2bfe4c5706e51aae96e3782c944d24c72b75c5faf5cd0aa9818'),
 }
 
 

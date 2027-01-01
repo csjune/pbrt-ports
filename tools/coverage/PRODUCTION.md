@@ -44,6 +44,23 @@ adding files. Existing files stay in place. If they fail verification,
 check for local edits or choose a fresh directory. Use a writable cache
 on a filesystem that supports hard links, with no symlinks in asset paths.
 
+### Verify the full-size pavilion inputs
+
+Both original Barcelona Pavilion scenes include `geometry.pbrt`, which
+references 14 meshes and 21 textures under the sibling `landscape/`
+directory. A checkout of just `barcelona-pavilion/` is incomplete. Check
+the 158 unique files for both views before using either full-size result.
+
+```bash
+python3 -B tools/coverage/fetch_production.py --scenes "$SCENES" \
+    --input pavilion-day --input pavilion-night --offline
+```
+
+`--offline` reads the current files without downloading or writing data.
+Omit it to populate missing files in a writable cache. Use `--input` for
+the original scene roots or `--case` for coverage variants. The separate
+night input does not change the six variants or their default asset set.
+
 ## Run
 
 The runner checks the hashes again and builds each variant in a fresh

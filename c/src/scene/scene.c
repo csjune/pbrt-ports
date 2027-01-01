@@ -5029,6 +5029,10 @@ static bool finalize_builder_into_scene(SceneBuilder *b, f64 parse_sec,
             builder_set_err(b, pe->loc, "Could not read PLY file \"%s\".", pe->path);
             goto fail;
         }
+        if (pe->mesh.n_tris == 0 && pe->mesh.n_quads == 0) {
+            builder_set_err(b, pe->loc, "PLY file \"%s\" contains no triangles or quads.", pe->path);
+            goto fail;
+        }
     }
     bool has_emission_maps = false;
     for (i32 i = 0; i < b->n_raw_imgs; ++i) {

@@ -658,6 +658,54 @@ static void test_required_ply(void) {
     (void)sys_unlink(main);
 }
 
+static void test_ply_supported_faces(void) {
+    const char *file = "build/test_tmp/faces.pbrt";
+    const char *path = "build/test_tmp/faces.ply";
+    const struct {
+        int count;
+        const char *faces;
+        bool usable;
+    } cases[] = {
+        {0, "", false},
+        {1, "5 0 1 2 4 3\n", false},
+        {2, "5 0 1 2 4 3\n3 0 1 3\n", true},
+        {1, "4 0 1 2 3\n", true},
+    };
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char ply[512];
+        usize n = c_snprintf(ply, sizeof(ply),
+            "ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\nproperty float z\n"
+            "element face %d\nproperty list uchar int vertex_indices\nend_header\n"
+            "0 0 0\n1 0 0\n1 1 0\n0 1 0\n0.5 1.5 0\n%s", cases[i].count, cases[i].faces);
+        EXPECT_TRUE(sys_write_entire_file(path, ply, n));
+        for (int light = 0; light <= 1; ++light) {
+            char src[256];
+            usize len = c_snprintf(src, sizeof(src),
+                "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\n%s\n"
+                "  Shape \"plymesh\" \"string filename\" \"faces.ply\"\n",
+                light ? "AreaLightSource \"diffuse\"" : "");
+            PbrtScene s = {};
+            PbrtParseError err = {};
+            bool ok = pbrt_scene_build_string(src, len, file, &opts, &s, &err);
+            EXPECT_TRUE(ok == cases[i].usable);
+            if (ok) {
+                Ray ray = ray_make(vec3(.25f, .25f, -1), vec3(0, 0, 1), 0, -1);
+                EXPECT_TRUE(pbrt_scene_intersect_p(&s, ray, 5, .5f));
+                EXPECT_EQ_I64(s.n_lights, light);
+                pbrt_scene_destroy(&s);
+            } else {
+                EXPECT_TRUE(err.has_error && err.loc.filename && c_streq(err.loc.filename, file));
+                EXPECT_EQ_I64(err.loc.line, 4);
+                EXPECT_EQ_I64(err.loc.column, 3);
+                EXPECT_TRUE(c_strstr(err.message, "faces.ply") && c_strstr(err.message, "no triangles or quads"));
+            }
+        }
+    }
+    (void)sys_unlink(path);
+}
+
 static void test_bilinear_emission_errors(void) {
     const char *name = "build/test_tmp/required.pbrt";
     const char *src =
@@ -2196,6 +2244,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(concat_transform_rounding);
         TEST_RUN(compact_triangle_positions);
         TEST_RUN(required_ply);
+        TEST_RUN(ply_supported_faces);
         TEST_RUN(ply_extreme_edges);
         TEST_RUN(prototype_bvh_order);
         TEST_RUN(hlbvh_morton_order);

@@ -6033,6 +6033,10 @@ fn finalizeBuilderIntoScene(
             if (out_err) |oe| oe.setError(pe.loc, "Could not read PLY file \"{s}\" ({s}).", .{ pe.path, @errorName(err) });
             return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
         }
+        if (pe.mesh.n_tris == 0 and pe.mesh.n_quads == 0) {
+            if (out_err) |oe| oe.setError(pe.loc, "PLY file \"{s}\" contains no triangles or quads.", .{pe.path});
+            return LoadError.InvalidScene;
+        }
     }
     for (b.raw_imgs.items) |img| {
         if (img.emission_loc) |loc| {
@@ -7453,6 +7457,51 @@ test "required PLY reports the first imported shape even when shared by an area 
     try t.expectError(LoadError.ParseFailed, loadSceneString(t.allocator, empty, main, .{ .quiet = true }, &err));
     try t.expect(err.line == 2 and err.column == 3);
     try t.expect(std.mem.indexOf(u8, err.message(), "filename") != null);
+}
+
+test "PLY geometry and area lights need at least one supported face" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = fs.defaultIo();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const file = try std.fs.path.join(t.allocator, &.{ dir, "faces.pbrt" });
+    defer t.allocator.free(file);
+    const cases = [_]struct { count: u8, faces: []const u8, usable: bool }{
+        .{ .count = 0, .faces = "", .usable = false },
+        .{ .count = 1, .faces = "5 0 1 2 4 3\n", .usable = false },
+        .{ .count = 2, .faces = "5 0 1 2 4 3\n3 0 1 3\n", .usable = true },
+        .{ .count = 1, .faces = "4 0 1 2 3\n", .usable = true },
+    };
+    for (cases) |case| {
+        var data: [512]u8 = undefined;
+        const mesh = try std.fmt.bufPrint(&data, "ply\nformat ascii 1.0\nelement vertex 5\n" ++
+            "property float x\nproperty float y\nproperty float z\nelement face {d}\n" ++
+            "property list uchar int vertex_indices\nend_header\n" ++
+            "0 0 0\n1 0 0\n1 1 0\n0 1 0\n0.5 1.5 0\n{s}", .{ case.count, case.faces });
+        try tmp.dir.writeFile(io, .{ .sub_path = "faces.ply", .data = mesh });
+        for ([_][]const u8{ "", "AreaLightSource \"diffuse\"" }, 0..) |light, count| {
+            var text: [256]u8 = undefined;
+            const src = try std.fmt.bufPrint(&text, "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n" ++
+                "WorldBegin\n{s}\n  Shape \"plymesh\" \"string filename\" \"faces.ply\"\n", .{light});
+            var err: ParseError = .{};
+            const result = loadSceneString(t.allocator, src, file, .{ .quiet = true }, &err);
+            if (case.usable) {
+                var scene = try result;
+                defer scene.deinit();
+                const ray = Ray.init(Vec3.init(0.25, 0.25, -1), Vec3.init(0, 0, 1), 0, -1);
+                try t.expect(scene.intersectPAlpha(ray, 5, 0.5));
+                try t.expectEqual(count, scene.lights.len);
+            } else {
+                try t.expectError(LoadError.InvalidScene, result);
+                try t.expectEqualStrings(file, err.filename());
+                try t.expect(err.line == 4 and err.column == 3);
+                try t.expect(std.mem.indexOf(u8, err.message(), "faces.ply") != null);
+                try t.expect(std.mem.indexOf(u8, err.message(), "no triangles or quads") != null);
+            }
+        }
+    }
 }
 
 test "extreme PLY edge lengths and a midpoint that rounds to an endpoint" {

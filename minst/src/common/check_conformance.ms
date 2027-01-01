@@ -8,6 +8,7 @@ use common.check_environment
 use common.check_instance_frame
 use common.check_lanes
 use common.check_parameters
+use common.check_records
 use common.check_wide_film
 use formats.image
 use formats.ptex
@@ -255,6 +256,7 @@ pub fn run() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("parser/gzip_members"), gzip_members() as i32)
     check_parameters.run()
+    check_records.run()
     check_lanes.run()
     check_environment.run()
     ffi.lml_test_record(mem.literal("lights/deep_bit_trail"), deep_light_tree() as i32)

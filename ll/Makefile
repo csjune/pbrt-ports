@@ -32,7 +32,8 @@ ifeq ($(FLOAT_AS_DOUBLE),1)
 BUILD := build-double
 FP64_PROJ := $(BUILD)/project
 FP64_SRCS := lml.json lml.lock tools/gen_fp64.py tools/gen_tables.py tools/fhex.py \
-	$(wildcard lib/*.ll lib/*/*.ll lib/*/*.json src/*.ll tests/*.ll) $(TABLES)
+	$(wildcard lib/*.ll lib/*/*.ll lib/*/*.json src/*.ll tests/*.ll) $(TABLES) \
+	$(wildcard tests/data/* ../cs/tests/Pbrt.Tests/Data/*.exr)
 
 all: release
 release: $(BUILD)/pbrt$(EXE_EXT)
@@ -49,6 +50,7 @@ $(BUILD)/pbrt$(EXE_EXT): $(FP64_PROJ)/.stamp
 
 test: $(FP64_PROJ)/.stamp
 	python3 tests/test_literals.py
+	python3 tests/test_fp64_fixtures.py
 	python3 tests/check_packages.py --fp64-ir $(FP64_PROJ)
 	python3 tests/check_fp64_keys.py $(FP64_PROJ)/lib/core/bvh.ll
 	cd $(FP64_PROJ) && PATH="$(LLVM_BIN):$$PATH" $(LML) test $(CPU_FLAG)

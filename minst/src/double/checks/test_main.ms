@@ -31,6 +31,7 @@ use render.shapes
 use render.shapes_ext
 use scene.parser
 use scene.scene
+use common.check_render
 use std.native as mem
 use tables.fixtures
 
@@ -42,6 +43,7 @@ pub fn entry() -> i32 {
     test_io.test_io_all()
     test_io_ext.test_io_ext_all()
     test_core.test_core_all()
+    check_render.run()
     test_intersection.test_intersection()
     test_motion.test_motion_all()
     test_integrators.test_integrators_all()

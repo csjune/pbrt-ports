@@ -702,6 +702,77 @@ done:
   ret void
 }
 
+; The builder normally emits wide nodes. Pin a two-leaf binary layout so
+; both intersection queries exercise the fallback and the deferred child.
+%struct.LinearBVHNode = type { %struct.Bounds3f, i32, i16, i8, i8 }
+@binary_name = private unnamed_addr constant [16 x i8] c"core/binary_bvh\00"
+@binary_far = private constant [3 x %struct.Vec3f] [
+  %struct.Vec3f { float 0.0, float 0.0, float 3.0 },
+  %struct.Vec3f { float 2.0, float 0.0, float 3.0 },
+  %struct.Vec3f { float 0.0, float 2.0, float 3.0 }
+], align 16
+@binary_meshes = private constant [2 x %struct.PbrtTriMesh] [
+  %struct.PbrtTriMesh { i32 3, i32 1, ptr @inst_coords, ptr null, ptr null, ptr @inst_idx, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 },
+  %struct.PbrtTriMesh { i32 3, i32 1, ptr @binary_far, ptr null, ptr null, ptr @inst_idx, i32 1, i32 -1, i32 0, i32 -1, i32 -1, i32 1 }
+]
+@binary_nodes = private constant [3 x %struct.LinearBVHNode] [
+  %struct.LinearBVHNode { %struct.Bounds3f { %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 2.0, float 2.0, float 3.0 } }, i32 2, i16 0, i8 2, i8 0 },
+  %struct.LinearBVHNode { %struct.Bounds3f { %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 1.0, float 1.0, float 1.0 } }, i32 0, i16 1, i8 0, i8 0 },
+  %struct.LinearBVHNode { %struct.Bounds3f { %struct.Vec3f { float 0.0, float 0.0, float 3.0 }, %struct.Vec3f { float 2.0, float 2.0, float 3.0 } }, i32 1, i16 1, i8 0, i8 0 }
+]
+@binary_prims = private constant [2 x %struct.BVHPrimRef] [
+  %struct.BVHPrimRef { i32 0, i32 0 }, %struct.BVHPrimRef { i32 1, i32 0 }
+]
+@binary_tree = private constant %struct.PbrtBVH {
+  ptr @binary_nodes, i32 3, ptr @binary_prims, i32 2, ptr @binary_meshes, i32 2,
+  %struct.Bounds3f { %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 2.0, float 2.0, float 3.0 } },
+  ptr null, i32 0, ptr null, i32 0, ptr null
+}
+
+define internal void @check_binary_ray(float %xy, float %z, float %dz, float %distance, i32 %mesh) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float %xy, float %xy, float %z)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float %dz)
+  %before = call float @lml_next_float_down(float %distance)
+  %short = call i32 @pbrt_bvh_intersect(ptr @binary_tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %before, ptr %si)
+  %short_p = call i32 @pbrt_bvh_intersect_p(ptr @binary_tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %before)
+  %miss = icmp eq i32 %short, 0
+  %miss_p = icmp eq i32 %short_p, 0
+  call void @c_check(i1 %miss)
+  call void @c_check(i1 %miss_p)
+  %end = call i32 @pbrt_bvh_intersect_p(ptr @binary_tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %distance)
+  %included = icmp eq i32 %end, 1
+  call void @c_check(i1 %included)
+  %hit = call i32 @pbrt_bvh_intersect(ptr @binary_tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float 8.0, ptr %si)
+  %found = icmp eq i32 %hit, 1
+  call void @c_check(i1 %found)
+  br i1 %found, label %verify, label %done
+verify:
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %mp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 11
+  %t = load float, ptr %tp, align 4
+  %id = load i32, ptr %mp, align 4
+  %same = fcmp oeq float %t, %distance
+  %nearest = icmp eq i32 %id, %mesh
+  call void @c_check(i1 %same)
+  call void @c_check(i1 %nearest)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @test_binary_bvh() nounwind {
+entry:
+  call void @c_begin(ptr @binary_name)
+  call void @check_binary_ray(float 0.25, float 0.0, float 1.0, float 1.0, i32 0)
+  call void @check_binary_ray(float 0.25, float 4.0, float -1.0, float 1.0, i32 1)
+  ; Inside the front bounds but outside that triangle. Pop the far child.
+  call void @check_binary_ray(float 0.75, float 0.0, float 1.0, float 3.0, i32 1)
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_bvh() nounwind {
 entry:
   %P = alloca [18 x float], align 16
@@ -8231,6 +8302,7 @@ entry:
   call void @test_triangle_shading_tangents()
   call void @test_tri_zero_plane()
   call void @test_bvh()
+  call void @test_binary_bvh()
   call void @test_instance_normal_sign()
   call void @test_instance_hit_bounds(i1 false, float 1.0)
   call void @test_instance_hit_bounds(i1 true, float 1.0)

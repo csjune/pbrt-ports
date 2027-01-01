@@ -23,6 +23,8 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
+%struct.Bucket = type { double, double, double }
+%struct.GPixel = type { double, [3 x double], [13 x float], i64, [3 x float], [3 x float] }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtFilter = type { i32, float, float, float, float }
@@ -120,6 +122,7 @@ declare void @pbrt_scene_init(ptr)
 declare void @pbrt_scene_free(ptr)
 declare i32 @pbrt_parse_scene_file(ptr, ptr)
 declare i32 @pbrt_scene_finalize(ptr)
+declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
 declare void @pbrt_film_free(ptr)
 declare i32 @pbrt_film_to_image(ptr, float, ptr)
@@ -4675,14 +4678,287 @@ entry:
   ret void
 }
 
+; Mean of the 8 x 6 full precision PFM from v4 at 4 spp. The sampler
+; sequence depends on Float precision, so keep independent expectations.
+@volume_file = private unnamed_addr constant [27 x i8] c"build/test_tmp/volume.pbrt\00"
+@volume_output = private unnamed_addr constant [26 x i8] c"build/test_tmp/volume.pfm\00"
+@volume_volume_name = private unnamed_addr constant [21 x i8] c"simplevolpath/volume\00"
+@volume_volume_scene = private unnamed_addr constant [475 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 8 \22integer yresolution\22 6\0ASampler \22halton\22 \22integer pixelsamples\22 4\0AIntegrator \22simplevolpath\22 \22integer maxdepth\22 3\0AMakeNamedMedium \22f\22 \22string type\22 \22homogeneous\22 \22rgb sigma_a\22 [.5 .3 .1] \22rgb sigma_s\22 [.1 .2 .4] \22float g\22 .3\0ACamera \22perspective\22 \22float fov\22 32\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [0.45 0.63 0.8]\0AMaterial \22interface\22\0AMediumInterface \22f\22 \22\22\0ATranslate -0.1 0.2 2\0AShape \22sphere\22 \22float radius\22 .9\0A\00"
+@volume_depth_name = private unnamed_addr constant [20 x i8] c"simplevolpath/depth\00"
+@volume_depth_scene = private unnamed_addr constant [475 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 8 \22integer yresolution\22 6\0ASampler \22halton\22 \22integer pixelsamples\22 4\0AIntegrator \22simplevolpath\22 \22integer maxdepth\22 0\0AMakeNamedMedium \22f\22 \22string type\22 \22homogeneous\22 \22rgb sigma_a\22 [.5 .3 .1] \22rgb sigma_s\22 [.1 .2 .4] \22float g\22 .3\0ACamera \22perspective\22 \22float fov\22 32\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [0.45 0.63 0.8]\0AMaterial \22interface\22\0AMediumInterface \22f\22 \22\22\0ATranslate -0.1 0.2 2\0AShape \22sphere\22 \22float radius\22 .9\0A\00"
+@volume_emission_name = private unnamed_addr constant [23 x i8] c"simplevolpath/emission\00"
+@volume_emission_scene = private unnamed_addr constant [422 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 8 \22integer yresolution\22 6\0ASampler \22halton\22 \22integer pixelsamples\22 4\0AIntegrator \22simplevolpath\22 \22integer maxdepth\22 3\0AMakeNamedMedium \22f\22 \22string type\22 \22homogeneous\22 \22rgb sigma_a\22 [.5 .3 .1] \22rgb sigma_s\22 [.1 .2 .4] \22float g\22 .3 \22rgb Le\22 [.25 .6 .9]\0AMediumInterface \22f\22 \22f\22\0ACamera \22perspective\22 \22float fov\22 32\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [0.45 0.63 0.8]\0A\00"
+@volume_absorbed_name = private unnamed_addr constant [23 x i8] c"simplevolpath/absorbed\00"
+@volume_absorbed_scene = private unnamed_addr constant [398 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 8 \22integer yresolution\22 6\0ASampler \22halton\22 \22integer pixelsamples\22 4\0AIntegrator \22simplevolpath\22 \22integer maxdepth\22 3\0AMakeNamedMedium \22f\22 \22string type\22 \22homogeneous\22 \22rgb sigma_a\22 [.5 .3 .1] \22rgb sigma_s\22 [0 0 0] \22float g\22 .3\0AMediumInterface \22f\22 \22f\22\0ACamera \22perspective\22 \22float fov\22 32\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [0.45 0.63 0.8]\0A\00"
+@volume_area_name = private unnamed_addr constant [19 x i8] c"simplevolpath/area\00"
+@volume_area_scene = private unnamed_addr constant [338 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 8 \22integer yresolution\22 6\0ASampler \22halton\22 \22integer pixelsamples\22 4\0AIntegrator \22simplevolpath\22 \22integer maxdepth\22 3\0ACamera \22perspective\22 \22float fov\22 32\0AWorldBegin\0AAreaLightSource \22diffuse\22\0AMaterial \22diffuse\22 \22rgb reflectance\22 [0 0 0]\0ATranslate 0 0 3\0AShape \22sphere\22 \22float radius\22 1\0A\00"
+@volume_grid_name = private unnamed_addr constant [19 x i8] c"simplevolpath/grid\00"
+@volume_grid_scene = private unnamed_addr constant [528 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 8 \22integer yresolution\22 6\0ASampler \22halton\22 \22integer pixelsamples\22 4\0AIntegrator \22simplevolpath\22 \22integer maxdepth\22 3\0AMakeNamedMedium \22f\22 \22string type\22 \22uniformgrid\22 \22rgb sigma_a\22 [.5 .3 .1] \22rgb sigma_s\22 [.1 .2 .4] \22float g\22 .3 \22point3 p0\22 [-1 -1 1] \22point3 p1\22 [1 1 3] \22integer nx\22 2 \22integer ny\22 2 \22integer nz\22 2 \22float density\22 [0 .2 .5 .8 .2 .1 1 .8]\0AMediumInterface \22f\22 \22f\22\0ACamera \22perspective\22 \22float fov\22 32\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [0.45 0.63 0.8]\0A\00"
+@volume_cloud_name = private unnamed_addr constant [20 x i8] c"simplevolpath/cloud\00"
+@volume_cloud_scene = private unnamed_addr constant [454 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 8 \22integer yresolution\22 6\0ASampler \22halton\22 \22integer seed\22 5 \22integer pixelsamples\22 4\0AIntegrator \22simplevolpath\22 \22integer maxdepth\22 3\0AMakeNamedMedium \22f\22 \22string type\22 \22cloud\22 \22rgb sigma_a\22 [.5 .3 .1] \22rgb sigma_s\22 [.1 .2 .4] \22float g\22 .3 \22point3 p0\22 [-1 -1 1] \22point3 p1\22 [1 1 3]\0AMediumInterface \22f\22 \22f\22\0ACamera \22perspective\22 \22float fov\22 32\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [0.45 0.63 0.8]\0A\00"
+@volume_cloud_scene_64 = private unnamed_addr constant [437 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 8 \22integer yresolution\22 6\0ASampler \22halton\22 \22integer pixelsamples\22 4\0AIntegrator \22simplevolpath\22 \22integer maxdepth\22 3\0AMakeNamedMedium \22f\22 \22string type\22 \22cloud\22 \22rgb sigma_a\22 [.5 .3 .1] \22rgb sigma_s\22 [.1 .2 .4] \22float g\22 .3 \22point3 p0\22 [-1 -1 1] \22point3 p1\22 [1 1 3]\0AMediumInterface \22f\22 \22f\22\0ACamera \22perspective\22 \22float fov\22 32\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [0.45 0.63 0.8]\0A\00"
+declare i32 @pbrt_render_volpath(ptr, ptr)
+declare i32 @pbrt_image_has_nonfinite(ptr)
+declare i32 @pbrt_image_read(ptr, ptr)
+
+define internal i1 @prepare_scene(ptr %sc, ptr %file, ptr %source) nounwind {
+entry:
+  call void @pbrt_scene_init(ptr %sc)
+  %n = call i32 @test_write_scene(ptr %file, ptr %source)
+  %saved = icmp ne i32 %n, 0
+  br i1 %saved, label %parse, label %fail
+parse:
+  %parsed = call i32 @pbrt_parse_scene_file(ptr %file, ptr %sc)
+  call i32 @lml_fs_remove(ptr %file)
+  %valid = icmp ne i32 %parsed, 0
+  br i1 %valid, label %build, label %fail
+build:
+  %fin = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ok = icmp ne i32 %fin, 0
+  ret i1 %ok
+fail:
+  ret i1 false
+}
+
+define internal void @check_volume(ptr %name, ptr %source, float %expected32, float %expected64) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %img = alloca %struct.PbrtImage, align 8
+  %finite = alloca i32, align 4
+  call void @p7_begin(ptr %name)
+  call i32 @lml_fs_remove(ptr @volume_output)
+  %ready = call i1 @prepare_scene(ptr %sc, ptr @volume_file, ptr %source)
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %render, label %done
+render:
+  %kp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %kind = load i32, ptr %kp, align 4
+  %simple = icmp eq i32 %kind, 3
+  call void @p7_chk(i1 %simple)
+  %rc = call i32 @pbrt_render_volpath(ptr %sc, ptr @volume_output)
+  %ok = icmp ne i32 %rc, 0
+  call void @p7_chk(i1 %ok)
+  br i1 %ok, label %read, label %done
+read:
+  %result = call i32 @pbrt_image_read(ptr @volume_output, ptr %img)
+  %loaded = icmp ne i32 %result, 0
+  call void @p7_chk(i1 %loaded)
+  br i1 %loaded, label %verify, label %done
+verify:
+  %w = load i32, ptr %img, align 4
+  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
+  %h = load i32, ptr %hp, align 4
+  %width = icmp eq i32 %w, 8
+  %height = icmp eq i32 %h, 6
+  call void @p7_chk(i1 %width)
+  call void @p7_chk(i1 %height)
+  %rgb = call %struct.Vec3f @img_region_mean(ptr %img, i32 0, i32 0, i32 8, i32 6, ptr %finite)
+  ; The helper also enforces an RGB gamut bound. A four-sample
+  ; wavelength estimate can be negative, so only require finite values.
+  %bad = call i32 @pbrt_image_has_nonfinite(ptr %img)
+  %all = icmp eq i32 %bad, 0
+  call void @p7_chk(i1 %all)
+  %r = extractvalue %struct.Vec3f %rgb, 0
+  %g = extractvalue %struct.Vec3f %rgb, 1
+  %b = extractvalue %struct.Vec3f %rgb, 2
+  %rg = fadd float %r, %g
+  %sum = fadd float %rg, %b
+  %average = fdiv float %sum, 3.0
+  %stride = getelementptr float, ptr null, i64 1
+  %bytes = ptrtoint ptr %stride to i64
+  %single = icmp eq i64 %bytes, 4
+  %expected = select i1 %single, float %expected32, float %expected64
+  %d = fsub float %average, %expected
+  %ad = call float @llvm.fabs.f32(float %d)
+  %near = fcmp olt float %ad, f0x36C9539C ; 6e-6
+  call void @p7_chk(i1 %near)
+  call void @lml_img_free(ptr %img)
+  br label %done
+done:
+  call i32 @lml_fs_remove(ptr @volume_output)
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
+@n_aux_gbuffer = private unnamed_addr constant [17 x i8] c"film/aux_gbuffer\00"
+@n_aux_spectral = private unnamed_addr constant [18 x i8] c"film/aux_spectral\00"
+@aux_gbuffer = private unnamed_addr constant [28 x i8] c"tests/data/aux-gbuffer.pbrt\00"
+@aux_spectral = private unnamed_addr constant [29 x i8] c"tests/data/aux-spectral.pbrt\00"
+@aux_output = private unnamed_addr constant [31 x i8] c"build/test_tmp/ll-test-aux.exr\00"
+
+
+; Isolate channel encoding from sampling. A full ZIP block and its
+; one-scanline tail each have one nonempty pixel.
+define internal i1 @fill_aux(ptr %film, i1 %gb) nounwind {
+entry:
+  %data = load %struct.PbrtFilm, ptr %film, align 8
+  %width = extractvalue %struct.PbrtFilm %data, 0
+  %height = extractvalue %struct.PbrtFilm %data, 1
+  %flags = extractvalue %struct.PbrtFilm %data, 8
+  %rgbw = extractvalue %struct.PbrtFilm %data, 9
+  %buckets = extractvalue %struct.PbrtFilm %data, 12, 2
+  %aux = extractvalue %struct.PbrtFilm %data, 13
+  %kind = and i32 %flags, 7
+  %expected = select i1 %gb, i32 1, i32 2
+  %type_ok = icmp eq i32 %kind, %expected
+  %width_ok = icmp eq i32 %width, 2
+  %height_ok = icmp eq i32 %height, 17
+  %size_ok = and i1 %width_ok, %height_ok
+  %format_ok = and i1 %type_ok, %size_ok
+  %pixels = icmp ne ptr %rgbw, null
+  %storage = icmp ne ptr %aux, null
+  %allocated = and i1 %pixels, %storage
+  %four = icmp eq i32 %buckets, 4
+  %count_ok = or i1 %gb, %four
+  %valid = and i1 %allocated, %count_ok
+  %ready = and i1 %format_ok, %valid
+  br i1 %ready, label %fill, label %bad
+bad:
+  ret i1 false
+fill:
+  br i1 %gb, label %gbuffer, label %spectral
+gbuffer:
+  ; Albedo uses the RGB weight. Position and depth use the surface weight.
+  %weight = getelementptr [4 x double], ptr %rgbw, i64 0, i32 3
+  %albedo = getelementptr %struct.GPixel, ptr %aux, i64 0, i32 1
+  %geo = getelementptr %struct.GPixel, ptr %aux, i64 0, i32 2
+  %samples = getelementptr %struct.GPixel, ptr %aux, i64 33, i32 3
+  %mu = getelementptr %struct.GPixel, ptr %aux, i64 33, i32 4
+  %s = getelementptr %struct.GPixel, ptr %aux, i64 33, i32 5
+  store double 4.0, ptr %weight, align 8
+  store double 1.0, ptr %albedo, align 8
+  store double 2.0, ptr %aux, align 8
+  store [8 x float] [float 6.0, float 4.0, float -2.0, float -1.0, float 2.0, float 0.0, float -3.0, float 0.0], ptr %geo, align 4
+  store i64 3, ptr %samples, align 8
+  store float 2.0, ptr %mu, align 4
+  store float 8.0, ptr %s, align 4
+  ret i1 true
+spectral:
+  %first = getelementptr %struct.Bucket, ptr %aux, i64 3
+  %last = getelementptr %struct.Bucket, ptr %aux, i64 132
+  %splat = getelementptr %struct.Bucket, ptr %aux, i64 133
+  store %struct.Bucket { double 1.0, double 4.0, double 0.0 }, ptr %first, align 8
+  store %struct.Bucket { double 3.0, double 2.0, double 0.0 }, ptr %last, align 8
+  store %struct.Bucket { double 0.0, double 0.0, double 1.0 }, ptr %splat, align 8
+  ret i1 true
+}
+
+define internal void @check_aux_value(ptr %img, i32 %x, i32 %y, i32 %channel, float %expected) nounwind {
+entry:
+  %v = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 %channel, i32 1)
+  %exact = fcmp oeq float %v, %expected
+  call void @p7_chk(i1 %exact)
+  ret void
+}
+
+define internal void @check_aux(i1 %gb) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %img = alloca %struct.PbrtImage, align 8
+  %name = select i1 %gb, ptr @n_aux_gbuffer, ptr @n_aux_spectral
+  %source = select i1 %gb, ptr @aux_gbuffer, ptr @aux_spectral
+  call void @p7_begin(ptr %name)
+  call i32 @lml_fs_remove(ptr @aux_output)
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr %source, ptr %sc)
+  %loaded = icmp ne i32 %parsed, 0
+  call void @p7_chk(i1 %loaded)
+  br i1 %loaded, label %finalize, label %done
+finalize:
+  %rc = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %rc, 0
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %seed, label %done
+seed:
+  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %filled = call i1 @fill_aux(ptr %film, i1 %gb)
+  call void @p7_chk(i1 %filled)
+  br i1 %filled, label %save, label %done
+save:
+  %n = call i32 @pbrt_scene_write_film(ptr %sc, ptr @aux_output, float 0.5)
+  %saved = icmp ne i32 %n, 0
+  call void @p7_chk(i1 %saved)
+  br i1 %saved, label %read, label %done
+read:
+  %res = call i32 @pbrt_image_read(ptr @aux_output, ptr %img)
+  %decoded = icmp ne i32 %res, 0
+  call void @p7_chk(i1 %decoded)
+  br i1 %decoded, label %header, label %done
+header:
+  %image = load %struct.PbrtImage, ptr %img, align 8
+  %w = extractvalue %struct.PbrtImage %image, 0
+  %h = extractvalue %struct.PbrtImage %image, 1
+  %channels = extractvalue %struct.PbrtImage %image, 2
+  %format = extractvalue %struct.PbrtImage %image, 3
+  %nc = select i1 %gb, i32 25, i32 7
+  %fmt = select i1 %gb, i32 1, i32 2
+  %width = icmp eq i32 %w, 2
+  %height = icmp eq i32 %h, 17
+  %count = icmp eq i32 %channels, %nc
+  %precision = icmp eq i32 %format, %fmt
+  %shape = and i1 %width, %height
+  %layout = and i1 %count, %precision
+  %ok = and i1 %shape, %layout
+  call void @p7_chk(i1 %ok)
+  br i1 %ok, label %channels_ok, label %release
+channels_ok:
+  ; Non-RGB channel sets are decoded in alphabetical order.
+  br i1 %gb, label %gbuffer, label %spectral
+gbuffer:
+  ; Albedo.R, N.Y, P.X and abs(dzdx).
+  call void @check_aux_value(ptr %img, i32 0, i32 0, i32 2, float 0.25)
+  call void @check_aux_value(ptr %img, i32 0, i32 0, i32 6, float -1.0)
+  call void @check_aux_value(ptr %img, i32 0, i32 0, i32 11, float 3.0)
+  call void @check_aux_value(ptr %img, i32 0, i32 0, i32 21, float 0.5)
+  ; Sample variance = 8 / (3 - 1), relative variance = 4 / 2.
+  call void @check_aux_value(ptr %img, i32 1, i32 16, i32 20, float 4.0)
+  call void @check_aux_value(ptr %img, i32 1, i32 16, i32 17, float 2.0)
+  call void @check_aux_value(ptr %img, i32 1, i32 16, i32 16, float 0.0)
+  br label %release
+spectral:
+  call void @check_aux_value(ptr %img, i32 0, i32 0, i32 6, float 0.25)
+  call void @check_aux_value(ptr %img, i32 1, i32 16, i32 3, float 1.5)
+  call void @check_aux_value(ptr %img, i32 1, i32 16, i32 5, float 0.0)
+  ; A unit splat at scale 1/2 in a 100 nm bucket = 106.856895 / 200.
+  %splat = call float @lml_img_get_channel(ptr %img, i32 1, i32 16, i32 4, i32 1)
+  %lower = fcmp ogt float %splat, f0x3F08C6D6
+  %upper = fcmp olt float %splat, f0x3F08C6E7
+  %in_range = and i1 %lower, %upper
+  call void @p7_chk(i1 %in_range)
+  br label %release
+release:
+  call void @lml_img_free(ptr %img)
+  br label %done
+done:
+  call i32 @lml_fs_remove(ptr @aux_output)
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
 define dso_local void @test_phase7_all() nounwind {
 entry:
+  call void @check_aux(i1 true)
+  call void @check_aux(i1 false)
   call void @test_p7_bootstrap_sum()
   call void @test_p7_budget()
   call void @test_p7_hero()
   call void @test_p7_final_surface()
   call void @test_p7_bdpt_dispersion()
   call void @test_p7_medium()
+  call void @check_volume(ptr @volume_volume_name, ptr @volume_volume_scene, float f0x3EEE54A6, float f0x3EEEA62F)
+  call void @check_volume(ptr @volume_depth_name, ptr @volume_depth_scene, float f0x3EAE7A0C, float f0x3EAE79FE)
+  call void @check_volume(ptr @volume_emission_name, ptr @volume_emission_scene, float f0x3EFC4924, float f0x3EFC490F)
+  call void @check_volume(ptr @volume_absorbed_name, ptr @volume_absorbed_scene, float f0x00000000, float f0x00000000)
+  call void @check_volume(ptr @volume_area_name, ptr @volume_area_scene, float f0x3F558AF9, float f0x3F558AEA)
+  call void @check_volume(ptr @volume_grid_name, ptr @volume_grid_scene, float f0x3F062C37, float f0x3F041DF8)
+  ; The two cloud baselines use seed 5 (FP32) and the default seed (FP64).
+  %stride = getelementptr float, ptr null, i64 1
+  %bytes = ptrtoint ptr %stride to i64
+  %single = icmp eq i64 %bytes, 4
+  %cloud = select i1 %single, ptr @volume_cloud_scene, ptr @volume_cloud_scene_64
+  call void @check_volume(ptr @volume_cloud_name, ptr %cloud, float f0x3ED59897, float f0x3ED970D9)
   call void @test_p7_portal_scatter()
   call void @test_p7_unit()
   call void @test_p7_rotation()

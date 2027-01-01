@@ -1416,12 +1416,111 @@ do_disp:
   ret void
 }
 
+@p_piz16 = private unnamed_addr constant [38 x i8] c"../cs/tests/Pbrt.Tests/Data/piz16.exr\00"
+@n_piz16 = private unnamed_addr constant [9 x i8] c"io/piz16\00"
+
+; More than 2^14 distinct half words force the 16-bit PIZ inverse
+; wavelet. Verify every word, including the wrap at pixel 18000.
+define internal void @t_piz16() nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  call void @io_begin(ptr @n_piz16)
+  %status = call i32 @pbrt_image_read(ptr @p_piz16, ptr %img)
+  %loaded = icmp ne i32 %status, 0
+  call void @io_check(i1 %loaded)
+  br i1 %loaded, label %header, label %done
+header:
+  %data = load %struct.PbrtImage, ptr %img, align 8
+  %w = extractvalue %struct.PbrtImage %data, 0
+  %h = extractvalue %struct.PbrtImage %data, 1
+  %n = extractvalue %struct.PbrtImage %data, 2
+  %fmt = extractvalue %struct.PbrtImage %data, 3
+  %pixels = extractvalue %struct.PbrtImage %data, 6
+  %bytes = extractvalue %struct.PbrtImage %data, 7
+  %width = icmp eq i32 %w, 1024
+  %height = icmp eq i32 %h, 32
+  %gray = icmp eq i32 %n, 1
+  %half = icmp eq i32 %fmt, 1
+  %present = icmp ne ptr %pixels, null
+  %size = icmp eq i64 %bytes, 65536
+  %shape = and i1 %width, %height
+  %layout = and i1 %gray, %half
+  %buffer = and i1 %present, %size
+  %format = and i1 %shape, %layout
+  %valid = and i1 %format, %buffer
+  call void @io_check(i1 %valid)
+  br i1 %valid, label %loop, label %release
+loop:
+  %i = phi i64 [ 0, %header ], [ %next, %loop ]
+  %ptr = getelementptr i16, ptr %pixels, i64 %i
+  %actual = load i16, ptr %ptr, align 2
+  %remainder = urem i64 %i, 18000
+  %expected = trunc i64 %remainder to i16
+  %equal = icmp eq i16 %actual, %expected
+  call void @io_check(i1 %equal)
+  %next = add nuw i64 %i, 1
+  %more = icmp ult i64 %next, 32768
+  br i1 %more, label %loop, label %release
+release:
+  call void @lml_img_free(ptr %img)
+  br label %done
+done:
+  call void @io_end()
+  ret void
+}
+
+@p_dwaa_idct = private unnamed_addr constant [42 x i8] c"../cs/tests/Pbrt.Tests/Data/dwaa-idct.exr\00"
+@n_dwaa_idct = private unnamed_addr constant [17 x i8] c"io/dwaa_rounding\00"
+
+declare float @pbrt_image_bilerp(ptr, float, float, i32, i32)
+declare float @pbrt_image_bilerp_channel(ptr, float, float, i32, i32)
+
+; The two inverse DCT passes can round differently before conversion to
+; linear Y. Check the affected texel and its midpoint with the next texel.
+define internal void @t_dwaa_rounding() nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  call void @io_begin(ptr @n_dwaa_idct)
+  %status = call i32 @pbrt_image_read(ptr @p_dwaa_idct, ptr %img)
+  %loaded = icmp ne i32 %status, 0
+  call void @io_check(i1 %loaded)
+  br i1 %loaded, label %read, label %done
+read:
+  %w = load i32, ptr %img, align 4
+  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
+  %cp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 2
+  %h = load i32, ptr %hp, align 4
+  %n = load i32, ptr %cp, align 4
+  %width = icmp eq i32 %w, 8
+  %height = icmp eq i32 %h, 8
+  %gray = icmp eq i32 %n, 1
+  call void @io_check(i1 %width)
+  call void @io_check(i1 %height)
+  call void @io_check(i1 %gray)
+  %y = call float @lml_img_get_channel(ptr %img, i32 5, i32 6, i32 0, i32 3)
+  %center = call float @pbrt_image_bilerp(ptr %img, float 0.6875, float 0.8125, i32 0, i32 3)
+  %mid = call float @pbrt_image_bilerp_channel(ptr %img, float 0.75, float 0.8125, i32 0, i32 3)
+  %exact = fcmp oeq float %y, 0.845703125
+  %same = fcmp oeq float %center, %y
+  %blend = fcmp oeq float %mid, 0.8896484375
+  call void @io_check(i1 %exact)
+  call void @io_check(i1 %same)
+  call void @io_check(i1 %blend)
+  call void @lml_img_free(ptr %img)
+  br label %done
+done:
+  call void @io_end()
+  ret void
+}
+
 define dso_local void @test_io_all() nounwind {
 entry:
   call void @t_zlib()
   call void @t_png()
   call void @t_exr()
   call void @t_pfm_qoi_hdr()
+  call void @t_piz16()
+  call void @t_dwaa_rounding()
   call void @t_mipmap()
   call void @t_u8_base()
   call void @t_normal_grid()

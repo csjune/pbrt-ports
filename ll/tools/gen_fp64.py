@@ -5808,13 +5808,29 @@ def verify_generated_ir(out_proj: Path) -> None:
         raise RuntimeError(f"gen_fp64 IR verification failed ({len(issues)} issues):\n{msg}")
 
 
-def _link_or_copy_dir(dst: Path, src: Path) -> None:
-    if dst.exists() or dst.is_symlink():
-        return
+def _linked_dir(dst: Path, src: Path) -> bool:
+    if dst.is_symlink():
+        return True
+    if dst.exists():
+        return False
     try:
         dst.symlink_to(src, target_is_directory=True)
+        return True
     except OSError:
+        return False
+
+
+def _link_or_copy_dir(dst: Path, src: Path) -> None:
+    if not _linked_dir(dst, src) and not dst.exists():
         shutil.copytree(src, dst)
+
+
+def _stage_test_images(dst: Path, src: Path) -> None:
+    # Unlike the generated project, its sibling cs directory survives
+    # regeneration. Refresh the copied test images on every rebuild.
+    if not _linked_dir(dst, src):
+        images = Path("tests/Pbrt.Tests/Data")
+        shutil.copytree(src / images, dst / images, dirs_exist_ok=True)
 
 
 def main() -> None:
@@ -5825,7 +5841,7 @@ def main() -> None:
 
     # Link (or copy on Windows without symlink privilege) ../data and ../cs
     _link_or_copy_dir(OUT_PROJ.parent / "data", LL_ROOT.parent / "data")
-    _link_or_copy_dir(OUT_PROJ.parent / "cs", LL_ROOT.parent / "cs")
+    _stage_test_images(OUT_PROJ.parent / "cs", LL_ROOT.parent / "cs")
 
     # Copy manifests and lockfiles
     for rel in ["lml.json", "lml.lock"]:

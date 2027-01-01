@@ -92,7 +92,7 @@ def run_tests(program, directory):
         (cwd / "build" / "test_tmp").mkdir(parents=True)
         fixtures = cwd / "tests" / "data"
         shutil.copytree(ROOT / "ll" / "tests" / "data", fixtures)
-        for name in ("dwaa-rgba.exr", "dwaa-tiled-layers.exr", "dwab-y.exr", "multipart.exr"):
+        for name in ("dwaa-idct.exr", "dwaa-rgba.exr", "dwaa-tiled-layers.exr", "dwab-y.exr", "multipart.exr", "piz16.exr"):
             shutil.copyfile(ROOT / "cs" / "tests" / "Pbrt.Tests" / "Data" / name, fixtures / name)
         run([program], cwd)
 

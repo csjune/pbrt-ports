@@ -2616,6 +2616,81 @@ done:
   ret void
 }
 
+@t_rgb_grid = private unnamed_addr constant [16 x i8] c"phase6/rgb_grid\00"
+@s_rgb_grid = private unnamed_addr constant [25 x i8] c"tests/data/rgb-grid.pbrt\00"
+
+; The spectrum of a neutral RGB coefficient is constant. At the outer
+; boundary the absent neighbor contributes zero, not the nearest voxel.
+define internal <4 x float> @check_grid_voxel(ptr %med, float %x, float %absorb, float %scatter) nounwind {
+entry:
+  %p = call %struct.Vec3f @pbrt_vec3_make(float %x, float 0.5, float 0.5)
+  %d = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %wl = extractvalue %struct.SampledWavelengths %sw, 0
+  %props = call %struct.MediumProps @pbrt_medium_sample_point(ptr %med, %struct.Vec3f %p, <4 x float> %wl)
+  %a = extractvalue %struct.MediumProps %props, 0
+  %s = extractvalue %struct.MediumProps %props, 1
+  %le = extractvalue %struct.MediumProps %props, 2
+  %a0 = insertelement <4 x float> poison, float %absorb, i32 0
+  %s0 = insertelement <4 x float> poison, float %scatter, i32 0
+  %want_a = shufflevector <4 x float> %a0, <4 x float> poison, <4 x i32> zeroinitializer
+  %want_s = shufflevector <4 x float> %s0, <4 x float> poison, <4 x i32> zeroinitializer
+  %ac = fcmp oeq <4 x float> %a, %want_a
+  %sc = fcmp oeq <4 x float> %s, %want_s
+  %same = and <4 x i1> %ac, %sc
+  %ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %same)
+  call void @p6_check(i1 %ok)
+  %shadow = call <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr %med, %struct.Vec3f %p, %struct.Vec3f %d, float 0.0, <4 x float> %wl, ptr null, ptr null)
+  %expect = fadd <4 x float> %want_a, %want_s
+  %tc = fcmp oeq <4 x float> %shadow, %expect
+  %valid = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %tc)
+  call void @p6_check(i1 %valid)
+  ret <4 x float> %le
+}
+
+define internal void @test_rgb_grid() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_rgb_grid)
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @s_rgb_grid, ptr %sc)
+  %ok = icmp ne i32 %parsed, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 24
+  %n = load i32, ptr %np, align 4
+  %one = icmp eq i32 %n, 1
+  %ready = and i1 %ok, %one
+  call void @p6_check(i1 %ready)
+  br i1 %ready, label %media, label %done
+media:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 23
+  %med = load ptr, ptr %mp, align 8
+  br label %sample
+sample:
+  %baked = phi i1 [ false, %media ], [ true, %bake ]
+  %left = call <4 x float> @check_grid_voxel(ptr %med, float 0.25, float 0.5, float 0.5)
+  %mid = call <4 x float> @check_grid_voxel(ptr %med, float 0.5, float 1.0, float 0.25)
+  %right = call <4 x float> @check_grid_voxel(ptr %med, float 0.75, float 1.5, float 0.0)
+  %edge = call <4 x float> @check_grid_voxel(ptr %med, float 0.0, float 0.25, float 0.25)
+  %half = fmul <4 x float> %left, splat (float 0.5)
+  %lit = fcmp ogt <4 x float> %left, zeroinitializer
+  %dark = fcmp oeq <4 x float> %right, zeroinitializer
+  %mix = fcmp oeq <4 x float> %mid, %half
+  %pad = fcmp oeq <4 x float> %edge, %half
+  %centers = and <4 x i1> %lit, %dark
+  %interp = and <4 x i1> %mix, %pad
+  %both = and <4 x i1> %centers, %interp
+  %emission = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %both)
+  call void @p6_check(i1 %emission)
+  br i1 %baked, label %done, label %bake
+bake:
+  call void @pbrt_medium_bake(ptr %med)
+  br label %sample
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 @t_custom = private unnamed_addr constant [22 x i8] c"phase6/custom_spectra\00", align 1
 @s_custom = private unnamed_addr constant [31 x i8] c"tests/data/spectrum/scene.pbrt\00", align 1
 
@@ -4257,6 +4332,7 @@ entry:
 define dso_local void @test_phase6_all() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
+  call void @test_rgb_grid()
   call void @t_p6_half()
   call void @t_p6_io()
   call void @t_p6_accel()

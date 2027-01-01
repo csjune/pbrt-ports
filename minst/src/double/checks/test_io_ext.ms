@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use formats.image
+use formats.image_io
 use formats.nanovdb
 use formats.ptex
 use numeric.linalg_shims
@@ -851,6 +852,44 @@ fn t_exr_dwaa_rgba() {
     ie_end()
 }
 
+// More than 2^14 distinct half words force the 16-bit PIZ inverse
+// wavelet. Verify every word, including the wrap at pixel 18000.
+fn check_piz16() -> bool {
+    let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    if image.image_read(mem.literal("tests/data/piz16.exr"), img) == 0 {
+        return false
+    }
+    let header = codec.read_pbrt_image(img)
+    var valid = header.width == 1024 && header.height == 32 && header.channels == 1 && header.format == 1 && header.bytes == 65536 && header.pixels != 0
+    if valid {
+        for i in 0..32768 {
+            if mem.load_i16(header.pixels + i as usize * 2) != (i % 18000) as i16 {
+                valid = false
+                break
+            }
+        }
+    }
+    ffi.lml_img_free(img)
+    return valid
+}
+
+// The two inverse DCT passes can round differently before the nonlinear
+// conversion. Check the affected texel and an interpolation with its neighbor.
+fn check_dwaa_rounding() -> bool {
+    let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    if image.image_read(mem.literal("tests/data/dwaa-idct.exr"), img) == 0 {
+        return false
+    }
+    var valid = mem.load_i32(img) == 8 && mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT) == 8 && mem.load_i32(img + layout.PBRT_IMAGE_CHANNELS) == 1
+    if valid {
+        let y = ffi.lml_img_get_channel(img, 5, 6, 0, 3)
+        let mid = image_io.image_bilerp_rgb(img, 0.75, 0.8125, 3)
+        valid = y == 0.845703125 && mid.x == 0.8896484375 && mid.y == mid.x && mid.z == mid.x
+    }
+    ffi.lml_img_free(img)
+    return valid
+}
+
 fn t_exr_dwab_y() {
     let flen: usize = mem.stack(8, 8)
     let w: usize = mem.stack(4, 4)
@@ -1506,6 +1545,8 @@ pub fn test_io_ext_all() {
     t_dwa_lut()
     t_exr_piz_pxr24()
     t_exr_dwaa_rgba()
+    ffi.lml_test_record(mem.literal("io_ext/piz16"), check_piz16() as i32)
+    ffi.lml_test_record(mem.literal("io_ext/dwaa_rounding"), check_dwaa_rounding() as i32)
     t_exr_dwab_y()
     t_exr_tiled_multipart()
     t_exr_official_piz_dwa_fuzz()

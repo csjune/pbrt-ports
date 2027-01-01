@@ -65,6 +65,19 @@ declare float @lml_half_to_f32(i16)
 declare i16 @lml_f32_to_half(float)
 declare float @lml_next_float_up(float)
 declare float @lml_next_float_down(float)
+declare float @pbrt_add_then_next_up(float, float) memory(none)
+declare float @pbrt_add_then_next_down(float, float) memory(none)
+declare float @pbrt_sub_then_next_up(float, float) memory(none)
+declare float @pbrt_sub_then_next_down(float, float) memory(none)
+declare float @pbrt_mul_then_next_up(float, float) memory(none)
+declare float @pbrt_mul_then_next_down(float, float) memory(none)
+declare float @pbrt_div_then_next_up(float, float) memory(none)
+declare float @pbrt_div_then_next_down(float, float) memory(none)
+declare float @pbrt_safe_asinf(float) memory(none)
+declare %struct.Vec3f @pbrt_swl_to_xyz_unscaled(<4 x float>, %struct.SampledWavelengths) memory(read)
+declare %struct.Vec3f @pbrt_spectrum_blackbody_to_rgb(float) memory(read)
+declare %struct.Vec3f @pbrt_spectrum_blackbody_to_rgb_unnorm(float) memory(read)
+declare %struct.Vec3f @pbrt_spectrum_pairs_to_rgb_unnorm(ptr, i32) memory(read)
 declare float @pbrt_clampf(float, float, float)
 declare i32 @pbrt_find_interval_f32(ptr, i32, float)
 declare float @pbrt_diff_of_products(float, float, float, float)
@@ -2556,10 +2569,121 @@ done:
   ret void
 }
 
+@n_directed_rounding = private unnamed_addr constant [23 x i8] c"math/directed_rounding\00"
+@n_sensor_xyz = private unnamed_addr constant [16 x i8] c"math/sensor_xyz\00"
+@n_blackbody_rgb = private unnamed_addr constant [19 x i8] c"math/blackbody_rgb\00"
+@n_equal_energy_rgb = private unnamed_addr constant [22 x i8] c"math/equal_energy_rgb\00"
+
+; The step immediately below 1 is half the step above 1. Negating
+; reverses the rounding direction as well as the order of the bounds.
+define internal void @t_directed_rounding() nounwind {
+entry:
+  call void @lml_test_begin(ptr @n_directed_rounding)
+  %stride = getelementptr float, ptr null, i64 1
+  %size = ptrtoint ptr %stride to i64
+  %single = icmp eq i64 %size, 4
+  %eps = select i1 %single, float f0x34000000, float f0x25800000 ; 2^-23 or 2^-52
+  %half = fmul float %eps, 0.5
+  %above = fadd float 1.0, %eps
+  %below = fsub float 1.0, %half
+  %neg_above = fneg float %below
+  %neg_below = fneg float %above
+  %add_up = call float @pbrt_add_then_next_up(float 0.25, float 0.75)
+  %add_down = call float @pbrt_add_then_next_down(float 0.25, float 0.75)
+  %add_hi = fcmp oeq float %add_up, %above
+  %add_lo = fcmp oeq float %add_down, %below
+  %add_both = and i1 %add_hi, %add_lo
+  %add_ok = zext i1 %add_both to i32
+  call void @lml_test_assert_true(i32 %add_ok, ptr @m_ok)
+  %sub_up = call float @pbrt_sub_then_next_up(float 2.0, float 3.0)
+  %sub_down = call float @pbrt_sub_then_next_down(float 2.0, float 3.0)
+  %sub_hi = fcmp oeq float %sub_up, %neg_above
+  %sub_lo = fcmp oeq float %sub_down, %neg_below
+  %sub_both = and i1 %sub_hi, %sub_lo
+  %sub_ok = zext i1 %sub_both to i32
+  call void @lml_test_assert_true(i32 %sub_ok, ptr @m_ok)
+  %mul_up = call float @pbrt_mul_then_next_up(float -0.5, float 2.0)
+  %mul_down = call float @pbrt_mul_then_next_down(float -0.5, float 2.0)
+  %mul_hi = fcmp oeq float %mul_up, %neg_above
+  %mul_lo = fcmp oeq float %mul_down, %neg_below
+  %mul_both = and i1 %mul_hi, %mul_lo
+  %mul_ok = zext i1 %mul_both to i32
+  call void @lml_test_assert_true(i32 %mul_ok, ptr @m_ok)
+  %div_up = call float @pbrt_div_then_next_up(float 3.0, float 3.0)
+  %div_down = call float @pbrt_div_then_next_down(float 3.0, float 3.0)
+  %div_hi = fcmp oeq float %div_up, %above
+  %div_lo = fcmp oeq float %div_down, %below
+  %div_both = and i1 %div_hi, %div_lo
+  %div_ok = zext i1 %div_both to i32
+  call void @lml_test_assert_true(i32 %div_ok, ptr @m_ok)
+  ; One step beyond the valid sine range still gives a finite angle.
+  %pos = call float @pbrt_safe_asinf(float %above)
+  %neg = call float @pbrt_safe_asinf(float %neg_below)
+  %pos_ok = call i32 @near_f32(float %pos, float f0x3FC90FDB, float f0x34800000)
+  %neg_ok = call i32 @near_f32(float %neg, float f0xBFC90FDB, float f0x34800000)
+  call void @lml_test_assert_true(i32 %pos_ok, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %neg_ok, ptr @m_ok)
+  call void @lml_test_end()
+  ret void
+}
+
+define internal void @t_check_triplet(%struct.Vec3f %value, float %x, float %y, float %z, float %tol) nounwind {
+entry:
+  %v0 = extractvalue %struct.Vec3f %value, 0
+  %v1 = extractvalue %struct.Vec3f %value, 1
+  %v2 = extractvalue %struct.Vec3f %value, 2
+  %x_ok = call i32 @near_f32(float %v0, float %x, float %tol)
+  %y_ok = call i32 @near_f32(float %v1, float %y, float %tol)
+  %z_ok = call i32 @near_f32(float %v2, float %z, float %tol)
+  call void @lml_test_assert_true(i32 %x_ok, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %y_ok, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %z_ok, ptr @m_ok)
+  ret void
+}
+
+; At 555 nm CIE Y is 1. Lanes with zero density contribute nothing.
+; The denominator remains four samples, including the discarded lanes.
+define internal void @t_sensor_xyz() nounwind {
+entry:
+  call void @lml_test_begin(ptr @n_sensor_xyz)
+  %xyz = call %struct.Vec3f @pbrt_swl_to_xyz_unscaled(
+    <4 x float> <float 1.0, float 10.0, float 1.0, float 20.0>,
+    %struct.SampledWavelengths { <4 x float> <float 555.0, float 555.0, float 555.0, float 555.0>,
+                                 <4 x float> <float 1.0, float 0.0, float 1.0, float 0.0> })
+  call void @t_check_triplet(%struct.Vec3f %xyz, float f0x3E8315B7, float f0x3F000000, float f0x3B3C6A7D, float f0x34000000)
+  call void @lml_test_end()
+  ret void
+}
+
+; Integrate the CIE curves at 1 nm steps over 360..830 nm and use the
+; sRGB matrix derived from D65 and the sRGB primaries. Normalization
+; forces Y to 1 for the illuminant but preserves peak-relative intensity
+; for a spectrum used as emitted radiance.
+@equal_energy_pairs = private constant [4 x float] [float 360.0, float 1.0, float 830.0, float 1.0]
+
+define internal void @t_illuminant_rgb() nounwind {
+entry:
+  call void @pbrt_colorspace_init_builtins()
+  call void @lml_test_begin(ptr @n_blackbody_rgb)
+  %raw = call %struct.Vec3f @pbrt_spectrum_blackbody_to_rgb_unnorm(float 3000.0)
+  %normalized = call %struct.Vec3f @pbrt_spectrum_blackbody_to_rgb(float 3000.0)
+  %dark = call %struct.Vec3f @pbrt_spectrum_blackbody_to_rgb(float 0.0)
+  call void @t_check_triplet(%struct.Vec3f %raw, float f0x3F3C9333, float f0x3EB3D552, float f0x3DE7DD4D, float f0x3851B717)
+  call void @t_check_triplet(%struct.Vec3f %normalized, float f0x3FE2A478, float f0x3F5822D5, float f0x3E8B55DB, float f0x3851B717)
+  call void @t_check_triplet(%struct.Vec3f %dark, float 0.0, float 0.0, float 0.0, float 0.0)
+  call void @lml_test_end()
+  call void @lml_test_begin(ptr @n_equal_energy_rgb)
+  %rgb = call %struct.Vec3f @pbrt_spectrum_pairs_to_rgb_unnorm(ptr @equal_energy_pairs, i32 4)
+  call void @t_check_triplet(%struct.Vec3f %rgb, float f0x3F9A395B, float f0x3F72BFB8, float f0x3F68C13A, float f0x3851B717)
+  call void @lml_test_end()
+  ret void
+}
+
 define dso_local void @test_math_all() nounwind {
 entry:
   call void @test_cpu_math()
   call void @t_float_bits()
+  call void @t_directed_rounding()
   call void @t_vec_frame_oct()
   call void @t_bounds3()
   call void @t_matrix_xform()
@@ -2571,6 +2695,8 @@ entry:
   call void @t_lowdiscrepancy()
   call void @t_noise_bezier()
   call void @t_spectrum_basic()
+  call void @t_sensor_xyz()
+  call void @t_illuminant_rgb()
   call void @t_visible_spectrum()
   call void @t_visible_pairs()
   call void @t_rgb2spec()

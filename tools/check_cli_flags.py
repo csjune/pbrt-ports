@@ -3,14 +3,15 @@
 --display-server (tev TCP loopback), and unknown/unsupported flag handling."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import math
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
-import threading
 
 from check_sppm import command
 
@@ -61,47 +62,57 @@ def write_checker_pfm(path, w=4, h=4):
     path.write_bytes(hdr + struct.pack(f'<{len(vals)}f', *vals))
 
 
-def recv_exact(conn, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
-        if not chunk:
-            raise EOFError(f'expected {n} bytes, got {len(buf)}')
-        buf.extend(chunk)
-    return bytes(buf)
+def receive_tev_packets(server, cancel, timeout):
+    def wait(sock):
+        readable, _, _ = select.select([sock, cancel], [], [], timeout)
+        if cancel in readable:
+            raise InterruptedError('render ended before display stream closed')
+        if not readable:
+            raise TimeoutError(f'no display data within {timeout}s')
 
+    def read(n, *, allow_eof=False):
+        buf = bytearray()
+        while len(buf) < n:
+            wait(conn)
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                if allow_eof and not buf:
+                    return None
+                raise EOFError(f'expected {n} bytes, got {len(buf)}')
+            buf.extend(chunk)
+        return bytes(buf)
 
-def run_tev_server(expect_w, expect_h, result):
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(('127.0.0.1', 0))
-    srv.listen(1)
-    srv.settimeout(15.0)
-    result['port'] = srv.getsockname()[1]
-    result['ready'].set()
-    try:
-        conn, _ = srv.accept()
-        conn.settimeout(10.0)
-        packets = []
-        while True:
-            hdr = conn.recv(4)
-            if not hdr:
-                break
-            while len(hdr) < 4:
-                more = conn.recv(4 - len(hdr))
-                if not more:
-                    raise EOFError('truncated packet length')
-                hdr += more
+    wait(server)
+    conn, _ = server.accept()
+    packets = []
+    with conn:
+        while (hdr := read(4, allow_eof=True)) is not None:
             total_len, = struct.unpack('<I', hdr)
-            assert total_len >= 5, f'bad tev packet len: {total_len}'
-            body = recv_exact(conn, total_len - 4)
-            packets.append(body)
-        conn.close()
-        result['packets'] = packets
-    except Exception as exc:
-        result['error'] = exc
-    finally:
-        srv.close()
+            if total_len < 5:
+                raise ValueError(f'bad tev packet len: {total_len}')
+            packets.append(read(total_len - 4))
+    return packets
+
+
+def run_tev_preview(render, timeout):
+    """Run a bounded render and capture its display stream on loopback."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(('127.0.0.1', 0))
+        server.listen(1)
+        address = f'127.0.0.1:{server.getsockname()[1]}'
+        # Wake accept or recv immediately on subprocess failure, even when
+        # the renderer has a long timeout and never connected to the server.
+        cancel, signal = socket.socketpair()
+        with cancel, signal, ThreadPoolExecutor(max_workers=1) as pool:
+            stream = pool.submit(receive_tev_packets, server, cancel, timeout)
+            try:
+                saved = render(address)
+                try:
+                    return saved, stream.result(timeout=min(5, timeout))
+                except Exception as exc:
+                    raise ValueError(f"Display receiver: {str(exc) or 'timed out'}") from exc
+            finally:
+                signal.close()
 
 
 def check_tev_packets(packets, expect_w, expect_h):
@@ -567,15 +578,11 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         assert p_unk.returncode != 0, 'unknown flag should exit non-zero'
 
         # --display-server loopback tev test
-        result = {'ready': threading.Event()}
-        th = threading.Thread(target=run_tev_server, args=(16, 12, result), daemon=True)
-        th.start()
-        assert result['ready'].wait(5.0)
-        run(['--quiet', '--display-server', f"127.0.0.1:{result['port']}",
-             '--outfile', str(out), str(small)])
-        th.join(10.0)
-        assert 'error' not in result, f'tev server error: {result.get("error")}'
-        check_tev_packets(result.get('packets', []), 16, 12)
+        def preview(address):
+            return run(['--quiet', '--display-server', address, '--outfile', str(out), str(small)])
+
+        _, packets = run_tev_preview(preview, 30)
+        check_tev_packets(packets, 16, 12)
 
         check_render_coord_sys(run, root, fp64)
         check_option_names(run, root)

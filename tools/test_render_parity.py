@@ -2,12 +2,15 @@
 
 from collections import Counter
 from pathlib import Path
+import select as io_select
+import socket
 import struct
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from check_cli_flags import run_tev_preview
 from check_mesh_cli import check_patch_images
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
@@ -644,6 +647,44 @@ class OutputTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'non-finite'):
             preview_pixels(packets, 1, 2)
 
+    def test_display_budget_includes_first_packet_and_fragmented_payload(self):
+        # Simulate a slow first update without sleeping in the test suite.
+        original = io_select.select
+        waits = []
+
+        def delayed(readable, writable, exceptional, timeout):
+            waits.append(timeout)
+            if timeout < 16:
+                return [], [], []
+            return original(readable, writable, exceptional, timeout)
+
+        def preview(address):
+            host, port = address.split(':')
+            with socket.create_connection((host, int(port)), timeout=2) as conn:
+                conn.sendall(b'\x08\0')
+                conn.sendall(b'\0\0test')
+            return b'saved'
+
+        with patch('check_cli_flags.select.select', side_effect=delayed):
+            self.assertEqual(run_tev_preview(preview, 37), (b'saved', [b'test']))
+        self.assertGreaterEqual(len(waits), 4)
+        self.assertEqual(set(waits), {37})
+
+    def test_display_truncated_stream_and_early_render_failure(self):
+        def preview(address):
+            host, port = address.split(':')
+            with socket.create_connection((host, int(port)), timeout=2) as conn:
+                conn.sendall(struct.pack('<I', 8) + b'bad')
+
+        with self.assertRaisesRegex(ValueError, 'expected 4 bytes, got 3'):
+            run_tev_preview(preview, 2)
+
+        def failed(address):
+            raise RuntimeError('renderer failed before connecting')
+
+        with self.assertRaisesRegex(RuntimeError, 'renderer failed before connecting'):
+            run_tev_preview(failed, 2)
+
     @patch('check_render_parity.preview_replay')
     @patch('check_render_parity.render')
     def test_shared_preview_mismatch(self, run, replay):
@@ -653,6 +694,7 @@ class OutputTests(unittest.TestCase):
         replay.side_effect = [(a, b), (a, b)]
         errors = compare(case, Path('v4'), Path('port'), 1)
         self.assertEqual(len(errors), 2)
+        self.assertEqual([c.args[-1] for c in replay.call_args_list], [1, 1])
         self.assertIn('reference display preview', errors[0])
         self.assertIn('candidate display preview', errors[1])
         replay.side_effect = [(a, a), (b, b)]

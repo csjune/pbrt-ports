@@ -10,9 +10,8 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-import threading
 
-from check_cli_flags import check_tev_packets, run_tev_server
+from check_cli_flags import check_tev_packets, run_tev_preview
 from check_sppm import render
 from render_cases import cases, mix_scene, write_maps
 
@@ -151,18 +150,12 @@ def preview_pixels(packets, width, height):
         raise ValueError(f'Invalid display preview: {err}') from err
 
 
-def preview_replay(frame, exe, case):
-    result = {'ready': threading.Event()}
-    server = threading.Thread(target=run_tev_server, args=(*case.size, result), daemon=True)
-    server.start()
-    if not result['ready'].wait(5):
-        raise ValueError('Display receiver did not start')
-    flags = (*case.flags, '--display-server', f"127.0.0.1:{result['port']}")
-    saved = frame(exe, 4, flags=flags)
-    server.join(5)
-    if server.is_alive() or 'error' in result:
-        raise ValueError(f"Display receiver: {result.get('error', 'timed out')}")
-    return saved, preview_pixels(result['packets'], *case.size)
+def preview_replay(frame, exe, case, timeout):
+    def preview(address):
+        return frame(exe, 4, flags=(*case.flags, '--display-server', address))
+
+    saved, packets = run_tev_preview(preview, timeout)
+    return saved, preview_pixels(packets, *case.size)
 
 
 def check_photon_boundary(edge, wide, narrow):
@@ -241,7 +234,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                         stage = f'{label} replay (4 threads)'
                         if case.name.startswith('preview/'):
                             stage = f'{label} display preview'
-                            saved, preview = preview_replay(frame, exe, case)
+                            saved, preview = preview_replay(frame, exe, case, timeout)
                             check(stage, saved, preview)
                             check(f'{label} replay (4 threads)', image, saved)
                         else:

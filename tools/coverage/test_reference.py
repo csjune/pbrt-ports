@@ -16,6 +16,17 @@ from render_cases import Case
 
 
 class ReferenceTests(unittest.TestCase):
+    @patch('run.preview_replay')
+    @patch('run.render')
+    def test_preview_gets_renderer_timeout(self, render, replay):
+        frame = struct.pack('<3f', 1, 2, 3)
+        render.return_value = frame
+        replay.return_value = frame, frame
+        case = Case('preview/test', 'room', flags=('--wavefront',), size=(1, 1), replay=True)
+        run.exercise(case, Path('pbrt'), None, 273)
+        self.assertEqual(render.call_args.kwargs['timeout'], 273)
+        self.assertEqual(replay.call_args.args[-1], 273)
+
     def test_reject_apphost_and_its_own_dll(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)

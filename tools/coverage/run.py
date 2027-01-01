@@ -68,7 +68,7 @@ def exercise(case, renderer, reference, timeout):
                     check_feature_response(case, image, frame(renderer, scene=case.control),
                                            frame(renderer, scene=case.contrast))
                 if case.name.startswith('preview/') and '--wavefront' in case.flags and case.replay:
-                    saved, preview = preview_replay(frame, renderer, case)
+                    saved, preview = preview_replay(frame, renderer, case, timeout)
                     for label, pixels in (('saved', saved), ('preview', preview)):
                         error = difference(image, pixels, *case.size)
                         if error:

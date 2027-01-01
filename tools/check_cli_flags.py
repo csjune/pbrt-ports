@@ -251,6 +251,56 @@ def check_option_names(run, root):
         assert result.returncode > 0 and not out.exists(), (arg, result.stderr)
 
 
+def check_sample_counts(run, root):
+    scene = root / 'sample-count.pbrt'
+    out = root / 'sample-count.pfm'
+
+    def render(sampler, spp, *flags, actual=None):
+        source = BASE_SCENE.format(w=16, h=16, spp=spp).replace('"halton"', f'"{sampler}"')
+        scene.write_text(source, encoding='ascii')
+        out.unlink(missing_ok=True)
+        result = run(['--nthreads', '1', '--seed', '7', *flags, '--outfile', str(out), str(scene)])
+        text = ' '.join((result.stdout + '\n' + result.stderr).split())
+        message = 'ZSobolSampler requires a power-of-two sample count.'
+        if actual is None:
+            assert message not in text, text
+        else:
+            requested, used = actual
+            assert text.count(message) == 1, text
+            assert f'Requested {requested} samples per pixel, using {used}.' in text, text
+        w, h, pixels = read_pfm(out)
+        size = 4 if '--quick' in flags else 16
+        assert (w, h) == (size, size) and max(pixels) > 0 and all(map(math.isfinite, pixels))
+        return pixels
+
+    # Check the rendered sample stream as well as the count in the diagnostic.
+    assert render('zsobol', 17, actual=(17, 16)) == render('zsobol', 16)
+    assert render('zsobol', 17, '--spp', '33', actual=(33, 32)) == render('zsobol', 32)
+    assert render('zsobol', 17, '--spp', '33', '--quick') == render('zsobol', 1, '--quick')
+    assert render('independent', 1, '--quick', '--spp', '17') == render('independent', 17, '--quick')
+    assert render('independent', 17, '--quick') != render('independent', 1, '--quick')
+
+
+def check_final_integrator(run, root):
+    scene = root / 'final-integrator.pbrt'
+    out = root / 'final-integrator.pfm'
+    source = BASE_SCENE.format(w=4, h=4, spp=1)
+    original = 'Integrator "path" "integer maxdepth" 2'
+    bad = 'Integrator "unknownIntegrator"'
+    args = ['--nthreads', '1', '--outfile', str(out), str(scene)]
+    scene.write_text(source.replace(original, bad), encoding='ascii')
+    result = run(args, check=False)
+    text = result.stderr + result.stdout
+    assert result.returncode > 0 and not out.exists(), (result.returncode, text)
+    assert 'unknownIntegrator' in text and f'{scene.name}:5:' in text, text
+    run(['--wavefront', *args])
+    assert read_pfm(out)[:2] == (4, 4)
+    out.unlink()
+    scene.write_text(source.replace(original, bad + '\n' + original), encoding='ascii')
+    run(args)
+    assert read_pfm(out)[:2] == (4, 4)
+
+
 def check_boolean_options(run, root):
     scene = root / 'boolean.pbrt'
     scene.write_text(BASE_SCENE.format(w=12, h=8, spp=2), encoding='ascii')
@@ -521,6 +571,8 @@ def run_cli_checks(exe, port, *, fp64=False):
             return subprocess.run(command(exe) + args, capture_output=True, text=True, timeout=30, check=check)
 
         check_integer_limits(run, port)
+        check_sample_counts(run, root)
+        check_final_integrator(run, root)
         check_camera_medium(run, root)
         check_shadow_medium(run, root)
         if port in ('cpp', 'cs', 'c', 'zig', 'll', 'minst') and sys.platform in ('linux', 'darwin'):

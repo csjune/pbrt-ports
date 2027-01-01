@@ -2273,7 +2273,7 @@ def patch_test_parity_fixes_ll(text: str) -> str:
         "test_parity_fixes.ll sphere_refine xy",
     )
     s = must_replace(s, "  %c = fcmp oeq double %nz, f0xBFBEA97E60000000", "  %c = call i1 @approx_f(double %nz, double f0xBFBEA97E60000000, double 1.0e-6)", "test_parity_fixes.ll sphere_refine nz")
-    s = must_replace(s, "  %ez0ok = fcmp oeq double %ez0, f0x3EB4000000000000", "  %ez0ok = fcmp ole double %ez0, 1.0e-12", "test_parity_fixes.ll quadric ez0")
+    s = must_replace(s, "  %ez0ok = fcmp oeq double %ez0, f0x3EB8000000000000", "  %ez0ok = fcmp ole double %ez0, 1.0e-12", "test_parity_fixes.ll quadric ez0")
     s = must_replace(s, "  %ez1ok = fcmp oeq double %ez1, f0x3EB4000000000000", "  %ez1ok = fcmp ole double %ez1, 1.0e-12", "test_parity_fixes.ll quadric ez1")
     s = must_replace(s, "  %ez2ok = fcmp oeq double %ez2, f0x3EB8000000000000", "  %ez2ok = fcmp ole double %ez2, 1.0e-12", "test_parity_fixes.ll quadric ez2")
     s = must_replace(

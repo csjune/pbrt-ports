@@ -2388,39 +2388,95 @@ entry:
   ret float %u
 }
 
-define internal %struct.Vec2f @emitter_sphere_uv(ptr captures(none) %shape, %struct.Vec3f %p, float %radius) nounwind memory(argmem: read) {
+define internal float @emitter_sphere_v(ptr captures(none) %shape, float %z, float %radius) nounwind memory(argmem: read) {
 entry:
-  %pm = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
   %tp0 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 6
   %tp1 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 7
-  %limit = load float, ptr %pm, align 4
   %t0 = load float, ptr %tp0, align 4
   %t1 = load float, ptr %tp1, align 4
-  %x = extractvalue %struct.Vec3f %p, 0
-  %y = extractvalue %struct.Vec3f %p, 1
-  %z = extractvalue %struct.Vec3f %p, 2
-  %u = call float @emitter_azimuth(float %x, float %y, float %limit)
   %ct = fdiv float %z, %radius
   %theta = call float @pbrt_safe_acosf(float %ct)
   %dt = fsub float %t1, %t0
   %dth = fsub float %theta, %t0
   %v = fdiv float %dth, %dt
+  ret float %v
+}
+
+define internal %struct.Vec2f @emitter_sphere_uv(ptr captures(none) %shape, %struct.Vec3f %p, float %radius) nounwind memory(argmem: read) {
+entry:
+  %pm = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
+  %limit = load float, ptr %pm, align 4
+  %x = extractvalue %struct.Vec3f %p, 0
+  %y = extractvalue %struct.Vec3f %p, 1
+  %z = extractvalue %struct.Vec3f %p, 2
+  %u = call float @emitter_azimuth(float %x, float %y, float %limit)
+  %v = call float @emitter_sphere_v(ptr %shape, float %z, float %radius)
   %u0 = insertvalue %struct.Vec2f poison, float %u, 0
   %uv = insertvalue %struct.Vec2f %u0, float %v, 1
   ret %struct.Vec2f %uv
+}
+
+; Only clipped quadrics need a support test for a queried direction.
+define internal i1 @emitter_clipped(ptr captures(none) %shape) nounwind memory(argmem: read) {
+entry:
+  %kind = load i32, ptr %shape, align 4
+  %quadric = icmp ult i32 %kind, 2
+  br i1 %quadric, label %limits, label %other
+other:
+  ret i1 false
+limits:
+  %pp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
+  %bp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 4
+  %pm = load float, ptr %pp, align 4
+  %b = load float, ptr %bp, align 4
+  %sector = fcmp olt float %pm, f0x40C90FDB
+  %flat = icmp eq i32 %kind, 1
+  br i1 %flat, label %disk, label %sphere
+disk:
+  %hole = fcmp one float %b, 0.0
+  %annulus = or i1 %hole, %sector
+  ret i1 %annulus
+sphere:
+  %rp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %ap = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 3
+  %r = load float, ptr %rp, align 4
+  %a = load float, ptr %ap, align 4
+  %neg = fneg float %r
+  %low = fcmp ogt float %a, %neg
+  %high = fcmp olt float %b, %r
+  %band = or i1 %low, %high
+  %cut = or i1 %band, %sector
+  ret i1 %cut
+}
+
+define dso_local i1 @pbrt_emitter_accepts_direction(ptr captures(none) %shape, %struct.Vec3f %ref, %struct.Vec3f %wi) nounwind memory(read) {
+entry:
+  %cut = call i1 @emitter_clipped(ptr %shape)
+  br i1 %cut, label %check, label %uncut
+check:
+  %hit = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f %ref, %struct.Vec3f %wi, float f0x7F800000)
+  %valid = icmp ne i32 %hit, 0
+  ret i1 %valid
+uncut:
+  ret i1 true
 }
 
 %struct.Frame = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f) nounwind memory(none)
 
-; Outside a sphere Sample(ctx,u) is uniform over the subtended cone.
-; Return 0 for the area fallback. Null outputs query Sphere::PDF only.
+; A null output queries the cone density. Zero selects area sampling,
+; while a negative result rejects a proposal without drawing another.
 define dso_local float @pbrt_sphere_cone(ptr captures(none) %shape, %struct.Vec3f %ref, %struct.Vec2f %u, ptr captures(none) %out_p, ptr captures(none) %out_n, ptr captures(none) %out_uv, ptr captures(none) %out_err) nounwind memory(argmem: readwrite) {
 entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
   %kind = load i32, ptr %shape, align 4
   %sphere = icmp eq i32 %kind, 0
-  br i1 %sphere, label %bounds, label %fallback
+  br i1 %sphere, label %area, label %fallback
+area:
+  %size = call float @pbrt_shape_area(ptr %shape)
+  %positive = fcmp ogt float %size, 0.0
+  br i1 %positive, label %bounds, label %fallback
 bounds:
   %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
   %rp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
@@ -2485,6 +2541,35 @@ sample:
   %n = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %frame, %struct.Vec3f %mw)
   %offset = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n, float %r)
   %p = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %center, %struct.Vec3f %offset)
+  %cut = call i1 @emitter_clipped(ptr %shape)
+  br i1 %cut, label %trace, label %full
+trace:
+  ; The nearer root may be outside the clipping limits.
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p, %struct.Vec3f %ref)
+  %len2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %delta)
+  %nonzero = fcmp ogt float %len2, 0.0
+  br i1 %nonzero, label %intersect, label %reject
+intersect:
+  %wi = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %delta)
+  %hit = call i32 @pbrt_shape_intersect(ptr %shape, i32 -1, %struct.Vec3f %ref, %struct.Vec3f %wi, float f0x7F800000, ptr %si)
+  %valid = icmp ne i32 %hit, 0
+  br i1 %valid, label %surface, label %reject
+reject:
+  ret float -1.0
+surface:
+  %ep = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %stp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %hp = load %struct.Vec3f, ptr %si, align 4
+  %he = load %struct.Vec3f, ptr %ep, align 4
+  %hn = load %struct.Vec3f, ptr %np, align 4
+  %st = load %struct.Vec2f, ptr %stp, align 4
+  store %struct.Vec3f %hp, ptr %out_p, align 4
+  store %struct.Vec3f %he, ptr %out_err, align 4
+  store %struct.Vec3f %hn, ptr %out_n, align 4
+  store %struct.Vec2f %st, ptr %out_uv, align 4
+  br label %done
+full:
   %rp_err = call %struct.Vec3f @emitter_error(%struct.Vec3f %p, i32 5)
   %pi = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %p, %struct.Vec3f %rp_err)
   %world = extractvalue { %struct.Vec3f, %struct.Vec3f } %pi, 0
@@ -2559,6 +2644,13 @@ bilinear:
   store %struct.Vec2f %st, ptr %out_uv, align 4
   ret i32 %face
 quadric:
+  %area = call float @pbrt_shape_area(ptr %shape)
+  %nonempty = fcmp ogt float %area, 0.0
+  br i1 %nonempty, label %limits, label %empty
+empty:
+  store float 0.0, ptr %out_pdf, align 4
+  ret i32 -1
+limits:
   %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
   %rp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
   %ap = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 3
@@ -2568,17 +2660,63 @@ quadric:
   %a = load float, ptr %ap, align 4
   %b = load float, ptr %bp, align 4
   %pm = load float, ptr %pp, align 4
+  %cut = call i1 @emitter_clipped(ptr %shape)
+  br i1 %cut, label %clipped, label %standard
+clipped:
+  %rc2 = fmul float %r, %r
+  %mx = fsub float 1.0, %x
+  %is_sphere = icmp eq i32 %kind, 0
+  br i1 %is_sphere, label %band, label %annulus
+band:
+  %zmax = fmul float %mx, %b
+  %zmin = fmul float %x, %a
+  %height = fadd float %zmax, %zmin
+  %zz = fmul float %height, %height
+  %rho2 = fsub float %rc2, %zz
+  %rho_s = call float @lml_safe_sqrtf(float %rho2)
+  %sv = call float @emitter_sphere_v(ptr %shape, float %height, float %r)
+  br label %polar
+annulus:
+  %inner2 = fmul float %b, %b
+  %inner = fmul float %mx, %inner2
+  %outer = fmul float %x, %rc2
+  %rad2 = fadd float %inner, %outer
+  %rho_d = call float @llvm.sqrt.f32(float %rad2)
+  %width = fsub float %r, %b
+  %depth = fsub float %r, %rho_d
+  %av = fdiv float %depth, %width
+  br label %polar
+polar:
+  %rho = phi float [ %rho_s, %band ], [ %rho_d, %annulus ]
+  %h = phi float [ %height, %band ], [ %a, %annulus ]
+  %v = phi float [ %sv, %band ], [ %av, %annulus ]
+  %axial = fcmp oeq float %rho, 0.0
+  %az = fmul float %y, %pm
+  %angle = select i1 %axial, float 0.0, float %az
+  %sc = call { float, float } @pbrt_sincos(float %angle)
+  %cos = extractvalue { float, float } %sc, 1
+  %sin = extractvalue { float, float } %sc, 0
+  %ox = fmul float %rho, %cos
+  %oy = fmul float %rho, %sin
+  %op = call %struct.Vec3f @pbrt_vec3_make(float %ox, float %oy, float %h)
+  %su = fdiv float %angle, %pm
+  %uv0 = insertvalue %struct.Vec2f poison, float %su, 0
+  %polar_uv = insertvalue %struct.Vec2f %uv0, float %v, 1
+  br i1 %is_sphere, label %sphere_point, label %disk_point
+standard:
   switch i32 %kind, label %cylinder [ i32 0, label %sphere i32 1, label %disk ]
 sphere:
-  ; Sphere::Sample(u) and Disk::Sample(u) use the full mappings even
-  ; on cuts. Limits enter UVs and Area(), not these two distributions.
   %dir = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u)
   %sp0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dir, float %r)
   %len = call float @pbrt_vec3_len(%struct.Vec3f %sp0)
   %sr = fdiv float %r, %len
-  %sp = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sp0, float %sr)
+  %full_sp = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sp0, float %sr)
+  %full_suv = call %struct.Vec2f @emitter_sphere_uv(ptr %shape, %struct.Vec3f %full_sp, float %r)
+  br label %sphere_point
+sphere_point:
+  %sp = phi %struct.Vec3f [ %full_sp, %sphere ], [ %op, %polar ]
+  %suv = phi %struct.Vec2f [ %full_suv, %sphere ], [ %polar_uv, %polar ]
   %se = call %struct.Vec3f @emitter_error(%struct.Vec3f %sp, i32 5)
-  %suv = call %struct.Vec2f @emitter_sphere_uv(ptr %shape, %struct.Vec3f %sp, float %r)
   br label %emit
 disk:
   %pd = call %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u)
@@ -2586,7 +2724,7 @@ disk:
   %dy = extractvalue %struct.Vec2f %pd, 1
   %px = fmul float %r, %dx
   %py = fmul float %r, %dy
-  %dp = call %struct.Vec3f @pbrt_vec3_make(float %px, float %py, float %a)
+  %full_dp = call %struct.Vec3f @pbrt_vec3_make(float %px, float %py, float %a)
   %du = call float @emitter_azimuth(float %dx, float %dy, float %pm)
   %xx = fmul float %px, %px
   %yy = fmul float %py, %py
@@ -2596,7 +2734,11 @@ disk:
   %dr = fsub float %r, %b
   %dv = fdiv float %d0, %dr
   %du0 = insertvalue %struct.Vec2f poison, float %du, 0
-  %duv = insertvalue %struct.Vec2f %du0, float %dv, 1
+  %full_duv = insertvalue %struct.Vec2f %du0, float %dv, 1
+  br label %disk_point
+disk_point:
+  %dp = phi %struct.Vec3f [ %full_dp, %disk ], [ %op, %polar ]
+  %duv = phi %struct.Vec2f [ %full_duv, %disk ], [ %polar_uv, %polar ]
   br label %emit
 cylinder:
   %omx = fsub float 1.0, %x
@@ -2623,10 +2765,10 @@ cylinder:
   %cuv = insertvalue %struct.Vec2f %cu0, float %cv, 1
   br label %emit
 emit:
-  %obj = phi %struct.Vec3f [ %sp, %sphere ], [ %dp, %disk ], [ %cp, %cylinder ]
-  %error = phi %struct.Vec3f [ %se, %sphere ], [ zeroinitializer, %disk ], [ %ce, %cylinder ]
-  %no = phi %struct.Vec3f [ %sp, %sphere ], [ { float 0.0, float 0.0, float 1.0 }, %disk ], [ %cn, %cylinder ]
-  %uv = phi %struct.Vec2f [ %suv, %sphere ], [ %duv, %disk ], [ %cuv, %cylinder ]
+  %obj = phi %struct.Vec3f [ %sp, %sphere_point ], [ %dp, %disk_point ], [ %cp, %cylinder ]
+  %error = phi %struct.Vec3f [ %se, %sphere_point ], [ zeroinitializer, %disk_point ], [ %ce, %cylinder ]
+  %no = phi %struct.Vec3f [ %sp, %sphere_point ], [ { float 0.0, float 0.0, float 1.0 }, %disk_point ], [ %cn, %cylinder ]
+  %uv = phi %struct.Vec2f [ %suv, %sphere_point ], [ %duv, %disk_point ], [ %cuv, %cylinder ]
   %bounds = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %obj, %struct.Vec3f %error)
   %po = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 0
   %eo = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 1
@@ -2654,6 +2796,11 @@ entry:
   %patch = icmp eq i32 %kind, 3
   br i1 %patch, label %bilinear, label %quadric
 quadric:
+  %nonempty = fcmp ogt float %area, 0.0
+  br i1 %nonempty, label %uniform, label %empty
+empty:
+  ret float 0.0
+uniform:
   %inv = fdiv float 1.0, %area
   ret float %inv
 bilinear:

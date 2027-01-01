@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use checks.scene_files
+use common.check_quadrics
 use formats.image
 use formats.image_io
 use formats.nanovdb
@@ -1890,8 +1891,9 @@ fn test_sphere_cone_uv() {
     linalg_shims.xform_translate(center, translation)
     linalg_shims.xform_rotate_deg(60.0, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }, rotation)
     linalg_shims.xform_mul(translation, rotation, xf)
-    let theta0: f32 = 1.5707964
+    let theta0: f32 = 3.1415927
     mem.store_f32(shape + layout.PBRT_SHAPE_P0, 1.0)
+    mem.store_f32(shape + layout.PBRT_SHAPE_P1, -1.0)
     mem.store_f32(shape + layout.PBRT_SHAPE_P2, 1.0)
     mem.store_f32(shape + layout.PBRT_SHAPE_P3, 6.2831855)
     mem.store_f32(shape + layout.PBRT_SHAPE_P4, theta0)
@@ -1904,7 +1906,7 @@ fn test_sphere_cone_uv() {
 }
 
 // v4 Shape::Sample({.625,.5}), translated by (0,0,4), phiMax 90 degrees.
-// Clipped spheres/disks still sample the full surface. UV may be outside [0,1].
+// The sphere samples z = 3/8 and the annular sector samples r² = 23/32.
 fn test_quadric_emission() {
     let shape: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 16)
     let p: usize = mem.stack(layout.VEC3F_SIZE, 4)
@@ -1924,16 +1926,16 @@ fn test_quadric_emission() {
     mem.store_f32(b, 1.0 as f32)
     shapes.shape_sample_emitter(shape, rec.Vec2f { x: 0.625 as f32, y: 0.5 as f32 }, p, n, uv, err_value)
     let e0: rec.Vec3f = codec.read_vec3f(err_value)
-    let ez0ok: bool = e0.z == 1.1920929e-6 as f32
+    let ez0ok: bool = e0.z == 1.4305115e-6 as f32
     let pt0: rec.Vec3f = codec.read_vec3f(p)
     let st0: rec.Vec2f = codec.read_vec2f(uv)
-    let x0ok: bool = approx_f(pt0.x, -0.96824586 as f32, 2e-6 as f32)
+    let x0ok: bool = approx_f(pt0.x, 0.6555055301063447 as f32, 2e-6 as f32)
     let x0all: bool = true && x0ok
-    let z0ok: bool = approx_f(pt0.z, 3.75 as f32, 2e-6 as f32)
+    let z0ok: bool = approx_f(pt0.z, 4.375 as f32, 2e-6 as f32)
     let z0all: bool = x0all && z0ok
-    let u0ok: bool = approx_f(st0.x, 2.0 as f32, 2e-6 as f32)
+    let u0ok: bool = approx_f(st0.x, 0.5 as f32, 2e-6 as f32)
     let u0all: bool = z0all && u0ok
-    let v0ok: bool = approx_f(st0.y, -0.16086125 as f32, 2e-6 as f32)
+    let v0ok: bool = approx_f(st0.y, 0.24471458707824625 as f32, 2e-6 as f32)
     let v0all: bool = u0all && v0ok
     mem.store_i32(shape, 1)
     mem.store_f32(a, 0.0 as f32)
@@ -1943,13 +1945,13 @@ fn test_quadric_emission() {
     let ez1ok: bool = e1.z == 1.1920929e-6 as f32
     let pt1: rec.Vec3f = codec.read_vec3f(p)
     let st1: rec.Vec2f = codec.read_vec2f(uv)
-    let x1ok: bool = approx_f(pt1.x, 0.25 as f32, 2e-6 as f32)
+    let x1ok: bool = approx_f(pt1.x, 0.5994789404140899 as f32, 2e-6 as f32)
     let x1all: bool = v0all && x1ok
     let z1ok: bool = approx_f(pt1.z, 4.0 as f32, 2e-6 as f32)
     let z1all: bool = x1all && z1ok
-    let u1ok: bool = approx_f(st1.x, 0.0 as f32, 2e-6 as f32)
+    let u1ok: bool = approx_f(st1.x, 0.5 as f32, 2e-6 as f32)
     let u1all: bool = z1all && u1ok
-    let v1ok: bool = approx_f(st1.y, 1.5 as f32, 2e-6 as f32)
+    let v1ok: bool = approx_f(st1.y, 0.30441750421868297 as f32, 2e-6 as f32)
     let v1all: bool = u1all && v1ok
     mem.store_i32(shape, 2)
     mem.store_f32(a, -1.0 as f32)
@@ -1974,9 +1976,12 @@ fn test_quadric_emission() {
     let hit: i32 = shapes.shape_intersect_p(shape, rec.Vec3f { x: 0.5 as f32, y: -1e-6 as f32, z: 0.0 as f32 }, rec.Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: 1.0 as f32 }, 8.0 as f32)
     let miss: bool = hit == 0
     let ok_cut: bool = (v2all && ((ez0ok && ez1ok) && ez2ok)) && miss
+    // The uncut sphere retains the exact near and distant cone proposals.
     mem.store_i32(shape, 0)
-    mem.store_f32(b, 1.0 as f32)
-    mem.store_f32(pm, 1.5707964 as f32)
+    mem.store_f32(a, -1.0)
+    mem.store_f32(b, 1.0)
+    mem.store_f32(pm, 6.2831855)
+    mem.store_f32(shape + layout.PBRT_SHAPE_P4, 3.1415927)
     let near: bool = check_sphere_cone(shape, 4.0 as f32, 0.65643656 as f32, 5.012101 as f32, 5.012101 as f32)
     let far: bool = check_sphere_cone(shape, 100000.0 as f32, 0.79056454 as f32, 3.183099e9 as f32, 3.1830986e9 as f32)
     ffi.lml_test_record(mem.literal("parity/quadric_emission"), (ok_cut && (near && far)) as i32)
@@ -2382,6 +2387,7 @@ pub fn test_parity_fixes_all() {
     test_displaced_xform()
     test_normal_reduction()
     test_quadric_emission()
+    check_quadrics.run()
     test_sphere_cone_uv()
     test_quadric_intervals()
     test_sphere_wo_norm()

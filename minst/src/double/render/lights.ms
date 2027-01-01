@@ -579,6 +579,9 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: us
                 }
             } else {
                 let cone: f64 = shapes.sphere_cone(shape, ref_p, u, pt_a, pn_a, uv_a, err_value)
+                if cone < 0.0 {
+                    return rec.zero_f64_f64_result()
+                }
                 if cone > 0.0 {
                     face = 0
                     shape_pdf = cone
@@ -591,6 +594,9 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: us
         }
         if visit_sa_surface {
             let sample_face: i32 = shapes.shape_sample_emitter_pdf(shape, u, pt_a, pn_a, uv_a, err_value, pos_pdf)
+            if !(mem.load_f64(pos_pdf) > 0.0) {
+                return rec.zero_f64_f64_result()
+            }
             face = sample_face
             shape_pdf = 0.0
         }
@@ -1018,6 +1024,9 @@ pub fn light_pdf_li(light: usize, ref_p: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec
         3 => {
             let shape: usize = mem.load_usize(f13)
             if shape != 0 {
+                if !shapes.emitter_accepts_direction(shape, ref_p, wi) {
+                    return 0.0
+                }
                 let cone: f64 = shapes.sphere_cone(shape, ref_p, rec.zero_vec2f(), 0, 0, 0, 0)
                 if cone > 0.0 {
                     return cone

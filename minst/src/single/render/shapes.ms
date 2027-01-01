@@ -1675,11 +1675,31 @@ fn emitter_sphere_uv(shape: usize, p: rec.Vec3f, radius: f32) -> rec.Vec2f {
     return uv
 }
 
-// Outside a sphere Sample(ctx,u) is uniform over the subtended cone.
-// Return 0 for the area fallback. Null outputs query Sphere::PDF only.
+// Only clipped quadrics need a support test for a queried direction.
+fn emitter_clipped(shape: usize) -> bool {
+    let kind = mem.load_i32(shape)
+    if kind != 0 && kind != 1 {
+        return false
+    }
+    let phi = mem.load_f32(shape + layout.PBRT_SHAPE_P3)
+    let high = mem.load_f32(shape + layout.PBRT_SHAPE_P2)
+    if kind == 1 {
+        return high != 0.0 || phi < 6.2831855
+    }
+    let radius = mem.load_f32(shape + layout.PBRT_SHAPE_P0)
+    let low = mem.load_f32(shape + layout.PBRT_SHAPE_P1)
+    return low > -radius || high < radius || phi < 6.2831855
+}
+
+pub fn emitter_accepts_direction(shape: usize, ref: rec.Vec3f, wi: rec.Vec3f) -> bool {
+    return !emitter_clipped(shape) || shape_intersect_p(shape, ref, wi, mem.f32_from_bits(0x7f800000)) != 0
+}
+
+// A null output queries the cone density. Zero selects area sampling,
+// while a negative result rejects a proposal without drawing another.
 pub fn sphere_cone(shape: usize, ref: rec.Vec3f, u: rec.Vec2f, out_p: usize, out_n: usize, out_uv: usize, out_err: usize) -> f32 {
     let kind: i32 = mem.load_i32(shape)
-    if kind != 0 {
+    if kind != 0 || !(shape_area(shape) > 0.0) {
         return 0.0 as f32
     }
     let xf: usize = shape + layout.PBRT_SHAPE_RENDER_FROM_OBJECT
@@ -1724,6 +1744,23 @@ pub fn sphere_cone(shape: usize, ref: rec.Vec3f, u: rec.Vec2f, out_p: usize, out
     let n: rec.Vec3f = linalg_shims.frame_from_local(frame, mw)
     let offset: rec.Vec3f = linalg_shims.vec3_scale(n, r)
     let p: rec.Vec3f = linalg_shims.vec3_add(center, offset)
+    if emitter_clipped(shape) {
+        // The nearer root may be outside the clipping limits.
+        let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+        let delta = linalg_shims.vec3_sub(p, ref)
+        if !(linalg_shims.vec3_len_sq(delta) > 0.0) {
+            return -1.0
+        }
+        let wi = linalg_shims.vec3_normalize(delta)
+        if shape_intersect(shape, -1, ref, wi, mem.f32_from_bits(0x7f800000), si) == 0 {
+            return -1.0
+        }
+        codec.write_vec3f(out_p, codec.read_vec3f(si))
+        codec.write_vec3f(out_err, codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR))
+        codec.write_vec3f(out_n, codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL))
+        codec.write_vec2f(out_uv, codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV))
+        return pdf
+    }
     let rp_err: rec.Vec3f = emitter_error(p, 5)
     let pi: rec.Vec3fVec3fResult = linalg_shims.point_bounds(p, rp_err)
     // objectFromRender is applied forward to the point before interval rounding.
@@ -1771,6 +1808,10 @@ pub fn shape_sample_emitter_pdf(shape: usize, u: rec.Vec2f, out_p: usize, out_n:
         codec.write_vec2f(out_uv, st)
         return face
     }
+    if !(shape_area(shape) > 0.0) {
+        mem.store_f32(out_pdf, 0.0)
+        return -1
+    }
     let xf: usize = shape + layout.PBRT_SHAPE_RENDER_FROM_OBJECT
     let r: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P0)
     let a: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P1)
@@ -1782,35 +1823,53 @@ pub fn shape_sample_emitter_pdf(shape: usize, u: rec.Vec2f, out_p: usize, out_n:
     var uv: rec.Vec2f = rec.zero_vec2f()
     match kind {
         0 => {
-            let dir: rec.Vec3f = sampling.sample_uniform_sphere(u)
-            let sp0: rec.Vec3f = linalg_shims.vec3_scale(dir, r)
-            let len_value: f32 = linalg_shims.vec3_len(sp0)
-            let sp: rec.Vec3f = linalg_shims.vec3_scale(sp0, r / len_value)
-            let se: rec.Vec3f = emitter_error(sp, 5)
-            let suv: rec.Vec2f = emitter_sphere_uv(shape, sp, r)
-            obj = sp
-            error = se
-            no = sp
-            uv = suv
+            if emitter_clipped(shape) {
+                let z = (1.0 as f32 - x) * b + x * a
+                let rho = ffi.lml_safe_sqrtf(r * r - z * z)
+                let phi = if rho == 0.0 { 0.0 } else { y * pm }
+                let sc = scattering.sincos(phi)
+                obj = linalg_shims.vec3_make(rho * sc.b, rho * sc.a, z)
+                let t0 = mem.load_f32(shape + layout.PBRT_SHAPE_P4)
+                let t1 = mem.load_f32(shape + layout.PBRT_SHAPE_P5)
+                let v = (float_bits.safe_acosf(z / r) - t0) / (t1 - t0)
+                uv = rec.Vec2f { x: phi / pm, y: v }
+            } else {
+                let dir: rec.Vec3f = sampling.sample_uniform_sphere(u)
+                let sp0: rec.Vec3f = linalg_shims.vec3_scale(dir, r)
+                let len_value: f32 = linalg_shims.vec3_len(sp0)
+                let sp: rec.Vec3f = linalg_shims.vec3_scale(sp0, r / len_value)
+                obj = sp
+                uv = emitter_sphere_uv(shape, sp, r)
+            }
+            error = emitter_error(obj, 5)
+            no = obj
         }
         1 => {
-            let pd: rec.Vec2f = sampling.sample_uniform_disk_concentric(u)
-            let dx: f32 = pd.x
-            let dy: f32 = pd.y
-            let px: f32 = r * dx
-            let py: f32 = r * dy
-            let dp: rec.Vec3f = linalg_shims.vec3_make(px, py, a)
-            let du: f32 = emitter_azimuth(dx, dy, pm)
-            let xx: f32 = px * px
-            let rd: f32 = ffi.sqrt_f32(xx + (py * py))
-            let d0: f32 = r - rd
-            let dv: f32 = d0 / (r - b)
-            let du0: rec.Vec2f = rec.Vec2f { x: du, y: 0.0 }
-            let duv: rec.Vec2f = vec.with_vec2f_1(du0, dv)
-            obj = dp
+            if emitter_clipped(shape) {
+                let rho = ffi.sqrt_f32((1.0 as f32 - x) * (b * b) + x * (r * r))
+                let phi = if rho == 0.0 { 0.0 } else { y * pm }
+                let sc = scattering.sincos(phi)
+                obj = linalg_shims.vec3_make(rho * sc.b, rho * sc.a, a)
+                uv = rec.Vec2f { x: phi / pm, y: (r - rho) / (r - b) }
+            } else {
+                let pd: rec.Vec2f = sampling.sample_uniform_disk_concentric(u)
+                let dx: f32 = pd.x
+                let dy: f32 = pd.y
+                let px: f32 = r * dx
+                let py: f32 = r * dy
+                let dp: rec.Vec3f = linalg_shims.vec3_make(px, py, a)
+                let du: f32 = emitter_azimuth(dx, dy, pm)
+                let xx: f32 = px * px
+                let rd: f32 = ffi.sqrt_f32(xx + (py * py))
+                let d0: f32 = r - rd
+                let dv: f32 = d0 / (r - b)
+                let du0: rec.Vec2f = rec.Vec2f { x: du, y: 0.0 }
+                let duv: rec.Vec2f = vec.with_vec2f_1(du0, dv)
+                obj = dp
+                uv = duv
+            }
             error = rec.zero_vec3f()
             no = rec.Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: 1.0 as f32 }
-            uv = duv
         }
         _ => {
             let z0: f32 = (1.0 as f32 - x) * a
@@ -1851,7 +1910,7 @@ pub fn shape_sample_emitter_pdf(shape: usize, u: rec.Vec2f, out_p: usize, out_n:
 // Quadrics use the object-space area. Patch density is local to the hit.
 pub fn shape_emitter_pdf(shape: usize, st: rec.Vec2f, area: f32) -> f32 {
     if mem.load_i32(shape) != 3 {
-        return 1.0 as f32 / area
+        return if area > 0.0 { 1.0 as f32 / area } else { 0.0 }
     }
     let data_value = mem.load_usize(shape + layout.PBRT_SHAPE_EXTRA)
     return spherical_rectangle.patch_area_pdf(data_value, st)

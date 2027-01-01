@@ -2533,6 +2533,7 @@ declare float @pbrt_shape_area(ptr) nounwind memory(read)
 declare %struct.Bounds3f @pbrt_shape_bounds(ptr) nounwind memory(read)
 declare %struct.DirectionCone @pbrt_bilinear_normal_bounds(ptr) nounwind memory(read)
 declare float @pbrt_shape_emitter_pdf(ptr, %struct.Vec2f, float) nounwind memory(read)
+declare i1 @pbrt_emitter_accepts_direction(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(read)
 declare float @pbrt_sphere_cone(ptr captures(none), %struct.Vec3f, %struct.Vec2f, ptr captures(none), ptr captures(none), ptr captures(none), ptr captures(none)) nounwind memory(argmem: readwrite)
 declare i32 @pbrt_shape_sample_emitter(ptr, %struct.Vec2f, ptr, ptr, ptr, ptr) nounwind
 declare i32 @pbrt_shape_sample_emitter_pdf(ptr, %struct.Vec2f, ptr, ptr, ptr, ptr, ptr) nounwind
@@ -2619,10 +2620,15 @@ sa_rect_uv:
 sa_cone:
   %cone = call float @pbrt_sphere_cone(ptr %shape, %struct.Vec3f %ref_p, %struct.Vec2f %u, ptr %pt_a, ptr %pn_a, ptr %uv_a, ptr %err)
   %outside = fcmp ogt float %cone, 0.0
-  br i1 %outside, label %sa_shading, label %sa_surface
+  br i1 %outside, label %sa_shading, label %sa_fallback
+sa_fallback:
+  %by_surface = fcmp oeq float %cone, 0.0
+  br i1 %by_surface, label %sa_surface, label %fail
 sa_surface:
   %sample_face = call i32 @pbrt_shape_sample_emitter_pdf(ptr %shape, %struct.Vec2f %u, ptr %pt_a, ptr %pn_a, ptr %uv_a, ptr %err, ptr %pdf_ptr)
-  br label %sa_shading
+  %density = load float, ptr %pdf_ptr, align 4
+  %valid = fcmp ogt float %density, 0.0
+  br i1 %valid, label %sa_shading, label %fail
 sa_shading:
   %face = phi i32 [ 0, %sa_cone ], [ %sample_face, %sa_surface ], [ %rect_face, %sa_rect_uv ]
   %shape_pdf = phi float [ %cone, %sa_cone ], [ 0.0, %sa_surface ], [ %rect_pdf, %sa_rect_uv ]
@@ -3170,7 +3176,12 @@ p_portal:
 p_area:
   %shape = load ptr, ptr %f13, align 8
   %has_shape = icmp ne ptr %shape, null
-  br i1 %has_shape, label %p_cone, label %p_surface
+  br i1 %has_shape, label %p_support, label %p_surface
+p_support:
+  %accepts = call i1 @pbrt_emitter_accepts_direction(ptr %shape, %struct.Vec3f %ref_p, %struct.Vec3f %wi)
+  br i1 %accepts, label %p_cone, label %p_miss
+p_miss:
+  ret float 0.0
 p_cone:
   %shape_kind = load i32, ptr %shape, align 4
   %is_patch = icmp eq i32 %shape_kind, 3

@@ -3074,13 +3074,15 @@ entry:
   call void @pbrt_xform_rotate_deg(float 60.0, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, ptr %rotation)
   call void @pbrt_xform_mul(ptr %translation, ptr %rotation, ptr %xf)
   %r = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %zmin = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 3
   %zmax = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 4
   %pm = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
   %t0 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 6
   store float 1.0, ptr %r, align 4
+  store float -1.0, ptr %zmin, align 4
   store float 1.0, ptr %zmax, align 4
   store float f0x40C90FDB, ptr %pm, align 4
-  store float f0x3FC90FDB, ptr %t0, align 4
+  store float f0x40490FDB, ptr %t0, align 4
   %pdf = call float @pbrt_sphere_cone(ptr %shape, %struct.Vec3f zeroinitializer, %struct.Vec2f { float 0.625, float 0.15625 }, ptr %p, ptr %n, ptr %uv, ptr %err)
   %normal = load %struct.Vec3f, ptr %n, align 4
   %point = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %center, %struct.Vec3f %normal)
@@ -3105,7 +3107,7 @@ entry:
 @emit_test = private unnamed_addr constant [24 x i8] c"parity/quadric_emission\00"
 
 ; v4 Shape::Sample({.625,.5}), translated by (0,0,4), phiMax 90 degrees.
-; Clipped spheres/disks still sample the full surface. UV may be outside [0,1].
+; The sphere samples z = 3/8 and the annular sector samples r^2 = 23/32.
 define internal void @test_quadric_emission() nounwind {
 entry:
   %shape = alloca %struct.PbrtShape, align 16
@@ -3130,20 +3132,20 @@ entry:
   %sample0 = call i32 @pbrt_shape_sample_emitter(ptr %shape, %struct.Vec2f { float 0.625, float 0.5 }, ptr %p, ptr %n, ptr %uv, ptr %err)
   %e0 = load %struct.Vec3f, ptr %err, align 4
   %ez0 = extractvalue %struct.Vec3f %e0, 2
-  %ez0ok = fcmp oeq float %ez0, f0x35A00000
+  %ez0ok = fcmp oeq float %ez0, f0x35C00000
   %pt0 = load %struct.Vec3f, ptr %p, align 4
   %st0 = load %struct.Vec2f, ptr %uv, align 4
   %x0 = extractvalue %struct.Vec3f %pt0, 0
-  %x0ok = call i1 @approx_f(float %x0, float f0xBF77DEF6, float f0x360637BD)
+  %x0ok = call i1 @approx_f(float %x0, float f0x3F27CF36, float f0x360637BD)
   %x0all = and i1 true, %x0ok
   %z0 = extractvalue %struct.Vec3f %pt0, 2
-  %z0ok = call i1 @approx_f(float %z0, float f0x40700000, float f0x360637BD)
+  %z0ok = call i1 @approx_f(float %z0, float f0x408C0000, float f0x360637BD)
   %z0all = and i1 %x0all, %z0ok
   %u0 = extractvalue %struct.Vec2f %st0, 0
-  %u0ok = call i1 @approx_f(float %u0, float f0x40000000, float f0x360637BD)
+  %u0ok = call i1 @approx_f(float %u0, float f0x3F000000, float f0x360637BD)
   %u0all = and i1 %z0all, %u0ok
   %v0 = extractvalue %struct.Vec2f %st0, 1
-  %v0ok = call i1 @approx_f(float %v0, float f0xBE24B8D0, float f0x360637BD)
+  %v0ok = call i1 @approx_f(float %v0, float f0x3E7A9676, float f0x360637BD)
   %v0all = and i1 %u0all, %v0ok
   store i32 1, ptr %shape, align 4
   store float 0.0, ptr %a, align 4
@@ -3155,16 +3157,16 @@ entry:
   %pt1 = load %struct.Vec3f, ptr %p, align 4
   %st1 = load %struct.Vec2f, ptr %uv, align 4
   %x1 = extractvalue %struct.Vec3f %pt1, 0
-  %x1ok = call i1 @approx_f(float %x1, float f0x3E800000, float f0x360637BD)
+  %x1ok = call i1 @approx_f(float %x1, float f0x3F197774, float f0x360637BD)
   %x1all = and i1 %v0all, %x1ok
   %z1 = extractvalue %struct.Vec3f %pt1, 2
   %z1ok = call i1 @approx_f(float %z1, float f0x40800000, float f0x360637BD)
   %z1all = and i1 %x1all, %z1ok
   %u1 = extractvalue %struct.Vec2f %st1, 0
-  %u1ok = call i1 @approx_f(float %u1, float f0x00000000, float f0x360637BD)
+  %u1ok = call i1 @approx_f(float %u1, float f0x3F000000, float f0x360637BD)
   %u1all = and i1 %z1all, %u1ok
   %v1 = extractvalue %struct.Vec2f %st1, 1
-  %v1ok = call i1 @approx_f(float %v1, float f0x3FC00000, float f0x360637BD)
+  %v1ok = call i1 @approx_f(float %v1, float f0x3E9BDC9C, float f0x360637BD)
   %v1all = and i1 %u1all, %v1ok
   store i32 2, ptr %shape, align 4
   store float -1.0, ptr %a, align 4
@@ -3198,15 +3200,347 @@ entry:
   %e012 = and i1 %e01, %ez2ok
   %area_ok = and i1 %v2all, %e012
   %ok_cut = and i1 %area_ok, %miss
+  ; The uncut sphere retains the exact near and distant cone proposals.
   store i32 0, ptr %shape, align 4
+  store float -1.0, ptr %a, align 4
   store float 1.0, ptr %b, align 4
-  store float f0x3FC90FDB, ptr %pm, align 4
+  store float f0x40C90FDB, ptr %pm, align 4
+  store float f0x40490FDB, ptr %t0, align 4
   %near = call i1 @check_sphere_cone(ptr %shape, float 4.0, float f0x3F280C3A, float f0x40A06322, float f0x40A06322)
   %far = call i1 @check_sphere_cone(ptr %shape, float 100000.0, float f0x3F4A6270, float f0x4F3DBA3C, float f0x4F3DBA3B)
   %cone_ok = and i1 %near, %far
   %ok = and i1 %ok_cut, %cone_ok
   %pass = zext i1 %ok to i32
   call void @lml_test_record(ptr @emit_test, i32 %pass)
+  ret void
+}
+
+declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
+declare float @pbrt_shape_area(ptr) nounwind memory(read)
+declare i32 @pbrt_shape_sample_emitter_pdf(ptr, %struct.Vec2f, ptr, ptr, ptr, ptr, ptr)
+declare float @pbrt_shape_emitter_pdf(ptr, %struct.Vec2f, float) nounwind memory(read)
+declare %struct.LightLiSample @pbrt_bdpt_sample_li_uv(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr, ptr)
+declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f)
+
+define internal i1 @near3(%struct.Vec3f %a, %struct.Vec3f %b) nounwind {
+entry:
+  %d = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %a, %struct.Vec3f %b)
+  %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %d)
+  %close = fcmp olt float %d2, f0x2EDBE6FF
+  ret i1 %close
+}
+
+define internal i1 @near2(%struct.Vec2f %a, %struct.Vec2f %b) nounwind {
+entry:
+  %ax = extractvalue %struct.Vec2f %a, 0
+  %ay = extractvalue %struct.Vec2f %a, 1
+  %bx = extractvalue %struct.Vec2f %b, 0
+  %by = extractvalue %struct.Vec2f %b, 1
+  %x = call i1 @approx_f(float %ax, float %bx, float f0x36A7C5AC)
+  %y = call i1 @approx_f(float %ay, float %by, float f0x36A7C5AC)
+  %close = and i1 %x, %y
+  ret i1 %close
+}
+
+define internal void @prepare_quadric(ptr %shape, ptr %light, i32 %kind, float %radius, float %low, float %high, float %phi, float %theta) nounwind {
+entry:
+  store %struct.PbrtShape zeroinitializer, ptr %shape, align 16
+  store i32 %kind, ptr %shape, align 4
+  %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
+  call void @pbrt_xform_identity(ptr %xf)
+  %p2 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  store float %radius, ptr %p2, align 4
+  %p3 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 3
+  store float %low, ptr %p3, align 4
+  %p4 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 4
+  store float %high, ptr %p4, align 4
+  %p5 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
+  store float %phi, ptr %p5, align 4
+  %p6 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 6
+  store float %theta, ptr %p6, align 4
+  %area = call float @pbrt_shape_area(ptr %shape)
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 16
+  store i32 3, ptr %light, align 4
+  %rgb = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 2
+  %scale = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 3
+  %size = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
+  %flags = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
+  %surface = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  store %struct.Vec3f { float 1.0, float 1.0, float 1.0 }, ptr %rgb, align 4
+  store float 1.0, ptr %scale, align 4
+  store float %area, ptr %size, align 4
+  store i32 1, ptr %flags, align 4
+  store ptr %shape, ptr %surface, align 8
+  ret void
+}
+
+; At the centers of the two remapped hemispheres d = +/-n, pdf = 1/(2 pi).
+define internal i1 @quadric_emitted(ptr %light, %struct.Vec2f %u, %struct.Vec3f %point, %struct.Vec3f %normal, %struct.Vec2f %uv, float %density) nounwind {
+entry:
+  %le = alloca %struct.LightLeSample, align 16
+  %pp = alloca float, align 4
+  %pd = alloca float, align 4
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.25)
+  %lam = extractvalue %struct.SampledWavelengths %sw, 0
+  %neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %normal)
+  br label %sample
+sample:
+  %front = phi i1 [ true, %entry ], [ false, %next ]
+  %dref = select i1 %front, %struct.Vec3f %normal, %struct.Vec3f %neg
+  %v = select i1 %front, %struct.Vec2f { float 0.25, float 0.5 }, %struct.Vec2f { float 0.75, float 0.5 }
+  %rc = call i32 @pbrt_light_sample_le(ptr %light, ptr null, %struct.Vec2f %u, %struct.Vec2f %v, float 0.5, <4 x float> %lam, ptr %le)
+  %valid = icmp ne i32 %rc, 0
+  br i1 %valid, label %check, label %fail
+check:
+  %s = load %struct.LightLeSample, ptr %le, align 16
+  %p = extractvalue %struct.LightLeSample %s, 1
+  %d = extractvalue %struct.LightLeSample %s, 2
+  %n = extractvalue %struct.LightLeSample %s, 3
+  %pos = extractvalue %struct.LightLeSample %s, 4
+  %dir = extractvalue %struct.LightLeSample %s, 5
+  %st = extractvalue %struct.LightLeSample %s, 9
+  call void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %d, i32 1, ptr %pp, ptr %pd, %struct.Vec2f %st)
+  %qp = load float, ptr %pp, align 4
+  %qd = load float, ptr %pd, align 4
+  %a = call i1 @near3(%struct.Vec3f %p, %struct.Vec3f %point)
+  %b = call i1 @near3(%struct.Vec3f %n, %struct.Vec3f %normal)
+  %c = call i1 @near3(%struct.Vec3f %d, %struct.Vec3f %dref)
+  %e = call i1 @near2(%struct.Vec2f %st, %struct.Vec2f %uv)
+  %f = call i1 @approx_f(float %pos, float %density, float f0x358637BD)
+  %g = call i1 @approx_f(float %dir, float f0x3E22F983, float f0x358637BD)
+  %h = fcmp oeq float %pos, %qp
+  %i = call i1 @approx_f(float %dir, float %qd, float f0x358637BD)
+  %ok1 = and i1 %a, %b
+  %ok2 = and i1 %ok1, %c
+  %ok3 = and i1 %ok2, %e
+  %ok4 = and i1 %ok3, %f
+  %ok5 = and i1 %ok4, %g
+  %ok6 = and i1 %ok5, %h
+  %ok7 = and i1 %ok6, %i
+  br i1 %ok7, label %next, label %fail
+next:
+  br i1 %front, label %sample, label %pass
+pass:
+  ret i1 true
+fail:
+  ret i1 false
+}
+
+define internal i1 @quadric_incident(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f %point, %struct.Vec3f %normal, %struct.Vec2f %uv, float %density) nounwind {
+entry:
+  %np = alloca %struct.Vec3f, align 4
+  %err = alloca %struct.Vec3f, align 4
+  %stp = alloca %struct.Vec2f, align 4
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.25)
+  %lam = extractvalue %struct.SampledWavelengths %sw, 0
+  %s = call %struct.LightLiSample @pbrt_bdpt_sample_li_uv(ptr %light, ptr null, %struct.Vec3f %ref, %struct.Vec3f zeroinitializer, %struct.Vec2f %u, float 0.5, <4 x float> %lam, ptr %np, ptr %err, ptr %stp)
+  %rc = extractvalue %struct.LightLiSample %s, 5
+  %valid = icmp ne i32 %rc, 0
+  br i1 %valid, label %check, label %fail
+fail:
+  ret i1 false
+check:
+  %wi = extractvalue %struct.LightLiSample %s, 1
+  %pdf = extractvalue %struct.LightLiSample %s, 2
+  %p = extractvalue %struct.LightLiSample %s, 3
+  %n = load %struct.Vec3f, ptr %np, align 4
+  %st = load %struct.Vec2f, ptr %stp, align 4
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %point, %struct.Vec3f %ref)
+  %expected = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %delta)
+  %reverse = call float @pbrt_path_area_pdf(ptr %light, ptr null, i32 0, %struct.Vec3f %ref, %struct.Vec3f zeroinitializer, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f %st)
+  %a = call i1 @near3(%struct.Vec3f %p, %struct.Vec3f %point)
+  %b = call i1 @near3(%struct.Vec3f %n, %struct.Vec3f %normal)
+  %c = call i1 @near3(%struct.Vec3f %wi, %struct.Vec3f %expected)
+  %d = call i1 @near2(%struct.Vec2f %st, %struct.Vec2f %uv)
+  %e = call i1 @approx_f(float %pdf, float %density, float f0x36A7C5AC)
+  %f = call i1 @approx_f(float %pdf, float %reverse, float f0x3649539C)
+  %ok1 = and i1 %a, %b
+  %ok2 = and i1 %ok1, %c
+  %ok3 = and i1 %ok2, %d
+  %ok4 = and i1 %ok3, %e
+  %ok5 = and i1 %ok4, %f
+  ret i1 %ok5
+}
+
+define internal i1 @quadric_rejected(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u) nounwind {
+entry:
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.25)
+  %lam = extractvalue %struct.SampledWavelengths %sw, 0
+  %s = call %struct.LightLiSample @pbrt_light_sample_li(ptr %light, ptr null, %struct.Vec3f %ref, %struct.Vec3f zeroinitializer, %struct.Vec2f %u, float 0.5, <4 x float> %lam, i32 0)
+  %rc = extractvalue %struct.LightLiSample %s, 5
+  %pdf = extractvalue %struct.LightLiSample %s, 2
+  %invalid = icmp eq i32 %rc, 0
+  %zero = fcmp oeq float %pdf, 0.0
+  %rejected = and i1 %invalid, %zero
+  ret i1 %rejected
+}
+
+define internal i1 @annular_sector() nounwind {
+entry:
+  %shape = alloca %struct.PbrtShape, align 16
+  %light = alloca %struct.PbrtLight, align 16
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 1, float 2.0, float 0.0, float 1.0, float f0x40490FDB, float 0.0)
+  ; r^2 = 5/2, phi = pi/4, distance^2 = 13/2.
+  %sector = call i1 @quadric_emitted(ptr %light, %struct.Vec2f { float 0.5, float 0.25 }, %struct.Vec3f { float f0x3F8F1BBD, float f0x3F8F1BBD, float 0.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 0.25, float f0x3ED674F9 }, float f0x3E594CAF)
+  %direct = call i1 @quadric_incident(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float 2.0 }, %struct.Vec2f { float 0.5, float 0.25 }, %struct.Vec3f { float f0x3F8F1BBD, float f0x3F8F1BBD, float 0.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 0.25, float f0x3ED674F9 }, float f0x3FE110C3)
+  %hole.pdf = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float 2.0 }, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, i32 0, %struct.Vec2f { float 0.25, float f0x3ED674F9 })
+  %hole = fcmp oeq float %hole.pdf, 0.0
+  %cut.pdf = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float 2.0 }, %struct.Vec3f { float 0.0, float -1.5, float 0.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float f0xBF19999A, float f0xBF4CCCCD }, i32 0, %struct.Vec2f { float 0.25, float f0x3ED674F9 })
+  %cut = fcmp oeq float %cut.pdf, 0.0
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 1, float 2.0, float 0.0, float 1.0, float f0x40C90FDB, float 0.0)
+  %ring = call i1 @quadric_emitted(ptr %light, %struct.Vec2f { float 0.5, float 0.25 }, %struct.Vec3f { float 0.0, float f0x3FCA62C2, float 0.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 0.25, float f0x3ED674F9 }, float f0x3DD94CAF)
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 1, float 2.0, float 0.0, float 0.0, float f0x40C90FDB, float 0.0)
+  %full = call i1 @quadric_emitted(ptr %light, %struct.Vec2f { float 0.625, float 0.5 }, %struct.Vec3f { float 0.5, float 0.0, float 0.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 0.0, float 0.75 }, float f0x3DA2F983)
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 1, float 2.0, float 0.0, float 0.0, float f0x40490FDB, float 0.0)
+  %center = call i1 @quadric_emitted(ptr %light, %struct.Vec2f { float 0.0, float 0.875 }, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 0.0, float 1.0 }, float f0x3E22F983)
+  %ok1 = and i1 %sector, %direct
+  %ok2 = and i1 %ok1, %hole
+  %ok3 = and i1 %ok2, %cut
+  %ok4 = and i1 %ok3, %ring
+  %ok5 = and i1 %ok4, %full
+  %ok6 = and i1 %ok5, %center
+  ret i1 %ok6
+}
+
+define internal i1 @clipped_sphere_inside() nounwind {
+entry:
+  %shape = alloca %struct.PbrtShape, align 16
+  %light = alloca %struct.PbrtLight, align 16
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 0, float 1.0, float 0.0, float 1.0, float f0x3FC90FDB, float f0x3FC90FDB)
+  %emission = call i1 @quadric_emitted(ptr %light, %struct.Vec2f { float 0.5, float 0.5 }, %struct.Vec3f { float f0x3F1CC471, float f0x3F1CC471, float 0.5 }, %struct.Vec3f { float f0x3F1CC471, float f0x3F1CC471, float 0.5 }, %struct.Vec2f { float 0.5, float f0x3EAAAAAB }, float f0x3F22F983)
+  %pole = call i1 @quadric_emitted(ptr %light, %struct.Vec2f { float 0.0, float 0.875 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 0.0, float 1.0 }, float f0x3F22F983)
+  %center = call i1 @quadric_incident(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f { float 0.5, float 0.5 }, %struct.Vec3f { float f0x3F1CC471, float f0x3F1CC471, float 0.5 }, %struct.Vec3f { float f0x3F1CC471, float f0x3F1CC471, float 0.5 }, %struct.Vec2f { float 0.5, float f0x3EAAAAAB }, float f0x3F22F983)
+  %boundary = call i1 @quadric_incident(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, %struct.Vec2f { float 0.5, float 0.5 }, %struct.Vec3f { float f0x3F1CC471, float f0x3F1CC471, float 0.5 }, %struct.Vec3f { float f0x3F1CC471, float f0x3F1CC471, float 0.5 }, %struct.Vec2f { float 0.5, float f0x3EAAAAAB }, float f0x400D23E4)
+  %missing.pdf = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec3f { float f0xBF1CC471, float f0xBF1CC471, float -0.5 }, %struct.Vec3f { float f0xBF1CC471, float f0xBF1CC471, float -0.5 }, %struct.Vec3f { float f0xBF1CC471, float f0xBF1CC471, float -0.5 }, i32 0, %struct.Vec2f { float 0.5, float f0x3EAAAAAB })
+  %missing = fcmp oeq float %missing.pdf, 0.0
+  %flags = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
+  store i32 0, ptr %flags, align 4
+  %back = call i1 @quadric_rejected(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f { float 0.5, float 0.5 })
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 0, float 1.0, float -1.0, float 1.0, float f0x40C90FDB, float f0x40490FDB)
+  %full = call i1 @quadric_emitted(ptr %light, %struct.Vec2f { float 0.625, float 0.5 }, %struct.Vec3f { float f0xBF77DEF6, float 0.0, float -0.25 }, %struct.Vec3f { float f0xBF77DEF6, float 0.0, float -0.25 }, %struct.Vec2f { float 0.5, float f0x3ED6D1CC }, float f0x3DA2F983)
+  %ok1 = and i1 %emission, %pole
+  %ok2 = and i1 %ok1, %center
+  %ok3 = and i1 %ok2, %boundary
+  %ok4 = and i1 %ok3, %missing
+  %ok5 = and i1 %ok4, %back
+  %ok6 = and i1 %ok5, %full
+  ret i1 %ok6
+}
+
+define internal i1 @clipped_sphere_outside() nounwind {
+entry:
+  %shape = alloca %struct.PbrtShape, align 16
+  %light = alloca %struct.PbrtLight, align 16
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 0, float 1.0, float 0.0, float 1.0, float f0x3FC90FDB, float f0x3FC90FDB)
+  ; Both roots have phi = pi/4. Removing the lower hemisphere exposes
+  ; the farther one without changing the full-cone proposal density.
+  %second = call i1 @quadric_incident(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -2.0 }, %struct.Vec2f { float 0.25, float 0.625 }, %struct.Vec3f { float f0x3F01AC4B, float f0x3F01AC4B, float f0x3F329F3B }, %struct.Vec3f { float f0x3F01AC4B, float f0x3F01AC4B, float f0x3F329F3B }, %struct.Vec2f { float 0.5, float f0x3EFBB61C }, float f0x3F980EB4)
+  %miss = call i1 @quadric_rejected(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -2.0 }, %struct.Vec2f { float 0.25, float 0.125 })
+  %cut.pdf = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -2.0 }, %struct.Vec3f { float f0x3F01AC4B, float f0x3F01AC4B, float f0x3F329F3B }, %struct.Vec3f { float f0x3F01AC4B, float f0x3F01AC4B, float f0x3F329F3B }, %struct.Vec3f { float f0xBE4CCCCD, float 0.0, float f0x3F7AD3E7 }, i32 0, %struct.Vec2f { float 0.5, float f0x3EFBB61C })
+  %cut = fcmp oeq float %cut.pdf, 0.0
+  %beyond.pdf = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -2.0 }, %struct.Vec3f { float f0x3F01AC4B, float f0x3F01AC4B, float f0x3F329F3B }, %struct.Vec3f { float f0x3F01AC4B, float f0x3F01AC4B, float f0x3F329F3B }, %struct.Vec3f { float 0.0, float f0x3F19999A, float f0x3F4CCCCD }, i32 0, %struct.Vec2f { float 0.5, float f0x3EFBB61C })
+  %beyond = fcmp oeq float %beyond.pdf, 0.0
+  %flags = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
+  store i32 0, ptr %flags, align 4
+  %back = call i1 @quadric_rejected(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -2.0 }, %struct.Vec2f { float 0.25, float 0.625 })
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 0, float 1.0, float -1.0, float 1.0, float f0x3FC90FDB, float f0x40490FDB)
+  %first = call i1 @quadric_incident(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -2.0 }, %struct.Vec2f { float 0.25, float 0.625 }, %struct.Vec3f { float f0x3E47BA6B, float f0x3E47BA6B, float f0xBF761178 }, %struct.Vec3f { float f0x3E47BA6B, float f0x3E47BA6B, float f0xBF761178 }, %struct.Vec2f { float 0.5, float f0x3DB62E40 }, float f0x3F980EB4)
+  ; A translated cap clipped only in z must still find the farther
+  ; intersection. Reversing orientation makes that side visible.
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 0, float 1.0, float 0.0, float 1.0, float f0x40C90FDB, float f0x3FC90FDB)
+  %flip = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
+  store i32 1, ptr %flip, align 4
+  %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
+  call void @pbrt_xform_translate(%struct.Vec3f { float 1.0, float -2.0, float 4.0 }, ptr %xf)
+  store i32 0, ptr %flags, align 4
+  %moved = call i1 @quadric_incident(ptr %light, %struct.Vec3f { float 1.0, float -2.0, float 2.0 }, %struct.Vec2f { float 0.25, float 0.625 }, %struct.Vec3f { float f0x3FC0D625, float f0xBFBF29DB, float f0x409653E7 }, %struct.Vec3f { float f0xBF01AC4B, float f0xBF01AC4B, float f0xBF329F3B }, %struct.Vec2f { float 0.125, float f0x3EFBB61C }, float f0x3F980EB4)
+  %ok1 = and i1 %second, %miss
+  %ok2 = and i1 %ok1, %cut
+  %ok3 = and i1 %ok2, %beyond
+  %ok4 = and i1 %ok3, %back
+  %ok5 = and i1 %ok4, %first
+  %ok6 = and i1 %ok5, %moved
+  ret i1 %ok6
+}
+
+define internal i1 @check_empty_quadric(ptr %shape, ptr %light) nounwind {
+entry:
+  %le = alloca %struct.LightLeSample, align 16
+  %pp = alloca float, align 4
+  %pd = alloca float, align 4
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.25)
+  %lam = extractvalue %struct.SampledWavelengths %sw, 0
+  %p = alloca %struct.Vec3f, align 4
+  %normal = alloca %struct.Vec3f, align 4
+  %error = alloca %struct.Vec3f, align 4
+  %uv = alloca %struct.Vec2f, align 4
+  store float 0.25, ptr %pp, align 4
+  %face = call i32 @pbrt_shape_sample_emitter_pdf(ptr %shape, %struct.Vec2f { float 0.25, float 0.625 }, ptr %p, ptr %normal, ptr %uv, ptr %error, ptr %pp)
+  %bad = icmp slt i32 %face, 0
+  %density = load float, ptr %pp, align 4
+  %invalid = fcmp oeq float %density, 0.0
+  %rc = call i32 @pbrt_light_sample_le(ptr %light, ptr null, %struct.Vec2f { float 0.25, float 0.625 }, %struct.Vec2f { float 0.25, float 0.625 }, float 0.5, <4 x float> %lam, ptr %le)
+  store float 0.25, ptr %pp, align 4
+  store float 0.25, ptr %pd, align 4
+  call void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, i32 1, ptr %pp, ptr %pd, %struct.Vec2f { float 0.25, float 0.625 })
+  %pos = load float, ptr %pp, align 4
+  %dir = load float, ptr %pd, align 4
+  %area = call float @pbrt_shape_area(ptr %shape)
+  %pdf = call float @pbrt_shape_emitter_pdf(ptr %shape, %struct.Vec2f { float 0.25, float 0.625 }, float 0.0)
+  %a = fcmp oeq float %area, 0.0
+  %b = fcmp oeq float %pdf, 0.0
+  %c = icmp eq i32 %rc, 0
+  %d = fcmp oeq float %pos, 0.0
+  %e = fcmp oeq float %dir, 0.0
+  %reject = call i1 @quadric_rejected(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -2.0 }, %struct.Vec2f { float 0.25, float 0.625 })
+  %zero.pdf = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f { float 0.0, float 0.0, float -2.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, i32 0, %struct.Vec2f { float 0.25, float 0.625 })
+  %zero = fcmp oeq float %zero.pdf, 0.0
+  %ok1 = and i1 %bad, %invalid
+  %ok2 = and i1 %ok1, %a
+  %ok3 = and i1 %ok2, %b
+  %ok4 = and i1 %ok3, %c
+  %ok5 = and i1 %ok4, %d
+  %ok6 = and i1 %ok5, %e
+  %ok7 = and i1 %ok6, %reject
+  %ok8 = and i1 %ok7, %zero
+  ret i1 %ok8
+}
+
+define internal i1 @empty_quadric() nounwind {
+entry:
+  %shape = alloca %struct.PbrtShape, align 16
+  %light = alloca %struct.PbrtLight, align 16
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 0, float 1.0, float 1.0, float 1.0, float f0x3FC90FDB, float 0.0)
+  %flat = call i1 @check_empty_quadric(ptr %shape, ptr %light)
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 0, float 1.0, float 0.0, float 1.0, float 0.0, float f0x3FC90FDB)
+  %meridian = call i1 @check_empty_quadric(ptr %shape, ptr %light)
+  call void @prepare_quadric(ptr %shape, ptr %light, i32 1, float 1.0, float 0.0, float 1.0, float f0x40490FDB, float 0.0)
+  %equal = call i1 @check_empty_quadric(ptr %shape, ptr %light)
+  %ok1 = and i1 %flat, %meridian
+  %ok2 = and i1 %ok1, %equal
+  ret i1 %ok2
+}
+
+@label_annular_sector = private unnamed_addr constant [22 x i8] c"parity/annular_sector\00"
+@label_clipped_sphere_inside = private unnamed_addr constant [29 x i8] c"parity/clipped_sphere_inside\00"
+@label_clipped_sphere_outside = private unnamed_addr constant [30 x i8] c"parity/clipped_sphere_outside\00"
+@label_empty_quadric = private unnamed_addr constant [21 x i8] c"parity/empty_quadric\00"
+
+define internal void @test_clipped_quadrics() nounwind {
+entry:
+  %annular_sector = call i1 @annular_sector()
+  %annular_sector.ok = zext i1 %annular_sector to i32
+  call void @lml_test_record(ptr @label_annular_sector, i32 %annular_sector.ok)
+  %clipped_sphere_inside = call i1 @clipped_sphere_inside()
+  %clipped_sphere_inside.ok = zext i1 %clipped_sphere_inside to i32
+  call void @lml_test_record(ptr @label_clipped_sphere_inside, i32 %clipped_sphere_inside.ok)
+  %clipped_sphere_outside = call i1 @clipped_sphere_outside()
+  %clipped_sphere_outside.ok = zext i1 %clipped_sphere_outside to i32
+  call void @lml_test_record(ptr @label_clipped_sphere_outside, i32 %clipped_sphere_outside.ok)
+  %empty_quadric = call i1 @empty_quadric()
+  %empty_quadric.ok = zext i1 %empty_quadric to i32
+  call void @lml_test_record(ptr @label_empty_quadric, i32 %empty_quadric.ok)
   ret void
 }
 
@@ -3791,6 +4125,7 @@ entry:
   call void @test_displaced_xform()
   call void @test_normal_reduction()
   call void @test_quadric_emission()
+  call void @test_clipped_quadrics()
   call void @test_sphere_cone_uv()
   call void @test_quadric_intervals()
   call void @test_sphere_wo_norm()

@@ -2675,6 +2675,7 @@ static void test_diffuse_area_lights(void) {
         if (textured)
             tex = make_synth_image(16, 16, synth_quadrant_img);
         PiecewiseConstant2D *dist = textured == 2 ? pbrt_blp_emission_distribution(&tex) : nullptr;
+        if (textured == 2) EXPECT_TRUE(dist != nullptr);
         blp.blp.emission_distrib = dist;
 
         PbrtLight l;
@@ -2691,9 +2692,19 @@ static void test_diffuse_area_lights(void) {
             v3_norm(v3_sub(blp.blp.p01, p_ref)));
 
         f64 sum_inv = 0.0;
-        constexpr i32 N = 4096;
+        constexpr i32 side = 64;
+        constexpr i32 N = side * side;
         for (i32 i = 0; i < N; ++i) {
-            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            /* C does not specify argument evaluation order. Draw x first on every target. */
+            Float x = pbrt_rng_f32(&rng);
+            Float y = pbrt_rng_f32(&rng);
+            if (dist) {
+                /* Rare samples from dim quadrants have large reciprocal PDFs.
+                   Jitter one draw per cell of the uniform input square. */
+                x = cf_min(((Float)(i % side) + x) / (Float)side, PBRT_ONE_MINUS_EPS);
+                y = cf_min(((Float)(i / side) + y) / (Float)side, PBRT_ONE_MINUS_EPS);
+            }
+            Vec2f u = vec2(x, y);
             PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx, u, &swl, true, nullptr, nullptr);
             EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
             Float pdf_c = pbrt_light_pdf_li(&l, ctx, ls.wi, true);

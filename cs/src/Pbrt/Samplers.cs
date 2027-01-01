@@ -327,7 +327,8 @@ public sealed class ZSobolSampler : Sampler
         this.seed = seed;
         log2SamplesPerPixel = Log2Int(samplesPerPixel);
         if (!IsPowerOf2(samplesPerPixel))
-            Warning($"ZSobolSampler requires a power of two samples per pixel. Requested {samplesPerPixel}, using {SamplesPerPixel()}.");
+            Warning("ZSobolSampler requires a power-of-two sample count. " +
+                    $"Requested {samplesPerPixel} samples per pixel, using {SamplesPerPixel()}.");
         int res = RoundUpPow2(Math.Max(fullResolution.x, fullResolution.y));
         int log4SamplesPerPixel = (log2SamplesPerPixel + 1) / 2;
         pixelBase4Digits = Log2Int(res);

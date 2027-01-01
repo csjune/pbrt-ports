@@ -27,10 +27,7 @@ public class SamplerParityTests
                 if (requested == count)
                     Assert.Empty(output.ToString());
                 else
-                {
-                    Assert.Contains(requested.ToString(), output.ToString());
-                    Assert.Contains(count.ToString(), output.ToString());
-                }
+                    Assert.Contains($"Requested {requested} samples per pixel, using {count}.", output.ToString());
                 HashSet<Point2f> samples = [];
                 ZSobolSampler reference = new(count, resolution, RandomizeStrategy.FastOwen, 7);
                 for (int i = 0; i < count; ++i)

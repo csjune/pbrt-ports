@@ -153,6 +153,11 @@ or unreadable header to stop rendering, identify the file even under
 `--quiet` and leave no output. It also exercises area lights, included
 shapes and two shapes sharing a mesh. The `--format`, `--toply` and
 `--upgrade` modes must preserve the external reference without opening it.
+Both an empty face list and a file containing only a pentagon must fail
+at scene creation. In a file with usable faces, a foreground pentagon
+must leave the triangle and quad pixels unchanged, including their Ptex
+face IDs before and after displacement. Swapping just the two retained
+IDs must change the pixels.
 
 The `patch-map/*` inputs distinguish an area light's radiance image from
 its bilinear mesh sampling map. Changing the sampling map alone must

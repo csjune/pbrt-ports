@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from check_cli_flags import run_tev_preview
-from check_mesh_cli import check_patch_images, check_ply_inputs
+from check_mesh_cli import check_filtered_faces, check_patch_images, check_ply_inputs
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
@@ -523,14 +523,15 @@ class OutputTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, 'Shape "plymesh" "missing.ply"', '')
                 self.assertFalse(args[-2].exists())
                 source = args[-1].read_text(encoding='ascii')
-                name = 'broken.ply' if 'broken.ply' in source else 'missing.ply'
+                name = next((file for file in ('broken.ply', 'empty.ply', 'unsupported.ply')
+                             if file in source), 'missing.ply')
                 if 'Include' in source:
                     self.assertIn(name, (root / 'piece.pbrt').read_text(encoding='ascii'))
                 return subprocess.CompletedProcess(args, 1, '', 'Could not read ' + name)
 
             run.side_effect = exercise
             check_ply_inputs(['renderer'], root)
-            self.assertEqual(run.call_count, 8)
+            self.assertEqual(run.call_count, 11)
             for code, error, saved in [(0, 'missing.ply', False), (-6, 'missing.ply', False),
                                        (0xc0000005, 'missing.ply', False),
                                        (1, '', False), (1, 'missing.ply', True)]:
@@ -542,6 +543,35 @@ class OutputTests(unittest.TestCase):
                 run.side_effect = fail
                 with self.subTest(code=code, error=error, saved=saved), self.assertRaises(AssertionError):
                     check_ply_inputs(['renderer'], root)
+
+    @patch('check_mesh_cli.subprocess.run')
+    def test_filtered_ply_controls(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            modes = set()
+
+            def exercise(args, **kwargs):
+                source = args[-1].read_text(encoding='ascii')
+                modes.add('"texture displacement"' in source)
+                mesh = (root / 'mixed.ply').read_text(encoding='ascii')
+                skipped = 'element face 3' in mesh
+                if skipped:
+                    self.assertIn('element vertex 12', mesh)
+                    self.assertIn('5 7 8 9 10 11 0', mesh)
+                reversed_ids = mesh.endswith('3 4 5 6 1\n')
+                swapped = (skipped and keep_polygon) or (reversed_ids and use_ids)
+                rgb = [pixel(1), pixel(2)]
+                args[-2].write_bytes(b'PF\n2 1\n-1\n' + b''.join(rgb[::-1] if swapped else rgb))
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+            run.side_effect = exercise
+            keep_polygon, use_ids = False, True
+            check_filtered_faces(['renderer'], root)
+            self.assertEqual(run.call_count, 6)
+            self.assertEqual(modes, {False, True})
+            for keep_polygon, use_ids in [(True, True), (False, False)]:
+                with self.subTest(keep=keep_polygon, ids=use_ids), self.assertRaises(AssertionError):
+                    check_filtered_faces(['renderer'], root)
 
     @patch('check_mesh_cli.subprocess.run')
     def test_patch_map_failures_and_ignored_files(self, run):

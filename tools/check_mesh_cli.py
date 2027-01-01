@@ -9,10 +9,12 @@ import sys
 import tempfile
 
 from check_sppm import decode_pfm
+from render_cases import ptex_faces, ptex_ply
 
 
 SCENE = Path(__file__).resolve().parents[1] / 'll/tests/data/compact-meshes.pbrt'
 ON, OFF = '--compact-meshes', '--no-compact-meshes'
+PENTAGON = '5 7 8 9 10 11 0'
 
 
 def check_ply_inputs(command, root):
@@ -34,6 +36,8 @@ LightSource "infinite" "rgb L" [1 1 1]
     image = root / 'mesh-input.pfm'
     (root / 'piece.pbrt').write_text(missing, encoding='ascii')
     (root / 'broken.ply').write_bytes(b'not a PLY file\n')
+    (root / 'empty.ply').write_text(ptex_ply([]), encoding='ascii')
+    (root / 'unsupported.ply').write_text(ptex_ply([PENTAGON], foreground=True), encoding='ascii')
 
     def run(*args):
         image.unlink(missing_ok=True)
@@ -46,16 +50,20 @@ LightSource "infinite" "rgb L" [1 1 1]
             raise AssertionError(f'{args}: unexpected files {sorted(written)}')
         return result
 
-    for label, name, body in [
+    for label, diagnostic, body in [
             ('missing', 'missing.ply', missing),
             ('unreadable header', 'broken.ply', mesh.format('broken.ply')),
+            ('no faces', 'empty.ply', mesh.format('empty.ply')),
+            # v4 reads the file and then reports an empty plymesh at the Shape.
+            ('no usable faces', 'ply', mesh.format('unsupported.ply')),
+            ('empty emitter', 'ply', 'AreaLightSource "diffuse"\n' + mesh.format('unsupported.ply')),
             ('area light', 'missing.ply', 'AreaLightSource "diffuse"\n' + missing),
             ('included shape', 'missing.ply', 'Include "piece.pbrt"\n'),
             ('shared mesh', 'missing.ply', missing * 2)]:
         scene.write_text(base + body, encoding='ascii')
         result = run('--outfile', image)
-        if not 0 < result.returncode < 128 or name not in result.stderr:
-            raise AssertionError(f'{label}: expected a diagnostic naming {name} and no image, '
+        if not 0 < result.returncode < 128 or diagnostic not in result.stderr.lower():
+            raise AssertionError(f'{label}: expected a diagnostic containing {diagnostic} and no image, '
                                  f'got exit {result.returncode}\n{result.stderr[-512:]}')
 
     # Editing commands preserve the reference without loading the mesh.
@@ -65,6 +73,37 @@ LightSource "infinite" "rgb L" [1 1 1]
         if result.returncode or 'missing.ply' not in result.stdout:
             raise AssertionError(f'{flag}: expected the original mesh reference\n'
                                  f'{result.stderr[-512:]}')
+
+
+def check_filtered_faces(command, root):
+    """Skipped polygons must neither occlude the scene nor shift its Ptex IDs."""
+    image = root / 'faces.pfm'
+    scene = root / 'faces.pbrt'
+    for case in ptex_faces():
+        if not case.name.startswith('ptex/ply/'):
+            continue
+        files = dict(case.files)
+        (root / 'faces.ptx').write_bytes(files['faces.ptx'])
+        scene.write_text(case.text, encoding='ascii')
+
+        def render(mesh):
+            (root / 'mixed.ply').write_text(mesh, encoding='ascii')
+            image.unlink(missing_ok=True)
+            result = subprocess.run([*command, '--quiet', '--nthreads', '1', *case.flags,
+                                     '--outfile', image, scene], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, encoding='utf-8', errors='replace',
+                                    timeout=30)
+            if result.returncode or not image.is_file():
+                raise AssertionError(f'{case.name}: expected a successful render\n{result.stdout[-512:]}')
+            return decode_pfm(image.read_bytes(), *case.size)
+
+        baseline = render(files['mixed.ply'])
+        faces = files['mixed.ply'].splitlines()[-2:]
+        mixed = ptex_ply([PENTAGON, *faces], foreground=True)
+        if render(mixed) != baseline:
+            raise AssertionError(f'{case.name}: a skipped pentagon changed the image')
+        if render(files['swapped.ply']) == baseline:
+            raise AssertionError(f'{case.name}: the visible face indices had no effect')
 
 
 def check_patch_images(command, root):
@@ -111,6 +150,7 @@ def check(command, *, inputs_only=False):
     # PFM contains float RGB without variable EXR metadata such as render time.
     with tempfile.TemporaryDirectory() as tmp:
         check_ply_inputs(command, Path(tmp))
+        check_filtered_faces(command, Path(tmp))
         check_patch_images(command, Path(tmp))
         if inputs_only:
             return

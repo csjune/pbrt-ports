@@ -2403,6 +2403,31 @@ def ptex_quads(colors):
     return header + bytes(40) + info + means + struct.pack('<QII', len(data), len(offsets), n) + data
 
 
+def ptex_ply(faces, *, foreground=False):
+    """Two visible patches, with optional foreground vertices for a pentagon."""
+    vertices = [
+        '-2 -1 2 0 0', '0 -1 2 1 0', '0 1 2 1 1', '-2 1 2 0 1',
+        '0 -1 2 0 0', '2 -1 2 1 0', '1 1 2 0.5 1',
+    ]
+    if foreground:
+        vertices.extend(['-2 -1 1 0 0', '2 -1 1 1 0', '2 1 1 1 1',
+                         '0 2 1 0.5 1', '-2 1 1 0 1'])
+    header = f'''ply
+format ascii 1.0
+element vertex {len(vertices)}
+property float x
+property float y
+property float z
+property float u
+property float v
+element face {len(faces)}
+property list uchar int vertex_indices
+property int face_indices
+end_header
+'''
+    return header + ''.join(row + '\n' for row in [*vertices, *faces])
+
+
 def ptex_faces():
     header = '''Film "rgb" "bool savefp16" false "integer xresolution" 2 "integer yresolution" 1
 PixelFilter "box"
@@ -2440,28 +2465,7 @@ Shape "bilinearmesh" "point3 P" [{right}]
     # Mixed PLY readers store triangles and quads separately. Each list
     # must retain its own face IDs even after reordering. Swap both the
     # palette and IDs in the control, only the IDs in the contrast.
-    ply = '''ply
-format ascii 1.0
-element vertex 7
-property float x
-property float y
-property float z
-property float u
-property float v
-element face 2
-property list uchar int vertex_indices
-property int face_indices
-end_header
--2 -1 2 0 0
-0 -1 2 1 0
-0 1 2 1 1
--2 1 2 0 1
-0 -1 2 0 0
-2 -1 2 1 0
-1 1 2 0.5 1
-4 0 1 2 3 {}
-3 4 5 6 {}
-'''
+    ply = ptex_ply(['4 0 1 2 3 {}', '3 4 5 6 {}'])
     shape = 'Shape "plymesh" "string filename" "mixed.ply"'
     for name, mesh in (
         ('mixed', shape),

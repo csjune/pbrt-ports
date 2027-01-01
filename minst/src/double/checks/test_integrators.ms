@@ -3,6 +3,7 @@ use abi.codec
 use abi.records as rec
 use abi.layout
 use checks.scene_files
+use common.check_bdpt
 use formats.image as image_io
 use integrators.ao_simple
 use integrators.bdpt
@@ -937,6 +938,7 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/simplepath_subsurface"), check_simplepath_subsurface() as i32)
     ffi.lml_test_record(mem.literal("integrators/randomwalk_subsurface"), check_randomwalk_subsurface() as i32)
     ffi.lml_test_record(mem.literal("integrators/lightpath_subsurface"), check_lightpath_subsurface() as i32)
+    ffi.lml_test_record(mem.literal("integrators/bdpt_single_scatter"), check_bdpt.single_scatter() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_subsurface"), check_bdpt_subsurface() as i32)
     ffi.lml_test_record(mem.literal("integrators/sppm_conductor"), check_sppm_conductor() as i32)
     ffi.lml_test_record(mem.literal("integrators/randomwalk_checker"), check_randomwalk_checker() as i32)

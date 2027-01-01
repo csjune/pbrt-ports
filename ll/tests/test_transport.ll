@@ -61,6 +61,7 @@ declare i32 @pbrt_image_read(ptr, ptr)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
 declare void @lml_img_free(ptr)
 declare double @llvm.fabs.f64(double)
+declare i1 @llvm.is.fpclass.f32(float, i32 immarg)
 declare i32 @pbrt_render_path(ptr, ptr)
 declare i32 @pbrt_render_volpath(ptr, ptr)
 declare i32 @pbrt_render_simplepath(ptr, ptr)
@@ -133,19 +134,12 @@ failed:
   ret i1 false
 }
 
-define internal void @check(ptr %name, ptr %text, i32 %kind, i1 %force, ptr %render, double %fp32, double %fp64, i1 %special) nounwind {
+define internal i1 @render_image(ptr %path, ptr %sc, ptr %img, i32 %kind, i1 %force, ptr %render) nounwind {
 entry:
-  %sc = alloca %struct.PbrtScene, align 32
-  %img = alloca %struct.PbrtImage, align 8
-  call void @pbrt_scene_init(ptr %sc)
   call i32 @lml_fs_remove(ptr @output)
-  %saved = call i32 @test_write_scene(ptr @file, ptr %text)
-  %written = icmp ne i32 %saved, 0
-  br i1 %written, label %parse, label %done
-parse:
-  %read = call i32 @pbrt_parse_scene_file(ptr @file, ptr %sc)
+  %read = call i32 @pbrt_parse_scene_file(ptr %path, ptr %sc)
   %parsed = icmp ne i32 %read, 0
-  br i1 %parsed, label %options, label %done
+  br i1 %parsed, label %options, label %failed
 options:
   %kp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
   %actual = load i32, ptr %kp, align 4
@@ -153,18 +147,41 @@ options:
   %forced = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %enabled = icmp eq i1 %forced, %force
   %matched = and i1 %selected, %enabled
-  br i1 %matched, label %finalize, label %done
+  br i1 %matched, label %finalize, label %failed
 finalize:
   %fin = call i32 @pbrt_scene_finalize(ptr %sc)
   %ready = icmp ne i32 %fin, 0
-  br i1 %ready, label %run, label %done
+  br i1 %ready, label %run, label %failed
 run:
   %rc = call i32 %render(ptr %sc, ptr @output)
   %ok = icmp ne i32 %rc, 0
-  br i1 %ok, label %load, label %done
+  br i1 %ok, label %load, label %failed
 load:
   %result = call i32 @pbrt_image_read(ptr @output, ptr %img)
   %loaded = icmp ne i32 %result, 0
+  ret i1 %loaded
+failed:
+  ret i1 false
+}
+
+define internal void @finish_transport(ptr %sc) nounwind {
+entry:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @pbrt_set_disable_texture_filtering(i32 0)
+  call i32 @lml_fs_remove(ptr @output)
+  ret void
+}
+
+define internal void @check(ptr %name, ptr %text, i32 %kind, i1 %force, ptr %render, double %fp32, double %fp64, i1 %special) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %img = alloca %struct.PbrtImage, align 8
+  call void @pbrt_scene_init(ptr %sc)
+  %saved = call i32 @test_write_scene(ptr @file, ptr %text)
+  %written = icmp ne i32 %saved, 0
+  br i1 %written, label %run, label %done
+run:
+  %loaded = call i1 @render_image(ptr @file, ptr %sc, ptr %img, i32 %kind, i1 %force, ptr %render)
   br i1 %loaded, label %verify, label %done
 verify:
   %stride = getelementptr float, ptr null, i64 1
@@ -176,14 +193,123 @@ verify:
   call void @lml_img_free(ptr %img)
   br label %done
 done:
-  %pass = phi i1 [ false, %entry ], [ false, %parse ], [ false, %options ], [ false, %finalize ], [ false, %run ], [ false, %load ], [ %valid, %verify ]
-  call void @pbrt_scene_free(ptr %sc)
-  call void @pbrt_set_disable_texture_filtering(i32 0)
+  %pass = phi i1 [ false, %entry ], [ false, %run ], [ %valid, %verify ]
+  call void @finish_transport(ptr %sc)
   call i32 @lml_fs_remove(ptr @file)
-  call i32 @lml_fs_remove(ptr @output)
   %status = zext i1 %pass to i32
   call void @lml_test_record(ptr %name, i32 %status)
   ret void
+}
+
+@case_bdpt_single_scatter = private unnamed_addr constant [32 x i8] c"integrators/bdpt_single_scatter\00"
+@fog = private unnamed_addr constant [36 x i8] c"tests/data/bdpt-single-scatter.pbrt\00"
+@absorber = private unnamed_addr constant [32 x i8] c"tests/data/bdpt-absorption.pbrt\00"
+
+; The point source is outside the sphere. Scattering can light the center,
+; but a corner ray misses the medium and a pure absorber cannot return light.
+define internal i1 @medium_pixels(ptr %img, i1 %scatter) nounwind {
+entry:
+  %hp = getelementptr %struct.PbrtImage, ptr %img, i32 0, i32 1
+  %cp = getelementptr %struct.PbrtImage, ptr %img, i32 0, i32 2
+  %w = load i32, ptr %img, align 4
+  %h = load i32, ptr %hp, align 4
+  %n = load i32, ptr %cp, align 4
+  %width = icmp eq i32 %w, 16
+  %height = icmp eq i32 %h, 16
+  %rgb = icmp eq i32 %n, 3
+  %size = and i1 %width, %height
+  %valid = and i1 %size, %rgb
+  %absorb = xor i1 %scatter, true
+  br i1 %valid, label %loop, label %failed
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %sum = phi double [ 0.0, %entry ], [ %total, %advance ]
+  %upper = phi double [ 0.0, %entry ], [ %up, %advance ]
+  %lower = phi double [ 0.0, %entry ], [ %down, %advance ]
+  %pixel = udiv i32 %i, 3
+  %c = urem i32 %i, 3
+  %x = and i32 %pixel, 15
+  %y = lshr i32 %pixel, 4
+  %v = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 %c, i32 3)
+  %finite = call i1 @llvm.is.fpclass.f32(float %v, i32 504)
+  %left = icmp eq i32 %x, 0
+  %right = icmp eq i32 %x, 15
+  %top = icmp eq i32 %y, 0
+  %bottom = icmp eq i32 %y, 15
+  %side = or i1 %left, %right
+  %edge = or i1 %top, %bottom
+  %corner = and i1 %side, %edge
+  %black = or i1 %absorb, %corner
+  %zero = fcmp oeq float %v, 0.0
+  %allowed = select i1 %black, i1 %zero, i1 true
+  %ok = and i1 %allowed, %finite
+  br i1 %ok, label %advance, label %failed
+advance:
+  ; Include the green channel of exactly the central 4x4 pixels.
+  %dx = sub i32 %x, 6
+  %dy = sub i32 %y, 6
+  %cx = icmp ult i32 %dx, 4
+  %cy = icmp ult i32 %dy, 4
+  %center = and i1 %cx, %cy
+  %green = icmp eq i32 %c, 1
+  %include = and i1 %center, %green
+  %vd = fpext float %v to double
+  %term = select i1 %include, double %vd, double 0.0
+  %total = fadd double %sum, %term
+  ; PFM decoding restores top-down rows. Light from +Y is attenuated
+  ; more on the bottom half of the central 6x6 region.
+  %u = sub i32 %x, 5
+  %vrow = sub i32 %y, 5
+  %inside_x = icmp ult i32 %u, 6
+  %inside_y = icmp ult i32 %vrow, 6
+  %square = and i1 %inside_x, %inside_y
+  %sample = and i1 %green, %square
+  %value = select i1 %sample, double %vd, double 0.0
+  %above = icmp ult i32 %y, 8
+  %a = select i1 %above, double %value, double 0.0
+  %b = select i1 %above, double 0.0, double %value
+  %up = fadd double %upper, %a
+  %down = fadd double %lower, %b
+  %next = add nuw nsw i32 %i, 1
+  %done = icmp eq i32 %next, 768
+  br i1 %done, label %finish, label %loop
+finish:
+  %mean = fdiv double %total, 16.0
+  %positive = fcmp ogt double %mean, 0.0
+  %lit = fcmp ogt double %down, 0.0
+  %bound = fmul double %down, f0x400199999999999A ; 2.2
+  %attenuated = fcmp ogt double %up, %bound
+  %contrast = and i1 %lit, %attenuated
+  %correct = and i1 %positive, %contrast
+  %pass = or i1 %absorb, %correct
+  ret i1 %pass
+failed:
+  ret i1 false
+}
+
+define internal i1 @bdpt_medium(ptr %path, i1 %scatter) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %img = alloca %struct.PbrtImage, align 8
+  call void @pbrt_scene_init(ptr %sc)
+  %loaded = call i1 @render_image(ptr %path, ptr %sc, ptr %img, i32 7, i1 false, ptr @pbrt_render_bdpt)
+  br i1 %loaded, label %verify, label %done
+verify:
+  %sp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 3
+  %dp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 5
+  %spp = load i32, ptr %sp, align 4
+  %depth = load i32, ptr %dp, align 4
+  %samples = icmp eq i32 %spp, 128
+  %single = icmp eq i32 %depth, 1
+  %options = and i1 %samples, %single
+  %pixels = call i1 @medium_pixels(ptr %img, i1 %scatter)
+  %valid = and i1 %options, %pixels
+  call void @lml_img_free(ptr %img)
+  br label %done
+done:
+  %pass = phi i1 [ false, %entry ], [ %valid, %verify ]
+  call void @finish_transport(ptr %sc)
+  ret i1 %pass
 }
 
 @case_bdpt_diffuse = private unnamed_addr constant [25 x i8] c"integrators/bdpt_diffuse\00"
@@ -344,6 +470,11 @@ entry:
   call void @check(ptr @case_wavefront_mirror, ptr @scene_wavefront_mirror, i32 0, i1 false, ptr @pbrt_render_wavefront, double 0.6798033105830351, double 0.6877371906820271, i1 false)
   call void @check(ptr @case_bdpt_rough_layer, ptr @scene_bdpt_rough_layer, i32 7, i1 false, ptr @pbrt_render_bdpt, double 0.6119503451304303, double 0.6319755954254005, i1 false)
   call void @check(ptr @case_bdpt_rough_conductor, ptr @scene_bdpt_rough_conductor, i32 7, i1 false, ptr @pbrt_render_bdpt, double 0.6405918956216838, double 0.6483621029183269, i1 false)
+  %scatter = call i1 @bdpt_medium(ptr @fog, i1 true)
+  %absorb = call i1 @bdpt_medium(ptr @absorber, i1 false)
+  %valid = and i1 %scatter, %absorb
+  %status = zext i1 %valid to i32
+  call void @lml_test_record(ptr @case_bdpt_single_scatter, i32 %status)
   call void @lml_parallel_cleanup()
   ret void
 }

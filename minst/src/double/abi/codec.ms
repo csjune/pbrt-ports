@@ -51,7 +51,7 @@ pub fn write_bvhprim_ref(address: usize, value: rec.BVHPrimRef) {
 }
 
 pub fn read_bilinear_patch_data(address: usize) -> rec.BilinearPatchData {
-    return rec.BilinearPatchData { p00: read_vec3f(address), p01: read_vec3f(address + 24), p10: read_vec3f(address + 48), p11: read_vec3f(address + 72), n00: read_vec3f(address + 96), n01: read_vec3f(address + 120), n10: read_vec3f(address + 144), n11: read_vec3f(address + 168), uv00: read_vec2f(address + 192), uv01: read_vec2f(address + 208), uv10: read_vec2f(address + 224), uv11: read_vec2f(address + 240), has_normals: mem.load_i32(address + 256), has_uv: mem.load_i32(address + 260) }
+    return rec.BilinearPatchData { p00: read_vec3f(address), p01: read_vec3f(address + 24), p10: read_vec3f(address + 48), p11: read_vec3f(address + 72), n00: read_vec3f(address + 96), n01: read_vec3f(address + 120), n10: read_vec3f(address + 144), n11: read_vec3f(address + 168), uv00: read_vec2f(address + 192), uv01: read_vec2f(address + 208), uv10: read_vec2f(address + 224), uv11: read_vec2f(address + 240), has_normals: mem.load_i32(address + 256), has_uv: mem.load_i32(address + 260), distribution: mem.load_usize(address + 264) }
 }
 
 pub fn write_bilinear_patch_data(address: usize, value: rec.BilinearPatchData) {
@@ -69,6 +69,7 @@ pub fn write_bilinear_patch_data(address: usize, value: rec.BilinearPatchData) {
     write_vec2f(address + 240, value.uv11)
     mem.store_i32(address + 256, value.has_normals)
     mem.store_i32(address + 260, value.has_uv)
+    mem.store_usize(address + 264, value.distribution)
 }
 
 pub fn read_bounds2f(address: usize) -> rec.Bounds2f {

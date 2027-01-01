@@ -92,10 +92,11 @@ pub type BilinearPatchData {
     pub uv11: Vec2f
     pub has_normals: i32
     pub has_uv: i32
+    pub distribution: usize
 }
 
 pub fn zero_bilinear_patch_data() -> BilinearPatchData {
-    return BilinearPatchData { p00: zero_vec3f(), p01: zero_vec3f(), p10: zero_vec3f(), p11: zero_vec3f(), n00: zero_vec3f(), n01: zero_vec3f(), n10: zero_vec3f(), n11: zero_vec3f(), uv00: zero_vec2f(), uv01: zero_vec2f(), uv10: zero_vec2f(), uv11: zero_vec2f(), has_normals: 0, has_uv: 0 }
+    return BilinearPatchData { p00: zero_vec3f(), p01: zero_vec3f(), p10: zero_vec3f(), p11: zero_vec3f(), n00: zero_vec3f(), n01: zero_vec3f(), n10: zero_vec3f(), n11: zero_vec3f(), uv00: zero_vec2f(), uv01: zero_vec2f(), uv10: zero_vec2f(), uv11: zero_vec2f(), has_normals: 0, has_uv: 0, distribution: 0 }
 }
 
 pub type Bounds2f {

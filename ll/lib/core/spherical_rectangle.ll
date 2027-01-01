@@ -8,7 +8,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 0..3: p00, p01, p10, p11
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 4..7: n00, n01, n10, n11
   %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, ; 8..11: uv00, uv01, uv10, uv11
-  i32, i32                                                    ; 12: has_n, 13: has_uv
+  i32, i32, ptr                                               ; 12: has_n, 13: has_uv, 14: borrowed sampling distribution
 }
 
 declare i32 @pbrt_quadratic(float, float, float, ptr captures(none), ptr captures(none))
@@ -23,6 +23,8 @@ declare float @pbrt_vec3_len_sq(%struct.Vec3f) nounwind memory(none)
 declare float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare float @pbrt_diff_of_products(float, float, float, float) nounwind memory(none)
 declare %struct.Vec2f @pbrt_sample_bilinear(%struct.Vec2f, ptr captures(none)) nounwind memory(read)
+declare %struct.Vec2f @pbrt_pc2d_sample(ptr, %struct.Vec2f, ptr) nounwind
+declare float @pbrt_pc2d_pdf(ptr, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_bilinear_pdf(%struct.Vec2f, ptr captures(none)) nounwind memory(read)
 declare float @pbrt_clampf(float, float, float) nounwind memory(none)
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
@@ -137,6 +139,15 @@ warp:
 define dso_local { %struct.Vec2f, float } @pbrt_patch_area_uv(ptr captures(none) %data, %struct.Vec2f %u) nounwind memory(read) {
 entry:
   %weights = alloca [4 x float], align 4
+  %dist_addr = getelementptr %struct.BilinearPatchData, ptr %data, i64 0, i32 14
+  %dist = load ptr, ptr %dist_addr, align 8
+  %mapped = icmp ne ptr %dist, null
+  br i1 %mapped, label %image, label %corners
+image:
+  %image_uv = call %struct.Vec2f @pbrt_pc2d_sample(ptr %dist, %struct.Vec2f %u, ptr %weights)
+  %image_pdf = load float, ptr %weights, align 4
+  br label %done
+corners:
   %warp = call i1 @patch_weights(ptr %data, ptr %weights)
   br i1 %warp, label %sample, label %uniform
 sample:
@@ -146,8 +157,8 @@ sample:
 uniform:
   br label %done
 done:
-  %coords = phi %struct.Vec2f [ %u, %uniform ], [ %uv, %sample ]
-  %density = phi float [ 1.0, %uniform ], [ %pdf, %sample ]
+  %coords = phi %struct.Vec2f [ %u, %uniform ], [ %uv, %sample ], [ %image_uv, %image ]
+  %density = phi float [ 1.0, %uniform ], [ %pdf, %sample ], [ %image_pdf, %image ]
   %r0 = insertvalue { %struct.Vec2f, float } poison, %struct.Vec2f %coords, 0
   %r = insertvalue { %struct.Vec2f, float } %r0, float %density, 1
   ret { %struct.Vec2f, float } %r
@@ -280,13 +291,21 @@ define dso_local float @pbrt_patch_area_pdf(ptr captures(none) %data, %struct.Ve
 entry:
   %weights = alloca [4 x float], align 4
   %uv = call %struct.Vec2f @patch_parameters(ptr %data, %struct.Vec2f %st)
+  %dist_addr = getelementptr %struct.BilinearPatchData, ptr %data, i64 0, i32 14
+  %dist = load ptr, ptr %dist_addr, align 8
+  %mapped = icmp ne ptr %dist, null
+  br i1 %mapped, label %image, label %corners
+image:
+  %image_pdf = call float @pbrt_pc2d_pdf(ptr %dist, %struct.Vec2f %uv)
+  br label %geometry
+corners:
   %warp = call i1 @patch_weights(ptr %data, ptr %weights)
   br i1 %warp, label %nonuniform, label %geometry
 nonuniform:
   %weighted = call float @pbrt_bilinear_pdf(%struct.Vec2f %uv, ptr %weights)
   br label %geometry
 geometry:
-  %pdf = phi float [ 1.0, %entry ], [ %weighted, %nonuniform ]
+  %pdf = phi float [ 1.0, %corners ], [ %weighted, %nonuniform ], [ %image_pdf, %image ]
   %u = extractvalue %struct.Vec2f %uv, 0
   %v = extractvalue %struct.Vec2f %uv, 1
   %q00 = getelementptr %struct.Vec3f, ptr %data, i64 0
@@ -576,6 +595,12 @@ entry:
 define dso_local { %struct.Vec3f, %struct.Vec2f, float } @pbrt_patch_incident(ptr captures(none) %data, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %u, %struct.Vec3f %hit, i1 %sample) nounwind memory(read) {
 entry:
   %w = alloca [4 x float], align 4
+  ; Mapped rectangles use the same area proposal for direct light and emission.
+  %dist_addr = getelementptr %struct.BilinearPatchData, ptr %data, i64 0, i32 14
+  %dist = load ptr, ptr %dist_addr, align 8
+  %mapped = icmp ne ptr %dist, null
+  br i1 %mapped, label %fallback, label %check_rect
+check_rect:
   %p00 = load %struct.Vec3f, ptr %data, align 4
   %f01 = getelementptr %struct.Vec3f, ptr %data, i64 1
   %p01 = load %struct.Vec3f, ptr %f01, align 4

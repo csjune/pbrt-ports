@@ -29,7 +29,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 0..3: p00, p01, p10, p11
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 4..7: n00, n01, n10, n11
   %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, ; 8..11: uv00, uv01, uv10, uv11
-  i32, i32                                                    ; 12: has_n, 13: has_uv
+  i32, i32, ptr                                               ; 12: has_n, 13: has_uv, 14: borrowed sampling distribution
 }
 
 ; 64-byte 1-cache-line hot bilinear patch record for CWBVH8 leaf-order cache locality:

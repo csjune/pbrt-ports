@@ -3657,8 +3657,52 @@ fn take_triangles(mesh: usize, tq: usize) -> bool {
     return true
 }
 
+// A shape image changes the proposal only. Average all channels and read
+// the rows bottom to top, independently of the area light's radiance map.
+fn read_patch_distribution(ctx: usize, filename: usize) -> usize {
+    let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    mem.fill(img, 0, layout.PBRT_IMAGE_SIZE)
+    let full = resolve_input(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR), filename)
+    if full == 0 { return 0 }
+    let decoded = image.image_read(full, img)
+    ffi.lml_free(full)
+    if decoded == 0 { return 0 }
+    let w = mem.load_i32(img + layout.PBRT_IMAGE_WIDTH)
+    let h = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
+    let nc = mem.load_i32(img + layout.PBRT_IMAGE_CHANNELS)
+    let count = w as i64 * h as i64
+    if w <= 0 || h <= 0 || nc <= 0 || count > 268435456 {
+        ffi.lml_img_free(img)
+        return 0
+    }
+    let weights = ffi.lml_alloc_zero_with_hugepage_hint(count * 8)
+    if weights == 0 {
+        ffi.lml_img_free(img)
+        return 0
+    }
+    var y: i32 = 0
+    while y < h {
+        var x: i32 = 0
+        while x < w {
+            var sum: f64 = 0.0
+            var c: i32 = 0
+            while c < nc {
+                sum = sum + image_io.image_get_channel(img, x, h - 1 - y, c, 1)
+                c = c + 1
+            }
+            mem.store_f64(weights + (y * w + x) as usize * 8, sum / nc as f64)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    ffi.lml_img_free(img)
+    let dist = scene.patch_distribution(mem.load_usize(ctx), weights, w, h)
+    ffi.lml_free(weights)
+    return dist
+}
+
 // The inline bilinearmesh and PLY loaders both supply p00,p10,p01,p11 indices.
-fn append_patches(ctx: usize, proto: usize, ctm: usize, bl_swh: i32, mat_id: i32, bl_f11: i32, imed: i32, omed: i32, emissive: bool, bl_nv: i32, bpPf: usize, bpNf: usize, bpUf: usize, bl_nq: i32, bpIi: usize, bpFi: usize) {
+fn append_patches(ctx: usize, proto: usize, ctm: usize, bl_swh: i32, mat_id: i32, bl_f11: i32, imed: i32, omed: i32, emissive: bool, bl_nv: i32, bpPf: usize, bpNf: usize, bpUf: usize, bl_nq: i32, bpIi: usize, bpFi: usize, distribution: usize) {
     let shape: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
     let sc: usize = mem.load_usize(ctx)
     let in_proto: bool = proto != 0
@@ -3745,6 +3789,7 @@ fn append_patches(ctx: usize, proto: usize, ctm: usize, bl_swh: i32, mat_id: i32
                     codec.write_vec2f(bpd + layout.BILINEAR_PATCH_DATA_UV11, uv11_v)
                     mem.store_i32(bpd + layout.BILINEAR_PATCH_DATA_HAS_UV, 1)
                 }
+                mem.store_usize(bpd + layout.BILINEAR_PATCH_DATA_DISTRIBUTION, distribution)
                 mem.fill(shape, 0, bshsz as usize)
                 var bl_face: i32 = 0
                 if bpFi != 0 {
@@ -3807,7 +3852,7 @@ fn install_ply(ctx: usize, proto: usize, ctm: usize, mesh: usize, tq: usize, emi
         let fi: usize = mem.load_usize(tq + layout.LML_PLY_TRI_QUAD_MESH_FACES)
         let has_fi: bool = fi != 0
         let ids: usize = if has_fi { fi + nt as u32 as i64 as usize * 4 } else { 0 }
-        append_patches(ctx, proto, ctm, swap, mat, bl_flags, in_value, out, emissive, nv, p, n, uv, nq, ii, ids)
+        append_patches(ctx, proto, ctm, swap, mat, bl_flags, in_value, out, emissive, nv, p, n, uv, nq, ii, ids, 0)
     }
     let has_t = nt != 0 && take_triangles(mesh, tq)
     if has_t {
@@ -3945,13 +3990,13 @@ fn register_instance(ctx: usize, parent: usize, proto: usize, shape: bool) -> bo
     return true
 }
 
-fn handle_shape(ctx: usize, shape_type: usize, pl: usize) {
+fn handle_shape(ctx: usize, shape_type: usize, pl: usize, bad_map: usize) {
     let ctm = mem.stack(layout.TRANSFORM_SIZE, 32)
     let st = cur_state(ctx)
     let start = st + layout.PBRT_GFX_STATE_TRANSFORM
     if !animated.differs(start, st + layout.PBRT_GFX_STATE_END_TRANSFORM) {
         render_object_transform(ctx, start, ctm)
-        handle_shape_at(ctx, shape_type, pl, ctm)
+        handle_shape_at(ctx, shape_type, pl, ctm, bad_map)
         return
     }
 
@@ -3964,11 +4009,11 @@ fn handle_shape(ctx: usize, shape_type: usize, pl: usize) {
     }
     mem.store_usize(slot, proto)
     linalg_shims.xform_identity(ctm)
-    handle_shape_at(ctx, shape_type, pl, ctm)
+    handle_shape_at(ctx, shape_type, pl, ctm, bad_map)
     mem.store_usize(slot, parent)
 }
 
-fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
+fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_map: usize) {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     let shape: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
     let tq: usize = mem.stack(layout.LML_PLY_TRI_QUAD_MESH_SIZE, 8)
@@ -4586,7 +4631,18 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
             let has_bfi: bool = bpFi0 != 0
             let bpFi: usize = if has_bfi && (bpFc == bl_nq) { bpFi0 } else { 0 }
             let bl_f11: i32 = pack_mesh_flags(ctx, pl, rev)
-            append_patches(ctx, cp_sh, ctm, bl_swh, mat_id, bl_f11, imed, omed, is_al_st, bl_nv, bpPf, bpNf, bpUf, bl_nq, bpIi, bpFi)
+            var distribution: usize = 0
+            if bpUf == 0 {
+                let filename = lexer.pl_get_str(pl, mem.literal("emissionfilename"), 0)
+                if filename != 0 && mem.load_u8(filename) != 0 {
+                    distribution = read_patch_distribution(ctx, filename)
+                    if distribution == 0 {
+                        mem.store_usize(bad_map, filename)
+                        return
+                    }
+                }
+            }
+            append_patches(ctx, cp_sh, ctm, bl_swh, mat_id, bl_f11, imed, omed, is_al_st, bl_nv, bpPf, bpNf, bpUf, bl_nq, bpIi, bpFi, distribution)
             return
         }
         108 => {
@@ -6614,6 +6670,8 @@ fn parse_accelerator(sc: usize, name: usize, pl: usize) -> bool {
 }
 
 fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
+    let bad_map = mem.stack(8, 8)
+    let shape_location = mem.stack(8, 8)
     let imp_saved_st: usize = mem.stack(layout.PBRT_GFX_STATE_SIZE, 32)
     let opt_iv: usize = mem.stack(8, 8)
     let opt_fv: usize = mem.stack(8, 8)
@@ -6720,10 +6778,25 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                         83 => {
                             let e_sh: i32 = ffi.lml_str_eq(dir, mem.literal("Shape"))
                             if e_sh != 0 {
+                                let shape_start = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - 5
                                 let sh_s: usize = consume_string_arena(lex, arena)
                                 parse_params(ctx, lex, pl, arena)
                                 if sh_s != 0 {
-                                    handle_shape(ctx, sh_s, pl)
+                                    mem.store_usize(bad_map, 0)
+                                    handle_shape(ctx, sh_s, pl, bad_map)
+                                    let failed_name = mem.load_usize(bad_map)
+                                    if failed_name != 0 {
+                                        mem.store_usize(shape_location, 0)
+                                        let length = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - shape_start
+                                        if keep_directive_location(shape_location, path, lex, length) {
+                                            directive_error(shape_location, mem.literal("Cannot read bilinearmesh emissionfilename "))
+                                            ffi.lml_free(mem.load_usize(shape_location))
+                                        }
+                                        args_log.err_value(failed_name)
+                                        args_log.err_value(mem.literal("\n"))
+                                        exit_tok_loop = 1
+                                        break
+                                    }
                                     visit_reset_arena = true
                                 } else {
                                     visit_reset_arena = true

@@ -109,7 +109,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f,
-  i32, i32
+  i32, i32, ptr
 }
 %struct.PbrtProcTexData = type {
   i32, i32, i32, i32,
@@ -185,6 +185,7 @@
 }
 
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
+declare ptr @pbrt_scene_patch_distribution(ptr, ptr captures(none), i32, i32) nounwind
 declare ptr @lml_alloc_zero(i64)
 declare ptr @lml_realloc(ptr, i64)
 declare void @lml_free(ptr)
@@ -707,6 +708,9 @@ done:
 @k_emptybonus = private unnamed_addr constant [11 x i8] c"emptybonus\00", align 1
 @k_hlbvh = private unnamed_addr constant [6 x i8] c"hlbvh\00", align 1
 
+@k_emissionfilename = private unnamed_addr constant [17 x i8] c"emissionfilename\00", align 1
+@err_patch_image = private unnamed_addr constant [43 x i8] c"Cannot read bilinearmesh emissionfilename \00", align 1
+@err_patch_end = private unnamed_addr constant [2 x i8] c"\0A\00", align 1
 @k_filename = private unnamed_addr constant [9 x i8] c"filename\00", align 1
 @k_xresolution = private unnamed_addr constant [12 x i8] c"xresolution\00", align 1
 @k_yresolution = private unnamed_addr constant [12 x i8] c"yresolution\00", align 1
@@ -5875,9 +5879,91 @@ fail:
   ret i1 false
 }
 
+; The shape image changes the proposal only. Average all channels and
+; read rows bottom to top, independently of the area's radiance image.
+define internal ptr @read_patch_distribution(ptr %ctx, ptr %filename) nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  store %struct.PbrtImage zeroinitializer, ptr %img, align 8
+  %dirp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
+  %dir = load ptr, ptr %dirp, align 8
+  %full = call ptr @resolve_input(ptr %dir, ptr %filename)
+  %missing = icmp eq ptr %full, null
+  br i1 %missing, label %fail, label %read
+read:
+  %decoded = call i32 @pbrt_image_read(ptr %full, ptr %img)
+  call void @lml_free(ptr %full)
+  %ok = icmp ne i32 %decoded, 0
+  br i1 %ok, label %check, label %fail
+check:
+  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
+  %cp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 2
+  %w = load i32, ptr %img, align 4
+  %h = load i32, ptr %hp, align 4
+  %nc = load i32, ptr %cp, align 4
+  %w64 = zext i32 %w to i64
+  %h64 = zext i32 %h to i64
+  %count = mul i64 %w64, %h64
+  %valid_w = icmp sgt i32 %w, 0
+  %valid_h = icmp sgt i32 %h, 0
+  %valid_c = icmp sgt i32 %nc, 0
+  %within = icmp ule i64 %count, 268435456
+  %dims = and i1 %valid_w, %valid_h
+  %supported = and i1 %valid_c, %within
+  %valid = and i1 %dims, %supported
+  br i1 %valid, label %alloc, label %release
+alloc:
+  %end = getelementptr float, ptr null, i64 %count
+  %bytes = ptrtoint ptr %end to i64
+  %weights = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %bytes)
+  %oom = icmp eq ptr %weights, null
+  %ncf = sitofp i32 %nc to float
+  %bottom = sub i32 %h, 1
+  br i1 %oom, label %release, label %row
+row:
+  %y = phi i32 [ 0, %alloc ], [ %y1, %next_row ]
+  %flipped = sub i32 %bottom, %y
+  %offset = mul i32 %y, %w
+  br label %pixel
+pixel:
+  %x = phi i32 [ 0, %row ], [ %x1, %store ]
+  br label %channel
+channel:
+  %c = phi i32 [ 0, %pixel ], [ %c1, %channel ]
+  %sum = phi float [ 0.0, %pixel ], [ %sum1, %channel ]
+  %value = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %flipped, i32 %c, i32 1)
+  %sum1 = fadd float %sum, %value
+  %c1 = add i32 %c, 1
+  %more = icmp slt i32 %c1, %nc
+  br i1 %more, label %channel, label %store
+store:
+  %mean = fdiv float %sum1, %ncf
+  %index = add i32 %offset, %x
+  %slot = getelementptr float, ptr %weights, i32 %index
+  store float %mean, ptr %slot, align 4
+  %x1 = add i32 %x, 1
+  %more_x = icmp slt i32 %x1, %w
+  br i1 %more_x, label %pixel, label %next_row
+next_row:
+  %y1 = add i32 %y, 1
+  %more_y = icmp slt i32 %y1, %h
+  br i1 %more_y, label %row, label %build
+build:
+  call void @lml_img_free(ptr %img)
+  %sc = load ptr, ptr %ctx, align 8
+  %dist = call ptr @pbrt_scene_patch_distribution(ptr %sc, ptr %weights, i32 %w, i32 %h)
+  call void @lml_free(ptr %weights)
+  ret ptr %dist
+release:
+  call void @lml_img_free(ptr %img)
+  br label %fail
+fail:
+  ret ptr null
+}
+
 ; The inline bilinearmesh and PLY loaders both supply p00,p10,p01,p11 indices.
 define internal void @append_patches(ptr %ctx, ptr %proto, ptr %ctm, i32 %bl_swh, i32 %mat_id, i32 %bl_f11, i32 %imed, i32 %omed, i1 %emissive,
-                                     i32 %bl_nv, ptr %bpPf, ptr %bpNf, ptr %bpUf, i32 %bl_nq, ptr %bpIi, ptr %bpFi) nounwind {
+                                     i32 %bl_nv, ptr %bpPf, ptr %bpNf, ptr %bpUf, i32 %bl_nq, ptr %bpIi, ptr %bpFi, ptr %distribution) nounwind {
 entry:
   %shape = alloca %struct.PbrtShape, align 16
   %sc = load ptr, ptr %ctx, align 8
@@ -6012,6 +6098,8 @@ bl_set_uv:
   store i32 1, ptr %bd13, align 4
   br label %bl_add
 bl_add:
+  %bd14 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 14
+  store ptr %distribution, ptr %bd14, align 8
   call void @llvm.memset.p0.i64(ptr %shape, i8 0, i64 %bshsz, i1 false)
   %bl_has_fi = icmp ne ptr %bpFi, null
   br i1 %bl_has_fi, label %bl_ld_fi, label %bl_def_fi
@@ -6110,7 +6198,7 @@ quads:
   %qfi = getelementptr i32, ptr %fi, i64 %nt64
   %ids = select i1 %has_fi, ptr %qfi, ptr null
   call void @append_patches(ptr %ctx, ptr %proto, ptr %ctm, i32 %swap, i32 %mat, i32 %bl_flags, i32 %in, i32 %out, i1 %emissive,
-                            i32 %nv, ptr %p, ptr %n, ptr %uv, i32 %nq, ptr %ii, ptr %ids)
+                            i32 %nv, ptr %p, ptr %n, ptr %uv, i32 %nq, ptr %ii, ptr %ids, ptr null)
   br label %tri
 tri:
   %has_t = icmp ne i32 %nt, 0
@@ -6297,7 +6385,7 @@ done:
   ret i1 true
 }
 
-define internal void @handle_shape(ptr %ctx, ptr %shape_type, ptr %pl) nounwind {
+define internal void @handle_shape(ptr %ctx, ptr %shape_type, ptr %pl, ptr %bad_map) nounwind {
 entry:
   %ctm = alloca %struct.Transform, align 32
   %st = call ptr @cur_state(ptr %ctx)
@@ -6306,7 +6394,7 @@ entry:
   br i1 %moving, label %animated, label %static
 static:
   call void @render_object_transform(ptr %ctx, ptr %st, ptr %ctm)
-  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm)
+  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_map)
   ret void
 animated:
   ; Anonymous leaf prototypes and their parent's motion are independent.
@@ -6322,14 +6410,14 @@ register:
 local:
   store ptr %proto, ptr %slot, align 8
   call void @pbrt_xform_identity(ptr %ctm)
-  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm)
+  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_map)
   store ptr %parent, ptr %slot, align 8
   br label %done
 done:
   ret void
 }
 
-define internal void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm) nounwind {
+define internal void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm, ptr %bad_map) nounwind {
 entry:
   %mesh = alloca %struct.PbrtTriMesh, align 8
   %shape = alloca %struct.PbrtShape, align 16
@@ -7177,8 +7265,26 @@ bl_got_uv:
   %ok_bfi = and i1 %has_bfi, %cnt_bfi
   %bpFi = select i1 %ok_bfi, ptr %bpFi0, ptr null
   %bl_f11 = call i32 @pack_mesh_flags(ptr %ctx, ptr %pl, i32 %rev)
+  br i1 %ok_buv, label %bl_append, label %bl_name
+bl_name:
+  %map_name = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_emissionfilename, ptr null)
+  %no_name = icmp eq ptr %map_name, null
+  br i1 %no_name, label %bl_append, label %bl_check
+bl_check:
+  %map_first = load i8, ptr %map_name, align 1
+  %map_empty = icmp eq i8 %map_first, 0
+  br i1 %map_empty, label %bl_append, label %bl_read
+bl_read:
+  %map_dist = call ptr @read_patch_distribution(ptr %ctx, ptr %map_name)
+  %map_failed = icmp eq ptr %map_dist, null
+  br i1 %map_failed, label %bl_error, label %bl_append
+bl_error:
+  store ptr %map_name, ptr %bad_map, align 8
+  br label %done
+bl_append:
+  %distribution = phi ptr [ null, %bl_got_uv ], [ null, %bl_name ], [ null, %bl_check ], [ %map_dist, %bl_read ]
   call void @append_patches(ptr %ctx, ptr %cp_sh, ptr %ctm, i32 %bl_swh, i32 %mat_id, i32 %bl_f11, i32 %imed, i32 %omed, i1 %is_al_st,
-                            i32 %bl_nv, ptr %bpPf, ptr %bpNf, ptr %bpUf, i32 %bl_nq, ptr %bpIi, ptr %bpFi)
+                            i32 %bl_nv, ptr %bpPf, ptr %bpNf, ptr %bpUf, i32 %bl_nq, ptr %bpIi, ptr %bpFi, ptr %distribution)
   br label %done
 
 do_lsub:
@@ -9681,7 +9787,7 @@ fail:
   ret i1 false
 }
 
-; The lexer is immediately past the directive token (Camera or Integrator).
+; Length counts bytes from the directive start to the current lexer position.
 ; Keep a prefix owned by the parse context even after a nested Include returns.
 define internal i1 @keep_directive_location(ptr %slot, ptr %path, ptr %lex, i64 %length) nounwind {
 entry:
@@ -9838,6 +9944,8 @@ ok:
 
 define internal i32 @parse_stream(ptr %ctx, ptr %path, i32 %depth) nounwind {
 entry:
+  %bad_map = alloca ptr, align 8
+  %shape_location = alloca ptr, align 8
   %imp_saved_st = alloca %struct.PbrtGfxState, align 16
   %opt_iv = alloca i64, align 8
   %opt_fv = alloca float, align 4
@@ -11301,13 +11409,30 @@ call_ls:
 
 ; --- Shape ---
 do_sh:
+  %sh_posp = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 2
+  %sh_pos = load i64, ptr %sh_posp, align 8
+  %shape_start = sub i64 %sh_pos, 5
   %sh_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %ok_sh = icmp ne ptr %sh_s, null
   br i1 %ok_sh, label %call_sh, label %reset_arena
 call_sh:
-  call void @handle_shape(ptr %ctx, ptr %sh_s, ptr %pl)
-  br label %reset_arena
+  store ptr null, ptr %bad_map, align 8
+  call void @handle_shape(ptr %ctx, ptr %sh_s, ptr %pl, ptr %bad_map)
+  %failed_name = load ptr, ptr %bad_map, align 8
+  %failed_map = icmp ne ptr %failed_name, null
+  br i1 %failed_map, label %report_map, label %reset_arena
+report_map:
+  store ptr null, ptr %shape_location, align 8
+  %sh_end = load i64, ptr %sh_posp, align 8
+  %sh_length = sub i64 %sh_end, %shape_start
+  %sh_saved = call i1 @keep_directive_location(ptr %shape_location, ptr %path, ptr %lex, i64 %sh_length)
+  %sh_error = call i32 @directive_error(ptr %shape_location, ptr @err_patch_image)
+  %sh_owned = load ptr, ptr %shape_location, align 8
+  call void @lml_free(ptr %sh_owned)
+  call void @pbrt_err(ptr %failed_name)
+  call void @pbrt_err(ptr @err_patch_end)
+  br label %cleanup_fail
 
 ; --- MediumInterface / MakeNamedMedium ---
 do_mi:

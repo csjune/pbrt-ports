@@ -2168,9 +2168,9 @@ fn t_p6_hot_blp() {
     let bvh1: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
     let bvh2: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
     let sh1: usize = mem.stack(1920, 32)
-    let bp1: usize = mem.stack(1320, 8)
+    let bp1: usize = mem.stack(1360, 8)
     let sh2: usize = mem.stack(1152, 32)
-    let bp2: usize = mem.stack(528, 8)
+    let bp2: usize = mem.stack(544, 8)
     let texs: usize = mem.stack(264, 8)
     let pd1: usize = mem.stack(layout.PBRT_PROC_TEX_DATA_SIZE, 32)
     let pd2: usize = mem.stack(layout.PBRT_PROC_TEX_DATA_SIZE, 32)
@@ -2178,9 +2178,9 @@ fn t_p6_hot_blp() {
     p6_begin(mem.literal("phase6/hot_blp_cwbvh8_alpha_mix"))
     p6_check(layout.HOT_BLP_SIZE as i64 as u64 >= 64 as u64)
     mem.fill(sh1, 0, 1920 as i64 as usize)
-    mem.fill(bp1, 0, 1320 as i64 as usize)
+    mem.fill(bp1, 0, 5 as usize * layout.BILINEAR_PATCH_DATA_SIZE)
     mem.fill(sh2, 0, 1152 as i64 as usize)
-    mem.fill(bp2, 0, 528 as i64 as usize)
+    mem.fill(bp2, 0, 2 as usize * layout.BILINEAR_PATCH_DATA_SIZE)
     mem.fill(texs, 0, 264 as i64 as usize)
     let pd_sz: i64 = layout.PBRT_PROC_TEX_DATA_SIZE as i64
     mem.fill(pd1, 0, pd_sz as usize)
@@ -2452,12 +2452,108 @@ fn t_p6_hot_blp() {
     p6_end()
 }
 
+// A square and a trapezoid share a map. The upper left texel has no
+// weight, the upper right twice the mean. PFM stores the bottom row first.
+fn t_p6_patch_map() {
+    p6_begin(mem.literal("phase6/patch_emission_map"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let les = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let pp = mem.stack(8, 8)
+    let pd = mem.stack(8, 8)
+    let file = mem.literal("build/test_p6_patch.pbrt")
+    let map_path = mem.literal("build/test_p6_patch.pfm")
+    let buf = mem.stack(60, 4)
+    mem.fill(buf, 0, 60)
+    mem.copy(buf, mem.literal("PF\n2 2\n-1.0\n"), 12)
+    // Average signed values before taking the absolute weight.
+    mem.store_f32(buf + 12, -3.0)
+    mem.store_f32(buf + 16, 3.0)
+    mem.store_f32(buf + 20, 3.0)
+    mem.store_f32(buf + 32, 3.0)
+    mem.store_f32(buf + 52, 6.0)
+    p6_check(image.write_entire_file(map_path, buf, 60) != 0)
+    // The independent light image is a single white texel.
+    mem.copy(buf, mem.literal("PF\n1 1\n-1.0\n"), 12)
+    mem.store_f32(buf + 12, 1.0)
+    mem.store_f32(buf + 16, 1.0)
+    mem.store_f32(buf + 20, 1.0)
+    p6_check(image.write_entire_file(mem.literal("build/test_p6_patch_lamp.pfm"), buf, 24) != 0)
+    p6_check(scene_files.write_text(file, mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"test_p6_patch_lamp.pfm\"\nShape \"bilinearmesh\" \"point3 P\" [0 0 0 2 0 0 0 2 0 2 2 0 4 0 0 6 2 0] \"integer indices\" [0 1 2 3 1 4 3 5] \"string emissionfilename\" \"test_p6_patch.pfm\"\nTranslate 10 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0 2 0 0 0 2 0 2 2 0] \"point2 uv\" [0 0 2 0 0 2 2 2] \"string emissionfilename\" \"never_open.pfm\"\nTranslate 10 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0 2 0 0 0 2 0 2 2 0] \"string emissionfilename\" \"\"\nAttributeEnd\n")) != 0)
+    scene.scene_init(sc)
+    let parsed = parser.parse_scene_file(file, sc)
+    let ready = parsed != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_SHAPES) == 4 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 4 && scene.scene_finalize(sc) != 0
+    p6_check(ready)
+    if ready {
+        let first = mem.load_usize(sc + layout.PBRT_SCENE_SHAPES)
+        let b0 = mem.load_usize(first + layout.PBRT_SHAPE_EXTRA)
+        let b1 = mem.load_usize(first + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA)
+        let b2 = mem.load_usize(first + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA)
+        let b3 = mem.load_usize(first + 3 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA)
+        let dist = mem.load_usize(b0 + layout.BILINEAR_PATCH_DATA_DISTRIBUTION)
+        p6_check(dist != 0 && dist == mem.load_usize(b1 + layout.BILINEAR_PATCH_DATA_DISTRIBUTION))
+        p6_check(mem.load_i32(first + layout.PBRT_SHAPE_P0) == 0)
+        p6_check(mem.load_i32(b2 + layout.BILINEAR_PATCH_DATA_HAS_UV) == 1 && mem.load_usize(b2 + layout.BILINEAR_PATCH_DATA_DISTRIBUTION) == 0)
+        p6_check(mem.load_usize(b3 + layout.BILINEAR_PATCH_DATA_DISTRIBUTION) == 0)
+        let emitters = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let lamp = mem.load_usize(emitters + layout.PBRT_LIGHT_AUX)
+        p6_check(lamp != 0 && mem.load_i32(lamp + layout.PBRT_IMAGE_WIDTH) == 1)
+        let plain = emitters + 3 as usize * layout.PBRT_LIGHT_SIZE
+        p6_check(lights.area_pdf(plain, rec.Vec2f { x: 0.25, y: 0.75 }) == 0.25)
+        p6_check(lights.area_pdf(emitters, rec.Vec2f { x: 0.25, y: 0.75 }) == 0.0)
+        p6_check(lights.area_pdf(emitters, rec.Vec2f { x: 0.25, y: 0.25 }) == 0.25)
+        let swl = spectrum.swl_sample_visible(0.5)
+        let u = rec.Vec2f { x: 0.5, y: 0.75 }
+        let mid = rec.Vec2f { x: 0.5, y: 0.5 }
+        var i: i32 = 0
+        while i < 2 {
+            let light = emitters + i as usize * layout.PBRT_LIGHT_SIZE
+            let x: f64 = if i == 0 { 1.5 } else { 4.625 }
+            let jac: f64 = if i == 0 { 4.0 } else { 7.0 }
+            let expected: f64 = 2.0 as f64 / jac
+            let drawn = bdpt.light_sample_le(light, 0, u, mid, 0.0, swl.lambda, les)
+            p6_check(drawn != 0)
+            if drawn != 0 {
+                let uv = codec.read_vec2f(les + layout.LIGHT_LE_SAMPLE_UV)
+                let point = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_POINT)
+                let normal = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_NORMAL)
+                let direction = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_DIRECTION)
+                p6_check(uv.x == 0.75 && uv.y == 0.75 && point.x == x && point.y == 1.5)
+                p6_check(mem.load_f64(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) == expected)
+                bdpt.light_pdf_le(light, point, normal, direction, 1, pp, pd, uv)
+                p6_check(mem.load_f64(pp) == expected)
+                p6_check(mem.load_f64(pd) > 0.0 && mem.load_f64(pd) == mem.load_f64(les + layout.LIGHT_LE_SAMPLE_DIRECTION_PDF))
+                let eye = rec.Vec3f { x, y: 1.5, z: 2.0 }
+                let ns = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
+                let incident = lights.path_sample_li(light, 0, eye, ns, u, 0.0, swl.lambda)
+                p6_check(incident.valid != 0 && incident.point.x == x && incident.point.y == 1.5)
+                p6_check(incident.pdf == expected * 4.0)
+                let reverse = lights.path_area_pdf(light, 0, 0, eye, ns, point, normal, ns, uv)
+                p6_check(reverse == incident.pdf)
+            }
+            i = i + 1
+        }
+    }
+    scene.scene_free(sc)
+    // Missing files and corrupt maps with discarded short UV arrays must fail.
+    p6_check(scene_files.write_text(file, mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\nShape \"bilinearmesh\" \"point3 P\" [0 0 0 2 0 0 0 2 0 2 2 0] \"string emissionfilename\" \"test_p6_missing_map.pfm\"\n")) != 0)
+    scene.scene_init(sc)
+    p6_check(parser.parse_scene_file(file, sc) == 0)
+    scene.scene_free(sc)
+    p6_check(scene_files.write_text(map_path, mem.literal("not a PFM")) != 0)
+    p6_check(scene_files.write_text(file, mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\n  Shape \"bilinearmesh\" \"point3 P\" [0 0 0 2 0 0 0 2 0 2 2 0] \"point2 uv\" [0 0 1 0] \"string emissionfilename\" \"test_p6_patch.pfm\"\n")) != 0)
+    scene.scene_init(sc)
+    p6_check(parser.parse_scene_file(file, sc) == 0)
+    scene.scene_free(sc)
+    p6_end()
+}
+
 pub fn test_phase6_all() {
     rgb2spec_init.colorspace_init_builtins()
     t_p6_half()
     t_p6_io()
     t_p6_accel()
     t_p6_shapes()
+    t_p6_patch_map()
     t_p6_mats()
     t_p6_image_scale()
     t_p6_image_invert()

@@ -132,7 +132,8 @@ pub const BILINEAR_PATCH_DATA_UV10: usize = 112
 pub const BILINEAR_PATCH_DATA_UV11: usize = 120
 pub const BILINEAR_PATCH_DATA_HAS_NORMALS: usize = 128
 pub const BILINEAR_PATCH_DATA_HAS_UV: usize = 132
-pub const BILINEAR_PATCH_DATA_SIZE: usize = 136
+pub const BILINEAR_PATCH_DATA_DISTRIBUTION: usize = 136
+pub const BILINEAR_PATCH_DATA_SIZE: usize = 144
 
 pub const BOUNDS2F_SIZE: usize = 16
 

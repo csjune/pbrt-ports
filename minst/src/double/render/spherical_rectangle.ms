@@ -83,6 +83,11 @@ fn patch_weights(data_value: usize, w: usize) -> bool {
 
 pub fn patch_area_uv(data_value: usize, u: rec.Vec2f) -> rec.Vec2fF64Result {
     let weights: usize = mem.stack(32, 8)
+    let dist = mem.load_usize(data_value + layout.BILINEAR_PATCH_DATA_DISTRIBUTION)
+    if dist != 0 {
+        let sample_uv = sampling.pc2d_sample(dist, u, weights)
+        return rec.Vec2fF64Result { a: sample_uv, b: mem.load_f64(weights) }
+    }
     let warp: bool = patch_weights(data_value, weights)
     if !warp {
         return rec.Vec2fF64Result { a: u, b: 1.0 }
@@ -147,8 +152,13 @@ fn patch_lerp(t: f64, a: rec.Vec3f, b: rec.Vec3f) -> rec.Vec3f {
 pub fn patch_area_pdf(data_value: usize, st: rec.Vec2f) -> f64 {
     let uv = patch_parameters(data_value, st)
     let weights = mem.stack(32, 8)
-    let warp = patch_weights(data_value, weights)
-    let pdf: f64 = if warp { sampling.bilinear_pdf(uv, weights) } else { 1.0 }
+    let dist = mem.load_usize(data_value + layout.BILINEAR_PATCH_DATA_DISTRIBUTION)
+    var pdf: f64 = 1.0
+    if dist != 0 {
+        pdf = sampling.pc2d_pdf(dist, uv)
+    } else if patch_weights(data_value, weights) {
+        pdf = sampling.bilinear_pdf(uv, weights)
+    }
     let p00 = codec.read_vec3f(data_value)
     let p01 = codec.read_vec3f(data_value + layout.BILINEAR_PATCH_DATA_P01)
     let p10 = codec.read_vec3f(data_value + layout.BILINEAR_PATCH_DATA_P10)
@@ -338,8 +348,9 @@ pub fn patch_incident(data_value: usize, p: rec.Vec3f, ns: rec.Vec3f, u: rec.Vec
     let p01: rec.Vec3f = codec.read_vec3f(data_value + layout.VEC3F_SIZE)
     let p10: rec.Vec3f = codec.read_vec3f(data_value + 2 as usize * layout.VEC3F_SIZE)
     let p11: rec.Vec3f = codec.read_vec3f(data_value + 3 as usize * layout.VEC3F_SIZE)
-    let rect: bool = rectangular(p00, p01, p10, p11)
-    if !rect {
+    // Mapped rectangles also use the area proposal for incident light.
+    let dist = mem.load_usize(data_value + layout.BILINEAR_PATCH_DATA_DISTRIBUTION)
+    if dist != 0 || !rectangular(p00, p01, p10, p11) {
         return rec.Vec3fVec2fF64Result { a: rec.zero_vec3f(), b: rec.zero_vec2f(), c: -1.0 }
     }
     let d00: rec.Vec3f = linalg_shims.vec3_sub(p00, p)

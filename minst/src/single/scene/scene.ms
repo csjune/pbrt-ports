@@ -407,18 +407,37 @@ pub fn scene_add_shape(sc: usize, shape: usize) -> i32 {
     return idx
 }
 
+// The list head follows the 24 bytes reserved for accelerator settings.
+const ACCEL_SETTINGS_SIZE: usize = 24
+
 fn ensure_scene_aux(sc: usize) -> usize {
     let ap: usize = sc + layout.PBRT_SCENE_ACCEL_AUX
     let cur: usize = mem.load_usize(ap)
     if cur != 0 {
         return cur
     }
-    let aux: usize = ffi.lml_alloc_zero_with_hugepage_hint(layout.PBRT_SCENE_AUX_SIZE as i64 + 24)
+    let aux: usize = ffi.lml_alloc_zero_with_hugepage_hint((layout.PBRT_SCENE_AUX_SIZE + ACCEL_SETTINGS_SIZE) as i64 + 8)
     if aux == 0 {
         return 0
     }
     mem.store_usize(ap, aux)
     return aux
+}
+
+// All patches from one Shape borrow the same scene-owned distribution.
+pub fn patch_distribution(sc: usize, weights: usize, w: i32, h: i32) -> usize {
+    let aux = ensure_scene_aux(sc)
+    if aux == 0 { return 0 }
+    let node = ffi.lml_alloc_zero_with_hugepage_hint(layout.PIECEWISE_CONSTANT2D_SIZE as i64 + 8)
+    if node == 0 { return 0 }
+    let dist = node + 8
+    if light_setup.pc2d_init(dist, weights, w, h) == 0 {
+        ffi.lml_free(node)
+        return 0
+    }
+    mem.store_usize(node, mem.load_usize(aux + layout.PBRT_SCENE_AUX_SIZE + ACCEL_SETTINGS_SIZE))
+    mem.store_usize(aux + layout.PBRT_SCENE_AUX_SIZE + ACCEL_SETTINGS_SIZE, node)
+    return dist
 }
 
 // The private tail of the scene-owned allocation stores the accelerator
@@ -1390,6 +1409,13 @@ pub fn scene_free(sc: usize) {
             let emit_next: usize = mem.load_usize(table)
             ffi.lml_free(table)
             table = emit_next
+        }
+        var node = mem.load_usize(aux_f + layout.PBRT_SCENE_AUX_SIZE + ACCEL_SETTINGS_SIZE)
+        while node != 0 {
+            let patch_next = mem.load_usize(node)
+            lights.pc2d_free(node + 8)
+            ffi.lml_free(node)
+            node = patch_next
         }
         ffi.lml_free(aux_f)
         mem.store_usize(aux_fp, 0)

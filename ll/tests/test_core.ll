@@ -5562,7 +5562,7 @@ done:
 %struct.BilinearPatchData = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
-  %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, i32, i32
+  %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, i32, i32, ptr
 }
 ; First medium vertex in fog_tri_single, v4 CPU. Check the conditional
 ; PDF and all three weights before constructing the hashed shadow ray.

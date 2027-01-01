@@ -92,9 +92,11 @@
 ; Keep the full layout in parser.ll, volpath.ll and wavefront.ll, including the hash table.
 %struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 
-; The private allocation appends accelerator settings to the public prefix.
+; The private allocation appends accelerator settings and patch maps to the public prefix.
 %struct.AccelSettings = type { i32, i32, i32, i32, float }
-%struct.SceneOwnedAux = type { %struct.PbrtSceneAux, %struct.AccelSettings }
+%struct.SceneOwnedAux = type { %struct.PbrtSceneAux, %struct.AccelSettings, ptr }
+%struct.PiecewiseConstant2D = type { i32, i32, float, float, ptr, ptr, ptr, float, i32, ptr, ptr, ptr, ptr }
+%struct.PatchDistribution = type { ptr, %struct.PiecewiseConstant2D }
 
 ; PbrtScene layout:
 ; 0:camera, 1:film, 2:sampler_kind, 3:spp, 4:integrator_kind, 5:max_depth,
@@ -134,6 +136,8 @@
 declare i32 @pbrt_curve_append(ptr, ptr, ptr, ptr, i32)
 declare void @pbrt_curve_store_free(ptr)
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
+declare i32 @pbrt_pc2d_init(ptr, ptr, i32, i32) nounwind
+declare void @pbrt_pc2d_free(ptr) nounwind
 declare void @lml_free(ptr)
 declare ptr @lml_strdup(ptr)
 declare ptr @lml_path_dirname_alloc(ptr)
@@ -763,6 +767,36 @@ ok:
   store ptr %aux, ptr %ap, align 8
   ret ptr %aux
 ret_null:
+  ret ptr null
+}
+
+; All patches from one Shape borrow the same scene-owned distribution.
+define dso_local ptr @pbrt_scene_patch_distribution(ptr %sc, ptr captures(none) %weights, i32 %w, i32 %h) nounwind {
+entry:
+  %aux = call ptr @ensure_scene_aux(ptr %sc)
+  %valid = icmp ne ptr %aux, null
+  br i1 %valid, label %alloc, label %fail
+alloc:
+  %end = getelementptr %struct.PatchDistribution, ptr null, i64 1
+  %size = ptrtoint ptr %end to i64
+  %node = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %size)
+  %oom = icmp eq ptr %node, null
+  br i1 %oom, label %fail, label %build
+build:
+  %dist = getelementptr %struct.PatchDistribution, ptr %node, i64 0, i32 1
+  %ok = call i32 @pbrt_pc2d_init(ptr %dist, ptr %weights, i32 %w, i32 %h)
+  %built = icmp ne i32 %ok, 0
+  br i1 %built, label %link, label %release
+link:
+  %headp = getelementptr %struct.SceneOwnedAux, ptr %aux, i64 0, i32 2
+  %head = load ptr, ptr %headp, align 8
+  store ptr %head, ptr %node, align 8
+  store ptr %node, ptr %headp, align 8
+  ret ptr %dist
+release:
+  call void @lml_free(ptr %node)
+  br label %fail
+fail:
   ret ptr null
 }
 
@@ -2215,11 +2249,25 @@ fpr_done:
 emit_loop:
   %table = phi ptr [ %emit_head, %fpr_done ], [ %emit_next, %emit_free ]
   %emit_end = icmp eq ptr %table, null
-  br i1 %emit_end, label %free_aux, label %emit_free
+  br i1 %emit_end, label %patch_begin, label %emit_free
 emit_free:
   %emit_next = load ptr, ptr %table, align 8
   call void @lml_free(ptr %table)
   br label %emit_loop
+patch_begin:
+  %patch_headp = getelementptr %struct.SceneOwnedAux, ptr %aux_f, i64 0, i32 2
+  %patch_head = load ptr, ptr %patch_headp, align 8
+  br label %patch_loop
+patch_loop:
+  %patch_node = phi ptr [ %patch_head, %patch_begin ], [ %patch_next, %patch_free ]
+  %patch_end = icmp eq ptr %patch_node, null
+  br i1 %patch_end, label %free_aux, label %patch_free
+patch_free:
+  %patch_next = load ptr, ptr %patch_node, align 8
+  %patch_dist = getelementptr %struct.PatchDistribution, ptr %patch_node, i64 0, i32 1
+  call void @pbrt_pc2d_free(ptr %patch_dist)
+  call void @lml_free(ptr %patch_node)
+  br label %patch_loop
 free_aux:
   %fn_name_p = getelementptr %struct.PbrtSceneAux, ptr %aux_f, i64 0, i32 9, i64 0
   %fn_out_p = getelementptr %struct.PbrtSceneAux, ptr %aux_f, i64 0, i32 9, i64 1

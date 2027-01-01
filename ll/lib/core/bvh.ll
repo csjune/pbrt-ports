@@ -38,7 +38,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f,
-  i32, i32
+  i32, i32, ptr
 }
 ; 64-byte 1-cache-line hot bilinear patch record (defined & packed by lib/core/shapes_ext.ll)
 ;  0: p00, 1: p10, 2: p01, 3: p11 (48B)

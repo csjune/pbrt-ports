@@ -106,15 +106,6 @@ pub fn equal_area_sphere_to_square(d: rec.Vec3f) -> rec.Vec2f {
     return r1
 }
 
-fn safe_fptosi_clamped(v: f32, hi_i: i32) -> i32 {
-    let hi_f: f32 = hi_i as f32
-    let v0: f32 = if v >= 0.0 as f32 { v } else { 0.0 as f32 }
-    let v1: f32 = if v0 <= hi_f { v0 } else { hi_f }
-    let iv: i32 = v1 as i32
-    let iv1: i32 = if iv < 0 { 0 } else { iv }
-    return if iv1 > hi_i { hi_i } else { iv1 }
-}
-
 // Build 128-entry uint16_t inverse-CDF guide table (129 entries: guide[0..128])
 // Exact v4o bracket invariant: for any u in [0, 1) with b = clamp(int(u * 128), 0, 127),
 // guide[b] <= o* <= guide[b+1] AND cdf[guide[b]] <= u
@@ -147,58 +138,6 @@ pub fn cdf_build_guide(cdf: usize, n: i32, out_guide: usize) {
         k = k_cur
     }
     mem.store_i16(out_guide + 256, nm1 as i16)
-}
-
-// Guide-accelerated branchless cmov inverse-CDF 1D sampler (matches v4o FindIntervalBranchlessRange)
-// Return the selected cell and the FP32 residual, which can round to 1.
-fn cdf_sample_1d_rem(cdf: usize, n: i32, guide: usize, u: f32, out_rem: usize) -> i32 {
-    var base: i32 = 0
-    var len_value: i32 = 0
-    if guide != 0 {
-        let b: i32 = safe_fptosi_clamped(u * 128.0 as f32, 127)
-        let b64: i64 = b as u32 as i64
-        let b1_64: i64 = b64 + 1
-        let lo16: i16 = mem.load_i16(guide + b64 as usize * 2)
-        let hi16: i16 = mem.load_i16(guide + b1_64 as usize * 2)
-        let lo_g: i32 = lo16 as u16 as i32
-        let len_g: i32 = (hi16 as u16 as i32 - lo_g) + 1
-        base = lo_g
-        len_value = len_g
-    } else {
-        base = 0
-        len_value = n
-    }
-    while len_value > 1 {
-        let half: i32 = (len_value as u32 >> 1 as u32) as i32
-        let mid: i32 = base + half
-        let mv: f32 = mem.load_f32(cdf + mid as u32 as i64 as usize * 4)
-        let base_n: i32 = if mv <= u { mid } else { base }
-        let len_n: i32 = len_value - half
-        base = base_n
-        len_value = len_n
-    }
-    let o64: i64 = base as u32 as i64
-    let o1_64: i64 = o64 + 1
-    let c0: f32 = mem.load_f32(cdf + o64 as usize * 4)
-    let c1: f32 = mem.load_f32(cdf + o1_64 as usize * 4)
-    let du: f32 = u - c0
-    let dcdf: f32 = c1 - c0
-    let dc_pos: bool = dcdf > 0.0 as f32
-    let rem: f32 = if dc_pos { du / dcdf } else { du }
-    mem.store_f32(out_rem, rem)
-    return base
-}
-
-// v4 returns (offset + du) / n on [0,1]. Do not move a rounded UV
-// back into its cell: Sample uses the offset, PDF and ImageLe use the UV.
-fn pc2d_cell_pos(idx: i32, rem: f32, n: i32) -> f32 {
-    return (idx as f32 + rem) / n as f32
-}
-
-// Keep the unnormalized FP32 weight alongside each RGB texel.
-fn pc2d_read_packed(packed: usize, cidx: i64) -> rec.F32x4 {
-    let fv32: rec.F32x4 = codec.read_f32x4(packed + cidx as usize * 16)
-    return fv32
 }
 
 pub fn pc2d_free(pc2: usize) {
@@ -238,88 +177,12 @@ pub fn pc2d_free(pc2: usize) {
     mem.store_usize(f12, 0)
 }
 
-// Both packed and plain maps retain v4's original per-cell weights.
-fn pc2d_weight(pc2: usize, idx: i64) -> f32 {
-    let packed: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_PACKED_PIX)
-    if packed != 0 {
-        let rgba: rec.F32x4 = pc2d_read_packed(packed, idx)
-        return rgba.w
-    }
-    let grid: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_WEIGHTS)
-    let v: f32 = mem.load_f32(grid + idx as usize * 4)
-    return v
-}
-
 pub fn pc2d_sample(pc2: usize, u: rec.Vec2f, out_pdf: usize) -> rec.Vec2f {
-    let rem_x_a: usize = mem.stack(4, 4)
-    let rem_y_a: usize = mem.stack(4, 4)
-    if pc2 != 0 {
-        let nu: i32 = mem.load_i32(pc2 + layout.PIECEWISE_CONSTANT2D_NU)
-        let nv: i32 = mem.load_i32(pc2 + layout.PIECEWISE_CONSTANT2D_NV)
-        let marg: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_MARG_PTR)
-        let cond: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_COND_PTR)
-        let m_n: bool = marg == 0
-        if !(m_n || (cond == 0)) {
-            let nu64: i64 = nu as i64
-            let mguide: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_MARG_GUIDE)
-            let cguide: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_COND_GUIDE)
-            let v_idx_c: i32 = cdf_sample_1d_rem(marg, nv, mguide, u.y, rem_y_a)
-            let v64_c: i64 = v_idx_c as i64
-            let has_cg: bool = cguide != 0
-            let row_guide: usize = if has_cg { cguide + (v64_c * 129) as usize * 2 } else { 0 }
-            let u_idx_c: i32 = cdf_sample_1d_rem(cond + (v64_c * (nu64 + 1)) as usize * 4, nu, row_guide, u.x, rem_x_a)
-            let rx_c: f32 = mem.load_f32(rem_x_a)
-            let ry_c: f32 = mem.load_f32(rem_y_a)
-            let pos_x: f32 = pc2d_cell_pos(u_idx_c, rx_c, nu)
-            let pos_y: f32 = pc2d_cell_pos(v_idx_c, ry_c, nv)
-            if out_pdf != 0 {
-                let rows: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_ROW_INTEGRALS)
-                let row_int: f32 = mem.load_f32(rows + v64_c as usize * 4)
-                let integral: f32 = mem.load_f32(pc2 + layout.PIECEWISE_CONSTANT2D_INTEGRAL)
-                let row_pos: bool = row_int > 0.0 as f32
-                var pdf: f32 = 0.0
-                if row_pos && (integral > 0.0 as f32) {
-                    let weight: f32 = pc2d_weight(pc2, (v64_c * nu64) + u_idx_c as i64)
-                    let px: f32 = weight / row_int
-                    let prod: f32 = px * (row_int / integral)
-                    pdf = prod
-                } else {
-                    pdf = 0.0 as f32
-                }
-                mem.store_f32(out_pdf, pdf)
-            }
-            let r0: rec.Vec2f = rec.Vec2f { x: pos_x, y: 0.0 }
-            let r1: rec.Vec2f = vec.with_vec2f_1(r0, pos_y)
-            return r1
-        }
-    }
-    if out_pdf == 0 {
-        return rec.zero_vec2f()
-    }
-    mem.store_f32(out_pdf, 0.0 as f32)
-    return rec.zero_vec2f()
+    return sampling.pc2d_sample(pc2, u, out_pdf)
 }
 
 pub fn pc2d_pdf(pc2: usize, uv: rec.Vec2f) -> f32 {
-    if pc2 == 0 {
-        return 0.0 as f32
-    }
-    let f7: usize = pc2 + layout.PIECEWISE_CONSTANT2D_INTEGRAL
-    let nu: i32 = mem.load_i32(pc2 + layout.PIECEWISE_CONSTANT2D_NU)
-    let nv: i32 = mem.load_i32(pc2 + layout.PIECEWISE_CONSTANT2D_NV)
-    let nx: bool = nu > 0
-    if !(nx && (nv > 0)) {
-        return 0.0 as f32
-    }
-    let uf: f32 = uv.x * nu as f32
-    let vf: f32 = uv.y * nv as f32
-    let num1: i32 = nu - 1
-    let nvm1: i32 = nv - 1
-    let iu: i32 = safe_fptosi_clamped(uf, num1)
-    let iv: i32 = safe_fptosi_clamped(vf, nvm1)
-    let weight: f32 = pc2d_weight(pc2, (iv as i64 * nu as i64) + iu as i64)
-    let integral: f32 = mem.load_f32(f7)
-    return weight / integral
+    return sampling.pc2d_pdf(pc2, uv)
 }
 
 pub fn light_free(light: usize) {
@@ -441,8 +304,8 @@ pub fn image_le_uv(img: usize, packed: usize, oct: bool, scale: f32, uv: rec.Vec
     let yf: f32 = uv.y * h as f32
     let wm1: i32 = w - 1
     let hm1: i32 = h - 1
-    let x0: i32 = safe_fptosi_clamped(xf, w)
-    let y0: i32 = safe_fptosi_clamped(yf, h)
+    let x0: i32 = sampling.safe_fptosi_clamped(xf, w)
+    let y0: i32 = sampling.safe_fptosi_clamped(yf, h)
     let uend: bool = x0 == w
     let vend: bool = y0 == h
     var ix: i32 = 0
@@ -467,7 +330,7 @@ pub fn image_le_uv(img: usize, packed: usize, oct: bool, scale: f32, uv: rec.Vec
     var rgb: rec.Vec3f = rec.zero_vec3f()
     if packed != 0 {
         let idxpk: i64 = (iy as u32 as i64 * w as u32 as i64) + ix as u32 as i64
-        let pixel: rec.F32x4 = pc2d_read_packed(packed, idxpk)
+        let pixel: rec.F32x4 = sampling.pc2d_read_packed(packed, idxpk)
         let rgbpk: rec.Vec3f = linalg_shims.vec3_make(pixel.x, pixel.y, pixel.z)
         rgb = rgbpk
     } else {
@@ -812,8 +675,8 @@ pub fn gonio_value(img: usize, wl: rec.Vec3f) -> f32 {
     let h = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
     if w <= 0 || h <= 0 { return 1.0 }
     let uv = equal_area_sphere_to_square(wl)
-    let x = safe_fptosi_clamped(uv.x * w as f32, w - 1)
-    let y = safe_fptosi_clamped(uv.y * h as f32, h - 1)
+    let x = sampling.safe_fptosi_clamped(uv.x * w as f32, w - 1)
+    let y = sampling.safe_fptosi_clamped(uv.y * h as f32, h - 1)
     return image_io.image_get_channel(img, x, y, 0, 1)
 }
 
@@ -1895,7 +1758,7 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
 fn lb_bucket(lb: rec.LightBounds, dim: i32, lo: f32, extent: f32) -> i32 {
     let p: rec.Vec3f = lb_centroid(lb.bounds)
     let v: f32 = lb_axis(p, dim)
-    let idx: i32 = safe_fptosi_clamped(((v - lo) / extent) * 12.0 as f32, 11)
+    let idx: i32 = sampling.safe_fptosi_clamped(((v - lo) / extent) * 12.0 as f32, 11)
     return idx
 }
 
@@ -2575,7 +2438,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                             u_inf0 = if pinf_pos { u_cl / p_inf } else { 0.0 as f32 }
                             u_inf = ffi.minnum_f32(u_inf0, 0.99999994 as f32)
                             ii_f = u_inf * n_inf_f
-                            ii = safe_fptosi_clamped(ii_f, n_inf - 1)
+                            ii = sampling.safe_fptosi_clamped(ii_f, n_inf - 1)
                             lid_i = mem.load_i32(inf_arr + ii as i64 as usize * 4)
                             mem.store_f32(out_pmf, p_inf / n_inf_f)
                             rem_inf = ii_f - ii as f32
@@ -2703,7 +2566,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                             u_inf0 = if pinf_pos { u_cl / p_inf } else { 0.0 as f32 }
                             u_inf = ffi.minnum_f32(u_inf0, 0.99999994 as f32)
                             ii_f = u_inf * n_inf_f
-                            ii = safe_fptosi_clamped(ii_f, n_inf - 1)
+                            ii = sampling.safe_fptosi_clamped(ii_f, n_inf - 1)
                             lid_i = mem.load_i32(inf_arr + ii as i64 as usize * 4)
                             mem.store_f32(out_pmf, p_inf / n_inf_f)
                             rem_inf = ii_f - ii as f32
@@ -2811,7 +2674,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
             _ => {
                 let nlf: f32 = nl as f32
                 let uf: f32 = u_in * nlf
-                let idx: i32 = safe_fptosi_clamped(uf, nl - 1)
+                let idx: i32 = sampling.safe_fptosi_clamped(uf, nl - 1)
                 mem.store_f32(out_pmf, uniform_light_pmf(nl))
                 let rem_u: f32 = uf - idx as f32
                 id = idx

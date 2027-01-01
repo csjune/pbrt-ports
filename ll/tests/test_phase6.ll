@@ -33,7 +33,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f,
-  i32, i32
+  i32, i32, ptr
 }
 %struct.HotBLP = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -714,7 +714,7 @@ entry:
 define internal void @t_p6_shapes() nounwind {
 entry:
   %sh = alloca %struct.PbrtShape, align 16
-  %bpd = alloca %struct.BilinearPatchData, align 4
+  %bpd = alloca %struct.BilinearPatchData, align 8
   %si = alloca %struct.SurfaceInteraction, align 4
   %tet_v = alloca [4 x %struct.Vec3f], align 4
   %tet_i = alloca [12 x i32], align 4
@@ -3767,9 +3767,9 @@ entry:
   %bvh1 = alloca %struct.PbrtBVH, align 8
   %bvh2 = alloca %struct.PbrtBVH, align 8
   %sh1 = alloca [5 x %struct.PbrtShape], align 16
-  %bp1 = alloca [5 x %struct.BilinearPatchData], align 4
+  %bp1 = alloca [5 x %struct.BilinearPatchData], align 8
   %sh2 = alloca [3 x %struct.PbrtShape], align 16
-  %bp2 = alloca [2 x %struct.BilinearPatchData], align 4
+  %bp2 = alloca [2 x %struct.BilinearPatchData], align 8
   %texs = alloca [3 x %struct.PbrtTexture], align 8
   %pd1 = alloca %struct.PbrtProcTexData, align 16
   %pd2 = alloca %struct.PbrtProcTexData, align 16
@@ -4220,6 +4220,7 @@ entry:
   call void @t_p6_io()
   call void @t_p6_accel()
   call void @t_p6_shapes()
+  call void @t_p6_patch_map()
   call void @t_p6_mats()
   call void @t_p6_subsurface_scale()
   call void @t_p6_image_scale()
@@ -5469,5 +5470,209 @@ entry:
   call void @p6_check(i1 %dir_ok)
   call void @p6_check(i1 %ref_ok)
   call void @p6_check(i1 %consistent)
+  ret void
+}
+
+declare float @pbrt_area_pdf(ptr, %struct.Vec2f) nounwind memory(read)
+declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>) nounwind
+declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f) nounwind memory(read)
+
+; PFM stores the bottom row first. Averaging signed channels gives weights
+; [1, 1], then [0, 2]. The independent light image is a single white texel.
+@t_patch_map = private unnamed_addr constant [26 x i8] c"phase6/patch_emission_map\00", align 1
+@s_patch_file = private unnamed_addr constant [25 x i8] c"build/test_p6_patch.pbrt\00", align 1
+@s_patch_image = private unnamed_addr constant [24 x i8] c"build/test_p6_patch.pfm\00", align 1
+@s_patch_bytes = private unnamed_addr constant [60 x i8] c"PF\0A2 2\0A-1.0\0A\00\00@\C0\00\00@@\00\00@@\00\00\00\00\00\00\00\00\00\00@@\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\C0@\00\00\00\00", align 1
+@s_patch_lamp = private unnamed_addr constant [29 x i8] c"build/test_p6_patch_lamp.pfm\00", align 1
+@s_patch_white = private unnamed_addr constant [24 x i8] c"PF\0A1 1\0A-1.0\0A\00\00\80?\00\00\80?\00\00\80?", align 1
+@s_patch_scene = private unnamed_addr constant [572 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AWorldBegin\0AAttributeBegin\0AAreaLightSource \22diffuse\22 \22string filename\22 \22test_p6_patch_lamp.pfm\22\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0 2 0 0 0 2 0 2 2 0 4 0 0 6 2 0] \22integer indices\22 [0 1 2 3 1 4 3 5] \22string emissionfilename\22 \22test_p6_patch.pfm\22\0ATranslate 10 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0 2 0 0 0 2 0 2 2 0] \22point2 uv\22 [0 0 2 0 0 2 2 2] \22string emissionfilename\22 \22never_open.pfm\22\0ATranslate 10 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0 2 0 0 0 2 0 2 2 0] \22string emissionfilename\22 \22\22\0AAttributeEnd\0A\00", align 1
+@s_patch_missing = private unnamed_addr constant [181 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AWorldBegin\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0 2 0 0 0 2 0 2 2 0] \22string emissionfilename\22 \22test_p6_missing_map.pfm\22\0A\00", align 1
+@s_patch_bad = private unnamed_addr constant [199 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AWorldBegin\0A  Shape \22bilinearmesh\22 \22point3 P\22 [0 0 0 2 0 0 0 2 0 2 2 0] \22point2 uv\22 [0 0 1 0] \22string emissionfilename\22 \22test_p6_patch.pfm\22\0A\00", align 1
+@s_patch_corrupt = private unnamed_addr constant [10 x i8] c"not a PFM\00", align 1
+
+; The square and trapezoid share a proposal but have different Jacobians.
+define internal void @check_patch_light(ptr %light, float %x, float %jac) nounwind {
+entry:
+  %les = alloca %struct.LightLeSample, align 32
+  %pp = alloca float, align 8
+  %pd = alloca float, align 8
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %drawn = call i32 @pbrt_light_sample_le(ptr %light, ptr null, %struct.Vec2f { float 0.5, float 0.75 }, %struct.Vec2f { float 0.5, float 0.5 }, float 0.0, <4 x float> %lams, ptr %les)
+  %valid = icmp ne i32 %drawn, 0
+  call void @p6_check(i1 %valid)
+  br i1 %valid, label %check, label %done
+check:
+  %pointp = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 1
+  %dirp = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 2
+  %normalp = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 3
+  %pospdfp = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 4
+  %dirpdfp = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 5
+  %uvp = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 9
+  %point = load %struct.Vec3f, ptr %pointp, align 4
+  %dir = load %struct.Vec3f, ptr %dirp, align 4
+  %normal = load %struct.Vec3f, ptr %normalp, align 4
+  %pospdf = load float, ptr %pospdfp, align 4
+  %dirpdf = load float, ptr %dirpdfp, align 4
+  %uv = load %struct.Vec2f, ptr %uvp, align 4
+  %u = extractvalue %struct.Vec2f %uv, 0
+  %v = extractvalue %struct.Vec2f %uv, 1
+  %px = extractvalue %struct.Vec3f %point, 0
+  %py = extractvalue %struct.Vec3f %point, 1
+  %right = fcmp oeq float %u, 0.75
+  %top = fcmp oeq float %v, 0.75
+  %x_ok = fcmp oeq float %px, %x
+  %y_ok = fcmp oeq float %py, 1.5
+  call void @p6_check(i1 %right)
+  call void @p6_check(i1 %top)
+  call void @p6_check(i1 %x_ok)
+  call void @p6_check(i1 %y_ok)
+  %expected = fdiv float 2.0, %jac
+  %sample_ok = fcmp oeq float %pospdf, %expected
+  call void @p6_check(i1 %sample_ok)
+  call void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %point, %struct.Vec3f %normal, %struct.Vec3f %dir, i32 1, ptr %pp, ptr %pd, %struct.Vec2f %uv)
+  %reverse_pos = load float, ptr %pp, align 4
+  %reverse_dir = load float, ptr %pd, align 4
+  %pos_ok = fcmp oeq float %reverse_pos, %expected
+  %dir_ok = fcmp oeq float %reverse_dir, %dirpdf
+  %positive = fcmp ogt float %reverse_dir, 0.0
+  call void @p6_check(i1 %pos_ok)
+  call void @p6_check(i1 %dir_ok)
+  call void @p6_check(i1 %positive)
+  %eye = call %struct.Vec3f @pbrt_vec3_make(float %x, float 1.5, float 2.0)
+  %ns = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %incident = call %struct.LightLiSample @pbrt_path_sample_li(ptr %light, ptr null, %struct.Vec3f %eye, %struct.Vec3f %ns, %struct.Vec2f { float 0.5, float 0.75 }, float 0.0, <4 x float> %lams)
+  %ix = extractvalue %struct.LightLiSample %incident, 3, 0
+  %iy = extractvalue %struct.LightLiSample %incident, 3, 1
+  %ipdf = extractvalue %struct.LightLiSample %incident, 2
+  %ix_ok = fcmp oeq float %ix, %x
+  %iy_ok = fcmp oeq float %iy, 1.5
+  %solid_angle = fmul float %expected, 4.0
+  %incident_ok = fcmp oeq float %ipdf, %solid_angle
+  %reverse = call float @pbrt_path_area_pdf(ptr %light, ptr null, i32 0, %struct.Vec3f %eye, %struct.Vec3f %ns, %struct.Vec3f %point, %struct.Vec3f %normal, %struct.Vec3f %ns, %struct.Vec2f %uv)
+  %reverse_ok = fcmp oeq float %reverse, %ipdf
+  call void @p6_check(i1 %ix_ok)
+  call void @p6_check(i1 %iy_ok)
+  call void @p6_check(i1 %incident_ok)
+  call void @p6_check(i1 %reverse_ok)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @t_p6_patch_map() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_patch_map)
+  %img = call i32 @pbrt_write_entire_file(ptr @s_patch_image, ptr @s_patch_bytes, i64 60)
+  %white = call i32 @pbrt_write_entire_file(ptr @s_patch_lamp, ptr @s_patch_white, i64 24)
+  %lamp_ok = icmp ne i32 %white, 0
+  call void @p6_check(i1 %lamp_ok)
+  %src = call i32 @test_write_scene(ptr @s_patch_file, ptr @s_patch_scene)
+  %written = icmp ne i32 %img, 0
+  %created = icmp ne i32 %src, 0
+  call void @p6_check(i1 %written)
+  call void @p6_check(i1 %created)
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @s_patch_file, ptr %sc)
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 30
+  %nl = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 19
+  %patches = load i32, ptr %np, align 4
+  %lights = load i32, ptr %nl, align 4
+  %n_ok = icmp eq i32 %patches, 4
+  %l_ok = icmp eq i32 %lights, 4
+  %status = icmp ne i32 %parsed, 0
+  %counts = and i1 %n_ok, %l_ok
+  %valid = and i1 %status, %counts
+  call void @p6_check(i1 %valid)
+  br i1 %valid, label %finalize, label %free
+finalize:
+  %built = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %built, 0
+  call void @p6_check(i1 %ready)
+  br i1 %ready, label %check, label %free
+check:
+  %shapesp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 29
+  %shapes = load ptr, ptr %shapesp, align 8
+  %facep = getelementptr %struct.PbrtShape, ptr %shapes, i32 0, i32 2
+  %face = load i32, ptr %facep, align 4
+  %default_face = icmp eq i32 %face, 0
+  call void @p6_check(i1 %default_face)
+  %bp0 = getelementptr %struct.PbrtShape, ptr %shapes, i32 0, i32 8
+  %data0 = load ptr, ptr %bp0, align 8
+  %dp0 = getelementptr %struct.BilinearPatchData, ptr %data0, i32 0, i32 14
+  %dist0 = load ptr, ptr %dp0, align 8
+  %bp1 = getelementptr %struct.PbrtShape, ptr %shapes, i32 1, i32 8
+  %data1 = load ptr, ptr %bp1, align 8
+  %dp1 = getelementptr %struct.BilinearPatchData, ptr %data1, i32 0, i32 14
+  %dist1 = load ptr, ptr %dp1, align 8
+  %bp2 = getelementptr %struct.PbrtShape, ptr %shapes, i32 2, i32 8
+  %data2 = load ptr, ptr %bp2, align 8
+  %dp2 = getelementptr %struct.BilinearPatchData, ptr %data2, i32 0, i32 14
+  %dist2 = load ptr, ptr %dp2, align 8
+  %bp3 = getelementptr %struct.PbrtShape, ptr %shapes, i32 3, i32 8
+  %data3 = load ptr, ptr %bp3, align 8
+  %dp3 = getelementptr %struct.BilinearPatchData, ptr %data3, i32 0, i32 14
+  %dist3 = load ptr, ptr %dp3, align 8
+  %mapped = icmp ne ptr %dist0, null
+  %shared = icmp eq ptr %dist0, %dist1
+  %uvp = getelementptr %struct.BilinearPatchData, ptr %data2, i32 0, i32 13
+  %uv = load i32, ptr %uvp, align 4
+  %custom = icmp eq i32 %uv, 1
+  %ignored = icmp eq ptr %dist2, null
+  %empty = icmp eq ptr %dist3, null
+  call void @p6_check(i1 %mapped)
+  call void @p6_check(i1 %shared)
+  call void @p6_check(i1 %custom)
+  call void @p6_check(i1 %ignored)
+  call void @p6_check(i1 %empty)
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 18
+  %first = load ptr, ptr %lp, align 8
+  %second = getelementptr %struct.PbrtLight, ptr %first, i32 1
+  %auxp = getelementptr %struct.PbrtLight, ptr %first, i32 0, i32 11
+  %aux = load ptr, ptr %auxp, align 8
+  %textured = icmp ne ptr %aux, null
+  call void @p6_check(i1 %textured)
+  br i1 %textured, label %lamp, label %free
+lamp:
+  %width = load i32, ptr %aux, align 4
+  %white_ok = icmp eq i32 %width, 1
+  call void @p6_check(i1 %white_ok)
+  %plain = getelementptr %struct.PbrtLight, ptr %first, i32 3
+  %ordinary = call float @pbrt_area_pdf(ptr %plain, %struct.Vec2f { float 0.25, float 0.75 })
+  %uniform = fcmp oeq float %ordinary, 0.25
+  call void @p6_check(i1 %uniform)
+  %dark = call float @pbrt_area_pdf(ptr %first, %struct.Vec2f { float 0.25, float 0.75 })
+  %lower = call float @pbrt_area_pdf(ptr %first, %struct.Vec2f { float 0.25, float 0.25 })
+  %dark_ok = fcmp oeq float %dark, 0.0
+  %lower_ok = fcmp oeq float %lower, 0.25
+  call void @p6_check(i1 %dark_ok)
+  call void @p6_check(i1 %lower_ok)
+  call void @check_patch_light(ptr %first, float 1.5, float 4.0)
+  call void @check_patch_light(ptr %second, float 4.625, float 7.0)
+  br label %free
+free:
+  call void @pbrt_scene_free(ptr %sc)
+  ; Missing files and corrupt maps with discarded short UV arrays must fail.
+  %absent = call i32 @test_write_scene(ptr @s_patch_file, ptr @s_patch_missing)
+  %absent_ok = icmp ne i32 %absent, 0
+  call void @p6_check(i1 %absent_ok)
+  call void @pbrt_scene_init(ptr %sc)
+  %read = call i32 @pbrt_parse_scene_file(ptr @s_patch_file, ptr %sc)
+  %missing = icmp eq i32 %read, 0
+  call void @p6_check(i1 %missing)
+  call void @pbrt_scene_free(ptr %sc)
+  %corrupt = call i32 @test_write_scene(ptr @s_patch_image, ptr @s_patch_corrupt)
+  %invalid = call i32 @test_write_scene(ptr @s_patch_file, ptr @s_patch_bad)
+  %corrupt_ok = icmp ne i32 %corrupt, 0
+  %invalid_ok = icmp ne i32 %invalid, 0
+  call void @p6_check(i1 %corrupt_ok)
+  call void @p6_check(i1 %invalid_ok)
+  call void @pbrt_scene_init(ptr %sc)
+  %failed = call i32 @pbrt_parse_scene_file(ptr @s_patch_file, ptr %sc)
+  %rejected = icmp eq i32 %failed, 0
+  call void @p6_check(i1 %rejected)
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
   ret void
 }

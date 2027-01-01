@@ -467,3 +467,147 @@ pub fn alias_sample(q: usize, aliases: usize, n: i32, u: f64, rem: usize) -> i32
     mem.store_f64(rem, v)
     return out
 }
+
+// Piecewise-constant sampling shared by patch geometry and image lights.
+pub fn safe_fptosi_clamped(v: f64, hi_i: i32) -> i32 {
+    let hi_f: f64 = hi_i as f64
+    let v0: f64 = if v >= 0.0 { v } else { 0.0 }
+    let iv: i32 = (if v0 <= hi_f { v0 } else { hi_f }) as i32
+    let iv1: i32 = if iv < 0 { 0 } else { iv }
+    return if iv1 > hi_i { hi_i } else { iv1 }
+}
+
+// Guide-accelerated branchless cmov inverse-CDF 1D sampler (matches v4o FindIntervalBranchlessRange)
+// Return the selected cell and the FP32 residual, which can round to 1.
+fn cdf_sample_1d_rem(cdf: usize, n: i32, guide: usize, u: f64, out_rem: usize) -> i32 {
+    var base: i32 = 0
+    var len_value: i32 = 0
+    if guide != 0 {
+        let b: i32 = safe_fptosi_clamped(u * 128.0, 127)
+        let b64: i64 = b as u32 as i64
+        let b1_64: i64 = b64 + 1
+        let lo16: i16 = mem.load_i16(guide + b64 as usize * 2)
+        let hi16: i16 = mem.load_i16(guide + b1_64 as usize * 2)
+        let lo_g: i32 = lo16 as u16 as i32
+        let len_g: i32 = (hi16 as u16 as i32 - lo_g) + 1
+        base = lo_g
+        len_value = len_g
+    } else {
+        base = 0
+        len_value = n
+    }
+    while len_value > 1 {
+        let half: i32 = (len_value as u32 >> 1 as u32) as i32
+        let mid: i32 = base + half
+        let mv: f64 = mem.load_f64(cdf + mid as u32 as i64 as usize * 8)
+        let base_n: i32 = if mv <= u { mid } else { base }
+        let len_n: i32 = len_value - half
+        base = base_n
+        len_value = len_n
+    }
+    let o64: i64 = base as u32 as i64
+    let o1_64: i64 = o64 + 1
+    let c0: f64 = mem.load_f64(cdf + o64 as usize * 8)
+    let c1: f64 = mem.load_f64(cdf + o1_64 as usize * 8)
+    let du: f64 = u - c0
+    let dcdf: f64 = c1 - c0
+    let dc_pos: bool = dcdf > 0.0
+    mem.store_f64(out_rem, if dc_pos { du / dcdf } else { du })
+    return base
+}
+
+// v4 returns (offset + du) / n on [0,1]. Do not move a rounded UV
+// back into its cell: Sample uses the offset, PDF and ImageLe use the UV.
+fn pc2d_cell_pos(idx: i32, rem: f64, n: i32) -> f64 {
+    return (idx as f64 + rem) / n as f64
+}
+
+// Keep the unnormalized FP32 weight alongside each RGB texel.
+pub fn pc2d_read_packed(packed: usize, cidx: i64) -> rec.F64x4 {
+    let fv32: rec.F64x4 = codec.read_f64x4(packed + cidx as usize * 32)
+    return fv32
+}
+
+// Both packed and plain maps retain v4's original per-cell weights.
+fn pc2d_weight(pc2: usize, idx: i64) -> f64 {
+    let packed: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_PACKED_PIX)
+    if packed != 0 {
+        let rgba: rec.F64x4 = pc2d_read_packed(packed, idx)
+        return rgba.w
+    }
+    let grid: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_WEIGHTS)
+    let v: f64 = mem.load_f64(grid + idx as usize * 8)
+    return v
+}
+
+pub fn pc2d_sample(pc2: usize, u: rec.Vec2f, out_pdf: usize) -> rec.Vec2f {
+    let rem_x_a: usize = mem.stack(8, 8)
+    let rem_y_a: usize = mem.stack(8, 8)
+    if pc2 != 0 {
+        let nu: i32 = mem.load_i32(pc2 + layout.PIECEWISE_CONSTANT2D_NU)
+        let nv: i32 = mem.load_i32(pc2 + layout.PIECEWISE_CONSTANT2D_NV)
+        let marg: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_MARG_PTR)
+        let cond: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_COND_PTR)
+        let m_n: bool = marg == 0
+        if !(m_n || (cond == 0)) {
+            let nu64: i64 = nu as i64
+            let mguide: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_MARG_GUIDE)
+            let cguide: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_COND_GUIDE)
+            let v_idx_c: i32 = cdf_sample_1d_rem(marg, nv, mguide, u.y, rem_y_a)
+            let v64_c: i64 = v_idx_c as i64
+            let has_cg: bool = cguide != 0
+            let row_guide: usize = if has_cg { cguide + (v64_c * 129) as usize * 2 } else { 0 }
+            let u_idx_c: i32 = cdf_sample_1d_rem(cond + (v64_c * (nu64 + 1)) as usize * 8, nu, row_guide, u.x, rem_x_a)
+            let rx_c: f64 = mem.load_f64(rem_x_a)
+            let ry_c: f64 = mem.load_f64(rem_y_a)
+            let pos_x: f64 = pc2d_cell_pos(u_idx_c, rx_c, nu)
+            let pos_y: f64 = pc2d_cell_pos(v_idx_c, ry_c, nv)
+            if out_pdf != 0 {
+                let rows: usize = mem.load_usize(pc2 + layout.PIECEWISE_CONSTANT2D_ROW_INTEGRALS)
+                let row_int: f64 = mem.load_f64(rows + v64_c as usize * 8)
+                let integral: f64 = mem.load_f64(pc2 + layout.PIECEWISE_CONSTANT2D_INTEGRAL)
+                let row_pos: bool = row_int > 0.0
+                var pdf: f64 = 0.0
+                if row_pos && (integral > 0.0) {
+                    let weight: f64 = pc2d_weight(pc2, (v64_c * nu64) + u_idx_c as i64)
+                    let px: f64 = weight / row_int
+                    let prod: f64 = px * (row_int / integral)
+                    pdf = prod
+                } else {
+                    pdf = 0.0
+                }
+                mem.store_f64(out_pdf, pdf)
+            }
+            let r0: rec.Vec2f = rec.Vec2f { x: pos_x, y: 0.0 }
+            let r1: rec.Vec2f = vec.with_vec2f_1(r0, pos_y)
+            return r1
+        }
+    }
+    if out_pdf == 0 {
+        return rec.zero_vec2f()
+    }
+    mem.store_f64(out_pdf, 0.0)
+    return rec.zero_vec2f()
+}
+
+pub fn pc2d_pdf(pc2: usize, uv: rec.Vec2f) -> f64 {
+    if pc2 == 0 {
+        return 0.0
+    }
+    let f7: usize = pc2 + layout.PIECEWISE_CONSTANT2D_INTEGRAL
+    let nu: i32 = mem.load_i32(pc2 + layout.PIECEWISE_CONSTANT2D_NU)
+    let nv: i32 = mem.load_i32(pc2 + layout.PIECEWISE_CONSTANT2D_NV)
+    let nx: bool = nu > 0
+    if !(nx && (nv > 0)) {
+        return 0.0
+    }
+    let uf: f64 = uv.x * nu as f64
+    let vf: f64 = uv.y * nv as f64
+    let num1: i32 = nu - 1
+    let nvm1: i32 = nv - 1
+    let iu: i32 = safe_fptosi_clamped(uf, num1)
+    let iv: i32 = safe_fptosi_clamped(vf, nvm1)
+    let weight: f64 = pc2d_weight(pc2, (iv as i64 * nu as i64) + iu as i64)
+    let integral: f64 = mem.load_f64(f7)
+    return weight / integral
+}

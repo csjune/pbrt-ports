@@ -139,7 +139,7 @@ FAST_TEST_BINS := $(BUILD)/c_test $(BUILD)/test_codec_img $(BUILD)/test_codec_ge
                   $(BUILD)/test_core_optics $(BUILD)/test_tex_film \
                   $(BUILD)/test_geo_bvh $(BUILD)/test_media_lights \
                   $(BUILD)/test_parser $(BUILD)/test_material \
-                  $(BUILD)/test_imgtool
+                  $(BUILD)/test_imgtool $(BUILD)/test_cli
 
 INT_TEST_BINS  := $(BUILD)/test_scene $(BUILD)/test_path $(BUILD)/test_bdpt \
                   $(BUILD)/test_sppm $(BUILD)/test_wavefront $(BUILD)/test_function
@@ -308,6 +308,9 @@ $(BUILD)/test_material: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(BU
 	$(LINK_BIN)
 
 $(BUILD)/test_scene: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OBJS) $(SCENE_OBJS) $(BUILD)/obj/tests/test_scene.o
+	$(LINK_BIN)
+
+$(BUILD)/test_cli: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OBJS) $(SCENE_OBJS) $(INT_OBJS) $(BUILD)/obj/tests/test_cli.o
 	$(LINK_BIN)
 
 $(BUILD)/test_imgtool: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(BUILD)/obj/core/spectrum.o $(BUILD)/obj/tests/test_imgtool.o

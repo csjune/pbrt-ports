@@ -57,6 +57,7 @@ TESTS = {
     'test_parser': SYS_SRCS + CODEC_SRCS + ['src/scene/lexer.c', 'src/scene/parser.c', 'tests/test_parser.c'],
     'test_material': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + ['src/scene/material.c', 'tests/test_material.c'],
     'test_scene': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + ['tests/test_scene.c'],
+    'test_cli': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + INT_SRCS + ['tests/test_cli.c'],
     'test_imgtool': SYS_SRCS + DATA_SRCS + CODEC_SRCS + ['src/core/spectrum.c', 'tests/test_imgtool.c'],
     'test_path': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + ['src/integrators/path.c', 'tests/test_path.c'],
     'test_bdpt': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + ['src/integrators/bdpt.c', 'tests/test_bdpt.c'],

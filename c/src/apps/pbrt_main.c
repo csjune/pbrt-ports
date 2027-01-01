@@ -87,7 +87,7 @@ static bool parse_csv_ints(const char *s, i32 *out, i32 expected) {
     for (i32 i = 0; i < expected; ++i) {
         const char *end = nullptr;
         i64 v = c_strtoll(p, &end, 10);
-        if (!end || end == p) return false;
+        if (!end || end == p || v < INT32_MIN || v > INT32_MAX) return false;
         out[i] = (i32)v;
         p = end;
         if (i + 1 < expected) {
@@ -277,25 +277,19 @@ int c_main(int argc, char **argv) {
             opts.pixel_bounds = (Bounds2i){ { p[0], p[1] }, { p[0] + 1, p[1] + 1 } };
         } else if (match_flag(arg, "spp", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "spp", &val)) return 1;
-            const char *end = nullptr;
-            opts.spp_override = (i32)c_strtoll(val, &end, 10);
-            if (!end || *end != '\0' || opts.spp_override <= 0) {
+            if (!parse_csv_ints(val, &opts.spp_override, 1) || opts.spp_override <= 0) {
                 pbrt_usage("invalid --spp value");
                 return 1;
             }
         } else if (match_flag(arg, "nthreads", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "nthreads", &val)) return 1;
-            const char *end = nullptr;
-            opts.n_threads = (i32)c_strtoll(val, &end, 10);
-            if (!end || *end != '\0') {
+            if (!parse_csv_ints(val, &opts.n_threads, 1)) {
                 pbrt_usage("invalid --nthreads value");
                 return 1;
             }
         } else if (match_flag(arg, "seed", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "seed", &val)) return 1;
-            const char *end = nullptr;
-            opts.seed = (i32)c_strtoll(val, &end, 10);
-            if (!end || *end != '\0') {
+            if (!parse_csv_ints(val, &opts.seed, 1)) {
                 pbrt_usage("invalid --seed value");
                 return 1;
             }

@@ -62,6 +62,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("../data/rgbspectrum/rgbspectrum_aces2065_1.bin"),
     });
 
+    const test_step = b.step("test", "Run all pbrt-zig unit tests");
     const apps = [_]struct { name: []const u8, root: []const u8 }{
         .{ .name = "pbrt", .root = "src/apps/pbrt_main.zig" },
         .{ .name = "imgtool", .root = "src/apps/imgtool_main.zig" },
@@ -87,6 +88,10 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "pbrt", .module = pbrt_mod },
             },
         });
+        if (std.mem.eql(u8, app.name, "pbrt")) {
+            const cli_tests = b.addTest(.{ .root_module = exe_mod });
+            test_step.dependOn(&b.addRunArtifact(cli_tests).step);
+        }
         const exe = b.addExecutable(.{
             .name = app.name,
             .root_module = exe_mod,
@@ -102,6 +107,5 @@ pub fn build(b: *std.Build) void {
         .root_module = pbrt_mod,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
-    const test_step = b.step("test", "Run all pbrt-zig unit tests");
     test_step.dependOn(&run_unit_tests.step);
 }

@@ -545,3 +545,62 @@ pub fn main(init: std.process.Init) !u8 {
 
     return 0;
 }
+
+test "normalized inline flags keep the original case, separators and equals signs in values" {
+    const t = std.testing;
+    var eq: ?[]const u8 = null;
+    try t.expect(!matchFlag("-N_Threads=4", "nthread", &eq));
+    try t.expect(!matchFlag("N_Threads=4", "nthreads", &eq));
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "-N_Threads=4", "nthreads", "4" },
+        .{ "--RenderCoordSys=Camera-World_A", "render-coord-sys", "Camera-World_A" },
+        .{ "--out_file=Photo-A_B=2.exr", "outfile", "Photo-A_B=2.exr" },
+        .{ "--out-file==raw.exr", "outfile", "=raw.exr" },
+        .{ "--outfile=", "outfile", "" },
+    };
+    for (cases) |case| {
+        eq = null;
+        try t.expect(matchFlag(case[0], case[1], &eq));
+        try t.expectEqualStrings(case[2], eq orelse return error.TestUnexpectedResult);
+    }
+    try t.expect(matchNormalized("Tr_U-e", "true", null));
+    try t.expect(matchNormalized("fa_LSe", "false", null));
+    try t.expect(!matchNormalized("true=0", "true", null));
+    try t.expect(!matchNormalized("TRU", "true", null));
+}
+
+test "option value cursor advances once for separate values and stays put on missing values" {
+    const t = std.testing;
+    const args = [_][]const u8{ "pbrt", "--out_file", "A-b=2.exr", "--seed" };
+    var idx: usize = 1;
+    var eq: ?[]const u8 = "stale";
+    try t.expect(matchFlag(args[idx], "outfile", &eq) and eq == null);
+    try t.expectEqualStrings(args[2], consumeValue(&args, &idx, eq, "outfile") orelse return error.TestUnexpectedResult);
+    try t.expectEqual(@as(usize, 2), idx);
+    idx = 3;
+    try t.expectEqualStrings("42", consumeValue(&args, &idx, "42", "seed") orelse return error.TestUnexpectedResult);
+    try t.expectEqual(@as(usize, 3), idx);
+    try t.expect(consumeValue(&args, &idx, null, "seed") == null);
+    try t.expectEqual(@as(usize, 3), idx);
+}
+
+test "pixel and crop lists accept signed limits and hex floats and require exactly the requested count" {
+    const t = std.testing;
+    var pixels: [4]i32 = undefined;
+    var window: [4]Float = undefined;
+    try t.expect(parseCsvInts("-2147483648,2147483647,+7,0009", &pixels));
+    try t.expectEqualSlices(i32, &.{ std.math.minInt(i32), std.math.maxInt(i32), 7, 9 }, &pixels);
+    try t.expect(parseCsvFloats("0,0x1.8p-1,2.5e-1,1", &window));
+    try t.expectEqualSlices(Float, &.{ 0, 0.75, 0.25, 1 }, &window);
+    for ([_][]const u8{ "", "1", ",1", "1,", "1,,2", "1,2,", "1,2,3", "1,2x", "1,-" }) |s| {
+        try t.expect(!parseCsvInts(s, pixels[0..2]));
+        try t.expect(!parseCsvFloats(s, window[0..2]));
+    }
+    try t.expect(!parseCsvFloats("1,1e9999", window[0..2]));
+    try t.expect(!parseCsvFloats("0x1p-9999,1", window[0..2]));
+    try t.expect(!parseCsvInts("2147483648,0", pixels[0..2]));
+    try t.expect(!parseCsvInts("0,-2147483649", pixels[0..2]));
+    try t.expect(!parseCsvInts("4294967297,0", pixels[0..2]));
+    try t.expect(!parseCsvInts("0,888888888888888888888888", pixels[0..2]));
+    try t.expect(!parseCsvInts("0,1,-888888888888888888888888,2", &pixels));
+}

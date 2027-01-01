@@ -267,6 +267,11 @@ static void test_png_synthetic_and_encodings(void) {
     EXPECT_NEAR_F32(img.pixels_f32[12 + 0], 0.2158605f, 1e-5f);
     EXPECT_NEAR_F32(img.pixels_f32[12 + 3], 64.0f / 255.0f, 1e-6f);
     c_image_free(&img);
+    const u8 rgba[] = { 255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 128, 128, 128, 64 };
+    EXPECT_TRUE(c_png_read_mem_u8(png, plen, CIMG_ENC_SRGB, 0, &img));
+    EXPECT_TRUE(img.n_channels == 4 && img.texture_only_alpha && img.pixels_u8 &&
+                !memcmp(img.pixels_u8, rgba, sizeof(rgba)));
+    c_image_free(&img);
     sys_free(png);
 
     // D. 1-bit Gray (ct=0): 8 pixels 10101100
@@ -384,6 +389,28 @@ static void test_png_synthetic_and_encodings(void) {
     c_image_free(&img2);
     c_image_free(&img);
     sys_free(png);
+}
+
+static void test_png_compact_adam7_transparency(void) {
+    // A 3x3 image skips two Adam7 passes. Each two-bit gray sample is
+    // (x+y) mod 4. The second row of pass 6 uses Paeth with an upper pixel.
+    const u8 raw[] = { 0, 0x00, 0, 0x80, 0, 0x80, 0, 0x40, 4, 0x80, 0, 0x6c };
+    const u8 trns[] = { 0, 2 };
+    usize size = 0;
+    u8 *png = build_test_png(3, 3, 2, 0, 1, raw, sizeof(raw), nullptr, 0, trns, sizeof(trns), &size);
+    CImage img = {};
+    EXPECT_TRUE(png && c_png_read_mem_u8(png, size, CIMG_ENC_LINEAR, 0, &img));
+    sys_free(png);
+    EXPECT_TRUE(img.width == 3 && img.height == 3 && img.n_channels == 2);
+    EXPECT_TRUE(img.pixels_u8 && img.has_alpha && img.texture_only_alpha);
+    if (img.pixels_u8 && img.width == 3 && img.height == 3 && img.n_channels == 2) {
+        for (i32 i = 0; i < 9; ++i) {
+            i32 level = (i / 3 + i % 3) % 4;
+            EXPECT_EQ_I64(img.pixels_u8[2 * i], 85 * level);
+            EXPECT_EQ_I64(img.pixels_u8[2 * i + 1], level == 2 ? 0 : 255);
+        }
+    }
+    c_image_free(&img);
 }
 
 // ============================================================================
@@ -567,6 +594,23 @@ static void test_exr_dwa_idct_order(void) {
     }
 }
 
+static void test_exr_piz_16_bit_wavelet(void) {
+    // 18,000 distinct half words put the largest PIZ table index above 2^14.
+    CImage img = {};
+    EXPECT_TRUE(c_image_read("../cs/tests/Pbrt.Tests/Data/piz16.exr", CIMG_ENC_AUTO, 0, &img));
+    bool valid = img.width == 1024 && img.height == 32 && img.n_channels == 1 && img.pixels_f32;
+    EXPECT_TRUE(valid);
+    if (valid) {
+        i32 mismatches = 0;
+        for (i32 i = 0; i < 1024 * 32; ++i)
+            mismatches += img.pixels_f32[i] != half_to_f32((u16)(i % 18000));
+        EXPECT_EQ_I64(mismatches, 0);
+        EXPECT_EQ_I64(c_crc32(0, (const u8 *)img.pixels_f32, 1024 * 32 * sizeof(f32)),
+                      0xac20d95au);
+    }
+    c_image_free(&img);
+}
+
 static void test_exr_all_compressions_and_tiled(void) {
     const char *exr_dir = "../v4o/src/ext/openexr/src/test/OpenEXRTest";
     const char *ll_dir  = "../ll/tests/data";
@@ -615,6 +659,24 @@ static void test_exr_all_compressions_and_tiled(void) {
         EXPECT_NEAR_F64(avgs[1], tests[i].g, tests[i].tol);
         EXPECT_NEAR_F64(avgs[2], tests[i].b, tests[i].tol);
         EXPECT_NEAR_F64(avgs[3], tests[i].a, tests[i].tol);
+        if (c_streq(tests[i].name, "comp_piz.exr"))
+            EXPECT_EQ_I64(c_crc32(0, (const u8 *)img.pixels_f32, 587 * 675 * 4 * sizeof(f32)),
+                          0x3026f5e9u);
+        c_image_free(&img);
+    }
+
+    // Perceptually linear R and B, unmodified G, and partial blocks at both edges.
+    {
+        CImage img = {};
+        EXPECT_TRUE(c_image_read("../cs/tests/Pbrt.Tests/Data/b44-plinear.exr", CIMG_ENC_AUTO, 0, &img));
+        bool valid = img.width == 17 && img.height == 9 && img.n_channels == 3 && img.pixels_f32;
+        EXPECT_TRUE(valid);
+        if (valid) {
+            EXPECT_TRUE(img.pixels_f32[0] == 9.3515625f && img.pixels_f32[1] == 10.953125f);
+            EXPECT_TRUE(img.pixels_f32[17 * 9 * 3 - 1] == 72.125f);
+            EXPECT_EQ_I64(c_crc32(0, (const u8 *)img.pixels_f32, 17 * 9 * 3 * sizeof(f32)),
+                          0x271c0df5u);
+        }
         c_image_free(&img);
     }
 
@@ -1250,9 +1312,11 @@ int c_main(int argc, char **argv) {
     TEST_RUN(crc_adler);
     TEST_RUN(deflate_zlib_gzip);
     TEST_RUN(png_synthetic_and_encodings);
+    TEST_RUN(png_compact_adam7_transparency);
     TEST_RUN(png_real_scenes);
     TEST_RUN(pfm_qoi_tga_hdr);
     TEST_RUN(exr_dwa_idct_order);
+    TEST_RUN(exr_piz_16_bit_wavelet);
     TEST_RUN(exr_all_compressions_and_tiled);
     TEST_RUN(exr_real_scenes);
     TEST_RUN(ptex);

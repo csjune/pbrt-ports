@@ -504,6 +504,48 @@ static void test_extreme_surface_frames(void) {
     }
 }
 
+static void test_bilinear_area_density(void) {
+    // P(u,v) = ((2-v)u, v, 0). The Jacobian is 2-v and the area is 3/2.
+    Vec3f points[] = {{0, 0, 0}, {2, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+    Vec2f st[] = {{0, 0}, {1, 0}, {0, 1}, {0.5, 0.75}};
+    i32 indices[] = {0, 1, 2, 3};
+    PbrtBilinearPatchMesh mesh = {
+        .p = points, .uv = st, .indices = indices, .n_verts = 4, .n_patches = 1,
+    };
+    const Float eps = sizeof(Float) == 4 ? 2e-6f : 1e-12;
+    PbrtShapeSample s = pbrt_blp_sample(&mesh, 0, vec2(0.25, 0.5));
+    EXPECT_TRUE(s.valid && s.n.z == 1);
+    // Inverting the marginal CDF gives (4v - v^2) / 3 = 1/2.
+    EXPECT_NEAR_F64(s.p.y, 2 - c_sqrt(2.5), eps);
+    EXPECT_NEAR_F64(s.p.x, 0.25 * (2 - s.p.y), eps);
+    EXPECT_NEAR_F64(s.pdf, 2.0 / 3.0, eps);
+    EXPECT_NEAR_F64(pbrt_blp_pdf(&mesh, 0, s.uv), 2.0 / 3.0, eps);
+
+    // Only the right half emits. Its nonlinear texture coordinates can
+    // still land in the left half, so evaluating the PDF must invert them.
+    Float weights[] = {0, 1};
+    PiecewiseConstant2D dist;
+    pbrt_pc2d_init(&dist, weights, 2, 1, bounds2f_make(vec2(0, 0), vec2(1, 1)));
+    mesh.image_dist = &dist;
+    mesh.reverse_orientation = true;
+    s = pbrt_blp_sample(&mesh, 0, vec2(0.25, 0.75));
+    EXPECT_TRUE(s.valid && s.n.z == -1);
+    EXPECT_NEAR_F64(s.p.x, 0.78125, eps);
+    EXPECT_NEAR_F64(s.p.y, 0.75, eps);
+    EXPECT_NEAR_F64(s.uv.x, 0.390625, eps);
+    EXPECT_NEAR_F64(s.uv.y, 0.6328125, eps);
+    EXPECT_NEAR_F64(s.pdf, 2.0 / 1.25, eps);
+    EXPECT_NEAR_F64(pbrt_blp_pdf(&mesh, 0, s.uv), 2.0 / 1.25, eps);
+    EXPECT_TRUE(pbrt_blp_pdf(&mesh, 0, vec2(0.125, 0)) == 0);
+    pbrt_pc2d_destroy(&dist);
+
+    mesh.image_dist = nullptr;
+    points[2] = points[0];
+    points[3] = points[1];
+    EXPECT_TRUE(!pbrt_blp_sample(&mesh, 0, vec2(0.5, 0.5)).valid);
+    EXPECT_TRUE(pbrt_blp_pdf(&mesh, 0, vec2(0, 0)) == 0);
+}
+
 static void test_bilinear_shadow_scale(void) {
     const i32 limit = sizeof(Float) == 4 ? 80 : 560;
     const Float scales[] = {cf_ldexp(1, -limit), 1, 512, 1024, cf_ldexp(1, limit)};
@@ -2825,6 +2867,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(triangle_collapsed_uv_normal_derivatives);
     TEST_RUN(triangle_watertight_and_sampling);
     TEST_RUN(analytic_shapes_and_blp);
+    TEST_RUN(bilinear_area_density);
     TEST_RUN(bilinear_shadow_scale);
     TEST_RUN(oblique_instance_rays);
     TEST_RUN(projected_triangle_scales);

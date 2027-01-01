@@ -2223,6 +2223,88 @@ pub const Sampler = struct {
     }
 };
 
+test "sampling laws for linear and bilinear inverses and MIS weights" {
+    const t = std.testing;
+    const tol: Float = if (Float == f64) 1e-13 else 1e-6;
+    // Rising and falling triangles have CDFs x^2 and 1 - (1 - x)^2.
+    try t.expect(linearPdf(0.25, 0, 4) == 0.5);
+    try t.expect(invertLinearSample(0.25, 0, 4) == 0.0625);
+    try t.expect(invertLinearSample(0.25, 4, 0) == 0.4375);
+    try t.expect(sampleLinear(0.4375, 4, 0) == 0.25);
+
+    // For p(x,y) = x + 2y - 2xy, p(y) = 1/2 + y and p(x | y=3/4) = (6 - 2x)/5.
+    const weights = [4]Float{ 0, 2, 4, 2 };
+    const p = Vec2.init(0.5, 0.75);
+    const u = invertBilinearSample(p, weights);
+    try t.expectApproxEqAbs(@as(Float, 11.0 / 20.0), u.x, tol);
+    try t.expect(u.y == 21.0 / 32.0);
+    try t.expect(bilinearPdf(p, weights) == 1.25);
+    const sampled = sampleBilinear(Vec2.init(0.55, 0.65625), weights);
+    try t.expectApproxEqAbs(@as(Float, 0.5), sampled.x, tol);
+    try t.expectApproxEqAbs(@as(Float, 0.75), sampled.y, tol);
+
+    // The two sampling strategies have effective densities 3/2 and 1/2.
+    try t.expect(balanceHeuristic(3, 0.5, 2, 0.25) == 0.75);
+    try t.expectApproxEqAbs(@as(Float, 0.9), powerHeuristic(3, 0.5, 2, 0.25), tol);
+    try t.expect(balanceHeuristic(1, 0, 2, 0.25) == 0);
+}
+
+test "sampling laws for exponential and trimmed logistic distributions" {
+    const t = std.testing;
+    const tol: Float = if (Float == f64) 1e-13 else 1e-6;
+    const ln2: Float = 0.6931471805599453094;
+    try t.expectApproxEqAbs(ln2, sampleExponential(0.75, 2), tol);
+    try t.expectApproxEqAbs(@as(Float, 0.5), exponentialPdf(ln2, 2), tol);
+
+    // At scale 2, F(2 log 3) = 3/4. The interval [0, 2 log 3] has mass 1/4.
+    const hi: Float = 2.197224577336219383;
+    try t.expectApproxEqAbs(hi, sampleLogistic(0.75, 2), tol);
+    try t.expectApproxEqAbs(@as(Float, 0.25), invertLogisticSample(-hi, 2), tol);
+    try t.expectApproxEqAbs(@as(Float, 3.0 / 32.0), logisticPdf(-hi, 2), tol);
+    try t.expectApproxEqAbs(@as(Float, 3.0 / 8.0), trimmedLogisticPdf(hi, 2, 0, hi), tol);
+    try t.expect(trimmedLogisticPdf(-1, 2, 0, hi) == 0);
+    // The conditional median is F^-1(5/8) = 2 log(5/3).
+    try t.expectApproxEqAbs(@as(Float, 1.02165124753198137), sampleTrimmedLogistic(0.5, 2, 0, hi), tol);
+}
+
+test "sampling laws for the integrated Catmull-Rom spline" {
+    const t = std.testing;
+    const nodes = [_]Float{ 0, 1, 2, 3 };
+    const values = [_]Float{ 0, 2, 2, 0 };
+    // The middle segment is 2 + t - t^2. At t=1/4 the cumulative area
+    // is 103/64, including the first segment's 13/12. Total area is 13/3.
+    const cdf = [_]Float{ 0, 13.0 / 12.0, 3.25, 13.0 / 3.0 };
+    var value: Float = 0;
+    var pdf: Float = 0;
+    const x = sampleCatmullRom(&nodes, &values, &cdf, 309.0 / 832.0, &value, &pdf);
+    try t.expectApproxEqAbs(@as(Float, 1.25), x, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 35.0 / 16.0), value, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 105.0 / 208.0), pdf, 1e-6);
+    try t.expect(sampleCatmullRom(&nodes, &values, &cdf, 0, null, null) == 0);
+    try t.expect(sampleCatmullRom(&nodes, &values, &cdf, 1, null, null) == 3);
+}
+
+test "sampling laws at piecewise constant density boundaries" {
+    const t = std.testing;
+    // Four bins of width 2 have masses 2, 0, 6 and 8 before normalization.
+    var d = try PiecewiseConstant1D.init(t.allocator, &.{ -1, 0, 3, 4 }, -2, 6);
+    defer d.deinit(t.allocator);
+    try t.expect(d.pdf(-2) == 0.0625);
+    try t.expect(d.pdf(0) == 0);
+    try t.expect(d.pdf(2) == 0.1875);
+    try t.expect(d.pdf(6) == 0.25);
+    try t.expect(d.pdf(7) == 0);
+    var pdf: Float = 0;
+    var bin: usize = 0;
+    try t.expect(d.sample(0.125, &pdf, &bin) == 2);
+    try t.expect(bin == 2 and pdf == 0.1875);
+    try t.expect(d.invert(1) == 0.125);
+
+    var empty = try PiecewiseConstant1D.init(t.allocator, &.{ 0, 0 }, -2, 6);
+    defer empty.deinit(t.allocator);
+    try t.expect(empty.pdf(1) == 0);
+}
+
 test "PMJ02BN blue noise is decoded in binary32 for both precisions" {
     try std.testing.expect(blueNoise(0, Point2i.init(0, 0)) == 0x1.a5f1a6p-1);
     try std.testing.expect(blueNoise(48, Point2i.init(128, 129)) == 0x1.886188p-2);

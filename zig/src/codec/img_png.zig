@@ -1358,6 +1358,33 @@ test "png in-memory round-trip RGBA f32 and compact u8" {
     }
 }
 
+test "png compact Adam7 restores packed gray values and compares transparency before expansion" {
+    const t = std.testing;
+    // The 3x3 grid skips passes 2 and 3. Gray = (x+y) mod 4, including
+    // a Paeth row following a padded two-bit sample in pass 6.
+    const raw = [_]u8{ 0, 0x00, 0, 0x80, 0, 0x80, 0, 0x40, 4, 0x80, 0, 0x6c };
+    const compressed = try deflate.zlibCompress(t.allocator, &raw, 6);
+    defer t.allocator.free(compressed);
+    var png: [256]u8 = undefined;
+    @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
+    var n: usize = 8;
+    n += appendChunk(png[n..], "IHDR", &.{ 0, 0, 0, 3, 0, 0, 0, 3, 2, 0, 0, 0, 1 });
+    n += appendChunk(png[n..], "tRNS", &.{ 0, 2 });
+    n += appendChunk(png[n..], "IDAT", compressed);
+    n += appendChunk(png[n..], "IEND", &.{});
+    var image = try readMemU8(t.allocator, png[0..n], .linear, 1);
+    defer image.deinit(t.allocator);
+    try t.expect(image.has_alpha and image.texture_only_alpha);
+    try t.expectEqual(2, image.n_channels);
+    const pixels = image.pixels_u8.?;
+    try t.expectEqual(18, pixels.len);
+    for (0..9) |i| {
+        const level: u8 = @intCast((i / 3 + i % 3) % 4);
+        try t.expectEqual(level * 85, pixels[2 * i]);
+        try t.expectEqual(@as(u8, if (level == 2) 0 else 255), pixels[2 * i + 1]);
+    }
+}
+
 test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     const alloc = std.testing.allocator;
     // Test unfilter row & unfilter row into across all 5 PNG filter types for RGB (bpp=3) and RGBA (bpp=4)
@@ -1425,6 +1452,10 @@ test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     try std.testing.expectEqual(@as(f32, 1.0), pal_img.pixels_f32.?[3]);
     try std.testing.expectEqual(@as(f32, 1.0), pal_img.pixels_f32.?[5]);
     try std.testing.expectApproxEqAbs(@as(f32, 128.0 / 255.0), pal_img.pixels_f32.?[7], 1e-6);
+    var compact = try readMemU8(alloc, png_buf.items, .srgb, 2.2);
+    defer compact.deinit(alloc);
+    try std.testing.expect(compact.texture_only_alpha);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255, 0, 255, 0, 128 }, compact.pixels_u8.?);
 
     // Reuse the signature for a 1x1 RGB16 image. Only the texture decoder
     // rounds to the Half source format before resampling.

@@ -5157,6 +5157,42 @@ test "wide gamut to sRGB matrix coefficients follow v4 ordered FMAs" {
     try std.testing.expectEqualSlices(Float, &expected, &actual);
 }
 
+test "film output preserves HDR in PFM and explicit float EXR, and clips only for smaller output formats" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const cfg = FilmConfig.default(1, 1);
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    film.pixels_in_output_space = true;
+    const values = [_]f32{ 131072, 1, 0 };
+    for (values, 0..) |v, j| film.rgb_pixels[0].rgb_sum[j].store(types.f64ToU64(v), .monotonic);
+    film.rgb_pixels[0].weight_sum.store(types.f64ToU64(1), .monotonic);
+
+    const Case = struct { name: []const u8, fmt: codec.PixelFmt, red: f32, force_float: bool = false };
+    for ([_]Case{
+        .{ .name = "default.exr", .fmt = .half, .red = 65504 },
+        .{ .name = "default.pfm", .fmt = .float, .red = 131072 },
+        .{ .name = "sppm.exr", .fmt = .float, .red = 131072, .force_float = true },
+        .{ .name = "preview.png", .fmt = .u8, .red = 1 },
+        .{ .name = "preview.qoi", .fmt = .u8, .red = 1 },
+    }) |c| {
+        const path = try std.fs.path.join(t.allocator, &.{ dir, c.name });
+        defer t.allocator.free(path);
+        if (c.force_float) try film.writeFloatRgb(t.allocator, path, 1) else try film.writeImage(t.allocator, path, 1);
+        var img = try codec.readImage(t.allocator, path, .linear, 0);
+        defer img.deinit(t.allocator);
+        try t.expectEqual(c.fmt, img.fmt);
+        try t.expectEqualSlices(f32, &.{ c.red, 1, 0 }, img.pixels_f32.?[0..3]);
+    }
+    try t.expectEqual(Vec3.init(131072, 1, 0), film.getPixelRgb(.{}, 1));
+    try t.expectError(FilmError.EmptyImage, film.writeImage(t.allocator, "", 1));
+    try t.expectError(FilmError.EmptyImage, film.writeFloatRgb(t.allocator, "", 1));
+}
+
 test "non-EXR film writes convert the stored ACES float image to linear sRGB" {
     const t = std.testing;
     const box = Filter.initBox(Vec2.init(0.5, 0.5));
@@ -5472,6 +5508,36 @@ test "Crop support tracks moving cameras throughout the shutter interval" {
         try t.expect(cam.generateRay(s, null, &ray) == 1);
         try checkCameraRejection(cam, ray);
         try t.expect(cam.sampleWi(ray.at(5), .{}, ray.time, s.p_lens) == null);
+    }
+}
+
+test "film aperture masks preserve energy, polygon orientation and Gaussian falloff" {
+    const t = std.testing;
+    try t.expect(!builtinAperture("star.exr"));
+    for ([_][]const u8{ "square", "gaussian", "pentagon", "star" }) |name| {
+        try t.expect(builtinAperture(name));
+        var camera = Camera{};
+        defer camera.deinit(t.allocator);
+        try camera.loadAperture(t.allocator, name);
+        try t.expectEqual(256, camera.mask_width);
+        try t.expectEqual(256, camera.mask_height);
+        const mask = camera.aperture_mask;
+        var sum: f64 = 0;
+        for (mask) |value| sum += value;
+        try t.expectApproxEqAbs(@as(f64, std.math.pi / 4.0), sum / @as(f64, @floatFromInt(mask.len)), 2e-5);
+        const center = camera.realisticStopTransmission(.{}, 1);
+        try t.expect(center > 0 and camera.realisticStopTransmission(Vec3.init(1, 1, 0), 1) == 0);
+        if (std.mem.eql(u8, name, "pentagon")) {
+            // The top tip reaches y=0.8. The flat base ends above -0.7.
+            try t.expect(mask[38 * 256 + 127] > 0 and mask[217 * 256 + 127] == 0);
+            try t.expect(camera.mask_radius > 0.8 and camera.mask_radius < 0.82);
+        } else if (std.mem.eql(u8, name, "gaussian")) {
+            const mid = camera.realisticStopTransmission(Vec3.init(0.5, 0, 0), 1);
+            try t.expect(0 < mid and mid < center);
+        } else if (std.mem.eql(u8, name, "star")) {
+            try t.expect(camera.realisticStopTransmission(Vec3.init(-0.8, 0, 0), 1) > 0);
+            try t.expect(camera.realisticStopTransmission(Vec3.init(0.8, 0, 0), 1) == 0);
+        }
     }
 }
 

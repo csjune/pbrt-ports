@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "codec/codec.h"
 #include "integrators/function.h"
 #include "scene/number.h"
+#include "sys/syscall.h"
 #include "sys/test_harness.h"
 
 static void test_six_functions(void) {
@@ -101,6 +103,66 @@ static void test_function_config(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_function_reports_and_previews(void) {
+    // For the step function a single sample has squared error 1. Each
+    // balanced pair, or a complete 2x2 grid, has exactly zero error.
+    const struct {
+        PbrtSamplerKind kind;
+        PbrtRandomizeStrategy randomize;
+        i32 spp;
+        const char *rows;
+        const char *preview_ext;
+        f32 bright;
+    } cases[] = {
+        { PBRT_SAMPLER_HALTON, PBRT_RAND_NONE, 6, "1 1\n6 0\n", "pfm", 2 },
+        { PBRT_SAMPLER_HALTON, PBRT_RAND_PERMUTE_DIGITS, 6, "1 1\n6 0\n", "png", 1 },
+        { PBRT_SAMPLER_HALTON, PBRT_RAND_OWEN, 6, "1 1\n6 0\n", nullptr, 0 },
+        { PBRT_SAMPLER_PADDED_SOBOL, PBRT_RAND_FAST_OWEN, 8, "1 1\n2 0\n4 0\n8 0\n", nullptr, 0 },
+        { PBRT_SAMPLER_STRATIFIED, PBRT_RAND_NONE, 4, "1 1\n4 0\n", nullptr, 0 },
+    };
+    test_ensure_tmp_dir();
+    char report[128], preview[128];
+    u64 tid = sys_current_tid();
+    c_snprintf(report, sizeof(report), "build/test_tmp/step-%llu.txt", tid);
+    PbrtScene scene = {};
+    scene.film.pixel_bounds = (Bounds2i){ pt2i(3, 7), pt2i(7, 9) };
+    scene.integrator.function_kind = PBRT_FUNCTION_STEP;
+    scene.integrator.function_skip_bad = true;
+    scene.integrator.function_output = report;
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        scene.sampler.kind = cases[i].kind;
+        scene.sampler.randomize = cases[i].randomize;
+        scene.sampler.spp = cases[i].spp;
+        if (cases[i].preview_ext)
+            c_snprintf(preview, sizeof(preview), "build/test_tmp/step-%llu.%s", tid, cases[i].preview_ext);
+        scene.integrator.function_image = cases[i].preview_ext ? preview : nullptr;
+        EXPECT_TRUE(pbrt_integrate_function(&scene));
+        usize len = 0;
+        u8 *text = sys_read_entire_file(report, &len);
+        EXPECT_TRUE(text && len == strlen(cases[i].rows) && !memcmp(text, cases[i].rows, len));
+        sys_free(text);
+        sys_unlink(report);
+        if (!cases[i].preview_ext) continue;
+        CImage image = {};
+        EXPECT_TRUE(c_image_read(preview, CIMG_ENC_AUTO, 0, &image));
+        bool valid = image.width == 4 && image.height == 2 && image.n_channels == 1 && image.pixels_f32;
+        EXPECT_TRUE(valid);
+        if (valid) {
+            // The HDR preview retains 2, while the PNG clamps it to 1.
+            for (int k = 0; k < 8; ++k)
+                EXPECT_TRUE(image.pixels_f32[k] == (k % 4 < 2 ? cases[i].bright : 0));
+        }
+        c_image_free(&image);
+        sys_unlink(preview);
+    }
+    scene.sampler.spp = 0;
+    EXPECT_TRUE(!pbrt_integrate_function(&scene));
+    scene.sampler.spp = 1;
+    scene.film.pixel_bounds.pmax.x = scene.film.pixel_bounds.pmin.x;
+    EXPECT_TRUE(!pbrt_integrate_function(&scene));
+    EXPECT_TRUE(!sys_file_exists(report));
+}
+
 static void test_function_diagnostics(void) {
     const char *cases[] = {
         FILM "  Integrator \"function\" \"string function\" \"oops\"\nWorldBegin\n",
@@ -121,10 +183,13 @@ static void test_function_diagnostics(void) {
 
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
+    sys_parallel_init(1);
     TEST_RUN(six_functions);
     TEST_RUN(sampling_schedule);
     TEST_RUN(measurement_and_decimal);
     TEST_RUN(function_config);
+    TEST_RUN(function_reports_and_previews);
     TEST_RUN(function_diagnostics);
+    sys_parallel_cleanup();
     return g_test_failed == 0 ? 0 : 1;
 }

@@ -2906,6 +2906,33 @@ test "EXR DWAB restores constant and high dynamic range luminance blocks" {
     try std.testing.expectEqual(@as(u32, 0x595554d7), deflate.crc32(0, std.mem.sliceAsBytes(pixels)));
 }
 
+test "EXR PIZ restores color and alpha across wavelet levels and the final short block" {
+    var image = try readTestExr("../ll/tests/data/comp_piz.exr", 587, 675, 4);
+    defer image.deinit(std.testing.allocator);
+    const pixels = image.pixels_f32.?;
+    try std.testing.expectEqualSlices(f32, &.{ 0.0650634765625, 0.036895751953125, 0.03369140625, 1 }, pixels[0..4]);
+    try std.testing.expectEqualSlices(f32, &.{ 0.02734375, 0.01479339599609375, 0.0101165771484375, 1 }, pixels[pixels.len - 4 ..]);
+    try std.testing.expectEqual(@as(u32, 0x3026f5e9), deflate.crc32(0, std.mem.sliceAsBytes(pixels)));
+}
+
+test "EXR PIZ uses 16-bit wavelets for a table with 18000 distinct half words" {
+    var image = try readTestExr("../cs/tests/Pbrt.Tests/Data/piz16.exr", 1024, 32, 1);
+    defer image.deinit(std.testing.allocator);
+    for (image.pixels_f32.?, 0..) |pixel, i| {
+        const expected: f16 = @bitCast(@as(u16, @intCast(i % 18000)));
+        try std.testing.expectEqual(@as(f32, expected), pixel);
+    }
+}
+
+test "EXR B44 applies perceptual linearization per channel and clips edge blocks" {
+    var image = try readTestExr("../cs/tests/Pbrt.Tests/Data/b44-plinear.exr", 17, 9, 3);
+    defer image.deinit(std.testing.allocator);
+    const pixels = image.pixels_f32.?;
+    try std.testing.expectEqualSlices(f32, &.{ 9.3515625, 10.953125, 4.51171875 }, pixels[0..3]);
+    try std.testing.expectEqual(@as(f32, 72.125), pixels[pixels.len - 1]);
+    try std.testing.expectEqual(@as(u32, 0x271c0df5), deflate.crc32(0, std.mem.sliceAsBytes(pixels)));
+}
+
 test "EXR float and half ZIP round-trip with metadata and chromaticities" {
     const t = std.testing;
     const alloc = t.allocator;

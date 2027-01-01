@@ -2707,6 +2707,25 @@ test "HairBxDF remaps the residual lobe as in v4" {
     try t.expectEqual(hair.f(wo, bs.wi, .radiance)[0], bs.f[0]);
 }
 
+test "MeasuredBxDFData file clamps and interpolates wavelengths at normal incidence" {
+    const t = std.testing;
+    try t.expectError(error.FileNotFound, MeasuredBxDFData.loadFile(t.allocator, "../ll/tests/data/missing-measured.bsdf"));
+    try t.expectError(error.InvalidHeader, MeasuredBxDFData.loadFile(t.allocator, "../ll/tests/data/invalid.exr"));
+    var data = try MeasuredBxDFData.loadFile(t.allocator, "../ll/tests/data/measured.bsdf");
+    defer data.deinit(t.allocator);
+
+    // Lower clamp, first knot, midpoint and upper clamp. At normal incidence
+    // the two table slices are 3/8 and 25/64, and NDF/(4*sigma) = 2/9.
+    const first: Float = @as(f32, 362.7);
+    const swl = SampledWavelengths{ .lambda = .{ 360, first, (first + 828.125) / 2, 830 } };
+    const material = BxDF.initMeasured(&data, &swl);
+    const n = Vec3.init(0, 0, 1);
+    const value = material.f(n, n, .radiance);
+    inline for ([_]Float{ 0.375, 0.375, 0.3828125, 0.390625 }, 0..) |slice, i| {
+        try t.expectApproxEqAbs(slice * 2 / 9, value[i], 8 * types.machine_eps);
+    }
+}
+
 test "MeasuredBxDFData binary tensor_file loader and evaluation" {
     const t = std.testing;
     const alloc = t.allocator;
@@ -2864,6 +2883,57 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
     try t.expectEqual(spec.specZero(), mbxdf.fAndPdf(wo, wi, .radiance, .all, &pdf));
     try t.expectEqual(@as(Float, 0), pdf);
     try t.expectEqual(expected.pdf, mbxdf.pdf(wo, wi, .radiance, .all));
+}
+
+test "thin glass sums internal reflections and normalizes forced events" {
+    const t = std.testing;
+    const bk7 = spec_data.findNamedSpectrumId("glass-BK7").?;
+    var swl = SampledWavelengths{ .lambda = .{ 520, 630, 410, 454 }, .pdf = @splat(0.5) };
+    const sheet = BxDF.initThinDielectricSpectral(bk7, &swl);
+    const eta: Float = 1.5201596882463; // BK7 knot at 520 nm
+    try t.expectEqual(eta, sheet.thin_dielectric.eta);
+    try t.expect(swl.secondary_terminated and sheet.thin_dielectric.is_dispersive);
+    try t.expectEqual(Float4{ 0.125, 0, 0, 0 }, swl.pdf);
+
+    // At normal incidence the geometric series sums to 2R/(1+R),
+    // where R = ((eta-1)/(eta+1))^2 for a single interface.
+    const reflectance = (eta - 1) * (eta - 1) / (eta * eta + 1);
+    const uv = Vec2.init(0, 0);
+    for ([_]Float{ -1, 1 }) |side| {
+        const wo = Vec3.init(0, 0, side);
+        for ([_]bool{ false, true }) |is_reflection| {
+            const weight = if (is_reflection) reflectance else 1 - reflectance;
+            const s = sheet.sampleFSwl(wo, if (is_reflection) 0.0625 else 0.125, uv, .radiance, .all, &swl);
+            try t.expect(s.valid and s.eta == 1 and swl.pdf[0] == 0.125);
+            const flags = if (is_reflection) BxDFFlags.specular_reflection else BxDFFlags.specular_transmission;
+            try t.expectEqual(flags, s.flags);
+            try t.expectEqual(if (is_reflection) wo else wo.neg(), s.wi);
+            try t.expectApproxEqAbs(weight, s.pdf, 8 * types.machine_eps);
+            const mask = if (is_reflection) BxDFReflTransFlags.reflection else BxDFReflTransFlags.transmission;
+            const forced = sheet.sampleF(wo, if (is_reflection) 0.875 else 0.03125, uv, .importance, mask);
+            try t.expect(forced.valid and forced.pdf == 1);
+            try t.expectEqual(s.wi, forced.wi);
+            try t.expectEqual(s.f, forced.f);
+            inline for (0..4) |i| try t.expectApproxEqAbs(weight, s.f[i], 8 * types.machine_eps);
+        }
+    }
+}
+
+test "one-sided coating leaves the diffuse or conductor base exposed on the back" {
+    const t = std.testing;
+    const top = TrowbridgeReitz.init(0.125, 0.125);
+    const r = Float4{ 0.125, 0.25, 0.5, 0.75 };
+    const matte = BxDF.initCoatedDiffuse(top, 1.5, r, 0.25, spec.specZero(), 0, 4, 1, false);
+    const base = TrowbridgeReitz.init(0.5, 0.25);
+    const metal = BxDF.initCoatedConductor(top, 1.5, base, spec.specSplat(2), spec.specSplat(1), 0.25, spec.specZero(), 0, 4, 1, false);
+    const n = Vec3.init(0, 0, -1);
+    const diffuse = matte.f(n, n, .radiance);
+    const glossy = metal.f(n, n, .radiance);
+    // eta=2, k=1 gives F=1/5. With D=8/pi and G=1, F*D*G/4 = 2/(5*pi).
+    inline for (0..4) |i| {
+        try t.expectEqual(r[i] * types.inv_pi, diffuse[i]);
+        try t.expectApproxEqAbs(2 / (5 * types.pi), glossy[i], 8 * types.machine_eps);
+    }
 }
 
 test "v4 conductor rounding and scattering inside the coating" {

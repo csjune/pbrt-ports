@@ -347,6 +347,62 @@ test "function diagnostic serial error reduction and shortest decimals" {
     }
 }
 
+test "function step reports balanced samples and preserves the cropped preview" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const output = try std.fs.path.join(t.allocator, &.{ dir, "step.txt" });
+    defer t.allocator.free(output);
+    var frame = @import("../core/film_camera.zig").Film{
+        .pixel_bounds = vm.Bounds2i.init(.{ .x = 3, .y = 7 }, .{ .x = 7, .y = 9 }),
+    };
+    var scene = sc.Scene{
+        .allocator = t.allocator,
+        .film = &frame,
+        .integrator = .{ .kind = .function, .function_kind = .step, .function_output = output },
+    };
+    // The squared error of a single sample is always one. Balanced
+    // base-two pairs and a complete 2x2 stratified grid integrate exactly.
+    const cases = [_]struct {
+        kind: sampling.SamplerKind,
+        mode: sampling.RandomizeStrategy,
+        spp: i32,
+        rows: []const u8,
+        preview: []const u8 = "",
+    }{
+        .{ .kind = .halton, .mode = .none, .spp = 6, .rows = "1 1\n6 0\n", .preview = "step.pfm" },
+        .{ .kind = .halton, .mode = .permute_digits, .spp = 6, .rows = "1 1\n6 0\n", .preview = "step.png" },
+        .{ .kind = .halton, .mode = .owen, .spp = 6, .rows = "1 1\n6 0\n" },
+        .{ .kind = .padded_sobol, .mode = .fast_owen, .spp = 8, .rows = "1 1\n2 0\n4 0\n8 0\n" },
+        .{ .kind = .stratified, .mode = .none, .spp = 4, .rows = "1 1\n4 0\n" },
+    };
+    for (cases) |case| {
+        scene.sampler = .{ .kind = case.kind, .randomize = case.mode, .spp = case.spp };
+        const preview = if (case.preview.len > 0) try std.fs.path.join(t.allocator, &.{ dir, case.preview }) else "";
+        defer t.allocator.free(preview);
+        scene.integrator.function_image = preview;
+        try run(&scene);
+        const report = try fs.readFileAlloc(t.allocator, output);
+        defer t.allocator.free(report);
+        try t.expectEqualStrings(case.rows, report);
+        if (preview.len == 0) continue;
+        var image = try codec.readImage(t.allocator, preview, .auto, 0);
+        defer image.deinit(t.allocator);
+        try t.expectEqual(4, image.width);
+        try t.expectEqual(2, image.height);
+        try t.expectEqual(1, image.n_channels);
+        const bright: f32 = if (fs.endsWithIgnoreCase(preview, ".pfm")) 2 else 1;
+        try t.expectEqualSlices(f32, &.{ bright, bright, 0, 0, bright, bright, 0, 0 }, image.pixels_f32.?);
+    }
+    scene.sampler.spp = 0;
+    try t.expectError(error.InvalidFunctionDomain, run(&scene));
+    scene.sampler.spp = 1;
+    frame.pixel_bounds.pmax.x = frame.pixel_bounds.pmin.x;
+    try t.expectError(error.InvalidFunctionDomain, run(&scene));
+}
+
 const film = "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4 \"string filename\" \"ignored.exr\"\n";
 
 test "function diagnostic defaults, final directive and output precedence" {

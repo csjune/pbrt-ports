@@ -4578,6 +4578,46 @@ test "Triangle watertight intersection, shading normals, dropPositions & spheric
     try t.expectApproxEqAbs(@as(Float, 0.25), si_dropped.p.y, tol);
 }
 
+test "BilinearPatch inverts texture coordinates for area and image densities" {
+    const t = std.testing;
+    const eps: Float = if (types.float_as_double) 1e-12 else 2e-6;
+    // P(u,v) = ((2-v)u, v, 0) has Jacobian 2-v and area 3/2.
+    var points = [_]Vec3{ Vec3.zero(), Vec3.init(2, 0, 0), Vec3.init(0, 1, 0), Vec3.init(1, 1, 0) };
+    var st = [_]Vec2{ Vec2.init(0, 0), Vec2.init(1, 0), Vec2.init(0, 1), Vec2.init(0.5, 0.75) };
+    var indices = [_]i32{ 0, 1, 2, 3 };
+    var mesh = BilinearPatchMesh{ .p = &points, .uv = &st, .indices = &indices, .n_verts = 4, .n_patches = 1 };
+    const patch = BilinearPatch{ .mesh = &mesh, .patch_idx = 0 };
+    const area = patch.sample(Vec2.init(0.25, 0.5));
+    try t.expect(area.valid and area.n.z == 1);
+    try t.expectApproxEqAbs(@as(Float, 2 - @sqrt(2.5)), area.p.y, eps);
+    try t.expectApproxEqAbs(0.25 * (2 - area.p.y), area.p.x, eps);
+    try t.expectApproxEqAbs(@as(Float, 2.0 / 3.0), area.pdf, eps);
+    try t.expectApproxEqAbs(@as(Float, 2.0 / 3.0), patch.pdf(area.uv), eps);
+
+    // Only u >= 0.5 emits. The sampled coordinate u = 0.625 maps to
+    // s = 0.390625, so using s for the density would lose the sample.
+    const domain = vm.Bounds2.init(Vec2.init(0, 0), Vec2.init(1, 1));
+    var dist = try PiecewiseConstant2D.init(t.allocator, &.{ 0, 1 }, 2, 1, domain);
+    defer dist.deinit(t.allocator);
+    mesh.image_dist = &dist;
+    mesh.reverse_orientation = true;
+    const image = patch.sample(Vec2.init(0.25, 0.75));
+    try t.expect(image.valid and image.n.z == -1);
+    try t.expectApproxEqAbs(@as(Float, 0.78125), image.p.x, eps);
+    try t.expectApproxEqAbs(@as(Float, 0.75), image.p.y, eps);
+    try t.expectApproxEqAbs(@as(Float, 0.390625), image.uv.x, eps);
+    try t.expectApproxEqAbs(@as(Float, 0.6328125), image.uv.y, eps);
+    try t.expectApproxEqAbs(@as(Float, 2.0 / 1.25), image.pdf, eps);
+    try t.expectApproxEqAbs(@as(Float, 2.0 / 1.25), patch.pdf(image.uv), eps);
+    try t.expectEqual(@as(Float, 0), patch.pdf(Vec2.init(0.125, 0)));
+
+    mesh.image_dist = null;
+    points[2] = points[0];
+    points[3] = points[1];
+    try t.expect(!patch.sample(Vec2.init(0.5, 0.5)).valid);
+    try t.expectEqual(@as(Float, 0), patch.pdf(Vec2.init(0, 0)));
+}
+
 test "BilinearPatch dual-root twisted saddle intersection & spherical rectangle sampling" {
     const t = std.testing;
     const alloc = t.allocator;

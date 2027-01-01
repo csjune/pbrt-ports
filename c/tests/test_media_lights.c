@@ -3852,16 +3852,10 @@ static bool test_vol_cb(Vec3f p, PbrtMediumProps mp, SampledSpectrum sigma_maj,
     return spec_any_nonzero(st->beta) && spec_any_nonzero(st->r_u);
 }
 
-static void test_iss64_nvdb_specialized_tracking(void) {
-    char bunny_path[512];
-    if (!test_scene_path(bunny_path, sizeof(bunny_path), BUNNY_NVDB_REL) ||
-        !sys_file_exists(bunny_path)) {
-        c_printf("    [SKIP] missing %s\n", BUNNY_NVDB_REL);
-        return;
-    }
+static void check_nvdb_specialized_tracking(const char *path, bool synthetic) {
     PbrtMedium m;
     bool ok = pbrt_medium_init_nanovdb_file(
-        &m, xf_identity(), bunny_path, "density", "temperature",
+        &m, xf_identity(), path, "density", "temperature",
         pbrt_spec_param_const(PBRT_F(0.5)), pbrt_spec_param_const(PBRT_F(1.5)), PBRT_F(0.2),
         PBRT_F(0.3), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0));
     EXPECT_TRUE(ok);
@@ -3876,10 +3870,16 @@ static void test_iss64_nvdb_specialized_tracking(void) {
         PBRT_F(0.0), -1
     };
     Float tmax = PBRT_F(2.5) * diag.x;
+    if (synthetic) {
+        /* Cross the occupied stencil and the empty cells on both sides. */
+        ray.o = vec3(-2, PBRT_F(2.125), PBRT_F(2.75));
+        tmax = 10;
+    }
 
     CNanoVdbAccessor acc_d_cache = {};
     CNanoVdbAccessor acc_t_cache = {};
-    for (u64 seed = 1; seed <= 32; ++seed) {
+    bool escaped = false, scattered = false, absorbed = false;
+    for (u64 seed = 1; seed <= (synthetic ? 128u : 32u); ++seed) {
         PbrtRNG rng_ref = pbrt_rng_make(seed, 17);
         PbrtRNG rng_fast = rng_ref;
         Float u_ref = pbrt_rng_float(&rng_ref);
@@ -3888,6 +3888,7 @@ static void test_iss64_nvdb_specialized_tracking(void) {
         SampledSpectrum tm_ref = pbrt_sample_t_maj(&m, ray, tmax, u_ref, &rng_ref, &swl, test_shadow_cb, &sctx);
         SampledSpectrum tr_f = spec_splat(PBRT_F(1.0)), rl_f = spec_splat(PBRT_F(1.0)), ru_f = spec_splat(PBRT_F(1.0));
         SampledSpectrum tm_fast = pbrt_nvdb_sample_t_maj_shadow(&m, ray, tmax, u_fast, &rng_fast, &swl, &acc_d_cache, &tr_f, &rl_f, &ru_f);
+        EXPECT_TRUE(rng_ref.state == rng_fast.state);
         for (i32 c = 0; c < 4; ++c) {
             EXPECT_TRUE(tm_ref[c] == tm_fast[c]);
             EXPECT_TRUE(sctx.T_ray[c] == tr_f[c]);
@@ -3910,7 +3911,12 @@ static void test_iss64_nvdb_specialized_tracking(void) {
                                                                &L_f, &beta_f, &ru_vf, &rl_vf,
                                                                &vtm_fast, &p_f, &ss_f, &g_f);
         EXPECT_EQ_I64((i64)st, (i64)vctx.status);
+        EXPECT_TRUE(rng_ref.state == rng_fast.state);
+        escaped |= st == PBRT_NVDB_STEP_ESCAPED;
+        scattered |= st == PBRT_NVDB_STEP_SCATTERED;
+        absorbed |= st == PBRT_NVDB_STEP_TERMINATED;
         for (i32 c = 0; c < 4; ++c) {
+            EXPECT_TRUE(L_f[c] == 0);
             EXPECT_TRUE(beta_f[c] == vctx.beta[c]);
             EXPECT_TRUE(ru_vf[c] == vctx.r_u[c]);
             EXPECT_TRUE(rl_vf[c] == vctx.r_l[c]);
@@ -3926,7 +3932,27 @@ static void test_iss64_nvdb_specialized_tracking(void) {
             EXPECT_TRUE(g_f == PBRT_F(0.3));
         }
     }
+    if (synthetic) EXPECT_TRUE(escaped && scattered && absorbed);
     pbrt_medium_destroy(&m);
+}
+
+static void test_nvdb_specialized_tracking_stencil(void) {
+    const char *path = "build/test_tmp/pbrt_c_test_nvdb_tracking.nvdb";
+    bool ok = write_nvdb_fixture(path);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    check_nvdb_specialized_tracking(path, true);
+    sys_unlink(path);
+}
+
+static void test_iss64_nvdb_specialized_tracking(void) {
+    char bunny_path[512];
+    if (!test_scene_path(bunny_path, sizeof(bunny_path), BUNNY_NVDB_REL) ||
+        !sys_file_exists(bunny_path)) {
+        c_printf("    [SKIP] missing %s\n", BUNNY_NVDB_REL);
+        return;
+    }
+    check_nvdb_specialized_tracking(bunny_path, false);
 }
 
 /* ============================================================================
@@ -3999,6 +4025,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(deep_light_trails);
     TEST_RUN(achromatic_spectrum);
     TEST_RUN(iss45_49_lights_and_erfinv);
+    TEST_RUN(nvdb_specialized_tracking_stencil);
     TEST_RUN(iss64_nvdb_specialized_tracking);
 
     c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);

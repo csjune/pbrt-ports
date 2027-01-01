@@ -274,6 +274,85 @@ static void test_sampling_571_and_distributions(void) {
     pbrt_pc2d_destroy(&pc2);
 }
 
+static void test_sampling_inverse_and_mis(void) {
+    const f64 tol = sizeof(Float) == 8 ? 1e-13 : 1e-6;
+    /* Rising and falling triangles have CDFs x^2 and 1 - (1 - x)^2. */
+    EXPECT_TRUE(pbrt_linear_pdf(0.25, 0, 4) == 0.5);
+    EXPECT_TRUE(pbrt_invert_linear_sample(0.25, 0, 4) == 0.0625);
+    EXPECT_TRUE(pbrt_invert_linear_sample(0.25, 4, 0) == 0.4375);
+    EXPECT_TRUE(pbrt_sample_linear(0.4375, 4, 0) == 0.25);
+
+    /* For p(x,y) = x + 2y - 2xy, p(y) = 1/2 + y and p(x | y=3/4) = (6 - 2x)/5. */
+    const Float weights[] = {0, 2, 4, 2};
+    Vec2f p = vec2(0.5, 0.75);
+    Vec2f u = pbrt_invert_bilinear_sample(p, weights);
+    EXPECT_NEAR_F64(u.x, 11.0 / 20, tol);
+    EXPECT_TRUE(u.y == 21.0 / 32);
+    EXPECT_TRUE(pbrt_bilinear_pdf(p, weights) == 1.25);
+    Vec2f sampled = pbrt_sample_bilinear(vec2(PBRT_F(0.55), 0.65625), weights);
+    EXPECT_NEAR_F64(sampled.x, 0.5, tol);
+    EXPECT_NEAR_F64(sampled.y, 0.75, tol);
+
+    /* The two sampling strategies have effective densities 3/2 and 1/2. */
+    EXPECT_TRUE(pbrt_balance_heuristic(3, 0.5, 2, 0.25) == 0.75);
+    EXPECT_NEAR_F64(pbrt_power_heuristic(3, 0.5, 2, 0.25), 0.9, tol);
+    EXPECT_TRUE(pbrt_balance_heuristic(1, 0, 2, 0.25) == 0);
+}
+
+static void test_sampling_analytic_densities(void) {
+    const f64 tol = sizeof(Float) == 8 ? 1e-13 : 1e-6;
+    const Float ln2 = PBRT_F(0.6931471805599453094);
+    EXPECT_NEAR_F64(pbrt_sample_exponential(0.75, 2), ln2, tol);
+    EXPECT_NEAR_F64(pbrt_exponential_pdf(ln2, 2), 0.5, tol);
+
+    /* At scale 2, F(2 log 3) = 3/4. The interval [0, 2 log 3] has mass 1/4. */
+    const Float hi = PBRT_F(2.197224577336219383);
+    EXPECT_NEAR_F64(pbrt_sample_logistic(0.75, 2), hi, tol);
+    EXPECT_NEAR_F64(pbrt_invert_logistic_sample(-hi, 2), 0.25, tol);
+    EXPECT_NEAR_F64(pbrt_logistic_pdf(-hi, 2), 3.0 / 32, tol);
+    EXPECT_NEAR_F64(pbrt_trimmed_logistic_pdf(hi, 2, 0, hi), 3.0 / 8, tol);
+    EXPECT_TRUE(pbrt_trimmed_logistic_pdf(-1, 2, 0, hi) == 0);
+    /* The conditional median is F^-1(5/8) = 2 log(5/3). */
+    EXPECT_NEAR_F64(pbrt_sample_trimmed_logistic(0.5, 2, 0, hi), 1.02165124753198137, tol);
+}
+
+static void test_sampling_catmull_rom(void) {
+    const Float nodes[] = {0, 1, 2, 3}, values[] = {0, 2, 2, 0};
+    /* The middle segment is 2 + t - t^2. At t=1/4 the cumulative area
+       is 103/64, including the first segment's 13/12. Total area is 13/3. */
+    const Float cdf[] = {0, PBRT_F(13.0) / 12, 3.25, PBRT_F(13.0) / 3};
+    Float value, pdf;
+    Float x = pbrt_sample_catmull_rom(nodes, values, cdf, 4, PBRT_F(309.0) / 832, &value, &pdf);
+    EXPECT_NEAR_F64(x, 1.25, 1e-6);
+    EXPECT_NEAR_F64(value, 35.0 / 16, 1e-6);
+    EXPECT_NEAR_F64(pdf, 105.0 / 208, 1e-6);
+    EXPECT_TRUE(pbrt_sample_catmull_rom(nodes, values, cdf, 4, 0, nullptr, nullptr) == 0);
+    EXPECT_TRUE(pbrt_sample_catmull_rom(nodes, values, cdf, 4, 1, nullptr, nullptr) == 3);
+}
+
+static void test_sampling_piecewise_pdf(void) {
+    /* Four bins of width 2 have masses 2, 0, 6 and 8 before normalization. */
+    const Float weights[] = {-1, 0, 3, 4};
+    PiecewiseConstant1D d;
+    pbrt_pc1d_init(&d, weights, 4, -2, 6);
+    EXPECT_TRUE(pbrt_pc1d_pdf(&d, -2) == 0.0625);
+    EXPECT_TRUE(pbrt_pc1d_pdf(&d, 0) == 0);
+    EXPECT_TRUE(pbrt_pc1d_pdf(&d, 2) == 0.1875);
+    EXPECT_TRUE(pbrt_pc1d_pdf(&d, 6) == 0.25);
+    EXPECT_TRUE(pbrt_pc1d_pdf(&d, 7) == 0);
+    Float pdf, u;
+    i32 bin;
+    EXPECT_TRUE(pbrt_pc1d_sample(&d, 0.125, &pdf, &bin) == 2);
+    EXPECT_TRUE(bin == 2 && pdf == 0.1875);
+    EXPECT_TRUE(pbrt_pc1d_invert(&d, 1, &u) && u == 0.125);
+    pbrt_pc1d_destroy(&d);
+
+    const Float empty[] = {0, 0};
+    pbrt_pc1d_init(&d, empty, 2, -2, 6);
+    EXPECT_TRUE(pbrt_pc1d_pdf(&d, 1) == 0);
+    pbrt_pc1d_destroy(&d);
+}
+
 static void test_v4_arithmetic(void) {
     /* CPU scalar kernels and 550 nm radiance from the pinned v4 build. */
     EXPECT_EQ_I64(f32_to_u32(pbrt_fast_exp(PBRT_F(1.0))), 0x402df854);
@@ -1136,9 +1215,64 @@ static void test_dielectric_bk7_and_regularize(void) {
                     scu.pdf, PBRT_F(1e-4));
 }
 
+static void test_thin_glass_internal_reflections(void) {
+    i32 bk7 = pbrt_find_named_spectrum_id("glass-BK7");
+    EXPECT_TRUE(bk7 >= 0);
+    if (bk7 < 0) return;
+    SampledWavelengths swl = {.lambda = {520, 630, 410, 454}, .pdf = {.5f, .5f, .5f, .5f}};
+    PbrtBxDF sheet = pbrt_bxdf_thin_dielectric_spectral(bk7, &swl);
+    const Float eta = PBRT_F(1.5201596882463);  // BK7 knot at 520 nm
+    EXPECT_TRUE(sheet.thin_dielectric.eta == eta && sheet.thin_dielectric.is_dispersive);
+    EXPECT_TRUE(swl.secondary_terminated && swl.pdf[0] == .125f);
+    for (i32 i = 1; i < 4; ++i) EXPECT_TRUE(swl.pdf[i] == 0);
+
+    // At normal incidence the infinite series of internal reflections
+    // sums to 2R/(1+R), where R = ((eta-1)/(eta+1))^2 for one interface.
+    Float reflectance = (eta - 1) * (eta - 1) / (eta * eta + 1);
+    for (i32 side = -1; side <= 1; side += 2) {
+        Vec3f wo = vec3(0, 0, (Float)side);
+        for (i32 reflect = 0; reflect <= 1; ++reflect) {
+            Float weight = reflect ? reflectance : 1 - reflectance;
+            Float u = reflect ? .0625f : .125f;
+            BSDFSample s = pbrt_bxdf_sample_f_swl(&sheet, wo, u, vec2(0, 0), PBRT_TRANSPORT_RADIANCE,
+                                                  PBRT_RT_ALL, &swl);
+            EXPECT_TRUE(s.valid && s.eta == 1 && swl.pdf[0] == .125f);
+            EXPECT_TRUE(s.flags == (reflect ? PBRT_BXDF_SPECULAR_REFL : PBRT_BXDF_SPECULAR_TRANS));
+            EXPECT_TRUE(s.wi.x == 0 && s.wi.y == 0 && s.wi.z == (reflect ? wo.z : -wo.z));
+            EXPECT_NEAR_F64(s.pdf, weight, 8 * PBRT_MACHINE_EPS);
+            // Restricting the event renormalizes the PDF, preserving the energy.
+            u32 mask = reflect ? PBRT_RT_REFLECTION : PBRT_RT_TRANSMISSION;
+            BSDFSample forced = pbrt_bxdf_sample_f(&sheet, wo, reflect ? .875f : .03125f, vec2(0, 0),
+                                                   PBRT_TRANSPORT_IMPORTANCE, mask);
+            EXPECT_TRUE(forced.valid && forced.pdf == 1 && forced.wi.z == s.wi.z);
+            for (i32 i = 0; i < 4; ++i) {
+                EXPECT_NEAR_F64(s.f[i], weight, 8 * PBRT_MACHINE_EPS);
+                EXPECT_TRUE(forced.f[i] == s.f[i]);
+            }
+        }
+    }
+}
+
 /* ============================================================================
  * 6. #551 CoatedDiffuse & CoatedConductor MIS Consistency
  * ============================================================================ */
+
+static void test_one_sided_coating_back_face(void) {
+    // A one-sided coating leaves the base exposed on its back face.
+    TrowbridgeReitz top = tr_make(.125f, .125f);
+    SampledSpectrum r = {.125f, .25f, .5f, .75f};
+    PbrtBxDF matte = pbrt_bxdf_coated_diffuse(top, 1.5f, r, .25f, spec_zero(), 0, 4, 1, false);
+    PbrtBxDF metal = pbrt_bxdf_coated_conductor(top, 1.5f, tr_make(.5f, .25f), spec_splat(2),
+                                               spec_splat(1), .25f, spec_zero(), 0, 4, 1, false);
+    Vec3f n = vec3(0, 0, -1);
+    SampledSpectrum diffuse = pbrt_bxdf_f(&matte, n, n, PBRT_TRANSPORT_RADIANCE);
+    SampledSpectrum glossy = pbrt_bxdf_f(&metal, n, n, PBRT_TRANSPORT_RADIANCE);
+    // eta=2, k=1 gives F=1/5. With D=8/pi and G=1, F*D*G/4 = 2/(5*pi).
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_TRUE(diffuse[i] == r[i] * PBRT_INV_PI);
+        EXPECT_NEAR_F64(glossy[i], 2 / (5 * PBRT_PI), 8 * PBRT_MACHINE_EPS);
+    }
+}
 
 /* Seed 0 with explicit left-to-right RNG draw order. This probes the BSDF
    walk, the independent PDF walk and a sample which traverses both interfaces. */
@@ -1546,6 +1680,26 @@ static void test_blackbody_cache(void) {
     for (i32 j = 0; j < 4; ++j) {
         EXPECT_NEAR_F32(reused[j], fresh[j], 0);
     }
+}
+
+static void test_measured_brdf_file(void) {
+    EXPECT_TRUE(!pbrt_measured_brdf_load_file("../ll/tests/data/missing-measured.bsdf"));
+    EXPECT_TRUE(!pbrt_measured_brdf_load_file("../ll/tests/data/invalid.exr"));
+    MeasuredBxDFData *data = pbrt_measured_brdf_load_file("../ll/tests/data/measured.bsdf");
+    EXPECT_TRUE(data != nullptr);
+    if (!data) return;
+
+    // At normal incidence the two spectral slices are 3/8 and 25/64.
+    // Exercise the lower clamp, first knot, midpoint and upper clamp.
+    SampledWavelengths swl = {.lambda = {360, 362.7f, 0, 830}};
+    swl.lambda[2] = (swl.lambda[1] + 828.125f) / 2;
+    PbrtBxDF material = pbrt_bxdf_measured(data, &swl);
+    Vec3f n = vec3(0, 0, 1);
+    SampledSpectrum value = pbrt_bxdf_f(&material, n, n, PBRT_TRANSPORT_RADIANCE);
+    const Float slices[] = {.375f, .375f, .3828125f, .390625f};
+    // NDF/(4*sigma) = (1/2)/(4*9/16) = 2/9.
+    for (i32 i = 0; i < 4; ++i) EXPECT_NEAR_F64(value[i], slices[i] * 2 / 9, 8 * PBRT_MACHINE_EPS);
+    pbrt_measured_brdf_destroy(data);
 }
 
 static void test_measured_brdf_rgl(void) {
@@ -2283,6 +2437,10 @@ int c_main(int argc, char **argv) {
     TEST_RUN(vecmath_and_transform);
     TEST_RUN(fp64_core_optics_precision);
     TEST_RUN(sampling_571_and_distributions);
+    TEST_RUN(sampling_inverse_and_mis);
+    TEST_RUN(sampling_analytic_densities);
+    TEST_RUN(sampling_catmull_rom);
+    TEST_RUN(sampling_piecewise_pdf);
     TEST_RUN(v4_arithmetic);
     TEST_RUN(cdf_windows);
     TEST_RUN(hdr_map_and_alias);
@@ -2307,6 +2465,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(sampled_xyz);
     TEST_RUN(named_spectrum_padding);
     TEST_RUN(dielectric_bk7_and_regularize);
+    TEST_RUN(thin_glass_internal_reflections);
+    TEST_RUN(one_sided_coating_back_face);
     TEST_RUN(coated_conductor_walk);
     TEST_RUN(conductor_rounding);
     TEST_RUN(layered_reference_streams);
@@ -2317,6 +2477,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(pl2d_specializations);
     TEST_RUN(pl2d_edges);
     TEST_RUN(blackbody_cache);
+    TEST_RUN(measured_brdf_file);
     TEST_RUN(measured_brdf_rgl);
     TEST_RUN(bssrdf_probe_reference);
     TEST_RUN(bssrdf_profile_stencil);

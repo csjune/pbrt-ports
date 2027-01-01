@@ -1631,6 +1631,51 @@ static void test_film_output_colorspace(void) {
     pbrt_film_destroy(&f);
 }
 
+static void test_film_hdr_files(void) {
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(.5f, .5f));
+    PbrtFilmConfig cfg = pbrt_film_config_default(1, 1);
+    PbrtFilm film;
+    bool ok = pbrt_film_init(&film, &cfg, &box);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    film.pixels_in_output_space = true;
+    film.rgb_pixels[0].weight_sum = f64_to_u64(1);
+    film.rgb_pixels[0].rgb_sum[0] = f64_to_u64(131072);
+    film.rgb_pixels[0].rgb_sum[1] = f64_to_u64(1);
+    const struct {
+        const char *name;
+        CImgPixelFmt fmt;
+        f32 red;
+        bool force_float;
+    } cases[] = {
+        { "film-default.exr", CIMG_FMT_HALF, 65504, false },
+        { "film-default.pfm", CIMG_FMT_FLOAT, 131072, false },
+        { "film-sppm.exr", CIMG_FMT_FLOAT, 131072, true },
+        { "film-preview.png", CIMG_FMT_U8, 1, false },
+        { "film-preview.qoi", CIMG_FMT_U8, 1, false },
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        char path[128];
+        test_tmp_path(path, sizeof(path), cases[i].name);
+        bool wrote = cases[i].force_float ? pbrt_film_write_float_rgb(&film, path, 1)
+                                          : pbrt_film_write_image(&film, path, 1);
+        EXPECT_TRUE(wrote);
+        if (!wrote) continue;
+        CImage img = {};
+        EXPECT_TRUE(c_image_read(path, CIMG_ENC_LINEAR, 0, &img));
+        EXPECT_TRUE(img.fmt == cases[i].fmt && img.n_channels >= 3 && img.pixels_f32);
+        if (img.pixels_f32 && img.n_channels >= 3) {
+            EXPECT_TRUE(img.pixels_f32[0] == cases[i].red);
+            EXPECT_TRUE(img.pixels_f32[1] == 1 && img.pixels_f32[2] == 0);
+        }
+        c_image_free(&img);
+        sys_unlink(path);
+    }
+    EXPECT_TRUE(film.rgb_pixels[0].rgb_sum[0] == f64_to_u64(131072));
+    pbrt_film_destroy(&film);
+}
+
 static void test_film_transport(void) {
     PbrtFilter filter;
     pbrt_filter_init_box(&filter, vec2(.5f, .5f));
@@ -1936,6 +1981,52 @@ static void test_reverse_filter_support(void) {
     pbrt_film_destroy(&film);
 }
 
+static void test_realistic_aperture_mask(void) {
+    EXPECT_TRUE(pbrt_realistic_builtin_aperture("square"));
+    EXPECT_TRUE(pbrt_realistic_builtin_aperture("gaussian"));
+    EXPECT_TRUE(pbrt_realistic_builtin_aperture("pentagon"));
+    EXPECT_TRUE(pbrt_realistic_builtin_aperture("star"));
+    EXPECT_TRUE(!pbrt_realistic_builtin_aperture("star.exr"));
+
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(.5f, .5f));
+    PbrtFilmConfig cfg = pbrt_film_config_default(8, 8);
+    PbrtFilm film;
+    bool ok = pbrt_film_init(&film, &cfg, &box);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    PbrtAnimatedTransform id = pbrt_anim_xf_static(xf_identity());
+    PbrtCamera cam = {};
+    char path[128];
+    test_tmp_path(path, sizeof(path), "pentagon_stop.dat");
+    const char incomplete[] = "0 45 0\n";
+    EXPECT_TRUE(sys_write_entire_file(path, incomplete, sizeof(incomplete) - 1));
+    EXPECT_TRUE(!pbrt_camera_init_realistic_from_file(&cam, &id, &film, 0, 1, -1, path, 0, 16));
+    const char stop[] = "0 45 0 16\n";
+    EXPECT_TRUE(sys_write_entire_file(path, stop, sizeof(stop) - 1));
+    ok = pbrt_camera_init_realistic_with_aperture(&cam, &id, &film, 0, 1, -1, path, 0, 16, "pentagon");
+    sys_unlink(path);
+    EXPECT_TRUE(ok);
+    if (ok) {
+        bool valid = cam.aperture_mask && cam.mask_width == 256 && cam.mask_height == 256;
+        EXPECT_TRUE(valid);
+        if (valid) {
+            // At x near zero the tip reaches y=0.8 but the base stops at
+            // -0.8 cos(36 degrees). The first scanline is the top.
+            const f32 *mask = cam.aperture_mask;
+            EXPECT_TRUE(mask[38 * 256 + 127] > 0 && mask[217 * 256 + 127] == 0);
+            EXPECT_TRUE(mask[128 * 256 + 127] > 0 && mask[128 * 256 + 255] == 0);
+            f64 sum = 0;
+            for (i32 i = 0; i < 256 * 256; ++i) sum += mask[i];
+            EXPECT_NEAR_F64(sum / (256 * 256), PBRT_PI / 4, 1e-6);
+            EXPECT_TRUE(cam.mask_radius > .8f && cam.mask_radius < .82f);
+        }
+        pbrt_camera_destroy(&cam);
+    }
+    pbrt_film_destroy(&film);
+}
+
 static void test_reverse_masked_lens(void) {
     PbrtFilter box;
     pbrt_filter_init_box(&box, vec2(.5f, .5f));
@@ -2230,11 +2321,13 @@ int c_main(int argc, char **argv) {
     TEST_RUN(cameras_projective_and_spherical);
     TEST_RUN(sensor_calibration);
     TEST_RUN(film_output_colorspace);
+    TEST_RUN(film_hdr_files);
     TEST_RUN(film_transport);
     TEST_RUN(shutter_camera_metadata);
     TEST_RUN(orthographic_origin_cancellation);
     TEST_RUN(reverse_projective_and_spherical);
     TEST_RUN(reverse_filter_support);
+    TEST_RUN(realistic_aperture_mask);
     TEST_RUN(reverse_masked_lens);
     TEST_RUN(realistic_camera);
     TEST_RUN(iss49_trilinear_base_blend);

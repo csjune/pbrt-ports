@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <string_view>
 #ifndef PBRT_IS_WINDOWS
 #include <dirent.h>
 #include <fcntl.h>
@@ -146,63 +147,88 @@ std::string ReadFileContents(std::string filename) {
 #endif
 }
 
-std::string ReadDecompressedFileContents(std::string filename) {
-    std::string compressed = ReadFileContents(filename);
-
-    // Get the size of the uncompressed file: with gzip, it's stored in the
-    // last 4 bytes of the file.  (One nit is that only 4 bytes are used,
-    // so it's actually the uncompressed size mod 2^32.)
-    CHECK_GT(compressed.size(), 4);
-    size_t sizeOffset = compressed.size() - 4;
-
-    // It's stored in little-endian, so manually reconstruct the value to
-    // be sure that it ends up in the right order for the target system.
-    const unsigned char *s = (const unsigned char *)compressed.data() + sizeOffset;
-    size_t size = (uint32_t(s[0]) | (uint32_t(s[1]) << 8) | (uint32_t(s[2]) << 16) |
-                   (uint32_t(s[3]) << 24));
-
-    // A single libdeflate_decompressor * can't be used by multiple threads
-    // concurrently, so make sure to do per-thread allocations of them.
-    static ThreadLocal<libdeflate_decompressor *> decompressors(
-        []() { return libdeflate_alloc_decompressor(); });
-
-    libdeflate_decompressor *d = decompressors.Get();
-    std::string decompressed(size, '\0');
-    int retries = 0;
-    while (true) {
-        size_t actualOut;
-        libdeflate_result result = libdeflate_gzip_decompress(
-            d, compressed.data(), compressed.size(), decompressed.data(),
-            decompressed.size(), &actualOut);
-        switch (result) {
-        case LIBDEFLATE_SUCCESS:
-            CHECK_EQ(actualOut, decompressed.size());
-            LOG_VERBOSE("Decompressed %s from %d to %d bytes", filename,
-                        compressed.size(), decompressed.size());
-            return decompressed;
-
-        case LIBDEFLATE_BAD_DATA:
-            ErrorExit("%s: invalid or corrupt compressed data", filename);
-
-        case LIBDEFLATE_INSUFFICIENT_SPACE:
-            // Assume that the decompressed contents are > 4GB and that
-            // thus the size reported in the file didn't tell the whole
-            // story.  Since the stored size is mod 2^32, try increasing
-            // the allocation by that much.
-            decompressed.resize(decompressed.size() + (1ull << 32));
-
-            // But if we keep going around in circles, then fail eventually
-            // since there is probably some other problem.
-            CHECK_LT(++retries, 10);
-            break;
-
-        default:
-        case LIBDEFLATE_SHORT_OUTPUT:
-            // This should never be returned by libdeflate, since we are
-            // passing a non-null actualOut pointer...
-            LOG_FATAL("Unexpected return value from libdeflate");
+// libdeflate skips FHCRC. Its value is the low 16 bits of the CRC32 of
+// the fixed header and all optional fields preceding the checksum.
+static bool GzipHeaderCRCMatches(std::string_view member) {
+    if (member.size() < 12)
+        return false;
+    unsigned flags = uint8_t(member[3]);
+    if (!(flags & 0x02))
+        return true;
+    auto read16 = [&](size_t pos) {
+        return uint16_t(uint8_t(member[pos]) | (uint16_t(uint8_t(member[pos + 1])) << 8));
+    };
+    size_t pos = 10;
+    if (flags & 0x04)  // FEXTRA
+        pos += 2 + read16(pos);
+    for (unsigned flag : {0x08u, 0x10u}) {  // FNAME, FCOMMENT
+        if (flags & flag) {
+            size_t end = member.find('\0', pos);
+            if (end == std::string_view::npos)
+                return false;
+            pos = end + 1;
         }
     }
+    return pos <= member.size() - 2 &&
+           uint16_t(libdeflate_crc32(0, member.data(), pos)) == read16(pos);
+}
+
+pstd::optional<std::string> detail::DecompressGzip(const std::string &compressed) {
+    if (compressed.size() < 4)
+        return {};
+
+    // The final ISIZE belongs only to the last member and is modulo 2^32.
+    // Keep the usual single-member allocation as a bounded hint. The decoder
+    // verifies each member's CRC and length and reports its actual boundaries.
+    const auto *s = reinterpret_cast<const unsigned char *>(
+        compressed.data() + compressed.size() - 4);
+    size_t hint = uint32_t(s[0]) | (uint32_t(s[1]) << 8) | (uint32_t(s[2]) << 16) |
+                  (uint32_t(s[3]) << 24);
+    if (hint / 32 > compressed.size())
+        hint = compressed.size();
+    std::string output(hint, '\0');
+
+    // A libdeflate decompressor can't be used by multiple threads concurrently.
+    static ThreadLocal<libdeflate_decompressor *> decompressors(
+        []() { return libdeflate_alloc_decompressor(); });
+    libdeflate_decompressor *d = decompressors.Get();
+    if (!d)
+        return {};
+
+    size_t in = 0, out = 0;
+    while (in < compressed.size()) {
+        size_t consumed, produced;
+        libdeflate_result result = libdeflate_gzip_decompress_ex(
+            d, compressed.data() + in, compressed.size() - in, output.data() + out,
+            output.size() - out, &consumed, &produced);
+        if (result == LIBDEFLATE_INSUFFICIENT_SPACE) {
+            // Retry just this member, preserving the already decoded prefix.
+            size_t growth = std::max<size_t>(4096, output.size());
+            if (growth > output.max_size() - output.size())
+                return {};
+            output.resize(output.size() + growth);
+            continue;
+        }
+        if (result != LIBDEFLATE_SUCCESS || consumed == 0 ||
+            consumed > compressed.size() - in || produced > output.size() - out)
+            return {};
+        if (!GzipHeaderCRCMatches(std::string_view(compressed.data() + in, consumed)))
+            return {};
+        in += consumed;
+        out += produced;
+    }
+    output.resize(out);
+    return output;
+}
+
+std::string ReadDecompressedFileContents(std::string filename) {
+    std::string compressed = ReadFileContents(filename);
+    auto output = detail::DecompressGzip(compressed);
+    if (!output)
+        ErrorExit("%s: invalid or corrupt compressed data", filename);
+    LOG_VERBOSE("Decompressed %s from %d to %d bytes", filename, compressed.size(),
+                output->size());
+    return std::move(*output);
 }
 
 FILE *FOpenRead(std::string filename) {

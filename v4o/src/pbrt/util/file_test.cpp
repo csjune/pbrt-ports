@@ -3,6 +3,8 @@
 // SPDX: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <pbrt/cmd/tooltest.h>
+#include <pbrt/parser.h>
 
 #include <pbrt/util/spectrum.h>
 #include <pbrt/pbrt.h>
@@ -103,3 +105,127 @@ TEST(Spectrum, PiecewiseLinearFileAndInvalidKnots) {
         EXPECT_FALSE(bool(invalid));
     }
 }
+
+namespace {
+// Independently compressed members, including a DEFLATE stream that expands
+// past the initial output allocation and one with a zero-length payload.
+template <size_t N>
+std::string GzipBytes(const char (&data)[N]) {
+    return std::string(data, N - 1);
+}
+
+struct GzipMembers {
+    std::string world = GzipBytes(
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x0b\xcf\x2f\xca\x49\x01"
+        "\x00\x47\x3e\xb6\xfb\x05\x00\x00\x00");
+    std::string begin = GzipBytes(
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x73\x4a\x4d\xcf\xcc\x03"
+        "\x00\x11\xba\x44\xbb\x05\x00\x00\x00");
+    std::string empty = GzipBytes(
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x03\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00");
+    std::string tail = GzipBytes(
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x52\x28\x49\xcc\xcc"
+        "\x01\x00\xb7\x4b\x4c\x68\x06\x00\x00\x00");
+    std::string large = GzipBytes(
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xed\xc1\x81\x00\x00\x00"
+        "\x00\xc3\x20\xd6\xf9\x4b\x1c\xe0\x0a\x55\x01\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\xc0\x1b\x9f\xa0\x43\x20\x80\x38\x01"
+        "\x00");
+};
+
+TEST(File, ConcatenatedGzipMembers) {
+    ToolTestFiles files;
+    ASSERT_TRUE(files.created);
+    const std::string path = files.Path("members.pbrt.gz");
+    GzipMembers gzip;
+    ASSERT_TRUE(WriteFileContents(path, gzip.world));
+    EXPECT_EQ(ReadDecompressedFileContents(path), "World");
+    ASSERT_TRUE(WriteFileContents(path, gzip.empty));
+    EXPECT_TRUE(ReadDecompressedFileContents(path).empty());
+    // Equal ISIZE values must not hide a second member.
+    ASSERT_TRUE(WriteFileContents(path, gzip.world + gzip.begin));
+    EXPECT_EQ(ReadDecompressedFileContents(path), "WorldBegin");
+    ASSERT_TRUE(WriteFileContents(path, gzip.empty + gzip.world + gzip.empty +
+                                        gzip.begin + gzip.empty));
+    EXPECT_EQ(ReadDecompressedFileContents(path), "WorldBegin");
+}
+
+TEST(File, GzipGrowthPreservesThePrefixAndTokenBoundaries) {
+    ToolTestFiles files;
+    ASSERT_TRUE(files.created);
+    const std::string path = files.Path("tokens.pbrt.gz");
+    GzipMembers gzip;
+    std::string large(80000, 'a');
+    ASSERT_TRUE(WriteFileContents(path, gzip.world + gzip.large + gzip.empty + gzip.tail));
+    EXPECT_EQ(ReadDecompressedFileContents(path), "World" + large + "b tail");
+    auto tokens = Tokenizer::CreateFromFile(
+        path, [](const char *, const FileLoc *) { ADD_FAILURE(); });
+    ASSERT_NE(tokens.get(), nullptr);
+    auto first = tokens->Next();
+    ASSERT_TRUE(first.has_value());
+    EXPECT_TRUE(first->token == "World" + large + "b");
+    auto second = tokens->Next();
+    ASSERT_TRUE(second.has_value());
+    EXPECT_TRUE(second->token == "tail");
+    EXPECT_FALSE(tokens->Next().has_value());
+
+    // In the opposite order the initial size hint is larger than the first member.
+    ASSERT_TRUE(WriteFileContents(path, gzip.tail + gzip.large));
+    EXPECT_EQ(ReadDecompressedFileContents(path), "b tail" + large);
+}
+
+void ExpectInvalidGzip(const std::string &data) {
+    EXPECT_FALSE(detail::DecompressGzip(data).has_value());
+}
+
+TEST(File, GzipRejectsDamagedMembersAndTrailingData) {
+    GzipMembers gzip;
+    ExpectInvalidGzip("");
+    ExpectInvalidGzip(gzip.world + gzip.begin.substr(0, gzip.begin.size() - 1));
+    ExpectInvalidGzip(gzip.world + "not gzip");
+    ExpectInvalidGzip(gzip.world + std::string(4, char(0xff)));
+    // Damage the second member's CRC or ISIZE, both at EOF and before another member.
+    for (size_t offset : {8u, 4u}) {
+        std::string broken = gzip.begin;
+        broken[broken.size() - offset] ^= 1;
+        ExpectInvalidGzip(gzip.world + broken);
+        ExpectInvalidGzip(gzip.world + broken + gzip.empty);
+    }
+}
+
+TEST(File, GzipOptionalHeaderAndIndependentHistory) {
+    // FEXTRA, FNAME and FCOMMENT precede the header CRC (0xf00a). The
+    // uncompressed block stores "pbrt-zig" with a data CRC of 0xf3344780.
+    const std::string member = GzipBytes(
+        "\x1f\x8b\x08\x1e\x00\x00\x00\x00\x00\xff\x02\x00XYtest.bin\0comment\0"
+        "\x0a\xf0\x01\x08\x00\xf7\xffpbrt-zig\x80\x47\x34\xf3\x08\x00\x00\x00");
+    ToolTestFiles files;
+    ASSERT_TRUE(files.created);
+    const std::string path = files.Path("optional.pbrt.gz");
+    GzipMembers gzip;
+    ASSERT_TRUE(WriteFileContents(path, gzip.empty + member + gzip.empty));
+    EXPECT_EQ(ReadDecompressedFileContents(path), "pbrt-zig");
+    ASSERT_TRUE(WriteFileContents(path, member + member));
+    EXPECT_EQ(ReadDecompressedFileContents(path), "pbrt-zigpbrt-zig");
+    for (size_t offset : {0u, 2u, 12u, 14u, 23u, 31u, 32u}) {
+        std::string broken = member;
+        broken[offset] ^= 1;
+        ExpectInvalidGzip(gzip.empty + broken + gzip.empty);
+    }
+    for (size_t cut = 1; cut < member.size(); ++cut)
+        ExpectInvalidGzip(gzip.empty + member.substr(0, cut));
+
+    // This DEFLATE stream would decode only with "pbrt-zig" as a preset
+    // dictionary. A new gzip member must start with an empty history.
+    const std::string dependent = GzipBytes(
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x2b\x80\xd2\x00"
+        "\x80\x47\x34\xf3\x08\x00\x00\x00");
+    ExpectInvalidGzip(member + dependent);
+    ExpectInvalidGzip(member + dependent + gzip.empty);
+}
+}  // namespace

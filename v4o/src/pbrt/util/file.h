@@ -14,6 +14,11 @@
 
 namespace pbrt {
 
+namespace detail {
+// Decode a complete sequence of gzip members. No partial result on failure.
+pstd::optional<std::string> DecompressGzip(const std::string &compressed);
+}  // namespace detail
+
 // File and Filename Function Declarations
 std::string ReadFileContents(std::string filename);
 std::string ReadDecompressedFileContents(std::string filename);

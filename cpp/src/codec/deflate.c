@@ -521,6 +521,8 @@ static bool inflate_core(const u8 *src, usize src_len, InfOutBuf *ob, usize *out
     if (!src && src_len > 0)
         return false;
 
+    /* Concatenated gzip members share output storage, never a DEFLATE dictionary. */
+    const usize history_start = ob->len;
     InfBitReader br = {
         .in     = src,
         .in_end = src + src_len,
@@ -744,7 +746,7 @@ static bool inflate_core(const u8 *src, usize src_len, InfOutBuf *ob, usize *out
                         bitbuf >>= dextra;
                         bits -= dextra;
                     }
-                    if (PBRT_UNLIKELY(dist == 0 || dist > out_len)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
+                    if (PBRT_UNLIKELY(dist == 0 || dist > out_len - history_start)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
 
                     u8 *dst = out_ptr + out_len;
                     const u8 *msrc = dst - dist;
@@ -823,7 +825,7 @@ static bool inflate_core(const u8 *src, usize src_len, InfOutBuf *ob, usize *out
                         br.bits -= dextra;
                     }
 
-                    if (PBRT_UNLIKELY(dist == 0 || dist > ob->len))
+                    if (PBRT_UNLIKELY(dist == 0 || dist > ob->len - history_start))
                         return false;
                     if (PBRT_UNLIKELY(length > ob->cap - ob->len)) {
                         if (!inf_out_ensure(ob, length))
@@ -1015,6 +1017,7 @@ u8 *c_gzip_decompress(const u8 *src, usize src_len, usize *out_len) {
             sys_free(ob.data);
             return nullptr;
         }
+        const usize header_start = pos;
         u8 flg = src[pos + 3];
         if ((flg & 0xE0u) != 0) {
             sys_free(ob.data);
@@ -1040,6 +1043,11 @@ u8 *c_gzip_decompress(const u8 *src, usize src_len, usize *out_len) {
         }
         if (flg & 0x02u) { // FHCRC
             if (src_len - pos < 2) { sys_free(ob.data); return nullptr; }
+            u16 expected = (u16)((u16)src[pos] | ((u16)src[pos + 1] << 8));
+            if ((u16)c_crc32(0u, src + header_start, pos - header_start) != expected) {
+                sys_free(ob.data);
+                return nullptr;
+            }
             pos += 2;
         }
 

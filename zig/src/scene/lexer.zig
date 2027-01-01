@@ -1043,6 +1043,11 @@ test "bulk float and int array scanners (stack + heap spill)" {
 test "lookahead preserves escaped strings, source locations and EOF" {
     const t = std.testing;
     var err: ParseError = .{};
+    try t.expectError(error.OpenFailed, Lexer.openFile(t.allocator, "", &err));
+    try t.expect(err.has_error and err.line == 1 and err.column == 1);
+    try t.expectEqualStrings("<null>", err.filename());
+    try t.expectEqualStrings("empty filename", err.message());
+    err.reset();
     var lex = try Lexer.initMemory(t.allocator, "# ignored\n  \"a\\tb\" [ ]", "look.pbrt", &err);
     defer lex.deinit();
     for (0..2) |_| {
@@ -1067,4 +1072,45 @@ test "CLI hex floats and range checks are distinct from scene tokens" {
     try t.expect(parseFloat("-0x1.8p+3") == null);
     for ([_][]const u8{ "0x", "0x1p", "0x1.2.3", "0x1p9999", "1e9999", "NaN", "123junk" }) |bad|
         try t.expect(parseCliFloat(bad) == null);
+}
+
+test "lexer allocation failures retain the token location and release scratch space" {
+    const t = std.testing;
+    var err = ParseError{};
+    var quoted = try Lexer.initMemory(t.failing_allocator, "\n  \"a\\tb\"", "quote.pbrt", &err);
+    defer quoted.deinit();
+    try t.expectEqual(TokenKind.err, quoted.next().kind);
+    try t.expectEqualStrings("out of memory decoding string", quoted.err.message());
+    try t.expectEqualStrings("quote.pbrt", quoted.err.filename());
+    try t.expect(quoted.err.line == 2 and quoted.err.column == 3);
+
+    // Fail the initial spill from the 256-element stack, a second growth,
+    // then the final copy into the caller's arena.
+    var source: [4 + 2 * 513 + 1]u8 = undefined;
+    @memcpy(source[0..4], "\n  [");
+    for (0..513) |i| @memcpy(source[4 + i * 2 ..][0..2], "1 ");
+    source[source.len - 1] = ']';
+    for ([_]bool{ false, true }) |integers| {
+        for (0..3) |step| {
+            err.reset();
+            var fail = t.FailingAllocator.init(t.allocator, .{ .fail_index = step, .resize_fail_index = 0 });
+            var lex = try Lexer.initMemory(fail.allocator(), &source, "array.pbrt", &err);
+            defer lex.deinit();
+            const start = lex.next();
+            try t.expectEqual(TokenKind.lbrack, start.kind);
+            if (integers) {
+                try t.expect(lex.scanIntArray(fail.allocator(), start.loc, &err) == null);
+            } else {
+                try t.expect(lex.scanFloatArray(fail.allocator(), start.loc, &err) == null);
+            }
+            try t.expect(fail.has_induced_failure and err.has_error);
+            try t.expectEqual(fail.allocated_bytes, fail.freed_bytes);
+            try t.expectEqualStrings("array.pbrt", err.filename());
+            try t.expectEqual(2, err.line);
+            const columns = [_]u32{ 516, 1028, 3 };
+            try t.expectEqual(columns[step], err.column);
+            try t.expect(std.mem.startsWith(u8, err.message(), if (step == 2) "out of memory allocating" else "out of memory growing"));
+            try t.expect(std.mem.indexOf(u8, err.message(), if (integers) "integer array" else "float array") != null);
+        }
+    }
 }

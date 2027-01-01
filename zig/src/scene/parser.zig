@@ -4427,3 +4427,41 @@ test "gzip scene members join split tokens and reject a damaged final member bef
         try t.expect(stats.directives == 0 and stats.end_of_files == 0);
     }
 }
+
+test "include depth counts live files and preserves the rejecting location" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(fs.defaultIo(), &dir_buf);
+    const dir = dir_buf[0..n];
+    // All files are distinct, so a cycle check cannot mask the depth limit.
+    for (0..65) |i| {
+        var file_buf: [32]u8 = undefined;
+        const path = try std.fmt.bufPrint(&file_buf, "depth-{d}.pbrt", .{i});
+        var buf: [64]u8 = undefined;
+        const text = if (i == 64)
+            "Shape \"sphere\"\n"
+        else
+            try std.fmt.bufPrint(&buf, "Identity\nInclude \"depth-{d}.pbrt\"\n", .{i + 1});
+        try tmp.dir.writeFile(fs.defaultIo(), .{ .sub_path = path, .data = text });
+    }
+    var stats = TestCountStats{};
+    var target = stats.makeTarget();
+    var err = ParseError{};
+    const root = try std.fs.path.join(t.allocator, &.{ dir, "depth-0.pbrt" });
+    defer t.allocator.free(root);
+    try t.expect(!parseFile(t.allocator, root, &target, &err));
+    try t.expect(err.has_error and std.mem.indexOf(u8, err.message(), "maximum Include depth (64)") != null);
+    try t.expect(std.mem.endsWith(u8, err.filename(), "depth-63.pbrt"));
+    try t.expect(err.line == 2 and err.column == 1);
+    try t.expectEqual(@as(u64, 0), stats.shapes);
+
+    const next = try std.fs.path.join(t.allocator, &.{ dir, "depth-1.pbrt" });
+    defer t.allocator.free(next);
+    stats = .{};
+    err.reset();
+    try t.expect(parseFile(t.allocator, next, &target, &err));
+    try t.expect(!err.has_error);
+    try t.expectEqual(@as(u64, 1), stats.shapes);
+}

@@ -407,6 +407,41 @@ static void cap_import_cb(void *user, const char *raw, const char *resolved, Pbr
     c_snprintf(ic->last_resolved, sizeof(ic->last_resolved), "%s", resolved);
 }
 
+static void test_include_depth_boundary(void) {
+    // Only the starting file differs. The 64th live frame may read the shape,
+    // but it cannot open a 65th frame. Every path is distinct.
+    char path[96], text[64];
+    for (i32 i = 0; i <= 64; ++i) {
+        c_snprintf(path, sizeof(path), "build/test_tmp/depth-%d.pbrt", i);
+        if (i == 64)
+            c_snprintf(text, sizeof(text), "Shape \"sphere\"\n");
+        else
+            c_snprintf(text, sizeof(text), "Identity\nInclude \"depth-%d.pbrt\"\n", i + 1);
+        EXPECT_TRUE(sys_write_entire_file(path, text, strlen(text)));
+    }
+
+    CountStats stats;
+    PbrtParserTarget target;
+    PbrtParseError err = {};
+    init_counting_target(&target, &stats);
+    EXPECT_TRUE(!pbrt_parse_file("build/test_tmp/depth-0.pbrt", &target, &err));
+    EXPECT_TRUE(err.has_error && c_strstr(err.message, "maximum Include depth (64)") != nullptr);
+    EXPECT_TRUE(err.loc.filename && c_strstr(err.loc.filename, "depth-63.pbrt") != nullptr);
+    EXPECT_EQ_I64(err.loc.line, 2);
+    EXPECT_EQ_I64(err.loc.column, 1);
+    EXPECT_EQ_I64(stats.shapes, 0);
+
+    init_counting_target(&target, &stats);
+    memset(&err, 0, sizeof(err));
+    EXPECT_TRUE(pbrt_parse_file("build/test_tmp/depth-1.pbrt", &target, &err));
+    EXPECT_TRUE(!err.has_error);
+    EXPECT_EQ_I64(stats.shapes, 1);
+    for (i32 i = 0; i <= 64; ++i) {
+        c_snprintf(path, sizeof(path), "build/test_tmp/depth-%d.pbrt", i);
+        (void)sys_unlink(path);
+    }
+}
+
 static void test_issue556_include_cycles_and_import(void) {
     const char *dir     = "build/test_tmp/c23_pbrt_inc_test";
     const char *sub     = "build/test_tmp/c23_pbrt_inc_test/sub";
@@ -1066,6 +1101,11 @@ static void test_iss33_worldend_and_include_error_loc(void) {
 static void test_lexer_lookahead_and_empty_input(void) {
     PbrtParseError err = {};
     PbrtLexer lex;
+    EXPECT_TRUE(!pbrt_lexer_open_file(&lex, nullptr, &err));
+    EXPECT_TRUE(err.has_error && c_streq(err.message, "null filename"));
+    EXPECT_TRUE(err.loc.filename && c_streq(err.loc.filename, "<null>"));
+    EXPECT_TRUE(err.loc.line == 1 && err.loc.column == 1);
+    memset(&err, 0, sizeof(err));
     const char src[] = "# ignored\n  \"a\\tb\" [ ]";
     EXPECT_TRUE(pbrt_lexer_init_memory(&lex, src, sizeof(src) - 1, "look.pbrt", &err));
     for (int i = 0; i < 2; ++i) {
@@ -1359,6 +1399,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(issue556_numbers_and_int_min);
     TEST_RUN(issue556_type_mismatches);
     TEST_RUN(issue556_include_cycles_and_import);
+    TEST_RUN(include_depth_boundary);
     TEST_RUN(all_directives_and_accessors);
     TEST_RUN(gzip_pbrt_parse);
     TEST_RUN(format_upgrade_toply);

@@ -4,6 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/util/colorspace.h>
+#include <pbrt/paramdict.h>
+#include <pbrt/options.h>
 #include <pbrt/pbrt.h>
 
 #include <pbrt/bssrdf.h>
@@ -424,4 +427,45 @@ TEST(Sampler, FP64SobolHashAndBSSRDFPrecision) {
     EXPECT_GT(fm1, 0.f);
     EXPECT_GT(fm2, 0.f);
 #endif
+}
+
+TEST(ZSobolSampler, EffectiveSampleCountAndOverrides) {
+    struct RestoreOptions {
+        PBRTOptions saved = *Options;
+        ~RestoreOptions() { *Options = saved; }
+    } restore;
+    auto check = [](int sceneSPP, int overrideSPP, bool quick, int expected) {
+        ParsedParameter spp(FileLoc{});
+        spp.type = "integer";
+        spp.name = "pixelsamples";
+        spp.AddInt(sceneSPP);
+        ParsedParameterVector params;
+        params.push_back(&spp);
+        ParameterDictionary dict(params, RGBColorSpace::sRGB);
+        Options->pixelSamples.reset();
+        if (overrideSPP)
+            Options->pixelSamples = overrideSPP;
+        Options->quickRender = quick;
+        Point2i res(17, 9), pixel(12, 5);
+        pstd::pmr::monotonic_buffer_resource arena;
+        Sampler actual = Sampler::Create("zsobol", dict, res, nullptr, Allocator(&arena));
+        ASSERT_TRUE(actual.Is<ZSobolSampler>());
+        ASSERT_EQ(expected, actual.SamplesPerPixel());
+        // The rounded budget must also determine the Morton and base-4 digits.
+        ZSobolSampler reference(expected, res, RandomizeStrategy::FastOwen, Options->seed);
+        for (int i = 0; i < expected; ++i) {
+            actual.StartPixelSample(pixel, i);
+            reference.StartPixelSample(pixel, i, 0);
+            EXPECT_EQ(reference.GetPixel2D(), actual.GetPixel2D());
+            EXPECT_EQ(reference.Get1D(), actual.Get1D());
+            EXPECT_EQ(reference.Get2D(), actual.Get2D());
+        }
+    };
+    check(16, 0, false, 16);
+    check(17, 0, false, 16);
+    check(33, 0, false, 32);
+    check(17, 33, false, 32);
+    check(33, 8, false, 8);
+    check(33, 0, true, 1);
+    check(17, 33, true, 1);
 }

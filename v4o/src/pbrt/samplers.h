@@ -237,11 +237,11 @@ class ZSobolSampler {
     ZSobolSampler(int samplesPerPixel, Point2i fullResolution,
                   RandomizeStrategy randomize, int seed = 0)
         : randomize(randomize), seed(seed) {
-        if (!IsPowerOf2(samplesPerPixel))
-            Warning(
-                "Sobol samplers with non power-of-two sample counts (%d) are suboptimal.",
-                samplesPerPixel);
         log2SamplesPerPixel = Log2Int(samplesPerPixel);
+        if (!IsPowerOf2(samplesPerPixel))
+            Warning("ZSobolSampler requires a power-of-two sample count. "
+                    "Requested %d samples per pixel, using %d.",
+                    samplesPerPixel, SamplesPerPixel());
         int res = RoundUpPow2(std::max(fullResolution.x, fullResolution.y));
         int log4SamplesPerPixel = (log2SamplesPerPixel + 1) / 2;
         pixelBase4Digits = Log2Int(res);

@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use checks.scene_files
+use common.check_mapping
 use common.check_sampling
 use formats.image_io
 use integrators.bdpt
@@ -2166,13 +2167,13 @@ fn test_image_coordinates() {
         c_check(sphere0_ok)
         let sphere1_ok: bool = c_ex_close(sphere_c.v, 1.0 as f32)
         c_check(sphere1_ok)
-        let sphere2_ok: bool = c_ex_close(sphere_c.dudx, invpi)
+        let sphere2_ok: bool = c_ex_close(sphere_c.dudx, tx)
         c_check(sphere2_ok)
-        let sphere3_ok: bool = c_ex_close(sphere_c.dvdx, tx)
+        let sphere3_ok: bool = c_ex_close(sphere_c.dvdx, invpi)
         c_check(sphere3_ok)
-        let sphere4_ok: bool = c_ex_close(sphere_c.dudy, neg)
+        let sphere4_ok: bool = c_ex_close(sphere_c.dudy, ty)
         c_check(sphere4_ok)
-        let sphere5_ok: bool = c_ex_close(sphere_c.dvdy, ty)
+        let sphere5_ok: bool = c_ex_close(sphere_c.dvdy, neg)
         c_check(sphere5_ok)
         let plane_c: rec.ImageCoordinates = procedural.image_coordinates(tex + 2 as usize * layout.PBRT_TEXTURE_SIZE, rec.zero_vec3f(), rec.zero_vec2f(), d)
         let plane0_ok: bool = c_ex_close(plane_c.u, 2.25 as f32)
@@ -5168,6 +5169,7 @@ pub fn test_core_all() {
     test_conductor_reflectance()
     test_coated_conductor_roughness()
     test_image_coordinates()
+    check_mapping.run()
     test_reg_coated_thick0()
     test_sampler_modes()
     test_reg_stratified_2d()

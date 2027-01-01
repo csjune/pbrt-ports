@@ -308,10 +308,11 @@ static void test_image_mapping_derivatives(void) {
     EXPECT_NEAR_F32(dy.y, -PBRT_F(2.0), PBRT_F(1e-6));
     pbrt_map2d_eval(&sph, &ctx, &st, &dx, &dy);
     EXPECT_NEAR_F32(st.x, PBRT_F(0.5), PBRT_F(1e-6));
-    EXPECT_NEAR_F32(dx.x, PBRT_INV_PI, PBRT_F(1e-6));
-    EXPECT_NEAR_F32(dx.y, -3 * PBRT_INV_PI, PBRT_F(1e-6));
-    EXPECT_NEAR_F32(dy.x, -PBRT_INV_2PI, PBRT_F(1e-6));
-    EXPECT_NEAR_F32(dy.y, 2 * PBRT_INV_PI, PBRT_F(1e-6));
+    EXPECT_TRUE(st.y == 0);
+    EXPECT_NEAR_F32(dx.x, -3 * PBRT_INV_PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dx.y, PBRT_INV_PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dy.x, 2 * PBRT_INV_PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dy.y, -PBRT_INV_2PI, PBRT_F(1e-6));
 
     PbrtTexMapping2D plane = pbrt_map2d_planar(vec3(2, 3, -1), vec3(3, 0, 2),
                                               PBRT_F(0.25), -PBRT_F(0.5));
@@ -319,9 +320,15 @@ static void test_image_mapping_derivatives(void) {
     pbrt_map2d_eval(&plane, &ctx, &st, &dx, &dy);
     EXPECT_TRUE(st.x == PBRT_F(2.25) && st.y == PBRT_F(2.5));
     EXPECT_TRUE(dx.x == 3 && dx.y == 6 && dy.x == 1 && dy.y == -1);
-    ctx.p = vec3(-1, 0, 1);
-    pbrt_map2d_eval(&sph, &ctx, &st, &dx, &dy);
-    EXPECT_TRUE(dx.x == 0 && dx.y == 0 && dy.x == 0 && dy.y == 0);
+    for (i32 z = -1; z <= 1; ++z) {
+        ctx.p = vec3(-1, 0, (Float)z);
+        pbrt_map2d_eval(&sph, &ctx, &st, &dx, &dy);
+        EXPECT_NEAR_F64(st.x, (1 - z) * 0.5, 1e-6);
+        EXPECT_TRUE(st.y == 0 && dx.x == 0 && dx.y == 0 && dy.x == 0 && dy.y == 0);
+        pbrt_map2d_eval(&cyl, &ctx, &st, &dx, &dy);
+        EXPECT_NEAR_F64(st.x, 0.5, 1e-6);
+        EXPECT_TRUE(st.y == (Float)z && dx.x == 0 && dy.x == 0 && dx.y == 3 && dy.y == -2);
+    }
 }
 
 static void test_procedural_and_real_textures(void) {
@@ -2402,12 +2409,47 @@ static void test_animated_ray_inverse(void) {
     }
 }
 
+static void test_polar_mapping_finite_differences(void) {
+    Transform xf = xf_compose(xf_translate(vec3(2, -1, 3)), xf_scale(-2, 3, 4));
+    const PbrtTexMapping2D maps[] = {
+        pbrt_map2d_spherical(xf), pbrt_map2d_cylindrical(xf),
+        pbrt_map2d_spherical(xf_identity()), pbrt_map2d_cylindrical(xf_identity()),
+    };
+    const Float h = sizeof(Float) == 4 ? PBRT_F(0x1p-10) : PBRT_F(0x1p-16);
+    const Float tol = sizeof(Float) == 4 ? PBRT_F(0.00015) : PBRT_F(1e-9);
+    for (usize i = 0; i < 4; ++i) {
+        PbrtTexEvalCtx ctx = {
+            .p = i < 2 ? vec3(0.25, 1, 0.5) : vec3(i == 2 ? 1 : -1, 0, -0.5),
+            .dpdx = vec3(1.5, -0.25, 2), .dpdy = vec3(0.5, 1, -0.75),
+        };
+        Vec2f st, d[2];
+        pbrt_map2d_eval(&maps[i], &ctx, &st, &d[0], &d[1]);
+        for (usize axis = 0; axis < 2; ++axis) {
+            Vec3f delta = v3_scale(axis == 0 ? ctx.dpdx : ctx.dpdy, h);
+            PbrtTexEvalCtx minus = ctx, plus = ctx;
+            minus.p = v3_sub(ctx.p, delta);
+            plus.p = v3_add(ctx.p, delta);
+            Vec2f lo, hi, unused_x, unused_y;
+            pbrt_map2d_eval(&maps[i], &minus, &lo, &unused_x, &unused_y);
+            pbrt_map2d_eval(&maps[i], &plus, &hi, &unused_x, &unused_y);
+            Vec2f diff = vec2(hi.x - lo.x, hi.y - lo.y);
+            // Only the angular coordinate wraps at the seam.
+            Float *angle = maps[i].kind == PBRT_MAP2D_SPHERICAL ? &diff.y : &diff.x;
+            if (*angle > 0.5) *angle -= 1;
+            if (*angle < -0.5) *angle += 1;
+            EXPECT_NEAR_F64(d[axis].x, diff.x / (2 * h), tol);
+            EXPECT_NEAR_F64(d[axis].y, diff.y / (2 * h), tol);
+        }
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
     (void)argv;
     c_printf("=== C23 Textures, MIPMap, Film & Cameras Test Suite ===\n");
 
+    TEST_RUN(polar_mapping_finite_differences);
     TEST_RUN(rectangular_filters_and_negative_lobes);
     TEST_RUN(animated_ray_inverse);
     TEST_RUN(texture_store_png_and_ptex);

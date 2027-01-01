@@ -171,13 +171,19 @@ public sealed class SphericalMapping(Transform textureFromRender) : TextureMappi
     public override TexCoord2D Map(in TextureEvalContext ctx)
     {
         Point3f pt = textureFromRender.Apply(ctx.p);
-        // Compute $\partial\,s/\partial\,\pt{}$ and $\partial\,t/\partial\,\pt{}$ for
-        // spherical mapping
         Float x2y2 = Sqr(pt.x) + Sqr(pt.y);
+        if (x2y2 == 0)
+        {
+            // At either pole the angular footprint is undefined. The origin
+            // uses the zero direction's equatorial coordinate.
+            Float s = pt.z > 0 ? 0 : pt.z < 0 ? 1 : .5f;
+            return new TexCoord2D(new Point2f(s, 0), 0, 0, 0, 0);
+        }
+        // s = theta / pi, t = phi / (2 pi), in the same order as st below.
         Float sqrtx2y2 = FMath.Sqrt(x2y2);
-        Vector3f dsdp = new Vector3f(-pt.y, pt.x, 0) / (2 * Pi * x2y2);
-        Vector3f dtdp = 1 / (Pi * (x2y2 + Sqr(pt.z))) *
+        Vector3f dsdp = 1 / (Pi * (x2y2 + Sqr(pt.z))) *
                         new Vector3f(pt.x * pt.z / sqrtx2y2, pt.y * pt.z / sqrtx2y2, -sqrtx2y2);
+        Vector3f dtdp = new Vector3f(-pt.y, pt.x, 0) / (2 * Pi * x2y2);
 
         // Compute texture coordinate differentials for spherical mapping
         Vector3f dpdx = textureFromRender.Apply(ctx.dpdx);
@@ -203,7 +209,8 @@ public sealed class CylindricalMapping(Transform textureFromRender) : TextureMap
         Point3f pt = textureFromRender.Apply(ctx.p);
         // Compute texture coordinate differentials for cylinder $(u,v)$ mapping
         Float x2y2 = Sqr(pt.x) + Sqr(pt.y);
-        Vector3f dsdp = new Vector3f(-pt.y, pt.x, 0) / (2 * Pi * x2y2), dtdp = new(0, 0, 1);
+        Vector3f dsdp = x2y2 == 0 ? default : new Vector3f(-pt.y, pt.x, 0) / (2 * Pi * x2y2);
+        Vector3f dtdp = new(0, 0, 1);
         Vector3f dpdx = textureFromRender.Apply(ctx.dpdx), dpdy = textureFromRender.Apply(ctx.dpdy);
         Float dsdx = Dot(dsdp, dpdx), dsdy = Dot(dsdp, dpdy);
         Float dtdx = Dot(dtdp, dpdx), dtdy = Dot(dtdp, dpdy);

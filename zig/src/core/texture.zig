@@ -2331,19 +2331,21 @@ pub const TexMapping2D = struct {
             // no defined azimuth, so use a zero angular footprint.
             const r2 = p.x * p.x + p.y * p.y;
             const denom = 2 * types.pi * r2;
-            ds = if (r2 > 0) Vec3.init(-p.y / denom, p.x / denom, 0) else .{};
+            const azimuth = if (r2 > 0) Vec3.init(-p.y / denom, p.x / denom, 0) else Vec3.zero();
             if (self.kind == .cylindrical) {
                 st = Vec2.init((types.pi + m.cfAtan2(p.y, p.x)) * types.inv_2pi, p.z);
+                ds = azimuth;
                 dt = Vec3.init(0, 0, 1);
             } else {
-                // v4 orders coordinates as theta/phi and gradients as azimuth/elevation.
+                // The sphere uses theta for s and phi for t.
                 const v = p.norm();
                 st = Vec2.init(vm.sphericalTheta(v) * types.inv_pi, vm.sphericalPhi(v) * types.inv_2pi);
-                dt = .{};
+                ds = .{};
+                dt = azimuth;
                 if (r2 > 0) {
                     const r = m.cfSqrt(r2);
                     const scale = 1.0 / (types.pi * (r2 + p.z * p.z));
-                    dt = Vec3.init(p.x * p.z / r, p.y * p.z / r, -r).scale(scale);
+                    ds = Vec3.init(p.x * p.z / r, p.y * p.z / r, -r).scale(scale);
                 }
             }
         }
@@ -3324,10 +3326,11 @@ test "Image mapping uses analytic differentials in texture space" {
 
     const sph = TexMapping2D.spherical(xf).eval(&ctx);
     try t.expectApproxEqAbs(@as(Float, 0.5), sph.st.x, 1e-6);
-    try t.expectApproxEqAbs(types.inv_pi, sph.dstdx.x, 1e-6);
-    try t.expectApproxEqAbs(-3 * types.inv_pi, sph.dstdx.y, 1e-6);
-    try t.expectApproxEqAbs(-types.inv_2pi, sph.dstdy.x, 1e-6);
-    try t.expectApproxEqAbs(2 * types.inv_pi, sph.dstdy.y, 1e-6);
+    try t.expectEqual(0, sph.st.y);
+    try t.expectApproxEqAbs(-3 * types.inv_pi, sph.dstdx.x, 1e-6);
+    try t.expectApproxEqAbs(types.inv_pi, sph.dstdx.y, 1e-6);
+    try t.expectApproxEqAbs(2 * types.inv_pi, sph.dstdy.x, 1e-6);
+    try t.expectApproxEqAbs(-types.inv_2pi, sph.dstdy.y, 1e-6);
 
     var mapping = TexMapping2D.planar(Vec3.init(2, 3, -1), Vec3.init(3, 0, 2), 0.25, -0.5);
     mapping.texture_from_render = xf;
@@ -3335,9 +3338,17 @@ test "Image mapping uses analytic differentials in texture space" {
     try t.expect(plane.st.x == 2.25 and plane.st.y == 2.5);
     try t.expect(plane.dstdx.x == 3 and plane.dstdx.y == 6);
     try t.expect(plane.dstdy.x == 1 and plane.dstdy.y == -1);
-    ctx.p = Vec3.init(-1, 0, 1);
-    const pole = TexMapping2D.spherical(xf).eval(&ctx);
-    try t.expect(pole.dstdx.x == 0 and pole.dstdx.y == 0 and pole.dstdy.x == 0 and pole.dstdy.y == 0);
+    for ([_]Float{ -1, 0, 1 }) |z| {
+        ctx.p = Vec3.init(-1, 0, z);
+        const pole = TexMapping2D.spherical(xf).eval(&ctx);
+        try t.expectApproxEqAbs((1 - z) * 0.5, pole.st.x, 1e-6);
+        try t.expectEqual(0, pole.st.y);
+        try t.expect(pole.dstdx.x == 0 and pole.dstdx.y == 0 and pole.dstdy.x == 0 and pole.dstdy.y == 0);
+        const axis = TexMapping2D.cylindrical(xf).eval(&ctx);
+        try t.expectApproxEqAbs(@as(Float, 0.5), axis.st.x, 1e-6);
+        try t.expectEqual(z, axis.st.y);
+        try t.expect(axis.dstdx.x == 0 and axis.dstdy.x == 0 and axis.dstdx.y == 3 and axis.dstdy.y == -2);
+    }
 }
 
 test "TextureStore all float & spectrum texture nodes, alpha callback, bumpMap & normalMap" {
@@ -3959,6 +3970,37 @@ test "transformed checker footprint and procedural values agree in all spectral 
             if (k == 1) try std.testing.expectApproxEqAbs(turbulence(p, ctx.dpdx, ctx.dpdy, 0.625, 5), f, 1e-7);
             const lanes = store.evalSpectrum(s_id, &ctx, &swl);
             inline for (0..4) |lane| try std.testing.expectApproxEqAbs(f, lanes[lane], 1e-7);
+        }
+    }
+}
+
+test "polar texture derivatives match transformed central differences including both seams" {
+    const t = std.testing;
+    const xf = Transform.compose(Transform.translate(Vec3.init(2, -1, 3)), Transform.scale(-2, 3, 4));
+    const maps = [_]TexMapping2D{
+        .spherical(xf), .cylindrical(xf), .spherical(Transform.identity()), .cylindrical(Transform.identity()),
+    };
+    const h: Float = if (Float == f32) 0x1p-10 else 0x1p-16;
+    const tol: Float = if (Float == f32) 0.00015 else 1e-9;
+    for (maps, 0..) |map, i| {
+        const ctx = TexEvalContext{
+            .p = if (i < 2) Vec3.init(0.25, 1, 0.5) else Vec3.init(if (i == 2) @as(Float, 1) else -1, 0, -0.5),
+            .dpdx = Vec3.init(1.5, -0.25, 2),
+            .dpdy = Vec3.init(0.5, 1, -0.75),
+        };
+        const coords = map.eval(&ctx);
+        for ([_]Vec3{ ctx.dpdx, ctx.dpdy }, [_]Vec2{ coords.dstdx, coords.dstdy }) |dp, d| {
+            var minus = ctx;
+            var plus = ctx;
+            minus.p = ctx.p.sub(dp.scale(h));
+            plus.p = ctx.p.add(dp.scale(h));
+            var diff = map.eval(&plus).st.sub(map.eval(&minus).st);
+            // Only the angular coordinate wraps at the seam.
+            const angle = if (map.kind == .spherical) &diff.y else &diff.x;
+            if (angle.* > 0.5) angle.* -= 1;
+            if (angle.* < -0.5) angle.* += 1;
+            try t.expectApproxEqAbs(d.x, diff.x / (2 * h), tol);
+            try t.expectApproxEqAbs(d.y, diff.y / (2 * h), tol);
         }
     }
 }

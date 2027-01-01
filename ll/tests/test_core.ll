@@ -3397,6 +3397,102 @@ declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i
 @k_image_map_path = private unnamed_addr constant [26 x i8] c"build/test_tmp/coords.pfm\00"
 @k_image_coords = private unnamed_addr constant [411 x i8] c"WorldBegin\0ATranslate -1 0 0\0ATexture \22cylindrical\22 \22float\22 \22imagemap\22 \22string filename\22 \22coords.pfm\22 \22string mapping\22 \22cylindrical\22\0ATexture \22spherical\22 \22float\22 \22imagemap\22 \22string filename\22 \22coords.pfm\22 \22string mapping\22 \22spherical\22\0ATexture \22planar\22 \22float\22 \22imagemap\22 \22string filename\22 \22coords.pfm\22 \22string mapping\22 \22planar\22 \22vector3 v1\22 [2 3 -1] \22vector3 v2\22 [3 0 2] \22float udelta\22 [0.25] \22float vdelta\22 [-0.5]\0A\00"
 
+@n_polar = private unnamed_addr constant [19 x i8] c"core/polar_mapping\00"
+
+%struct.ImageMapping = type { %struct.SquareMatrix4, %struct.Vec3f, %struct.Vec3f, i32 }
+declare void @pbrt_mat4_identity(ptr)
+
+define internal void @check_mapping_axis(ptr %tex, ptr %kind, %struct.TextureDiffs %d, float %z, float %u) nounwind {
+entry:
+  %p = insertvalue %struct.Vec3f zeroinitializer, float %z, 2
+  %v = fsub float 1.0, %z
+  store i32 1, ptr %kind, align 4
+  %sphere = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %tex, %struct.Vec3f %p, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %d)
+  store i32 2, ptr %kind, align 4
+  %cylinder = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %tex, %struct.Vec3f %p, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %d)
+  %sphere0 = extractvalue %struct.ImageCoordinates %sphere, 0
+  %sphere0_ok = call i1 @c_ex_close(float %sphere0, float %u)
+  call void @c_check(i1 %sphere0_ok)
+  %sphere1 = extractvalue %struct.ImageCoordinates %sphere, 1
+  %sphere1_ok = fcmp oeq float %sphere1, 1.0
+  call void @c_check(i1 %sphere1_ok)
+  %sphere2 = extractvalue %struct.ImageCoordinates %sphere, 2
+  %sphere2_ok = fcmp oeq float %sphere2, 0.0
+  call void @c_check(i1 %sphere2_ok)
+  %sphere3 = extractvalue %struct.ImageCoordinates %sphere, 3
+  %sphere3_ok = fcmp oeq float %sphere3, 0.0
+  call void @c_check(i1 %sphere3_ok)
+  %sphere4 = extractvalue %struct.ImageCoordinates %sphere, 4
+  %sphere4_ok = fcmp oeq float %sphere4, 0.0
+  call void @c_check(i1 %sphere4_ok)
+  %sphere5 = extractvalue %struct.ImageCoordinates %sphere, 5
+  %sphere5_ok = fcmp oeq float %sphere5, 0.0
+  call void @c_check(i1 %sphere5_ok)
+  %cylinder0 = extractvalue %struct.ImageCoordinates %cylinder, 0
+  %cylinder0_ok = call i1 @c_ex_close(float %cylinder0, float 0.5)
+  call void @c_check(i1 %cylinder0_ok)
+  %cylinder1 = extractvalue %struct.ImageCoordinates %cylinder, 1
+  %cylinder1_ok = fcmp oeq float %cylinder1, %v
+  call void @c_check(i1 %cylinder1_ok)
+  %cylinder2 = extractvalue %struct.ImageCoordinates %cylinder, 2
+  %cylinder2_ok = fcmp oeq float %cylinder2, 0.0
+  call void @c_check(i1 %cylinder2_ok)
+  %cylinder3 = extractvalue %struct.ImageCoordinates %cylinder, 3
+  %cylinder3_ok = fcmp oeq float %cylinder3, 3.0
+  call void @c_check(i1 %cylinder3_ok)
+  %cylinder4 = extractvalue %struct.ImageCoordinates %cylinder, 4
+  %cylinder4_ok = fcmp oeq float %cylinder4, 0.0
+  call void @c_check(i1 %cylinder4_ok)
+  %cylinder5 = extractvalue %struct.ImageCoordinates %cylinder, 5
+  %cylinder5_ok = fcmp oeq float %cylinder5, -2.0
+  call void @c_check(i1 %cylinder5_ok)
+  ret void
+}
+
+define internal void @test_polar_mapping() nounwind {
+entry:
+  %tex = alloca %struct.PbrtTexture, align 32
+  %map = alloca %struct.ImageMapping, align 32
+  call void @c_begin(ptr @n_polar)
+  store %struct.PbrtTexture zeroinitializer, ptr %tex, align 32
+  %extra = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 8
+  store ptr %map, ptr %extra, align 8
+  call void @pbrt_mat4_identity(ptr %map)
+  %kind = getelementptr %struct.ImageMapping, ptr %map, i64 0, i32 3
+  %d0 = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f { float 0.0, float 2.0, float 3.0 }, 1
+  %d = insertvalue %struct.TextureDiffs %d0, %struct.Vec3f { float 1.0, float -1.0, float -2.0 }, 2
+  ; At (0,-1,1), grad(s) = (0,-1,-1)/(2pi) and grad(t) = (1,0,0)/(2pi).
+  ; The image lookup reflects the t coordinate after the mapping.
+  store i32 1, ptr %kind, align 4
+  %c = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %tex, %struct.Vec3f { float 0.0, float -1.0, float 1.0 }, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %d)
+  %scale = fdiv float 1.0, f0x40C90FDB
+  %sx = fmul float -5.0, %scale
+  %sy = fmul float 3.0, %scale
+  %c0 = extractvalue %struct.ImageCoordinates %c, 0
+  %c0_ok = call i1 @c_ex_close(float %c0, float 0.25)
+  call void @c_check(i1 %c0_ok)
+  %c1 = extractvalue %struct.ImageCoordinates %c, 1
+  %c1_ok = call i1 @c_ex_close(float %c1, float 0.25)
+  call void @c_check(i1 %c1_ok)
+  %c2 = extractvalue %struct.ImageCoordinates %c, 2
+  %c2_ok = call i1 @c_ex_close(float %c2, float %sx)
+  call void @c_check(i1 %c2_ok)
+  %c3 = extractvalue %struct.ImageCoordinates %c, 3
+  %c3_ok = fcmp oeq float %c3, 0.0
+  call void @c_check(i1 %c3_ok)
+  %c4 = extractvalue %struct.ImageCoordinates %c, 4
+  %c4_ok = call i1 @c_ex_close(float %c4, float %sy)
+  call void @c_check(i1 %c4_ok)
+  %c5 = extractvalue %struct.ImageCoordinates %c, 5
+  %c5_ok = call i1 @c_ex_close(float %c5, float %scale)
+  call void @c_check(i1 %c5_ok)
+  call void @check_mapping_axis(ptr %tex, ptr %kind, %struct.TextureDiffs %d, float 2.0, float 0.0)
+  call void @check_mapping_axis(ptr %tex, ptr %kind, %struct.TextureDiffs %d, float -2.0, float 1.0)
+  call void @check_mapping_axis(ptr %tex, ptr %kind, %struct.TextureDiffs %d, float 0.0, float 0.5)
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_image_coordinates() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
@@ -3450,16 +3546,16 @@ check:
   %sphere1_ok = call i1 @c_ex_close(float %sphere1, float 1.0)
   call void @c_check(i1 %sphere1_ok)
   %sphere2 = extractvalue %struct.ImageCoordinates %sphere_c, 2
-  %sphere2_ok = call i1 @c_ex_close(float %sphere2, float %invpi)
+  %sphere2_ok = call i1 @c_ex_close(float %sphere2, float %tx)
   call void @c_check(i1 %sphere2_ok)
   %sphere3 = extractvalue %struct.ImageCoordinates %sphere_c, 3
-  %sphere3_ok = call i1 @c_ex_close(float %sphere3, float %tx)
+  %sphere3_ok = call i1 @c_ex_close(float %sphere3, float %invpi)
   call void @c_check(i1 %sphere3_ok)
   %sphere4 = extractvalue %struct.ImageCoordinates %sphere_c, 4
-  %sphere4_ok = call i1 @c_ex_close(float %sphere4, float %neg)
+  %sphere4_ok = call i1 @c_ex_close(float %sphere4, float %ty)
   call void @c_check(i1 %sphere4_ok)
   %sphere5 = extractvalue %struct.ImageCoordinates %sphere_c, 5
-  %sphere5_ok = call i1 @c_ex_close(float %sphere5, float %ty)
+  %sphere5_ok = call i1 @c_ex_close(float %sphere5, float %neg)
   call void @c_check(i1 %sphere5_ok)
   %plane = getelementptr %struct.PbrtTexture, ptr %tex, i64 2
   %plane_c = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %plane, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %d)
@@ -8504,6 +8600,7 @@ entry:
   call void @test_conductor_reflectance()
   call void @test_coated_conductor_roughness()
   call void @test_image_coordinates()
+  call void @test_polar_mapping()
   call void @test_reg_coated_thick0()
   call void @test_sampler_modes()
   call void @test_reg_stratified_2d()

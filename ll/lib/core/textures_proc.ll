@@ -257,7 +257,8 @@ polar:
   %ny = fneg float %y
   %gx = fdiv float %ny, %den
   %gy = fdiv float %x, %den
-  %az = call %struct.Vec3f @pbrt_vec3_make(float %gx, float %gy, float 0.0)
+  %az0 = call %struct.Vec3f @pbrt_vec3_make(float %gx, float %gy, float 0.0)
+  %az = select i1 %off_axis, %struct.Vec3f %az0, %struct.Vec3f zeroinitializer
   %cyl = icmp eq i32 %kind, 2
   br i1 %cyl, label %cylinder, label %sphere
 cylinder:
@@ -286,18 +287,18 @@ sphere:
   %yz = fmul float %y, %z
   %tx = fdiv float %xz, %r
   %ty = fdiv float %yz, %r
-  %tz0 = fneg float %r
-  %tz = select i1 %off_axis, float %tz0, float 0.0
+  %tz = fneg float %r
   %dir = call %struct.Vec3f @pbrt_vec3_make(float %tx, float %ty, float %tz)
-  %elevation = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dir, float %scale)
+  %elev = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dir, float %scale)
+  %elevation = select i1 %off_axis, %struct.Vec3f %elev, %struct.Vec3f zeroinitializer
   br label %gradients
 gradients:
-  ; v4 returns (theta, phi) for sphere coordinates but projects its
-  ; differentials onto the azimuth and elevation gradients in this order.
+  ; Match the spherical coordinate order (theta / pi, phi / (2 pi)).
+  ; On the axis only the cylinder's height has a defined derivative.
   %a = phi float [ %pu, %plane ], [ %cu, %cylinder ], [ %su, %sphere ]
   %b = phi float [ %pv, %plane ], [ %z, %cylinder ], [ %sv, %sphere ]
-  %ds = phi %struct.Vec3f [ %v1, %plane ], [ %az, %cylinder ], [ %az, %sphere ]
-  %dt = phi %struct.Vec3f [ %v2, %plane ], [ { float 0.0, float 0.0, float 1.0 }, %cylinder ], [ %elevation, %sphere ]
+  %ds = phi %struct.Vec3f [ %v1, %plane ], [ %az, %cylinder ], [ %elevation, %sphere ]
+  %dt = phi %struct.Vec3f [ %v2, %plane ], [ { float 0.0, float 0.0, float 1.0 }, %cylinder ], [ %az, %sphere ]
   %ax = call float @pbrt_vec3_dot(%struct.Vec3f %ds, %struct.Vec3f %dpdx)
   %bx = call float @pbrt_vec3_dot(%struct.Vec3f %dt, %struct.Vec3f %dpdx)
   %ay = call float @pbrt_vec3_dot(%struct.Vec3f %ds, %struct.Vec3f %dpdy)

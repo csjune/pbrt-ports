@@ -145,7 +145,8 @@ fn mapped_coordinates(tp: usize, mapping: usize, p: rec.Vec3f, uv: rec.Vec2f, fo
             let r2: f64 = if off_axis { xy } else { 1.0 }
             let den: f64 = 6.283185307179586 * r2
             let gx: f64 = -y / den
-            let az: rec.Vec3f = linalg_shims.vec3_make(gx, x / den, 0.0)
+            // On the axis only the cylinder's height has a defined derivative.
+            let az: rec.Vec3f = if off_axis { linalg_shims.vec3_make(gx, x / den, 0.0) } else { rec.zero_vec3f() }
             if kind == 2 {
                 let angle: f64 = ffi.lml_atan2(y, x)
                 let cu: f64 = (3.141592653589793 + angle) * 0.15915494309189535
@@ -165,14 +166,14 @@ fn mapped_coordinates(tp: usize, mapping: usize, p: rec.Vec3f, uv: rec.Vec2f, fo
                 let scale: f64 = 1.0 / (3.141592653589793 * (r2 + (z * z)))
                 let xz: f64 = x * z
                 let yz: f64 = y * z
-                let tx: f64 = xz / r
-                let ty: f64 = yz / r
-                let dir: rec.Vec3f = linalg_shims.vec3_make(tx, ty, if off_axis { -r } else { 0.0 })
-                let elevation: rec.Vec3f = linalg_shims.vec3_scale(dir, scale)
                 a = su
                 b = sv
-                ds = az
-                dt = elevation
+                // Match the coordinate order (theta / pi, phi / (2 pi)).
+                if off_axis {
+                    let dir = linalg_shims.vec3_make(xz / r, yz / r, -r)
+                    ds = linalg_shims.vec3_scale(dir, scale)
+                }
+                dt = az
             }
         }
         let ax: f64 = linalg_shims.vec3_dot(ds, dpdx)

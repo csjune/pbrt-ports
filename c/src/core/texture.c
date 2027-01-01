@@ -1699,20 +1699,22 @@ void pbrt_map2d_eval(const PbrtTexMapping2D *m, const PbrtTexEvalCtx *ctx,
          * The azimuth is undefined on the axis, where its derivative is zeroed. */
         Float r2 = p.x * p.x + p.y * p.y;
         Float denom = 2 * PBRT_PI * r2;
-        ds = r2 > 0 ? vec3(-p.y / denom, p.x / denom, 0) : vec3(0, 0, 0);
+        Vec3f azimuth = r2 > 0 ? vec3(-p.y / denom, p.x / denom, 0) : vec3(0, 0, 0);
         if (m->kind == PBRT_MAP2D_CYLINDRICAL) {
             *st = vec2((PBRT_PI + cf_atan2(p.y, p.x)) * PBRT_INV_2PI, p.z);
+            ds = azimuth;
             dt = vec3(0, 0, 1);
         } else {
-            /* v4 orders coordinates as theta/phi and gradients as azimuth/elevation. */
+            /* The sphere uses theta for s and phi for t. */
             Vec3f v = v3_norm(p);
             *st = vec2(pbrt_spherical_theta(v) * PBRT_INV_PI,
                        pbrt_spherical_phi(v) * PBRT_INV_2PI);
-            dt = vec3(0, 0, 0);
+            ds = vec3(0, 0, 0);
+            dt = azimuth;
             if (r2 > 0) {
                 Float r = cf_sqrt(r2);
                 Float scale = PBRT_F(1.0) / (PBRT_PI * (r2 + p.z * p.z));
-                dt = v3_scale(vec3(p.x * p.z / r, p.y * p.z / r, -r), scale);
+                ds = v3_scale(vec3(p.x * p.z / r, p.y * p.z / r, -r), scale);
             }
         }
     }

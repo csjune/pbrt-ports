@@ -3,6 +3,7 @@
 // SPDX: Apache-2.0
 
 #include <pbrt/wavefront/integrator.h>
+#include <pbrt/wavefront/interface_cycle.h>
 
 #include <pbrt/base/medium.h>
 #include <pbrt/cameras.h>
@@ -385,22 +386,25 @@ Float WavefrontPathIntegrator::Render() {
                    "Update camera ray stats",
                    PBRT_CPU_GPU_LAMBDA() { stats->cameraRays += cameraRayQueue->Size(); });
 
-                // Trace rays and estimate radiance up to maximum ray depth
-                int maxIters = haveMedia ? maxDepth + 4096 : maxDepth;
-                for (int wavefrontDepth = 0; wavefrontDepth <= maxIters; ++wavefrontDepth) {
+                // Only scattering consumes depth. Drain all interface continuations.
+                InterfaceCycleDetector cycles;
+                for (int wavefrontDepth = 0;;
+                     wavefrontDepth = NextWavefrontPass(wavefrontDepth, maxDepth)) {
                     if (wavefrontDepth > 0) {
-                        if (!Options->useGPU) {
-                            if (CurrentRayQueue(wavefrontDepth)->Size() == 0)
-                                break;
-                        }
+                        bool inspect = wavefrontDepth - maxDepth == 1;
 #ifdef PBRT_BUILD_GPU_RENDERER
-                        else if (wavefrontDepth > maxDepth &&
-                                 ((wavefrontDepth - maxDepth) & 7) == 1) {
+                        if (Options->useGPU && inspect)
                             GPUWait();
-                            if (CurrentRayQueue(wavefrontDepth)->Size() == 0)
-                                break;
-                        }
 #endif
+                        if (!Options->useGPU || inspect) {
+                            const RayQueue &rays = *CurrentRayQueue(wavefrontDepth);
+                            int count = rays.Size();
+                            if (count == 0)
+                                break;
+                            if (inspect && cycles.Repeated(rays, count))
+                                ErrorExit("Wavefront ray is cycling through interfaces "
+                                          "without advancing.");
+                        }
                     }
                     // Reset queues before tracing rays
                     RayQueue *nextQueue = NextRayQueue(wavefrontDepth);
@@ -454,11 +458,8 @@ Float WavefrontPathIntegrator::Render() {
 
                     HandleEmissiveIntersection();
 
-                    if (wavefrontDepth == maxIters) {
-                        if (haveMedia)
-                            TraceShadowRays(wavefrontDepth);
+                    if (!haveMedia && wavefrontDepth == maxDepth)
                         break;
-                    }
 
                     EvaluateMaterialsAndBSDFs(wavefrontDepth, cameraMotion);
 

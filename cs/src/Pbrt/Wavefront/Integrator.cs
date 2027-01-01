@@ -372,12 +372,16 @@ public sealed partial class WavefrontPathIntegrator
                 GenerateCameraRays(y0, cameraMotion, sampleIndex, samplers);
                 stats.cameraRays += cameraRayQueue.Size();
 
-                // Trace rays and estimate radiance up to maximum ray depth
-                int maxIters = haveMedia ? maxDepth + 4096 : maxDepth;
-                for (int wavefrontDepth = 0; wavefrontDepth <= maxIters; ++wavefrontDepth)
+                // Only scattering consumes depth. Drain all interface continuations.
+                InterfaceCycleDetector cycles = new();
+                for (int wavefrontDepth = 0;;
+                     wavefrontDepth = InterfaceCycleDetector.NextPass(wavefrontDepth, maxDepth))
                 {
                     if (wavefrontDepth > 0 && CurrentRayQueue(wavefrontDepth).Size() == 0)
                         break;
+                    if (wavefrontDepth - maxDepth == 1 &&
+                        cycles.Repeated(CurrentRayQueue(wavefrontDepth).ActiveItems))
+                        ErrorExit("Wavefront ray is cycling through interfaces without advancing.");
                     // Reset queues before tracing rays
                     RayQueue nextQueue = NextRayQueue(wavefrontDepth);
                     nextQueue.Reset();
@@ -417,12 +421,8 @@ public sealed partial class WavefrontPathIntegrator
 
                     HandleEmissiveIntersection();
 
-                    if (wavefrontDepth == maxIters)
-                    {
-                        if (haveMedia)
-                            TraceShadowRays(wavefrontDepth);
+                    if (!haveMedia && wavefrontDepth == maxDepth)
                         break;
-                    }
 
                     EvaluateMaterialsAndBSDFs(wavefrontDepth, cameraMotion);
 

@@ -1025,12 +1025,14 @@ public sealed partial class WavefrontPathIntegrator
 
         // 2. L2-resident tiled wavefront bounce loop
         int curBuf = 0;
-        int maxIters = haveMedia ? maxDepth + 4096 : maxDepth;
-        for (int iter = 0; iter <= maxIters; ++iter)
+        InterfaceCycleDetector cycles = new();
+        for (int iter = 0;; iter = InterfaceCycleDetector.NextPass(iter, maxDepth))
         {
             TileQueue<RayWorkItem> curRays = st.rayQueues[curBuf];
             if (curRays.count == 0)
                 break;
+            if (iter - maxDepth == 1 && cycles.Repeated(curRays.items.AsSpan(0, curRays.count)))
+                ErrorExit("Wavefront ray is cycling through interfaces without advancing.");
 
             TileQueue<RayWorkItem> nextRays = st.rayQueues[curBuf ^ 1];
             nextRays.Clear();

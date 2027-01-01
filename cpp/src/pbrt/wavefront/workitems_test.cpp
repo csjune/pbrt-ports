@@ -13,9 +13,41 @@
 #include <pbrt/util/file.h>
 #include <pbrt/util/memory.h>
 #include <pbrt/wavefront/intersect.h>
+#include <pbrt/wavefront/interface_cycle.h>
 #include <pbrt/wavefront/workitems.h>
 
 using namespace pbrt;
+
+TEST(Wavefront, InterfaceCycleRequiresRepeatedRayState) {
+    RayWorkItem paths[2]{};
+    paths[0].ray = Ray(Point3f(0, 0, 1), Vector3f(0, 0, 1));
+    paths[1].ray = paths[0].ray;
+    paths[1].pixelIndex = 1;
+    InterfaceCycleDetector detector;
+    EXPECT_FALSE(detector.Repeated(paths, 0));
+    EXPECT_FALSE(detector.Repeated(paths, 2));
+    // The same origin at a later scattering event is a different state.
+    paths[0].depth = 1;
+    EXPECT_FALSE(detector.Repeated(paths, 2));
+    RayWorkItem tmp = paths[0];
+    paths[0] = paths[1];
+    paths[1] = tmp;
+    paths[1].ray.o.z = 2;
+    EXPECT_FALSE(detector.Repeated(paths, 2));
+    paths[1].ray.o.z = 1;
+    EXPECT_TRUE(detector.Repeated(paths, 2));
+
+    InterfaceCycleDetector advancing;
+    int pass = 0;
+    for (int i = 0; i < 10000; ++i) {
+        paths[0].ray.o.z = i;
+        ASSERT_FALSE(advancing.Repeated(paths, 1));
+        ASSERT_EQ(i & 1, pass & 1);
+        ASSERT_EQ(i <= 3, pass <= 3);
+        ASSERT_EQ((i > 3 && (i - 3) % 8 == 1), pass == 4);
+        pass = NextWavefrontPass(pass, 3);
+    }
+}
 
 TEST(MaterialEvalWorkItem, CarriesPositionDifferentialsAndGeometricNormal) {
     MaterialEvalWorkItem<DiffuseMaterial> w{};

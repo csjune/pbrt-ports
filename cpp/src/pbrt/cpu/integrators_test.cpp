@@ -1314,6 +1314,36 @@ Shape "disk" "float height" 4 "float radius" 6
     }
 }
 
+TEST(Wavefront, LongInterfaceChainKeepsEnvironment) {
+    const std::string environment = R"(
+Camera "perspective" "float fov" 0.1
+Sampler "independent" "integer pixelsamples" 1
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1 "string filename" "$OUT$"
+PixelFilter "box"
+Integrator "volpath" "integer maxdepth" 1
+WorldBegin
+LightSource "infinite" "spectrum L" [300 1 800 1]
+Material "interface"
+)";
+    // One path through 4098 distinct planes, one more than the old last pass.
+    std::string planes = "Shape \"trianglemesh\" \"integer indices\" [";
+    for (int i = 0; i < 3 * 4098; ++i)
+        planes += StringPrintf(" %d", i);
+    planes += "] \"point3 P\" [";
+    for (int z = 1; z <= 4098; ++z)
+        planes += StringPrintf(" -20 -16 %d 20 -16 %d 0 32 %d", z, z, z);
+    planes += "]\n";
+
+    const std::string file = inTestDir("long-interfaces.pfm");
+    Image reference = RenderTestScene(environment, file, true);
+    ASSERT_GT(AvgAll(reference), 0);
+    for (bool forceNonTiled : {false, true}) {
+        Image actual = RenderTestScene(environment + planes, file, true, forceNonTiled);
+        for (int c = 0; c < 3; ++c)
+            EXPECT_EQ(reference.GetChannel({0, 0}, c), actual.GetChannel({0, 0}, c));
+    }
+}
+
 TEST(Wavefront, NullBoundaryPreservesBounces) {
     const std::string wallScene = R"(
 LookAt 0 0 -6  0 0 0  0 1 0

@@ -28,6 +28,7 @@
 #include <pbrt/util/vecmath.h>
 #include <pbrt/wavefront/aggregate.h>
 #include <pbrt/wavefront/integrator.h>
+#include <pbrt/wavefront/interface_cycle.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1122,11 +1123,13 @@ class CPUTiledRunner {
 
         // 2. L2-resident tiled wavefront bounce loop
         int curBuf = 0;
-        int maxIters = wf.haveMedia ? wf.maxDepth + 4096 : wf.maxDepth;
-        for (int iter = 0; iter <= maxIters; ++iter) {
+        InterfaceCycleDetector cycles;
+        for (int iter = 0;; iter = NextWavefrontPass(iter, wf.maxDepth)) {
             auto &curRays = st.rayQueues[curBuf];
             if (curRays.empty())
                 break;
+            if (iter - wf.maxDepth == 1 && cycles.Repeated(curRays, int(curRays.size())))
+                ErrorExit("Wavefront ray is cycling through interfaces without advancing.");
 
             auto &nextRays = st.rayQueues[curBuf ^ 1];
             nextRays.clear();

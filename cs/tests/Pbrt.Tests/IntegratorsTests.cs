@@ -969,6 +969,65 @@ public class IntegratorsTests
         Assert.Equal(SampleExponential(.5f, 1) + SampleExponential(rng.Uniform<Float>(), 1), path[1].p().z);
     }
 
+    [Fact]
+    public void InterfaceCycleRequiresRepeatedRayState()
+    {
+        Ray ray = new(new Point3f(0, 0, 1), new Vector3f(0, 0, 1));
+        RayWorkItem[] paths = [new() { ray = ray }, new() { ray = ray, pixelIndex = 1 }];
+        InterfaceCycleDetector detector = new();
+        Assert.False(detector.Repeated([]));
+        Assert.False(detector.Repeated(paths));
+        paths[0].depth = 1;
+        Assert.False(detector.Repeated(paths));
+        (paths[0], paths[1]) = (paths[1], paths[0]);
+        paths[1].ray.o.z = 2;
+        Assert.False(detector.Repeated(paths));
+        paths[1].ray.o.z = 1;
+        Assert.True(detector.Repeated(paths));
+
+        InterfaceCycleDetector advancing = new();
+        int pass = 0;
+        for (int i = 0; i < 10000; ++i)
+        {
+            paths[0].ray.o.z = i;
+            Assert.False(advancing.Repeated(paths.AsSpan(0, 1)));
+            Assert.Equal(i & 1, pass & 1);
+            Assert.Equal(i <= 3, pass <= 3);
+            Assert.Equal(i > 3 && (i - 3) % 8 == 1, pass == 4);
+            pass = InterfaceCycleDetector.NextPass(pass, 3);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WavefrontLongInterfaceChainKeepsEnvironment(bool forceNonTiled)
+    {
+        const string environment = """
+            Camera "perspective" "float fov" 0.1
+            Sampler "independent" "integer pixelsamples" 1
+            Film "rgb" "integer xresolution" 1 "integer yresolution" 1 "string filename" "$OUT$"
+            PixelFilter "box"
+            Integrator "volpath" "integer maxdepth" 1
+            WorldBegin
+            LightSource "infinite" "spectrum L" [300 1 800 1]
+            Material "interface"
+            """;
+        var scene = new System.Text.StringBuilder(environment);
+        scene.Append("\nShape \"trianglemesh\" \"integer indices\" [");
+        for (int i = 0; i < 3 * 4098; ++i)
+            scene.Append(' ').Append(i);
+        scene.Append("] \"point3 P\" [");
+        for (int z = 1; z <= 4098; ++z)
+            scene.Append($" -20 -16 {z} 20 -16 {z} 0 32 {z}");
+        scene.Append("]\n");
+        Image reference = RenderScene(environment, true, forceNonTiled);
+        Image actual = RenderScene(scene.ToString(), true, forceNonTiled);
+        Assert.True(reference.GetChannel(default, 0) > 0);
+        for (int c = 0; c < 3; ++c)
+            Assert.Equal(reference.GetChannel(default, c), actual.GetChannel(default, c));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

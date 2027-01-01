@@ -721,6 +721,7 @@ SET (PBRT_WAVEFRONT_SOURCE
 SET (PBRT_WAVEFRONT_SOURCE_HEADERS
   src/pbrt/wavefront/aggregate.h
   src/pbrt/wavefront/integrator.h
+  src/pbrt/wavefront/interface_cycle.h
   src/pbrt/wavefront/intersect.h
   src/pbrt/wavefront/wavefront.h
   src/pbrt/wavefront/workitems.h

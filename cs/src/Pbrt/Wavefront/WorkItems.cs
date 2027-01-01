@@ -101,6 +101,44 @@ public struct RayWorkItem
     public bool anyNonSpecularBounces;
 }
 
+// Track a single surviving sample across queue reorderings. Checkpoints
+// at powers of two (Brent's cycle detection) let us recognize repeated
+// states without limiting the number of distinct interface crossings.
+internal struct InterfaceCycleDetector
+{
+    private ulong checks;
+    private int pixelIndex, depth;
+    private Ray ray;
+
+    // Past the statistics arrays only queue parity and the eight-pass
+    // inspection interval depend on the pass. Scattering uses the ray's depth.
+    internal static int NextPass(int pass, int maxDepth) =>
+        pass - maxDepth == 8 ? pass - 7 : pass + 1;
+
+    internal bool Repeated(ReadOnlySpan<RayWorkItem> rays)
+    {
+        if (rays.IsEmpty)
+            return false;
+        if (checks != 0)
+            foreach (ref readonly RayWorkItem w in rays)
+            {
+                if (w.pixelIndex != pixelIndex)
+                    continue;
+                if (w.depth == depth && w.ray.o == ray.o && w.ray.d == ray.d &&
+                    w.ray.time == ray.time && w.ray.medium == ray.medium)
+                    return true;
+                break;
+            }
+        if (System.Numerics.BitOperations.IsPow2(++checks))
+        {
+            pixelIndex = rays[0].pixelIndex;
+            depth = rays[0].depth;
+            ray = rays[0].ray;
+        }
+        return false;
+    }
+}
+
 // EscapedRayWorkItem Definition
 public struct EscapedRayWorkItem
 {
@@ -320,6 +358,8 @@ public class WorkQueue<WorkItem>(int n) where WorkItem : struct
     }
 
     public ref WorkItem this[int index] => ref items[index];
+
+    internal ReadOnlySpan<WorkItem> ActiveItems => items.AsSpan(0, Size());
 
     // WorkQueue Protected Methods
     protected int AllocateEntry() => Interlocked.Increment(ref size) - 1;

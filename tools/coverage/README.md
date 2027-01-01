@@ -1,0 +1,89 @@
+# CPU renderer coverage
+
+Use a separate Linux x86-64 build for each renderer and precision. Profiles
+are for the renderer CLI, including the CPU wavefront implementation. They
+do not measure CUDA, companion tools, or the unit-test binaries. Coverage
+shows which paths ran. Use the [parity checks](../../docs/V4_PARITY_TESTS.md)
+to test correctness, including their extra controls, replays, and seed checks.
+
+## Shared workload
+
+[run.py](run.py) invokes the renderer once per primary case and seed in
+[render_cases.py](../render_cases.py), with one render thread per process.
+It checks the data window, payload length, finite values, expected masks and
+nonblack output (with the same shutter exceptions as the parity suite).
+The manifest records a SHA-256 digest of the decoded little-endian RGB
+payload of each PFM, preserving signed zeros. Matching `rgb_sha256` values
+for the same precision check case names, seeds, dimensions and all RGB
+digests independently of execution order. Never compare different
+precisions as if they shared a reference.
+
+Use `--case 'camera/*'` to narrow a run, repeat the option for multiple
+patterns, or omit it to include all cases. Use `--reference PATH` for a
+per-frame comparison with a separate uninstrumented reference. The driver
+does not set up instrumentation on its own. Use it within the appropriate
+collector.
+
+```sh
+python3 tools/coverage/run.py "$RENDERER" --manifest images.json --jobs 2
+python3 tools/coverage/run.py "$DOUBLE_RENDERER" --manifest double.json --fp64
+```
+
+## Clang source profiles for v4 and v4o
+
+Use the dependencies from the [CI workflow](../../.github/workflows/ci.yml),
+including Clang 23, the Clang profile runtime, llvm-profdata and llvm-cov
+from the same distribution. Initialize the v4 submodules for v4. From the
+repository root, choose a fresh output directory, `port=v4` or `port=v4o`,
+and `bits=32` or `bits=64`. The following examples use Bash.
+
+```bash
+work=$(mktemp -d)
+port=v4
+bits=32
+extra=()
+if [[ $port == v4o ]]; then extra=(-DPBRT_PGO_MODE=OFF -DPBRT_ENABLE_LTO=OFF); fi
+cmake -S "$port" -B "$work/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+    -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF -DPBRT_USE_PREGENERATED_RGB_TO_SPECTRUM_TABLES=OFF \
+    -DPBRT_FLOAT_AS_DOUBLE=$([[ $bits == 64 ]] && echo ON || echo OFF) \
+    -DCMAKE_PROJECT_INCLUDE="$PWD/tools/coverage/clang.cmake" "${extra[@]}"
+ninja -C "$work/build" -j4 pbrt
+python3 tools/coverage/host.py "$port" "$bits" "$work/build/pbrt" "$work/base" --jobs 2
+llvm-cov show "$work/build/pbrt" -instr-profile "$work/base/merged.profdata" \
+    -show-branches=count -sources "$PWD/$port/src/pbrt/cpu/integrators.cpp"
+```
+
+[clang.cmake](clang.cmake) adds source mapping and atomic updates only to
+the renderer library and executable. The runtime merges the processes
+using the `%m` filename pattern. The report includes linked code under
+`src/pbrt` plus the corresponding shared CPU math headers for v4o.
+Generated build files, external libraries and system headers are excluded.
+
+## C# with Coverlet
+
+Use .NET SDK 11 and a dedicated copy of the Release output. Coverlet
+temporarily instruments the assemblies in place. Do not run concurrent
+collectors on the same copy.
+
+```bash
+work=$(mktemp -d)
+bits=32
+dotnet tool install --tool-path "$work/tools" coverlet.console --version 10.1.1
+export PATH="$work/tools:$PATH"
+dotnet build cs/src/Pbrt.Cmd/Pbrt.Cmd.csproj -c Release -o "$work/build" \
+    -p:PbrtFloatAsDouble=$([[ $bits == 64 ]] && echo true || echo false)
+python3 tools/coverage/host.py cs "$bits" "$work/build/Pbrt.Cmd" "$work/base" --jobs 2
+```
+
+The report includes only `Pbrt.dll` and `Pbrt.Cmd.dll`. It follows
+Coverlet's line, branch and method counts from the release PDBs. Several
+methods on the same line may contribute separately. Use the original
+`coverlet.json` for individual missed sequence points and branch paths.
+
+Both collectors write `coverage.json` with file-level counts and
+`manifest.json` with the images rendered in that invocation. To add
+selected cases, use a new output directory with `--merge "$work/base"`
+and the additional `--case` patterns. The driver verifies the build hashes
+before merging and rejects changes in the denominator. Keep the original
+source tree and executable intact until all measurements are done.

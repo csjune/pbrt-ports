@@ -59,6 +59,16 @@
 %struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
 %struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
+%struct.PbrtCurve = type {
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float, float, float,
+  %struct.Vec3f, %struct.Vec3f, float, float,
+  i32, i32, i32, i32, i32, i32, ptr
+}
+%struct.PbrtProto = type {
+  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32, ptr, i32, i32
+}
+%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 %struct.SampledWavelengths = type { <4 x float>, <4 x float> }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -84,6 +94,9 @@
   i32, i32, i32, i32, i32,
   [2 x { i32, i32, float }], i32, ptr
 }
+%struct.PbrtPlArena = type { ptr, i64, i64, ptr, i32, i32 }
+%struct.PbrtLex = type { ptr, i64, i64, i32, i32, ptr, i32, i32 }
+%struct.PbrtParamList = type { ptr, i32, i32 }
 %struct.PbrtPtex = type { ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 %struct.PbrtMedium = type {
@@ -141,6 +154,13 @@ declare void @pbrt_realistic_lens_release(i32)
 declare %struct.Ray @pbrt_realistic_generate_ray_weighted(ptr, i32, %struct.Vec2f, %struct.Vec2f, float, i32, ptr)
 declare %struct.Ray @pbrt_realistic_generate_ray(ptr, i32, %struct.Vec2f, %struct.Vec2f, float, i32)
 
+declare ptr @pbrt_scene_begin_proto(ptr, ptr)
+declare ptr @pbrt_scene_find_proto(ptr, ptr)
+declare i32 @pbrt_scene_add_curve(ptr, ptr)
+declare i32 @pbrt_proto_add_curve(ptr, ptr)
+declare i32 @pbrt_scene_add_instance(ptr, ptr, ptr, i32)
+declare i32 @pbrt_scene_finalize(ptr)
+
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
 declare void @pbrt_film_free(ptr)
 declare void @pbrt_film_set_sensor(ptr, ptr)
@@ -183,6 +203,17 @@ declare <4 x float> @pbrt_measured_bsdf_f(ptr, %struct.Vec3f, %struct.Vec3f, <4 
 declare float @pbrt_measured_bsdf_pdf(ptr, %struct.Vec3f, %struct.Vec3f)
 declare %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>)
 declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
+
+declare i32 @lml_str_eq(ptr, ptr)
+declare void @pbrt_lex_init(ptr, ptr, i64)
+declare void @pbrt_lex_free(ptr)
+declare void @pbrt_pl_arena_init(ptr)
+declare void @pbrt_pl_arena_reset(ptr)
+declare void @pbrt_pl_arena_free(ptr)
+declare ptr @pbrt_pl_arena_dup(ptr, ptr)
+declare void @pbrt_pl_parse_arena(ptr, ptr, ptr)
+declare %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr, ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 
 declare void @pbrt_mat3_identity(ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
@@ -826,6 +857,122 @@ trace:
   %ok15 = and i1 %ok14, %timestamp
   %ok16 = and i1 %ok15, %medium.id
   ret i1 %ok16
+}
+
+@curve_name = private unnamed_addr constant [7 x i8] c"strand\00"
+define internal i1 @curve_at(ptr %tree, %struct.Vec3f %expected) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %ro = insertvalue %struct.Vec3f %expected, float 0.0, 2
+  %rd = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %z = extractvalue %struct.Vec3f %expected, 2
+  %short = fsub float %z, 0.25
+  %long = fadd float %z, 0.25
+  %early = call i32 @pbrt_bvh_intersect(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %short, ptr %si)
+  %late = call i32 @pbrt_bvh_intersect(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %long, ptr %si)
+  %miss = icmp eq i32 %early, 0
+  %hit = icmp ne i32 %late, 0
+  %valid = and i1 %miss, %hit
+  br i1 %valid, label %check, label %failed
+failed:
+  ret i1 false
+check:
+  %surface = load %struct.SurfaceInteraction, ptr %si, align 32
+  %p = extractvalue %struct.SurfaceInteraction %surface, 0
+  %t = extractvalue %struct.SurfaceInteraction %surface, 8
+  %u = extractvalue %struct.SurfaceInteraction %surface, 7, 0
+  %v = extractvalue %struct.SurfaceInteraction %surface, 7, 1
+  %delta = fsub float %t, %z
+  %err = call float @llvm.fabs.f32(float %delta)
+  %dist = fcmp olt float %err, f0x3727C5AC
+  %point = call i1 @near3(%struct.Vec3f %p, %struct.Vec3f %expected)
+  %center.u = fcmp oeq float %u, 0.5
+  %center.v = fcmp oeq float %v, 0.5
+  %ok1 = and i1 %dist, %point
+  %ok2 = and i1 %ok1, %center.u
+  %ok3 = and i1 %ok2, %center.v
+  ret i1 %ok3
+}
+
+define internal i1 @curve_instances() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %xf = alloca %struct.Transform, align 32
+  %cv = alloca %struct.PbrtCurve, align 16
+  call void @pbrt_scene_init(ptr %sc)
+  %proto = call ptr @pbrt_scene_begin_proto(ptr %sc, ptr @curve_name)
+  %found = call ptr @pbrt_scene_find_proto(ptr %sc, ptr @curve_name)
+  %exists = icmp ne ptr %proto, null
+  %same = icmp eq ptr %proto, %found
+  %named = and i1 %exists, %same
+  br i1 %named, label %build, label %free
+build:
+  %c0 = insertvalue %struct.PbrtCurve zeroinitializer, %struct.Vec3f { float -0.75, float 0.0, float 2.0 }, 0
+  %c1 = insertvalue %struct.PbrtCurve %c0, %struct.Vec3f { float -0.25, float 0.0, float 2.0 }, 1
+  %c2 = insertvalue %struct.PbrtCurve %c1, %struct.Vec3f { float 0.25, float 0.0, float 2.0 }, 2
+  %c3 = insertvalue %struct.PbrtCurve %c2, %struct.Vec3f { float 0.75, float 0.0, float 2.0 }, 3
+  %c4 = insertvalue %struct.PbrtCurve %c3, float 0.25, 4
+  %c5 = insertvalue %struct.PbrtCurve %c4, float 0.25, 5
+  %c6 = insertvalue %struct.PbrtCurve %c5, float 1.0, 7
+  %curve = insertvalue %struct.PbrtCurve %c6, i32 -1, 14
+  store %struct.PbrtCurve %curve, ptr %cv, align 16
+  %world = call i32 @pbrt_scene_add_curve(ptr %sc, ptr %cv)
+  %local = call i32 @pbrt_proto_add_curve(ptr %proto, ptr %cv)
+  call void @pbrt_xform_translate(%struct.Vec3f { float 4.0, float 0.0, float 3.0 }, ptr %xf)
+  %id = call i32 @pbrt_scene_add_instance(ptr %sc, ptr %proto, ptr %xf, i32 0)
+  %world.ok = icmp eq i32 %world, 0
+  %local.ok = icmp eq i32 %local, 0
+  %id.ok = icmp eq i32 %id, 0
+  %curves = and i1 %world.ok, %local.ok
+  %added = and i1 %curves, %id.ok
+  br i1 %added, label %finalize, label %free
+finalize:
+  ; Invalidate the caller's storage before the scene builds either BVH.
+  store %struct.PbrtCurve zeroinitializer, ptr %cv, align 16
+  call void @pbrt_xform_identity(ptr %xf)
+  %w = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 0
+  %h = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 1
+  %x1 = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 4
+  %y1 = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 5
+  store i32 1, ptr %w, align 4
+  store i32 1, ptr %h, align 4
+  store i32 1, ptr %x1, align 4
+  store i32 1, ptr %y1, align 4
+  %rc = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %rc, 0
+  %ap = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 42
+  %aux = load ptr, ptr %ap, align 8
+  %present = icmp ne ptr %aux, null
+  %valid = and i1 %ready, %present
+  br i1 %valid, label %inspect, label %free
+inspect:
+  %ip = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 0
+  %np = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 1
+  %inst = load ptr, ptr %ip, align 8
+  %n = load i32, ptr %np, align 4
+  %one = icmp eq i32 %n, 1
+  %live = icmp ne ptr %inst, null
+  %good = and i1 %one, %live
+  br i1 %good, label %trace, label %free
+trace:
+  %pp = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 0
+  %mp = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 3
+  %root = load ptr, ptr %pp, align 8
+  %motion = load ptr, ptr %mp, align 8
+  %expected = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 10
+  %matches = icmp eq ptr %root, %expected
+  %stationary = icmp eq ptr %motion, null
+  %child = and i1 %matches, %stationary
+  %tree = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %a = call i1 @curve_at(ptr %tree, %struct.Vec3f { float 0.0, float 0.0, float 2.0 })
+  %b = call i1 @curve_at(ptr %tree, %struct.Vec3f { float 4.0, float 0.0, float 5.0 })
+  %hits = and i1 %a, %b
+  %ok = and i1 %child, %hits
+  br label %free
+free:
+  %result = phi i1 [ false, %entry ], [ false, %build ], [ false, %finalize ], [ false, %inspect ], [ %ok, %trace ]
+  call void @pbrt_scene_free(ptr %sc)
+  ret i1 %result
 }
 
 @sensor_nikon = private unnamed_addr constant [11 x i8] c"nikon_d850\00"
@@ -1493,6 +1640,162 @@ failed:
   ret i1 false
 }
 
+@arena_long = private unnamed_addr constant [11 x i8] c"wavelength\00"
+@arena_short = private unnamed_addr constant [4 x i8] c"rgb\00"
+; Strings above 16 KiB use overflow storage. The seventeenth copy
+; grows its pointer table without moving any previous string.
+define internal i1 @check_block_copies(ptr %arena) nounwind {
+entry:
+  %source = alloca [16385 x i8], align 16
+  %copies = alloca [17 x ptr], align 8
+  call void @llvm.memset.p0.i64(ptr %source, i8 120, i64 16384, i1 false)
+  %nul = getelementptr i8, ptr %source, i64 16384
+  store i8 0, ptr %nul, align 1
+  br label %copy
+copy:
+  %i = phi i64 [ 0, %entry ], [ %next, %save ]
+  %offset = trunc i64 %i to i8
+  %tag = add i8 %offset, 65
+  store i8 %tag, ptr %source, align 1
+  %owned = call ptr @pbrt_pl_arena_dup(ptr %arena, ptr %source)
+  %nonnull = icmp ne ptr %owned, null
+  %distinct = icmp ne ptr %owned, %source
+  %ok = and i1 %nonnull, %distinct
+  br i1 %ok, label %save, label %failed
+save:
+  %slot = getelementptr ptr, ptr %copies, i64 %i
+  store ptr %owned, ptr %slot, align 8
+  %next = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %next, 17
+  br i1 %more, label %copy, label %check
+check:
+  %tp = getelementptr %struct.PbrtPlArena, ptr %arena, i64 0, i32 3
+  %np = getelementptr %struct.PbrtPlArena, ptr %arena, i64 0, i32 4
+  %table = load ptr, ptr %tp, align 8
+  %n = load i32, ptr %np, align 4
+  %has = icmp ne ptr %table, null
+  %count = icmp eq i32 %n, 17
+  %complete = and i1 %has, %count
+  br i1 %complete, label %compare, label %failed
+compare:
+  %j = phi i64 [ 0, %check ], [ %inc, %advance ]
+  %idx = trunc i64 %j to i8
+  %letter = add i8 %idx, 65
+  store i8 %letter, ptr %source, align 1
+  %before = getelementptr ptr, ptr %copies, i64 %j
+  %after = getelementptr ptr, ptr %table, i64 %j
+  %old = load ptr, ptr %before, align 8
+  %new = load ptr, ptr %after, align 8
+  %same = icmp eq ptr %old, %new
+  %eq = call i32 @lml_str_eq(ptr %old, ptr %source)
+  %equal = icmp ne i32 %eq, 0
+  %match = and i1 %same, %equal
+  br i1 %match, label %advance, label %failed
+advance:
+  %inc = add nuw nsw i64 %j, 1
+  %again = icmp ult i64 %inc, 17
+  br i1 %again, label %compare, label %done
+done:
+  ret i1 true
+failed:
+  ret i1 false
+}
+
+define internal i1 @arena_growth() nounwind {
+entry:
+  %arena = alloca %struct.PbrtPlArena, align 8
+  call void @pbrt_pl_arena_init(ptr %arena)
+  %first = call ptr @pbrt_pl_arena_dup(ptr %arena, ptr @arena_long)
+  %valid = call i1 @check_block_copies(ptr %arena)
+  call void @pbrt_pl_arena_reset(ptr %arena)
+  %usedp = getelementptr %struct.PbrtPlArena, ptr %arena, i64 0, i32 2
+  %ovfp = getelementptr %struct.PbrtPlArena, ptr %arena, i64 0, i32 3
+  %np = getelementptr %struct.PbrtPlArena, ptr %arena, i64 0, i32 4
+  %used = load i64, ptr %usedp, align 8
+  %n = load i32, ptr %np, align 4
+  %empty = icmp eq i64 %used, 0
+  %reset = icmp eq i32 %n, 0
+  %short = call ptr @pbrt_pl_arena_dup(ptr %arena, ptr @arena_short)
+  %present = icmp ne ptr %short, null
+  br i1 %present, label %compare, label %free
+compare:
+  %reused = icmp eq ptr %first, %short
+  %eq = call i32 @lml_str_eq(ptr %short, ptr @arena_short)
+  %text = icmp ne i32 %eq, 0
+  %same = and i1 %reused, %text
+  br label %free
+free:
+  %ready = phi i1 [ false, %entry ], [ %same, %compare ]
+  call void @pbrt_pl_arena_free(ptr %arena)
+  %buf = load ptr, ptr %arena, align 8
+  %ovf = load ptr, ptr %ovfp, align 8
+  %no.buf = icmp eq ptr %buf, null
+  %no.ovf = icmp eq ptr %ovf, null
+  %ok1 = and i1 %valid, %empty
+  %ok2 = and i1 %ok1, %reset
+  %ok3 = and i1 %ok2, %ready
+  %ok4 = and i1 %ok3, %no.buf
+  %ok5 = and i1 %ok4, %no.ovf
+  ret i1 %ok5
+}
+
+@parameter_text = private unnamed_addr constant [134 x i8] c"\22blackbody lamp\22 6500 \22blackbody twice\22 [6500 2] \22spectrum band\22 [450 1 460 1] \22spectrum day\22 \22stdillum-D65\22 \22rgb paint\22 [0.25 0.5 1]\00"
+@parameter_lamp = private unnamed_addr constant [5 x i8] c"lamp\00"
+@parameter_twice = private unnamed_addr constant [6 x i8] c"twice\00"
+@parameter_band = private unnamed_addr constant [5 x i8] c"band\00"
+@parameter_day = private unnamed_addr constant [4 x i8] c"day\00"
+@parameter_paint = private unnamed_addr constant [6 x i8] c"paint\00"
+@parameter_missing = private unnamed_addr constant [8 x i8] c"missing\00"
+define internal i1 @emission_parameters() nounwind {
+entry:
+  %lex = alloca %struct.PbrtLex, align 8
+  %params = alloca %struct.PbrtParamList, align 8
+  %arena = alloca %struct.PbrtPlArena, align 8
+  call void @pbrt_pl_arena_init(ptr %arena)
+  call void @pbrt_lex_init(ptr %lex, ptr @parameter_text, i64 133)
+  call void @pbrt_pl_parse_arena(ptr %lex, ptr %params, ptr %arena)
+  %fallback = insertvalue %struct.Vec3f { float -1.0, float -2.0, float poison }, float -3.0, 2
+  %lamp = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %params, ptr @parameter_lamp, %struct.Vec3f %fallback)
+  %twice = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %params, ptr @parameter_twice, %struct.Vec3f %fallback)
+  %band = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %params, ptr @parameter_band, %struct.Vec3f %fallback)
+  %day = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %params, ptr @parameter_day, %struct.Vec3f %fallback)
+  %paint = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %params, ptr @parameter_paint, %struct.Vec3f %fallback)
+  %missing = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %params, ptr @parameter_missing, %struct.Vec3f %fallback)
+  call void @pbrt_lex_free(ptr %lex)
+  call void @pbrt_pl_arena_free(ptr %arena)
+  ; The parameter getter clips the negative green of the 450-460 nm
+  ; band. D65 retains its original intensity without normalizing Y.
+  %scaled = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %lamp, float 2.0)
+  %lamp.ok = call i1 @near3(%struct.Vec3f %lamp, %struct.Vec3f { float f0x3F6C9678, float f0x3F5F111F, float f0x3F6AC68B })
+  %twice.ok = call i1 @near3(%struct.Vec3f %twice, %struct.Vec3f %scaled)
+  %band.ok = call i1 @near3(%struct.Vec3f %band, %struct.Vec3f { float f0x3C122EF7, float 0.0, float f0x3E421A55 })
+  %green = extractvalue %struct.Vec3f %band, 1
+  %clipped = fcmp oeq float %green, 0.0
+  %paint.ok = call i1 @near3(%struct.Vec3f %paint, %struct.Vec3f { float 0.25, float 0.5, float 1.0 })
+  %default = call i1 @near3(%struct.Vec3f %missing, %struct.Vec3f %fallback)
+  %d0 = extractvalue %struct.Vec3f %day, 0
+  %day0.lo = fcmp ogt float %d0, f0x42B40000
+  %day0.hi = fcmp olt float %d0, f0x42DC0000
+  %day0 = and i1 %day0.lo, %day0.hi
+  %d1 = extractvalue %struct.Vec3f %day, 1
+  %day1.lo = fcmp ogt float %d1, f0x42B40000
+  %day1.hi = fcmp olt float %d1, f0x42DC0000
+  %day1 = and i1 %day1.lo, %day1.hi
+  %d2 = extractvalue %struct.Vec3f %day, 2
+  %day2.lo = fcmp ogt float %d2, f0x42B40000
+  %day2.hi = fcmp olt float %d2, f0x42DC0000
+  %day2 = and i1 %day2.lo, %day2.hi
+  %ok1 = and i1 %lamp.ok, %twice.ok
+  %ok2 = and i1 %ok1, %band.ok
+  %ok3 = and i1 %ok2, %clipped
+  %ok4 = and i1 %ok3, %paint.ok
+  %ok5 = and i1 %ok4, %default
+  %ok6 = and i1 %ok5, %day0
+  %ok7 = and i1 %ok6, %day1
+  %ok8 = and i1 %ok7, %day2
+  ret i1 %ok8
+}
+
 ; A 90 degree perspective maps z to 9/8 * (1 - 1/z).
 define internal i1 @projection() nounwind {
 entry:
@@ -1866,6 +2169,7 @@ entry:
 @name_transport_modes = private unnamed_addr constant [21 x i8] c"bsdf/transport_modes\00"
 @name_spherical_differentials = private unnamed_addr constant [29 x i8] c"core/spherical_differentials\00"
 @name_star_stop = private unnamed_addr constant [17 x i8] c"camera/star_stop\00"
+@name_curve_instances = private unnamed_addr constant [29 x i8] c"intersection/curve_instances\00"
 @name_box_sensor_splats = private unnamed_addr constant [23 x i8] c"film/box_sensor_splats\00"
 @name_instance_frame_round_trip = private unnamed_addr constant [39 x i8] c"intersection/instance_frame_round_trip\00"
 @name_hair_absorption = private unnamed_addr constant [25 x i8] c"material/hair_absorption\00"
@@ -1876,6 +2180,8 @@ entry:
 @name_ply_attributes = private unnamed_addr constant [18 x i8] c"io/ply_attributes\00"
 @name_layer_roulette = private unnamed_addr constant [27 x i8] c"integrators/layer_roulette\00"
 @name_measured_normal = private unnamed_addr constant [25 x i8] c"material/measured_normal\00"
+@name_arena_growth = private unnamed_addr constant [20 x i8] c"parser/arena_growth\00"
+@name_emission_parameters = private unnamed_addr constant [27 x i8] c"parser/emission_parameters\00"
 @name_projection = private unnamed_addr constant [16 x i8] c"math/projection\00"
 @name_cpu_helpers = private unnamed_addr constant [17 x i8] c"math/cpu_helpers\00"
 @name_ptex_rgb = private unnamed_addr constant [17 x i8] c"texture/ptex_rgb\00"
@@ -1925,6 +2231,9 @@ entry:
   %star_stop = call i1 @star_stop()
   %star_stop.ok = zext i1 %star_stop to i32
   call void @lml_test_record(ptr @name_star_stop, i32 %star_stop.ok)
+  %curve_instances = call i1 @curve_instances()
+  %curve_instances.ok = zext i1 %curve_instances to i32
+  call void @lml_test_record(ptr @name_curve_instances, i32 %curve_instances.ok)
   %box_sensor_splats = call i1 @box_sensor_splats()
   %box_sensor_splats.ok = zext i1 %box_sensor_splats to i32
   call void @lml_test_record(ptr @name_box_sensor_splats, i32 %box_sensor_splats.ok)
@@ -1955,6 +2264,12 @@ entry:
   %measured_normal = call i1 @measured_normal()
   %measured_normal.ok = zext i1 %measured_normal to i32
   call void @lml_test_record(ptr @name_measured_normal, i32 %measured_normal.ok)
+  %arena_growth = call i1 @arena_growth()
+  %arena_growth.ok = zext i1 %arena_growth to i32
+  call void @lml_test_record(ptr @name_arena_growth, i32 %arena_growth.ok)
+  %emission_parameters = call i1 @emission_parameters()
+  %emission_parameters.ok = zext i1 %emission_parameters to i32
+  call void @lml_test_record(ptr @name_emission_parameters, i32 %emission_parameters.ok)
   %projection = call i1 @projection()
   %projection.ok = zext i1 %projection to i32
   call void @lml_test_record(ptr @name_projection, i32 %projection.ok)

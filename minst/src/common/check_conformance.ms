@@ -5,6 +5,7 @@ use abi.layout
 use abi.records as rec
 use checks.scene_files
 use common.check_instance_frame
+use common.check_parameters
 use formats.image
 use formats.ptex
 use integrators.bdpt
@@ -21,6 +22,7 @@ use render.lights
 use render.materials
 use render.procedural
 use render.realistic_cam
+use scene.scene
 use std.native as mem
 use tables.rgb2spec_init
 use tables.spectrum_data
@@ -191,8 +193,10 @@ fn star_stop() -> bool {
 
 pub fn run() {
     rgb2spec_init.colorspace_init_builtins()
+    check_parameters.run()
     ffi.lml_test_record(mem.literal("lights/deep_bit_trail"), deep_light_tree() as i32)
     ffi.lml_test_record(mem.literal("intersection/instance_frame_round_trip"), check_instance_frame.round_trip() as i32)
+    ffi.lml_test_record(mem.literal("intersection/curve_instances"), scene.check_curve_instances() as i32)
     ffi.lml_test_record(mem.literal("material/measured_normal"), bssrdf.check_measured_normal() as i32)
     ffi.lml_test_record(mem.literal("material/bump_maps"), materials.check_bump_maps() as i32)
     ffi.lml_test_record(mem.literal("material/hair_absorption"), bxdf.check_hair_absorption() as i32)

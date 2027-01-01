@@ -4,6 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/textures.h>
+#include <pbrt/samplers.h>
+#include <pbrt/cameras.h>
+#include <pbrt/bssrdf.h>
+#include <pbrt/testparams.h>
 #include <pbrt/pbrt.h>
 
 #include <pbrt/bsdf.h>
@@ -1308,3 +1313,314 @@ TEST(DielectricBxDF, VisibleNormalsOnBothSidesOfCoating) {
           BitsToFloat(0x3f215cdfu),
           Point2f(BitsToFloat(0x3f7fffacu), BitsToFloat(0x3f7d3539u)));
 }
+
+namespace {
+struct MaterialInputs : SceneParameters {
+    pstd::pmr::monotonic_buffer_resource arena;
+    NamedTextures textures;
+    std::map<std::string, Material> named;
+    ScratchBuffer scratch;
+    SampledWavelengths lambda = SampledWavelengths::SampleVisible(.375f);
+    SurfaceInteraction si{Point3fi(Point3f(.25f, .375f, 0)), Point2f(.25f, .375f),
+                          Vector3f(0, 0, 1), Vector3f(1, 0, 0), Vector3f(0, 1, 0),
+                          Normal3f(), Normal3f(), 0, false};
+    RayDifferential ray{Point3f(.25f, .375f, 1), Vector3f(0, 0, -1)};
+
+    MaterialInputs() {
+        ray.hasDifferentials = true;
+        ray.rxOrigin = ray.o + Vector3f(.125f, 0, 0);
+        ray.ryOrigin = ray.o + Vector3f(0, .25f, 0);
+        ray.rxDirection = ray.ryDirection = ray.d;
+    }
+
+    Material Create(const char *name) {
+        auto dict = Dict();
+        TextureParameterDictionary params(&dict, &textures);
+        return Material::Create(name, params, nullptr, named, nullptr, Allocator(&arena));
+    }
+
+    BSDF Evaluate(Material material) {
+        IndependentSampler sampler(1);
+        si.material = material;
+        // The supplied ray has differentials and this test needs no G-buffer.
+        return si.GetBSDF(ray, lambda, nullptr, scratch, &sampler, false);
+    }
+};
+
+TEST(Material, DiffuseBSDFAndAlbedo) {
+    MaterialInputs in;
+    in.Floats("rgb", "reflectance", {.5f, .5f, .5f});
+    Material material = in.Create("diffuse");
+    ASSERT_TRUE(material.Is<DiffuseMaterial>());
+    EXPECT_FALSE(material.HasSubsurfaceScattering());
+    BSDF bsdf = in.Evaluate(material);
+    ASSERT_TRUE(bool(bsdf));
+    EXPECT_EQ(BxDFFlags::DiffuseReflection, bsdf.Flags());
+    EXPECT_FALSE(bool(material.GetBSSRDF(UniversalTextureEvaluator{}, in.si, in.lambda,
+                                         in.scratch)));
+    // The outgoing cosines of the four uniform hemisphere samples average 1/2.
+    const Float uc[] = {.25f, .75f, .75f, .25f};
+    const Point2f wo[] = {{.125f, 0}, {.375f, .5f}, {.625f, .5f}, {.875f, 0}};
+    const Point2f wi[] = {{.5f, .5f}, {.25f, .75f}, {.5f, .25f}, {.75f, .25f}};
+    for (SampledSpectrum rho : {bsdf.rho(in.si.wo, uc, wi), bsdf.rho(wo, uc, wi)})
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            EXPECT_NEAR(.5f, rho[i], 1e-6);
+    for (Vector3f n : {in.si.wo, -in.si.wo}) {
+        auto sample = bsdf.Sample_f(n, .5f, wi[0]);
+        ASSERT_TRUE(sample.has_value());
+        EXPECT_TRUE(sample->IsDiffuse());
+        EXPECT_EQ(n, sample->wi);
+        EXPECT_EQ(InvPi, sample->pdf);
+        EXPECT_EQ(sample->f, bsdf.f(n, n));
+        EXPECT_EQ(SampledSpectrum(0), bsdf.f(n, -n));
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            EXPECT_NEAR(.5f * InvPi, sample->f[i], 1e-6);
+    }
+}
+
+TEST(Material, DispersiveGlassAndRegularization) {
+    for (bool thin : {false, true})
+        for (bool dispersive : {false, true}) {
+            MaterialInputs in;
+            if (dispersive)
+                in.Add("spectrum", "eta").AddString("glass-BK7");
+            else
+                in.Floats("float", "eta", {1.5f});
+            BSDF bsdf = in.Evaluate(in.Create(thin ? "thindielectric" : "dielectric"));
+            ASSERT_TRUE(bool(bsdf));
+            EXPECT_EQ(dispersive, in.lambda.SecondaryTerminated());
+            EXPECT_TRUE(IsSpecular(bsdf.Flags()));
+            EXPECT_TRUE(IsReflective(bsdf.Flags()));
+            EXPECT_TRUE(IsTransmissive(bsdf.Flags()));
+            bsdf.Regularize();
+            EXPECT_EQ(thin, IsSpecular(bsdf.Flags()));
+            EXPECT_EQ(!thin, IsGlossy(bsdf.Flags()));
+            auto reflected = bsdf.Sample_f(in.si.wo, 0, {.25f, .5f});
+            ASSERT_TRUE(reflected.has_value());
+            EXPECT_TRUE(reflected->IsReflection());
+            EXPECT_EQ(!thin, reflected->IsGlossy());
+            EXPECT_EQ(thin, reflected->IsSpecular());
+        }
+}
+
+TEST(Material, ThinGlassOnBothSides) {
+    MaterialInputs in;
+    in.Floats("float", "eta", {1.5f});
+    BSDF bsdf = in.Evaluate(in.Create("thindielectric"));
+    ASSERT_TRUE(bool(bsdf));
+    for (Vector3f wo : {in.si.wo, -in.si.wo})
+        for (bool reflect : {false, true}) {
+            // Multiple reflections give R_sheet = 2 R / (1 + R) for R = 1/25.
+            Float u = reflect ? .0625f : .125f;
+            Float weight = Float(reflect ? 1 : 12) / 13;
+            auto s = bsdf.Sample_f(wo, u, {});
+            ASSERT_TRUE(s.has_value());
+            EXPECT_EQ(reflect ? wo : -wo, s->wi);
+            EXPECT_NEAR(weight, s->pdf, 8 * MachineEpsilon);
+            for (int i = 0; i < NSpectrumSamples; ++i)
+                EXPECT_NEAR(weight, s->f[i], 8 * MachineEpsilon);
+            auto mask = reflect ? BxDFReflTransFlags::Reflection
+                                : BxDFReflTransFlags::Transmission;
+            auto forced = bsdf.Sample_f(wo, 1 - u, {}, TransportMode::Radiance, mask);
+            ASSERT_TRUE(forced.has_value());
+            EXPECT_EQ(s->wi, forced->wi);
+            EXPECT_EQ(s->f, forced->f);
+            EXPECT_EQ(1, forced->pdf);
+            EXPECT_EQ(SampledSpectrum(0), bsdf.f(wo, s->wi));
+            EXPECT_EQ(0, bsdf.PDF(wo, s->wi));
+        }
+}
+
+TEST(DiffuseTransmission, SpectralPeakWeights) {
+    // The maxima occur in different lanes. Their ratio places the split at 1/4.
+    SampledSpectrum r(0), t(0);
+    r[0] = .125f;
+    r[1] = .25f;
+    t[0] = .5f;
+    t[2] = .75f;
+    t[3] = .25f;
+    DiffuseTransmissionBxDF bxdf(r, t);
+    auto mode = TransportMode::Radiance;
+    for (Vector3f wo : {Vector3f(0, 0, 1), Vector3f(0, 0, -1)})
+        for (bool reflect : {false, true}) {
+            Float u = reflect ? NextFloatDown(Float(.25f)) : .25f;
+            auto s = bxdf.Sample_f(wo, u, {.5f, .5f}, mode, BxDFReflTransFlags::All);
+            ASSERT_TRUE(s.has_value());
+            EXPECT_EQ(reflect ? wo : -wo, s->wi);
+            EXPECT_EQ((reflect ? r : t) * InvPi, s->f);
+            EXPECT_EQ((reflect ? .25f : .75f) * InvPi, s->pdf);
+            EXPECT_EQ(s->f, bxdf.f(wo, s->wi, mode));
+            EXPECT_EQ(s->pdf, bxdf.PDF(wo, s->wi, mode, BxDFReflTransFlags::All));
+            auto opposite = reflect ? BxDFReflTransFlags::Transmission
+                                    : BxDFReflTransFlags::Reflection;
+            EXPECT_EQ(0, bxdf.PDF(wo, s->wi, mode, opposite));
+        }
+}
+
+TEST(Material, InterfaceAndMixEndpoints) {
+    for (int i : {0, 1}) {
+        MaterialInputs in;
+        Material boundary = in.Create("interface");
+        EXPECT_FALSE(bool(boundary));
+        EXPECT_FALSE(bool(in.Evaluate(boundary)));
+        in.named["a"] = in.Create("diffuse");
+        in.named["b"] = in.Create("conductor");
+        auto &names = in.Add("string", "materials");
+        names.AddString("a");
+        names.AddString("b");
+        in.Floats("float", "amount", {Float(i)});
+        Material mix = in.Create("mix");
+        ASSERT_TRUE(mix.Is<MixMaterial>());
+        EXPECT_FALSE(mix.Cast<MixMaterial>()->AmountNeedsDifferentials());
+        BSDF bsdf = in.Evaluate(mix);
+        ASSERT_TRUE(bool(bsdf));
+        EXPECT_EQ(in.named[i ? "b" : "a"], in.si.material);
+        EXPECT_EQ(i ? BxDFFlags::SpecularReflection : BxDFFlags::DiffuseReflection,
+                  bsdf.Flags());
+    }
+}
+
+TEST(Material, HairPigmentsAndStrandPosition) {
+    for (Float v : {.125f, .75f}) {
+        MaterialInputs in;
+        in.Floats("float", "eumelanin", {.75f});
+        in.Floats("float", "pheomelanin", {.25f});
+        in.Floats("float", "beta_m", {.25f});
+        in.Floats("float", "beta_n", {.375f});
+        in.si.uv.y = v;
+        BSDF bsdf = in.Evaluate(in.Create("hair"));
+        ASSERT_TRUE(bool(bsdf));
+        auto absorption = HairBxDF::SigmaAFromConcentration(.75f, .25f).Sample(in.lambda);
+        HairBxDF expected(2 * v - 1, 1.55f, absorption, .25f, .375f, 2);
+        Point2f u(.375f, .625f);
+        auto ref = expected.Sample_f(in.si.wo, .5f, u, TransportMode::Radiance,
+                                     BxDFReflTransFlags::All);
+        auto sample = bsdf.Sample_f(in.si.wo, .5f, u);
+        ASSERT_TRUE(ref.has_value());
+        ASSERT_TRUE(sample.has_value());
+        EXPECT_EQ(ref->wi, sample->wi);
+        EXPECT_EQ(ref->f, sample->f);
+        EXPECT_EQ(ref->pdf, sample->pdf);
+    }
+}
+
+TEST(Material, LinearBumpDisplacement) {
+    UVMapping uv;
+    FloatBilerpTexture displacement(&uv, 0, 0, .5f, .5f);
+    MaterialInputs in;
+    in.textures.floatTextures["d"] = &displacement;
+    in.Add("texture", "displacement").AddString("d");
+    Material material = in.Create("diffuse");
+    EXPECT_EQ(FloatTexture(&displacement), material.GetDisplacement());
+    EXPECT_EQ(nullptr, material.GetNormalMap());
+    BSDF bsdf = in.Evaluate(material);
+    ASSERT_TRUE(bool(bsdf));
+    EXPECT_EQ(.125f, in.si.dudx);
+    EXPECT_EQ(.25f, in.si.dvdy);
+    EXPECT_EQ(Vector3f(1, 0, .5f), in.si.shading.dpdu);
+    EXPECT_EQ(Vector3f(0, 1, 0), in.si.shading.dpdv);
+    Vector3f expected = Normalize(Vector3f(-.5f, 0, 1));
+    EXPECT_NEAR(0, Length(Vector3f(in.si.shading.n) - expected), 1e-6);
+    EXPECT_EQ(Normal3f(0, 0, 1), in.si.n);
+    EXPECT_NEAR(0, Length(bsdf.LocalToRender(Vector3f(0, 0, 1)) - expected), 1e-6);
+
+    // With no footprint, BumpMap falls back to a small finite difference.
+    MaterialInputs flat;
+    Vector3f du, dv;
+    BumpMap(UniversalTextureEvaluator{}, &displacement, flat.si, &du, &dv);
+    EXPECT_NEAR(0, Length(du - Vector3f(1, 0, .5f)), 1e-4);
+    EXPECT_NEAR(0, Length(dv - Vector3f(0, 1, 0)), 1e-4);
+}
+
+TEST(Material, SubsurfaceDistanceAndAreaScaling) {
+    MaterialInputs input[2];
+    Float radius[2];
+    SampledSpectrum sr[2], pdf[2];
+    BSSRDFProbeSegment ray[2];
+    for (int i : {0, 1}) {
+        auto &in = input[i];
+        in.Add("string", "name").AddString("Ketchup");
+        in.Floats("float", "scale", {Float(i + 1)});
+        Material material = in.Create("subsurface");
+        EXPECT_TRUE(material.HasSubsurfaceScattering());
+        BSDF bsdf = in.Evaluate(material);
+        ASSERT_TRUE(bool(bsdf));
+        EXPECT_TRUE(IsTransmissive(bsdf.Flags()));
+        BSSRDF bssrdf = in.si.GetBSSRDF(in.ray, in.lambda, nullptr, in.scratch);
+        ASSERT_TRUE(bssrdf.Is<TabulatedBSSRDF>());
+        auto table = bssrdf.Cast<TabulatedBSSRDF>();
+        auto sample = table->SampleSr(.375f);
+        ASSERT_TRUE(sample.has_value());
+        radius[i] = *sample;
+        EXPECT_GT(radius[i], 0);
+        auto segment = bssrdf.SampleSp(.625f, {.375f, .25f});
+        ASSERT_TRUE(segment.has_value());
+        ray[i] = *segment;
+        EXPECT_LT(ray[i].p0.z, 0);
+        EXPECT_GT(ray[i].p1.z, 0);
+
+        // Project onto the tangent plane. The normal axis has probability 1/2.
+        Float r = .125f / (i + 1);
+        sr[i] = table->Sr(r);
+        pdf[i] = table->PDF_Sr(r);
+        EXPECT_GT(sr[i][0], 0);
+        EXPECT_GT(pdf[i][0], 0);
+        SubsurfaceInteraction exit(in.si);
+        exit.pi = Point3fi(in.si.p() + Vector3f(r, 0, 0));
+        SurfaceInteraction surface = exit;
+        EXPECT_EQ(exit.p(), surface.p());
+        EXPECT_EQ(in.si.shading.n, surface.shading.n);
+        EXPECT_EQ(in.si.shading.dpdu, surface.shading.dpdu);
+        EXPECT_EQ(in.si.shading.dpdv, surface.shading.dpdv);
+        auto s = bssrdf.ProbeIntersectionToSample(exit, in.scratch);
+        EXPECT_EQ(sr[i], s.Sp);
+        EXPECT_EQ(.5f * pdf[i], s.pdf);
+        EXPECT_EQ(Vector3f(0, 0, 1), s.wo);
+        ASSERT_TRUE(bool(s.Sw));
+        EXPECT_EQ(BxDFFlags::DiffuseReflection, s.Sw.Flags());
+        EXPECT_EQ(InvPi, s.Sw.PDF(s.wo, s.wo));
+    }
+    // Twice the extinction halves all distances and quadruples area densities.
+    EXPECT_EQ(radius[0], 2 * radius[1]);
+    EXPECT_EQ(sr[0] * 4, sr[1]);
+    EXPECT_EQ(pdf[0] * 4, pdf[1]);
+    Point3f origin = input[0].si.p();
+    EXPECT_NEAR(0, Length((ray[0].p0 - origin) - 2 * (ray[1].p0 - origin)), 1e-6);
+    EXPECT_NEAR(0, Length((ray[0].p1 - origin) - 2 * (ray[1].p1 - origin)), 1e-6);
+}
+
+TEST(Material, CoatingFresnelAndRegularization) {
+    for (bool conductor : {false, true}) {
+        MaterialInputs in;
+        Material material = in.Create(conductor ? "coatedconductor" : "coateddiffuse");
+        EXPECT_TRUE(material.CanEvaluateTextures(BasicTextureEvaluator{}));
+        BSDF basic = material.GetBSDF(BasicTextureEvaluator{}, in.si, in.lambda,
+                                      in.scratch);
+        BSDF full = in.Evaluate(material);
+        ASSERT_TRUE(bool(basic));
+        ASSERT_TRUE(bool(full));
+        Vector3f n = in.si.wo;
+        for (BSDF *bsdf : {&basic, &full}) {
+            EXPECT_TRUE(IsSpecular(bsdf->Flags()));
+            EXPECT_EQ(!conductor, IsDiffuse(bsdf->Flags()));
+            EXPECT_FALSE(IsTransmissive(bsdf->Flags()));
+            // Both default coatings have index 1.5. Select the top reflection.
+            auto reflected = bsdf->Sample_f(n, 0, {.375f, .25f});
+            ASSERT_TRUE(reflected.has_value());
+            EXPECT_TRUE(reflected->IsSpecular());
+            EXPECT_TRUE(reflected->pdfIsProportional);
+            EXPECT_EQ(n, reflected->wi);
+            EXPECT_NEAR(Float(1) / 25, reflected->pdf, 8 * MachineEpsilon);
+            for (int i = 0; i < NSpectrumSamples; ++i)
+                EXPECT_NEAR(Float(1) / 25, reflected->f[i], 8 * MachineEpsilon);
+            bsdf->Regularize();
+            EXPECT_FALSE(IsSpecular(bsdf->Flags()));
+            EXPECT_EQ(conductor, IsGlossy(bsdf->Flags()));
+        }
+        EXPECT_GT(basic.PDF(n, n), 0);
+        EXPECT_EQ(basic.PDF(n, n), full.PDF(n, n));
+        EXPECT_EQ(basic.f(n, n), full.f(n, n));
+    }
+}
+
+}  // namespace

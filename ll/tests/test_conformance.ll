@@ -192,6 +192,9 @@ declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 
+declare ptr @pbrt_read_entire_file(ptr, ptr)
+declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
+
 declare i32 @lml_fs_remove(ptr)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 declare i32 @pbrt_image_init(ptr, i32, i32, i32, i32, i32)
@@ -1407,6 +1410,114 @@ free_base:
   %result = phi i1 [ %both, %free_shifted ], [ false, %transform ]
   call void @pbrt_bvh_free(ptr %base)
   ret i1 %result
+failed:
+  ret i1 false
+}
+
+@gzip_fixture = private unnamed_addr constant [32 x i8] c"tests/data/gzip-members.pbrt.gz\00"
+@gzip_child = private unnamed_addr constant [34 x i8] c"build/test_tmp/gzip-input.pbrt.gz\00"
+@gzip_root = private unnamed_addr constant [30 x i8] c"build/test_tmp/gzip-root.pbrt\00"
+@gzip_include = private unnamed_addr constant [30 x i8] c"Include \22gzip-input.pbrt.gz\22\0A\00"
+@gzip_name = private unnamed_addr constant [15 x i8] c"split-name.exr\00"
+
+define internal i1 @gzip_scene(ptr %path, i32 %expected_lights) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr %path, ptr %sc)
+  %parsed = icmp ne i32 %status, 0
+  %negative = icmp slt i32 %expected_lights, 0
+  br i1 %parsed, label %name, label %free
+name:
+  %filename = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 7
+  %file = load ptr, ptr %filename, align 8
+  %missing = icmp eq ptr %file, null
+  %invalid = or i1 %negative, %missing
+  br i1 %invalid, label %free, label %inspect
+inspect:
+  %equal = call i32 @lml_str_eq(ptr %file, ptr @gzip_name)
+  %named = icmp ne i32 %equal, 0
+  %wp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 0
+  %hp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 1
+  %sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 30
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %w = load i32, ptr %wp, align 4
+  %h = load i32, ptr %hp, align 4
+  %s = load i32, ptr %sp, align 4
+  %l = load i32, ptr %lp, align 4
+  %width = icmp eq i32 %w, 7
+  %height = icmp eq i32 %h, 5
+  %sphere = icmp eq i32 %s, 1
+  %lights = icmp eq i32 %l, %expected_lights
+  %size = and i1 %width, %height
+  %film = and i1 %size, %named
+  %world = and i1 %sphere, %lights
+  %same = and i1 %film, %world
+  br label %free
+free:
+  %valid = phi i1 [ %negative, %entry ], [ false, %name ], [ %same, %inspect ]
+  call void @pbrt_scene_free(ptr %sc)
+  ret i1 %valid
+}
+
+define internal i1 @gzip_case(ptr %data, i64 %n, i32 %lights) nounwind {
+entry:
+  %r = call i32 @pbrt_write_entire_file(ptr @gzip_child, ptr %data, i64 %n)
+  %wrote = icmp ne i32 %r, 0
+  br i1 %wrote, label %parse, label %failed
+parse:
+  %direct = call i1 @gzip_scene(ptr @gzip_child, i32 %lights)
+  %included = call i1 @gzip_scene(ptr @gzip_root, i32 %lights)
+  %valid = and i1 %direct, %included
+  ret i1 %valid
+failed:
+  ret i1 false
+}
+
+; The first three members (84, 20, 56 bytes) split the Film filename
+; across an empty member and form a valid scene with one sphere.
+; The final 56-byte member adds a light. Damage must invalidate the scene.
+define internal i1 @gzip_members() nounwind {
+entry:
+  %count = alloca i64, align 8
+  %data = call ptr @pbrt_read_entire_file(ptr @gzip_fixture, ptr %count)
+  %read = icmp ne ptr %data, null
+  br i1 %read, label %write, label %failed
+write:
+  %n = load i64, ptr %count, align 8
+  %length_ok = icmp eq i64 %n, 216
+  %rc = call i32 @test_write_scene(ptr @gzip_root, ptr @gzip_include)
+  %wrote = icmp ne i32 %rc, 0
+  %ready = and i1 %length_ok, %wrote
+  br i1 %ready, label %cases, label %free
+cases:
+  %prefix = call i1 @gzip_case(ptr %data, i64 160, i32 0)
+  %complete = call i1 @gzip_case(ptr %data, i64 %n, i32 1)
+  %short = sub i64 %n, 1
+  %truncated = call i1 @gzip_case(ptr %data, i64 %short, i32 -1)
+  %end = getelementptr i8, ptr %data, i64 %n
+  %crc = getelementptr i8, ptr %end, i64 -8
+  %saved = load i8, ptr %crc, align 1
+  %flipped = xor i8 %saved, 1
+  store i8 %flipped, ptr %crc, align 1
+  %bad_crc = call i1 @gzip_case(ptr %data, i64 %n, i32 -1)
+  store i8 %saved, ptr %crc, align 1
+  %size = getelementptr i8, ptr %end, i64 -4
+  %len = load i8, ptr %size, align 1
+  %changed = xor i8 %len, 1
+  store i8 %changed, ptr %size, align 1
+  %bad_size = call i1 @gzip_case(ptr %data, i64 %n, i32 -1)
+  %good = and i1 %prefix, %complete
+  %corrupt = and i1 %bad_crc, %bad_size
+  %rejected = and i1 %truncated, %corrupt
+  %all = and i1 %good, %rejected
+  call i32 @lml_fs_remove(ptr @gzip_child)
+  br label %free
+free:
+  %valid = phi i1 [ false, %write ], [ %all, %cases ]
+  call i32 @lml_fs_remove(ptr @gzip_root)
+  call void @lml_free(ptr %data)
+  ret i1 %valid
 failed:
   ret i1 false
 }
@@ -2628,6 +2739,7 @@ free:
 @name_convert_primaries = private unnamed_addr constant [21 x i8] c"io/convert_primaries\00"
 @name_box_sensor_splats = private unnamed_addr constant [23 x i8] c"film/box_sensor_splats\00"
 @name_instance_frame_round_trip = private unnamed_addr constant [39 x i8] c"intersection/instance_frame_round_trip\00"
+@name_gzip_members = private unnamed_addr constant [20 x i8] c"parser/gzip_members\00"
 @name_hair_absorption = private unnamed_addr constant [25 x i8] c"material/hair_absorption\00"
 @name_neutral_albedo = private unnamed_addr constant [24 x i8] c"spectrum/neutral_albedo\00"
 @name_bilerp_channels = private unnamed_addr constant [19 x i8] c"io/bilerp_channels\00"
@@ -2705,6 +2817,9 @@ entry:
   %instance_frame_round_trip = call i1 @instance_frame_round_trip()
   %instance_frame_round_trip.ok = zext i1 %instance_frame_round_trip to i32
   call void @lml_test_record(ptr @name_instance_frame_round_trip, i32 %instance_frame_round_trip.ok)
+  %gzip_members = call i1 @gzip_members()
+  %gzip_members.ok = zext i1 %gzip_members to i32
+  call void @lml_test_record(ptr @name_gzip_members, i32 %gzip_members.ok)
   %hair_absorption = call i1 @hair_absorption()
   %hair_absorption.ok = zext i1 %hair_absorption to i32
   call void @lml_test_record(ptr @name_hair_absorption, i32 %hair_absorption.ok)

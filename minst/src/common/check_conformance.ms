@@ -25,6 +25,7 @@ use render.lights
 use render.materials
 use render.procedural
 use render.realistic_cam
+use scene.parser
 use scene.scene
 use std.native as mem
 use tables.rgb2spec_init
@@ -194,8 +195,65 @@ fn star_stop() -> bool {
     right.time == 0.25 && right.medium == 7
 }
 
+fn gzip_scene(path: usize, expected_lights: i32) -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let parsed = parser.parse_scene_file(path, sc) != 0
+    var valid = expected_lights < 0 && !parsed
+    if expected_lights >= 0 && parsed {
+        let filename = mem.load_usize(sc + layout.PBRT_SCENE_OUTPUT_FILENAME)
+        let film = sc + layout.PBRT_SCENE_FILM
+        valid = filename != 0 && ffi.lml_str_eq(filename, mem.literal("split-name.exr")) != 0 &&
+        mem.load_i32(film + layout.PBRT_FILM_WIDTH) == 7 &&
+        mem.load_i32(film + layout.PBRT_FILM_HEIGHT) == 5 &&
+        mem.load_i32(sc + layout.PBRT_SCENE_N_SHAPES) == 1 &&
+        mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == expected_lights
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
+fn gzip_case(data: usize, n: i64, lights: i32) -> bool {
+    let child = mem.literal("build/test_tmp/gzip-input.pbrt.gz")
+    if ffi.lml_fs_write_file_direct_status(child, data, n) != 0 { return false }
+    let direct = gzip_scene(child, lights)
+    let included = gzip_scene(mem.literal("build/test_tmp/gzip-root.pbrt"), lights)
+    return direct && included
+}
+
+// The first three members (84, 20, 56 bytes) split the Film filename
+// across an empty member and form a valid scene with one sphere.
+// The final 56-byte member adds a light. Damage must invalidate the scene.
+fn gzip_members() -> bool {
+    let count = mem.stack(8, 8)
+    let data: usize = ffi.lml_fs_read_file_alloc(mem.literal("tests/data/gzip-members.pbrt.gz"), count)
+    if data == 0 { return false }
+    let n = mem.load_i64(count)
+    let root = mem.literal("build/test_tmp/gzip-root.pbrt")
+    var valid = false
+    if n == 216 && scene_files.write_text(root, mem.literal("Include \"gzip-input.pbrt.gz\"\n")) != 0 {
+        let prefix = gzip_case(data, 160, 0)
+        let complete = gzip_case(data, n, 1)
+        let truncated = gzip_case(data, n - 1, -1)
+        let crc = data + (n as usize) - 8
+        let saved = mem.load_u8(crc)
+        mem.store_u8(crc, saved ^ 1)
+        let bad_crc = gzip_case(data, n, -1)
+        mem.store_u8(crc, saved)
+        let size = crc + 4
+        mem.store_u8(size, mem.load_u8(size) ^ 1)
+        let bad_size = gzip_case(data, n, -1)
+        valid = prefix && complete && truncated && bad_crc && bad_size
+        ffi.lml_fs_remove(mem.literal("build/test_tmp/gzip-input.pbrt.gz"))
+    }
+    ffi.lml_fs_remove(root)
+    ffi.lml_free(data)
+    return valid
+}
+
 pub fn run() {
     rgb2spec_init.colorspace_init_builtins()
+    ffi.lml_test_record(mem.literal("parser/gzip_members"), gzip_members() as i32)
     check_parameters.run()
     check_lanes.run()
     check_environment.run()

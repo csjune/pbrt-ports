@@ -3514,7 +3514,7 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
     }
 
     /* Integrator configuration */
-    const char *iname = (b->integrator_name && b->integrator_name[0]) ? b->integrator_name : "volpath";
+    const char *iname = b->integrator_name ? b->integrator_name : "volpath";
     const PbrtParamList *ipl = &b->integrator_params;
 
     PbrtIntegratorConfig ic = {
@@ -3580,6 +3580,9 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
             sys_free(ic.function_image);
             return false;
         }
+    } else if (!b->use_wavefront && !b->opts.use_wavefront) {
+        builder_set_err(b, b->integrator_loc, "%s: integrator type unknown.", iname);
+        return false;
     }
 
     const char *ls_s = pbrt_param_get_one_string(ipl, "lightsampler", "bvh");

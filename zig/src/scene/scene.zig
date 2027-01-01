@@ -2223,7 +2223,7 @@ fn cbSampler(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc:
 fn cbIntegrator(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
     const b = getBuilder(user);
     b.integrator_loc = b.internLoc(loc);
-    b.integrator_name = b.arenaDup(if (name.len > 0) name else "volpath") catch return;
+    b.integrator_name = b.arenaDup(name) catch return;
     b.integrator_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
 }
 
@@ -4360,16 +4360,18 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
 
     // Integrator configuration (with CLI overrides!)
     const iname: []const u8 = if (b.opts.integrator_override) |ovr|
-        (if (ovr.len > 0) ovr else if (b.integrator_name.len > 0) b.integrator_name else "volpath")
-    else if (b.integrator_name.len > 0)
-        b.integrator_name
+        (if (ovr.len > 0) ovr else b.integrator_name)
     else
-        "volpath";
+        b.integrator_name;
     const ipl = &b.integrator_params;
 
     const reg = ipl.getOneBool("regularize", false);
     var ic = IntegratorConfig{
-        .kind = IntegratorKind.fromName(iname) orelse .volpath,
+        .kind = IntegratorKind.fromName(iname) orelse blk: {
+            if (b.use_wavefront or b.opts.use_wavefront) break :blk .volpath;
+            b.setError(b.integrator_loc, "{s}: integrator type unknown.", .{iname});
+            return error.InvalidScene;
+        },
         .max_depth = ipl.getOneInt("maxdepth", 5),
         .regularize = reg,
         .light_sampler_kind = .bvh,
@@ -7804,4 +7806,62 @@ test "function integrator diagnostics identify the directive before integration"
         try t.expectEqual(3, err.line);
         try t.expectEqual(3, err.column);
     }
+}
+
+test "only the final integrator name is validated with its directive location" {
+    const t = std.testing;
+    for ([_][]const u8{ "missing-integrator", "Path", "" }) |name| {
+        var buf: [256]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+            \\Integrator "path"
+            \\  Integrator "{s}"
+            \\WorldBegin
+        , .{name});
+        var err: ParseError = .{};
+        if (loadSceneString(t.allocator, src, "integrator.pbrt", .{ .quiet = true }, &err)) |result| {
+            var scene = result;
+            scene.deinit();
+            return error.TestUnexpectedResult;
+        } else |failure| try t.expectEqual(LoadError.InvalidScene, failure);
+        var msg: [96]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&msg, "{s}: integrator type unknown.", .{name});
+        try t.expectEqualStrings(expected, err.message());
+        try t.expectEqualStrings("integrator.pbrt", err.filename());
+        try t.expectEqual(3, err.line);
+        try t.expectEqual(3, err.column);
+    }
+}
+
+test "integrator replacement, aliases and wavefront preserve effective selection" {
+    const t = std.testing;
+    const cases = [_]struct { []const u8, bool, IntegratorKind }{
+        .{ "", false, .volpath },
+        .{ "Integrator \"obsolete\"\nIntegrator \"path\"", false, .path },
+        .{ "Integrator \"ao\"", false, .ao },
+        .{ "Integrator \"ambientocclusion\"", false, .ao },
+        .{ "Integrator \"obsolete\"\nOption \"wavefront\" true", false, .volpath },
+        .{ "Integrator \"obsolete\"", true, .volpath },
+        .{ "Option \"wavefront\" false\nIntegrator \"obsolete\"", true, .volpath },
+    };
+    for (cases, 0..) |case, i| {
+        var buf: [256]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+            \\{s}
+            \\WorldBegin
+        , .{case[0]});
+        const opts = SceneOverrides{ .quiet = true, .use_wavefront = case[1] };
+        var scene = try loadSceneString(t.allocator, src, "integrator.pbrt", opts, null);
+        defer scene.deinit();
+        try t.expectEqual(case[2], scene.integrator.kind);
+        try t.expectEqual(i >= 4, scene.use_wavefront or opts.use_wavefront);
+    }
+    var scene = try loadSceneString(t.allocator,
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\Integrator "obsolete"
+        \\WorldBegin
+    , "override.pbrt", .{ .quiet = true, .integrator_override = "bdpt" }, null);
+    defer scene.deinit();
+    try t.expectEqual(IntegratorKind.bdpt, scene.integrator.kind);
 }

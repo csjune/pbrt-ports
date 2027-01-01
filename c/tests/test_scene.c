@@ -2455,6 +2455,56 @@ static void test_function_integrator_diagnostics(void) {
     }
 }
 
+static void test_final_integrator_name_validation(void) {
+    const char *unknown[] = {"missing-integrator", "Path", ""};
+    for (usize i = 0; i < ARRAY_LEN(unknown); ++i) {
+        char src[256], message[96];
+        c_snprintf(src, sizeof(src),
+            "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+            "Integrator \"path\"\n  Integrator \"%s\"\nWorldBegin\n", unknown[i]);
+        c_snprintf(message, sizeof(message), "%s: integrator type unknown.", unknown[i]);
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, strlen(src), "integrator.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(!ok && err.has_error);
+        EXPECT_TRUE(c_streq(err.message, message));
+        EXPECT_TRUE(c_streq(err.loc.filename, "integrator.pbrt"));
+        EXPECT_TRUE(err.loc.line == 3 && err.loc.column == 3);
+        pbrt_scene_destroy(&scene);
+    }
+}
+
+static void test_integrator_replacement_and_wavefront(void) {
+    const struct { const char *options; bool cli_wavefront; PbrtIntegratorKind kind; } cases[] = {
+        {"", false, PBRT_INTEGRATOR_VOLPATH},
+        {"Integrator \"obsolete\"\nIntegrator \"path\"", false, PBRT_INTEGRATOR_PATH},
+        {"Integrator \"ao\"", false, PBRT_INTEGRATOR_AO},
+        {"Integrator \"ambientocclusion\"", false, PBRT_INTEGRATOR_AO},
+        {"Integrator \"obsolete\"\nOption \"wavefront\" true", false, PBRT_INTEGRATOR_VOLPATH},
+        {"Integrator \"obsolete\"", true, PBRT_INTEGRATOR_VOLPATH},
+        {"Option \"wavefront\" false\nIntegrator \"obsolete\"", true, PBRT_INTEGRATOR_VOLPATH},
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        char src[256];
+        c_snprintf(src, sizeof(src),
+            "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n%s\nWorldBegin\n",
+            cases[i].options);
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        opts.use_wavefront = cases[i].cli_wavefront;
+        opts.quiet = true;
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, strlen(src), "integrator.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(ok && !err.has_error);
+        if (ok) {
+            EXPECT_TRUE(scene.integrator.kind == cases[i].kind);
+            EXPECT_TRUE((scene.use_wavefront || opts.use_wavefront) == (i >= 4));
+        }
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
@@ -2462,6 +2512,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== P4-B C23 Scene Builder, Asset Loader & Real-Scene Test Suite ===\n");
 
     if (!filter || c_streq(filter, "synth")) {
+        TEST_RUN(final_integrator_name_validation);
+        TEST_RUN(integrator_replacement_and_wavefront);
         TEST_RUN(unknown_color_space_preserves_selection);
         TEST_RUN(named_coordinate_system_scopes);
         TEST_RUN(curve_batches_preserve_materials);

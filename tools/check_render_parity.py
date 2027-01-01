@@ -18,7 +18,8 @@ from render_cases import cases, mix_scene, write_maps
 
 
 SHUTTER_CASES = ('subsurface/', 'boundary-time/')
-FEATURE_CONTROLS = ('geometry/loopsubdiv/', 'camera/realistic/', 'observatory/', 'ptex/', 'image/')
+FEATURE_CONTROLS = ('geometry/loopsubdiv/', 'camera/realistic/', 'observatory/', 'ptex/', 'image/',
+                    'patch-map/', 'wavelength-walk/')
 
 
 def difference(expected, actual, width, height):

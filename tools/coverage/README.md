@@ -25,8 +25,10 @@ precisions as if they shared a reference.
 
 Use `--suite baseline` for the initial 1,816 cases and 2,344 frames. The
 `additional` suite has 28 primary frames, 22 pairs of positive and negative
-controls, and three four-thread wavefront display replays. Only the primary
-frames enter the digest. The default `--suite all` includes both suites.
+controls, and three four-thread wavefront display replays. The separate
+`transport` suite contains 17 follow-up frames and 17 pairs of controls
+for bilinear emitter sampling and bidirectional dispersion. Only the primary
+frames enter the digest. The default `--suite all` includes all three suites.
 Use `--case 'camera/*'` to narrow a run, repeat the option for multiple
 patterns, or omit it to include all cases. Use `--reference PATH` for a
 per-frame comparison with a separate uninstrumented reference. The driver

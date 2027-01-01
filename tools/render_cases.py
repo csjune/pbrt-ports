@@ -2569,6 +2569,70 @@ def additional_cases(fp64=False):
         yield replace(case, name=case.name + '/wavefront', flags=case.flags + WAVE)
 
 
+def transport_cases(fp64=False):
+    """Focused follow-ups to the first coverage pass, kept independently selectable."""
+    # The light image controls emitted radiance. The mesh image controls
+    # sampling, independently, even for a spatially constant emitter.
+    distribution = ' "string emissionfilename" "map.pfm"'
+    patch = ('Shape "bilinearmesh" "point3 P" [-2 4 -1  1 4 -1  -2 4 1  1 4 1] '
+             '"integer indices" [0 1 2 3]')
+    image = 'AreaLightSource "diffuse" "string filename" "odd.png" "bool twosided" true "float scale" 12'
+    # Let the BVH compare the textured emitter's power bound with a second light.
+    other = 'LightSource "point" "point3 from" [-1 3 0] "rgb I" [1 1 1]'
+    maps = (('copy.pfm', dict(map_bytes())['map.pfm']),)
+    for mode in ('path', 'wavefront', 'bdpt', 'lightpath'):
+        wave = mode == 'wavefront'
+        header = room(integrator='path' if wave else mode).partition('WorldBegin')[0]
+        for label, light in (('radiance', image), ('sampling', AREA), ('both', image)):
+            source = f'{header}WorldBegin\n{other}\nAttributeBegin\n{light}\n{patch}'
+            end = '\nAttributeEnd' + FLOOR
+            if label == 'radiance':
+                text, control = source + end, source + ' "string emissionfilename" ""' + end
+                contrast = source + distribution + end
+            else:
+                text = source + distribution + end
+                control = text.replace('map.pfm', 'copy.pfm')
+                contrast = text.replace('map.pfm', 'rgb.png')
+            yield Case(f'patch-map/{label}/{mode}', text, (5,), WAVE if wave else (),
+                       files=maps if label != 'radiance' else (), control=control, contrast=contrast)
+
+    # The camera hits an emissive dielectric exactly at the depth limit.
+    # No refracted direction is evaluated. Only the active wavelengths
+    # and their PDFs can affect the film or the MLT normalization.
+    for surface in terminal_glass():
+        if not surface.name.startswith('terminal/path/'):
+            continue
+        for mode in ('bdpt', 'mlt'):
+            params = f'Integrator "{mode}"'
+            if mode == 'mlt':
+                params += ' "integer bootstrapsamples" 256 "integer chains" 4 "integer mutationsperpixel" 16'
+            text = surface.text.replace('Integrator "path"', params)
+            yield Case('wavelength-walk/' + mode + '/' + surface.name.split('/')[-1], text,
+                       size=surface.size, control=text.replace('glass-BK7', 'glass-F11'),
+                       contrast=text.replace('"spectrum eta" "glass-BK7"', '"float eta" 1.5'))
+
+    # The camera views a black diffuse emitter. Its BSDF cannot scatter.
+    # Only a light subpath can reach the glass behind the camera.
+    light_walk = '''Film "rgb" "bool savefp16" false "integer xresolution" 8 "integer yresolution" 6
+PixelFilter "box"
+Camera "perspective" "float fov" 36
+Sampler "independent" "integer pixelsamples" 4
+Integrator "bdpt" "integer maxdepth" 1
+WorldBegin
+AttributeBegin
+    Material "diffuse" "rgb reflectance" [0 0 0]
+    AreaLightSource "diffuse" "rgb L" [1 0.75 0.5] "bool twosided" true
+    Shape "disk" "float radius" 2 "float height" 2
+AttributeEnd
+Material "dielectric" "spectrum eta" "glass-BK7"
+Shape "disk" "float radius" 32 "float height" -1
+'''
+    yield Case('wavelength-walk/bdpt/light', light_walk, size=(8, 6),
+               control=light_walk.replace('glass-BK7', 'glass-F11'),
+               contrast=light_walk.replace('"spectrum eta" "glass-BK7"', '"float eta" 1.5'))
+
+
 def cases(fp64=False):
     yield from baseline_cases(fp64)
     yield from additional_cases(fp64)
+    yield from transport_cases(fp64)

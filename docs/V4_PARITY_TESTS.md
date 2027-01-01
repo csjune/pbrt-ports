@@ -124,7 +124,7 @@ first equals sign separates the option from its value. A second equals
 sign in a filename survives unchanged, while `--quiet=true=ignored` and
 empty boolean values must fail before writing an image.
 
-For each pair and precision, the suite runs 1,844 cases with 2,372 per-seed
+For each pair and precision, the suite runs 1,861 cases with 2,389 per-seed
 RGB comparisons. Each executable repeats 533 runs with four threads.
 The cases cover medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
@@ -140,12 +140,22 @@ constant index of refraction changes the result.
 ACES cases also exercise D60 normalization and conversion to sRGB for PFM output.
 
 The [coverage workload](../tools/coverage/README.md) separates the original
-1,816 cases from 28 additions. A one-step Loop mesh must match a projected
+1,816 cases from 28 additions and 17 transport regressions.
+A one-step Loop mesh must match a projected
 octagon and differ from the input square. The star aperture must match its
 stop-limited control and differ from a circular pupil. The Ptex cases check
 explicit, missing, short and long face maps and mixed triangle/quad PLY files
 with and without displacement. Each PNG row predictor and both flat and RLE
 RGBE data are checked at texel centers against a separate encoding.
+
+The `patch-map/*` inputs distinguish an area light's radiance image from
+its bilinear mesh sampling map. Changing the sampling map alone must
+change the samples, while a byte-identical copy preserves every pixel.
+The mesh CLI check rejects missing and damaged sampling maps and verifies
+that an explicit UV mapping bypasses the file lookup. The
+`wavelength-walk/*` cases compare two dispersive glasses at a terminal
+vertex and require a different result from a constant refractive index.
+The BDPT light-side control puts the glass behind the camera.
 
 The [observatory](../scenes/observatory/README.md) runs at smaller resolutions
 with four camera types. Replacing the print or mist scale with 1 must preserve

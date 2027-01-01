@@ -167,7 +167,8 @@ def main():
     parser.add_argument('out', type=Path, help='new results directory')
     parser.add_argument('--merge', type=Path, help='previous results for this build')
     parser.add_argument('--reference', type=Path)
-    parser.add_argument('--suite', choices=('baseline', 'additional', 'all', 'production'), default='all')
+    parser.add_argument('--suite', choices=('baseline', 'additional', 'transport', 'all', 'production'),
+                        default='all')
     parser.add_argument('--scenes', type=Path, help='verified asset root for the production suite')
     parser.add_argument('--diagnostics', action='store_true')
     parser.add_argument('--case', action='append', default=[])

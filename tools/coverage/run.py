@@ -14,9 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from check_render_parity import (FEATURE_CONTROLS, check_feature_response,
                                  check_mask, difference, preview_replay, select)
 from check_sppm import render
-from render_cases import additional_cases, baseline_cases, cases, write_maps
+from render_cases import additional_cases, baseline_cases, cases, transport_cases, write_maps
 
-SUITES = {'all': cases, 'baseline': baseline_cases, 'additional': additional_cases}
+SUITES = {'all': cases, 'baseline': baseline_cases, 'additional': additional_cases,
+          'transport': transport_cases}
 
 
 def same_renderer(renderer, reference):

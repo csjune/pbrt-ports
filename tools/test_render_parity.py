@@ -8,10 +8,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from check_mesh_cli import check_patch_images
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
-from render_cases import Case, additional_cases, baseline_cases, cases, write_maps
+from render_cases import Case, additional_cases, baseline_cases, cases, transport_cases, write_maps
 
 
 def pixel(value):
@@ -34,6 +35,7 @@ class CaseTests(unittest.TestCase):
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 37, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 21, 'mix': 33,
                 'observatory': 5, 'ptex': 12, 'image': 6,
+                'patch-map': 12, 'wavelength-walk': 5,
                 'edge': 12, 'slab': 72, 'instance': 36, 'instance-depth': 2, 'curve': 108, 'displacement': 5,
                 'tie': 133, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
             for c in bank:
@@ -248,7 +250,8 @@ class CaseTests(unittest.TestCase):
                     self.assertIn(f'Integrator "{expected}"', c.text)
                     self.assertEqual(c.text.replace('mask.png', 'solid.png'), c.control)
                     self.assertEqual(c.text.replace('4096', '1'), c.contrast)
-                elif c.name.startswith(('geometry/loopsubdiv/', 'camera/realistic/', 'observatory/', 'ptex/', 'image/')):
+                elif c.name.startswith(('geometry/loopsubdiv/', 'camera/realistic/', 'observatory/',
+                                        'ptex/', 'image/', 'patch-map/', 'wavelength-walk/')):
                     if c.control:
                         self.assertTrue(c.contrast)
                         self.assertEqual(len({c.text, c.control, c.contrast}), 3)
@@ -302,6 +305,32 @@ class CaseTests(unittest.TestCase):
                 if c.probabilities:
                     self.assertEqual(sum(c.probabilities), 1)
                     self.assertTrue(c.replay)
+
+    def test_patch_maps_and_wavelength_walks(self):
+        for fp64 in (False, True):
+            examples = {case.name: case for case in transport_cases(fp64)}
+            self.assertEqual(len(examples), 17)
+            for name, c in examples.items():
+                self.assertEqual(len({c.text, c.control, c.contrast}), 3)
+                family, setting, mode = name.split('/')
+                if family == 'patch-map':
+                    self.assertIn('LightSource "point"', c.text)
+                    self.assertEqual('--wavefront' in c.flags, mode == 'wavefront')
+                    self.assertEqual('"odd.png"' in c.text, setting != 'sampling')
+                    self.assertEqual('"string emissionfilename"' in c.text, setting != 'radiance')
+                    self.assertEqual(c.text.split('Shape "bilinearmesh"')[0],
+                                     c.contrast.split('Shape "bilinearmesh"')[0])
+                    if setting == 'radiance':
+                        self.assertEqual(c.text, c.control.replace(' "string emissionfilename" ""', ''))
+                    else:
+                        self.assertEqual(c.text, c.control.replace('copy.pfm', 'map.pfm'))
+                        self.assertEqual(c.text, c.contrast.replace('rgb.png', 'map.pfm'))
+                else:
+                    self.assertEqual(family, 'wavelength-walk')
+                    self.assertIn(f'Integrator "{setting}"', c.text)
+                    self.assertEqual('"integer maxdepth" 1' in c.text, mode == 'light')
+                    self.assertEqual(c.control, c.text.replace('glass-BK7', 'glass-F11'))
+                    self.assertEqual(c.contrast, c.text.replace('"spectrum eta" "glass-BK7"', '"float eta" 1.5'))
 
     def test_coverage_workloads(self):
         for fp64 in (False, True):
@@ -479,6 +508,29 @@ class CaseTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    @patch('check_mesh_cli.subprocess.run')
+    def test_patch_map_failures_and_ignored_files(self, run):
+        def exercise(args, **kwargs):
+            source = args[-1].read_text(encoding='ascii')
+            out = args[-2]
+            self.assertFalse(out.exists())
+            if '"point2 uv"' not in source:
+                name = 'broken.pfm' if 'broken.pfm' in source else 'missing.pfm'
+                return subprocess.CompletedProcess(args, 1, name)
+            out.write_bytes(b'PF\n2 2\n-1\n' + pixel(1) * 4)
+            return subprocess.CompletedProcess(args, 0, '')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run.side_effect = exercise
+            check_patch_images(['renderer'], root)
+            self.assertEqual(run.call_count, 4)
+            for code in (0, -6):
+                run.side_effect = None
+                run.return_value = subprocess.CompletedProcess([], code, 'missing.pfm')
+                with self.assertRaisesRegex(AssertionError, 'expected a file error'):
+                    check_patch_images(['renderer'], root)
+
     def test_feature_controls_require_a_visible_response(self):
         scene = Case('observatory/mist', '', size=(100, 80))
         gray = pixel(0.5) * 8000

@@ -33,8 +33,8 @@ class WorkloadTest(unittest.TestCase):
     def test_suites(self):
         for fp64 in (False, True):
             names = {key: [c.name for c in generate(fp64)] for key, generate in SUITES.items()}
-            self.assertEqual(names['all'], names['baseline'] + names['additional'])
-            self.assertFalse(set(names['baseline']).intersection(names['additional']))
+            self.assertEqual(names['all'], names['baseline'] + names['additional'] + names['transport'])
+            self.assertEqual(len(names['all']), len(set(names['all'])))
 
     def test_contrast_is_checked_but_not_in_manifest(self):
         case = Case('image/png/example', 'a', size=(1, 1), control='b', contrast='c')

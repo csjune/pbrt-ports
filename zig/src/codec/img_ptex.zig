@@ -1,9 +1,12 @@
-// zig/src/codec/img_ptex.zig — Zero-CRT Disney Ptex v1 reader & cubic B-spline MIP filter.
+// zig/src/codec/img_ptex.zig — Zero-CRT Disney Ptex v1 reader and MIP filters.
 // Supports Quad & Triangle meshes, UInt8/UInt16/Half/Float texels, Constant/Zipped/DiffZipped/Tiled
 // faces, EditData face edits, border modes (Clamp/Black/Periodic), full separable cubic B-spline
 // MIP filtering with cross-edge/corner valence handling, lazy reduction levels, dynamic 1D
-// anisotropic reductions, and thread-safe lazy face decoding via SpinLock & atomics.
-// Ported faithfully from c/src/codec/img_ptex.c (with v4 reference fix for triangle odd-texel lookup).
+// anisotropic reductions, elliptical triangle filtering, and thread-safe lazy decoding.
+// Adapted from Disney Ptex's PtexReader, PtexFilters, PtexSeparableFilter,
+// PtexSeparableKernel, PtexTriangleFilter, PtexTriangleKernel, PtexUtils and PtexHalf.
+// Copyright 2014 Disney Enterprises, Inc.
+// See LICENSES/Ptex.txt for the license and disclaimer.
 const std = @import("std");
 const builtin = @import("builtin");
 const deflate = @import("deflate.zig");
@@ -66,7 +69,15 @@ const PtexFaceData = struct {
     ulog2: u8 = 0,
     vlog2: u8 = 0,
     is_constant: bool = false,
+    is_tiled: bool = false,
+    tile_u: u5 = 0,
+    tile_v: u5 = 0,
     state: std.atomic.Value(u8) = .init(FACE_UNINIT),
+
+    // A tiled face keeps one constant flag per tile after the decoded pixels.
+    fn tileFlags(self: *const PtexFaceData, pxsz: usize) []const u8 {
+        return self.data[pxsz << @intCast(self.ulog2 + self.vlog2) ..];
+    }
 };
 
 const PtexMipLevel = struct {
@@ -177,13 +188,16 @@ fn ptexInterleave(src: []const u8, uw: usize, vw: usize, dst: []u8, dstride: usi
     }
 }
 
-inline fn ptexLoadChan(px: []const u8, dt: i32, ch: usize) f32 {
-    const inv255: f32 = 1.0 / 255.0;
-    const inv65535: f32 = 1.0 / 65535.0;
-    if (dt == 0) return @as(f32, @floatFromInt(px[ch])) * inv255;
-    if (dt == 1) return @as(f32, @floatFromInt(ptexRd16(px[ch * 2 ..]))) * inv65535;
+// Keep integer channels in their native range until all weights are combined.
+inline fn ptexRawChan(px: []const u8, dt: i32, ch: usize) f32 {
+    if (dt == 0) return @floatFromInt(px[ch]);
+    if (dt == 1) return @floatFromInt(ptexRd16(px[ch * 2 ..]));
     if (dt == 2) return sys_types.halfToF32(ptexRd16(px[ch * 2 ..]));
     return ptexRdF32(px[ch * 4 ..]);
+}
+
+inline fn ptexOne(dt: i32) f32 {
+    return if (dt == 0) 255 else if (dt == 1) 65535 else 1;
 }
 
 fn ptexConvertPixel(px: []const u8, dt: i32, total_ch: i32, first_ch: i32, out: []f32) void {
@@ -191,7 +205,24 @@ fn ptexConvertPixel(px: []const u8, dt: i32, total_ch: i32, first_ch: i32, out: 
     if (first_ch < 0 or first_ch >= total_ch) return;
     const cnt: usize = @min(out.len, @as(usize, @intCast(total_ch - first_ch)));
     const fc: usize = @intCast(first_ch);
-    for (0..cnt) |idx| out[idx] = ptexLoadChan(px, dt, fc + idx);
+    const scale = 1.0 / ptexOne(dt);
+    for (0..cnt) |idx| out[idx] = ptexRawChan(px, dt, fc + idx) * scale;
+}
+
+// PtexHalf rounds ties away from zero, including for subnormal half values.
+fn ptexHalf(x: f32) u16 {
+    if (x == 0) return 0;
+    const bits = sys_types.f32ToU32(x);
+    const sign = (bits >> 16) & 0x8000;
+    const e = (bits >> 23) & 0xff;
+    const frac = bits & 0x7fffff;
+    const magnitude: u32 = if (e <= 112)
+        @intFromFloat(@as(f64, @abs(x)) * 0x1p24 + 0.5)
+    else if (e >= 143)
+        0x7c00 | (if (e == 255) frac >> 13 else 0)
+    else
+        ((e - 112) << 10) + ((frac + 0x1000) >> 13);
+    return @intCast(sign | magnitude);
 }
 
 fn ptexReducePairChan(p0: []const u8, p1: []const u8, dt: i32, ch: usize, dst: []u8) void {
@@ -205,13 +236,59 @@ fn ptexReducePairChan(p0: []const u8, p1: []const u8, dt: i32, ch: usize, dst: [
     } else if (dt == 2) {
         const v0 = sys_types.halfToF32(ptexRd16(p0[ch * 2 ..]));
         const v1 = sys_types.halfToF32(ptexRd16(p1[ch * 2 ..]));
-        const avg = sys_types.f32ToHalf(0.5 * (v0 + v1));
+        const avg = ptexHalf(0.5 * (v0 + v1));
         std.mem.writeInt(u16, dst[ch * 2 ..][0..2], avg, .little);
     } else {
         const v0 = ptexRdF32(p0[ch * 4 ..]);
         const v1 = ptexRdF32(p1[ch * 4 ..]);
         const avg: f32 = 0.5 * (v0 + v1);
         std.mem.writeInt(u32, dst[ch * 4 ..][0..4], sys_types.f32ToU32(avg), .little);
+    }
+}
+
+// A reduced tile may span two parent tiles. Treat it as a single weighted
+// texel only when both parents have the same constant pixel.
+fn ptexReduceTileFlags(src: *const PtexFaceData, pxsz: usize, ntu: usize, ntv: usize, dst: []u8) void {
+    const flags = src.tileFlags(pxsz);
+    const su = @as(usize, 1) << @intCast(src.ulog2 - src.tile_u);
+    const sv = @as(usize, 1) << @intCast(src.vlog2 - src.tile_v);
+    const nu = su / ntu;
+    const nv = sv / ntv;
+    const xstride = pxsz << src.tile_u;
+    const ystride = pxsz << @intCast(src.ulog2 + src.tile_v);
+    const step = (nv - 1) * su + (nu - 1);
+    const delta = (nv - 1) * ystride + (nu - 1) * xstride;
+    for (0..ntv) |v| {
+        for (0..ntu) |u| {
+            const index = v * nv * su + u * nu;
+            const p = src.data[v * nv * ystride + u * nu * xstride ..];
+            dst[v * ntu + u] = @intFromBool(flags[index] != 0 and flags[index + step] != 0 and
+                (step == 0 or std.mem.eql(u8, p[0..pxsz], p[delta..][0..pxsz])));
+        }
+    }
+}
+
+fn ptexReduceTriangle(src: []const u8, width: usize, dt: i32, nc: usize, pxsz: usize, dst: []u8) void {
+    const n = 2 * width;
+    for (0..width) |y| {
+        for (0..width) |x| {
+            // Three children share a corner. The inverted child is across
+            // the diagonal of the packed square.
+            const a = src[(2 * y * n + 2 * x) * pxsz ..];
+            const b = src[((n - 1 - 2 * x) * n + n - 1 - 2 * y) * pxsz ..];
+            const d = dst[(y * width + x) * pxsz ..];
+            for (0..nc) |c| {
+                const sum = ptexRawChan(a, dt, c) + ptexRawChan(a[pxsz..], dt, c) +
+                    ptexRawChan(a[n * pxsz ..], dt, c) + ptexRawChan(b, dt, c);
+                const avg = 0.25 * sum;
+                switch (dt) {
+                    0 => d[c] = @intFromFloat(avg),
+                    1 => std.mem.writeInt(u16, d[c * 2 ..][0..2], @intFromFloat(avg), .little),
+                    2 => std.mem.writeInt(u16, d[c * 2 ..][0..2], ptexHalf(avg), .little),
+                    else => std.mem.writeInt(u32, d[c * 4 ..][0..4], sys_types.f32ToU32(avg), .little),
+                }
+            }
+        }
     }
 }
 
@@ -341,7 +418,7 @@ pub const PtexTexture = struct {
         errdefer allocator.free(faceinfos);
         const fi_bytes = std.mem.sliceAsBytes(faceinfos);
         const fi_dec = deflate.zlibDecompressInto(
-            fbuf[@intCast(fi_pos) .. @intCast(fi_pos + fis)],
+            fbuf[@intCast(fi_pos)..@intCast(fi_pos + fis)],
             fi_bytes,
         ) catch return error.CorruptPtex;
         if (fi_dec != fi_bytes.len) return error.CorruptPtex;
@@ -353,7 +430,7 @@ pub const PtexTexture = struct {
         const constdata = try allocator.alloc(u8, @intCast(cd_bytes_u64));
         errdefer allocator.free(constdata);
         const cd_dec = deflate.zlibDecompressInto(
-            fbuf[@intCast(cd_pos) .. @intCast(cd_pos + cds)],
+            fbuf[@intCast(cd_pos)..@intCast(cd_pos + cds)],
             constdata,
         ) catch return error.CorruptPtex;
         if (cd_dec != constdata.len) return error.CorruptPtex;
@@ -364,7 +441,7 @@ pub const PtexTexture = struct {
         const level_offsets = try allocator.alloc(u64, nl_u);
         errdefer allocator.free(level_offsets);
         const li_bytes = std.mem.sliceAsBytes(levelinfos);
-        @memcpy(li_bytes, fbuf[@intCast(li_pos) .. @intCast(li_pos + need_lis)]);
+        @memcpy(li_bytes, fbuf[@intCast(li_pos)..@intCast(li_pos + need_lis)]);
         for (levelinfos) |*li| maybeSwapLevelInfo(li);
         var lpos = ld_pos;
         for (0..nl_u) |idx| {
@@ -387,7 +464,7 @@ pub const PtexTexture = struct {
 
         const fdh_bytes = std.mem.sliceAsBytes(l0_fdh);
         const l0_dec = deflate.zlibDecompressInto(
-            fbuf[@intCast(ld_pos) .. @intCast(ld_pos + l0_lhs)],
+            fbuf[@intCast(ld_pos)..@intCast(ld_pos + l0_lhs)],
             fdh_bytes,
         ) catch return error.CorruptPtex;
         if (l0_dec != fdh_bytes.len) return error.CorruptPtex;
@@ -717,7 +794,7 @@ pub const PtexTexture = struct {
                 return null;
             };
             defer self.allocator.free(tfdh);
-            const tbuf = self.allocator.alloc(u8, tot_bytes) catch {
+            const tbuf = self.allocator.alloc(u8, tot_bytes + ntiles) catch {
                 entry.state.store(FACE_ERROR, .release);
                 return null;
             };
@@ -743,6 +820,7 @@ pub const PtexTexture = struct {
             var toff = hdr_end + ths;
             for (0..ntiles) |ti| {
                 const tfv = tfdh[ti];
+                tbuf[tot_bytes + ti] = @intFromBool((tfv >> 30) == 0);
                 const tbsz: u64 = tfv & 0x3FFF_FFFF;
                 const tv_i = ti / ntu;
                 const tu_i = ti % ntu;
@@ -758,6 +836,9 @@ pub const PtexTexture = struct {
             entry.data = tbuf;
             entry.ulog2 = ulog2;
             entry.vlog2 = vlog2;
+            entry.is_tiled = true;
+            entry.tile_u = @intCast(tul);
+            entry.tile_v = @intCast(tvl);
             entry.is_constant = false;
             entry.state.store(FACE_READY_OWNED, .release);
             return entry;
@@ -943,7 +1024,7 @@ pub const PtexTexture = struct {
             }
         }
 
-        // Dynamic 1D reduction cache (lock-free acquire walk + SpinLock prepend)
+        // Dynamic reduction cache (lock-free acquire walk + SpinLock prepend)
         const ul8: u8 = @intCast(ulog2);
         const vl8: u8 = @intCast(vlog2);
         var cur = self.red_cache.head.load(.acquire);
@@ -951,9 +1032,11 @@ pub const PtexTexture = struct {
             if (node.faceid == face_id and node.ulog2 == ul8 and node.vlog2 == vl8) return &node.fd;
         }
 
+        const triangle = self.meshtype == 0;
+        if (triangle and (redu != redv or ulog2 != vlog2)) return null;
         const blendu = if (redu == redv) ((ulog2 & 1) != 0) else (redu > redv);
-        const rec_u = if (blendu) (ulog2 + 1) else ulog2;
-        const rec_v = if (blendu) vlog2 else (vlog2 + 1);
+        const rec_u = if (triangle or blendu) ulog2 + 1 else ulog2;
+        const rec_v = if (triangle or !blendu) vlog2 + 1 else vlog2;
         var src_cfb = PtexFaceData{};
         const src_fd = self.getDataRes(face_id, rec_u, rec_v, &src_cfb) orelse return null;
         if (src_fd.is_constant) {
@@ -970,19 +1053,28 @@ pub const PtexTexture = struct {
         const du: usize = @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(ulog2));
         const dv: usize = @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(vlog2));
         const dtot = du * dv * pxsz;
-        const dbuf = self.allocator.alloc(u8, dtot) catch return null;
+        const tiled = !triangle and src_fd.is_tiled;
+        const tul: u5 = @intCast(if (tiled) @min(src_fd.tile_u, ul8) else ul8);
+        const tvl: u5 = @intCast(if (tiled) @min(src_fd.tile_v, vl8) else vl8);
+        const ntu = du >> tul;
+        const ntv = dv >> tvl;
+        const ntiles = ntu * ntv;
+        const dbuf = self.allocator.alloc(u8, dtot + if (ntiles > 1) ntiles else 0) catch return null;
         const node = self.allocator.create(PtexRedEntry) catch {
             self.allocator.free(dbuf);
             return null;
         };
         @memset(dbuf, 0);
 
-        if (blendu) {
+        if (triangle) {
+            ptexReduceTriangle(src_fd.data, du, self.datatype, @intCast(self.nchannels), pxsz, dbuf);
+        } else if (blendu) {
             ptexReduceU(src_fd.data, du, dv, self.datatype, @intCast(self.nchannels), pxsz, dbuf);
         } else {
             ptexReduceV(src_fd.data, du, dv, self.datatype, @intCast(self.nchannels), pxsz, dbuf);
         }
 
+        if (ntiles > 1) ptexReduceTileFlags(src_fd, pxsz, ntu, ntv, dbuf[dtot..]);
         node.* = .{
             .next = null,
             .faceid = face_id,
@@ -993,6 +1085,9 @@ pub const PtexTexture = struct {
                 .ulog2 = ul8,
                 .vlog2 = vl8,
                 .is_constant = false,
+                .is_tiled = ntiles > 1,
+                .tile_u = tul,
+                .tile_v = tvl,
                 .state = .init(FACE_READY_OWNED),
             },
         };
@@ -1015,37 +1110,8 @@ pub const PtexTexture = struct {
     }
 
     // ------------------------------------------------------------------------
-    // Separable Cubic B-Spline MIP Filter (f_bspline) & Point Eval
+    // Cubic B-spline and triangular MIP filters
     // ------------------------------------------------------------------------
-
-    fn evalPoint(self: *const PtexTexture, face_id: i32, u: f32, v: f32, out: []f32) bool {
-        if (!math.isfinitef(u) or !math.isfinitef(v) or face_id < 0 or face_id >= self.nfaces) return false;
-        const fd = self.loadFace(face_id) orelse return false;
-        if (fd.is_constant) {
-            ptexConvertPixel(fd.data, self.datatype, self.nchannels, 0, out);
-            return true;
-        }
-        const resu: i32 = @as(i32, 1) << @as(u5, @intCast(fd.ulog2));
-        const resv: i32 = @as(i32, 1) << @as(u5, @intCast(fd.vlog2));
-        const ut = u * @as(f32, @floatFromInt(resu));
-        const vt = v * @as(f32, @floatFromInt(resv));
-        var ui: i32 = @intFromFloat(sys_types.f32Clamp(math.floorf(ut), 0.0, @floatFromInt(resu - 1)));
-        var vi: i32 = @intFromFloat(sys_types.f32Clamp(math.floorf(vt), 0.0, @floatFromInt(resv - 1)));
-        if (self.meshtype == 0) {
-            const uf = ut - @as(f32, @floatFromInt(ui));
-            const vf = vt - @as(f32, @floatFromInt(vi));
-            if (uf + vf > 1.0) {
-                // Odd triangles are stored in upper-right half-texture (matches v4 PtexFilters.cpp)
-                const old_ui = ui;
-                ui = (resu - 1) - vi;
-                vi = (resu - 1) - old_ui;
-            }
-        }
-        const px_off = (@as(usize, @intCast(vi)) * @as(usize, @intCast(resu)) + @as(usize, @intCast(ui))) *
-            @as(usize, @intCast(self.pixelsize));
-        ptexConvertPixel(fd.data[px_off..], self.datatype, self.nchannels, 0, out);
-        return true;
-    }
 
     fn evalBspline(
         self: *const PtexTexture,
@@ -1066,37 +1132,11 @@ pub const PtexTexture = struct {
             ptexConvertPixel(self.constdata[px_off..], self.datatype, self.nchannels, 0, out);
             return true;
         }
-        if (self.meshtype == 0) return self.evalPoint(face_id, u_in, v_in, out);
 
         const ub = self.ubordermode;
         const vb = self.vbordermode;
-        const u = if (ub == 0) sys_types.f32Clamp(u_in, 0.0, 1.0) else if (ub == 2) (u_in - math.floorf(u_in)) else u_in;
-        const v = if (vb == 0) sys_types.f32Clamp(v_in, 0.0, 1.0) else if (vb == 2) (v_in - math.floorf(v_in)) else v_in;
-        if ((ub == 1 and (u <= -1.0 or u >= 2.0)) or (vb == 1 and (v <= -1.0 or v >= 2.0))) {
-            @memset(out, 0.0);
-            return true;
-        }
-
-        const dnan = math.isnanf(du1) or math.isnanf(dv1) or math.isnanf(du2) or math.isnanf(dv2);
-        const uw: f32 = if (dnan) 0.0 else (math.fabsf(du1) + math.fabsf(du2));
-        const vw: f32 = if (dnan) 0.0 else (math.fabsf(dv1) + math.fabsf(dv2));
-
-        var k = PtexKernel{};
-        if ((fi.flags & 8) != 0) { // subface
-            buildKernelAxis(u * 0.5, uw * 0.5, @as(i32, fi.ulog2) + 1, &k.ulog2, &k.u, &k.uw, &k.ku);
-            buildKernelAxis(v * 0.5, vw * 0.5, @as(i32, fi.vlog2) + 1, &k.vlog2, &k.v, &k.vw, &k.kv);
-            if (k.ulog2 == 0) kUpresU(&k);
-            if (k.vlog2 == 0) kUpresV(&k);
-            k.ulog2 -= 1;
-            k.vlog2 -= 1;
-        } else {
-            buildKernelAxis(u, uw, fi.ulog2, &k.ulog2, &k.u, &k.uw, &k.ku);
-            buildKernelAxis(v, vw, fi.vlog2, &k.vlog2, &k.v, &k.vw, &k.kv);
-        }
-
-        kStripZeros(&k);
-        var weight = kWeight(&k);
-        var res_buf: [64]f32 = @splat(0.0);
+        var weight: f32 = 0;
+        var res_buf: [4]f32 = @splat(0.0);
         const ctx = PtexFilterCtx{
             .ptx = self,
             .result = res_buf[0..out.len],
@@ -1109,9 +1149,44 @@ pub const PtexTexture = struct {
             .efm = self.edgefiltermode,
             .pxsz = @intCast(self.pixelsize),
         };
-        kSplitAndApply(&ctx, &k, face_id, fi, 0);
+        if (self.meshtype == 0) {
+            // The packed square may contain at most 2^24 texels.
+            if (fi.ulog2 != fi.vlog2 or fi.ulog2 > 12) return false;
+            const u = sys_types.f32Clamp(u_in, 0.0, 1.0);
+            const v = sys_types.f32Clamp(v_in, 0.0, 1.0);
+            const kernel = TriangleKernel.init(u, v, du1, dv1, du2, dv2, fi.ulog2);
+            kernel.apply(&ctx, face_id, 0);
+            if (!(weight > 0)) return false;
+        } else {
+            const u = if (ub == 0) sys_types.f32Clamp(u_in, 0.0, 1.0) else if (ub == 2) (u_in - math.floorf(u_in)) else u_in;
+            const v = if (vb == 0) sys_types.f32Clamp(v_in, 0.0, 1.0) else if (vb == 2) (v_in - math.floorf(v_in)) else v_in;
+            if ((ub == 1 and (u <= -1.0 or u >= 2.0)) or (vb == 1 and (v <= -1.0 or v >= 2.0))) {
+                @memset(out, 0.0);
+                return true;
+            }
 
-        const scale: f32 = if (weight != 0.0) (1.0 / weight) else 0.0;
+            const dnan = math.isnanf(du1) or math.isnanf(dv1) or math.isnanf(du2) or math.isnanf(dv2);
+            const uw: f32 = if (dnan) 0.0 else (math.fabsf(du1) + math.fabsf(du2));
+            const vw: f32 = if (dnan) 0.0 else (math.fabsf(dv1) + math.fabsf(dv2));
+
+            var k = PtexKernel{};
+            if ((fi.flags & 8) != 0) { // subface
+                buildKernelAxis(u * 0.5, uw * 0.5, @as(i32, fi.ulog2) + 1, &k.ulog2, &k.u, &k.uw, &k.ku);
+                buildKernelAxis(v * 0.5, vw * 0.5, @as(i32, fi.vlog2) + 1, &k.vlog2, &k.v, &k.vw, &k.kv);
+                if (k.ulog2 == 0) kUpresU(&k);
+                if (k.vlog2 == 0) kUpresV(&k);
+                k.ulog2 -= 1;
+                k.vlog2 -= 1;
+            } else {
+                buildKernelAxis(u, uw, fi.ulog2, &k.ulog2, &k.u, &k.uw, &k.ku);
+                buildKernelAxis(v, vw, fi.vlog2, &k.vlog2, &k.v, &k.vw, &k.kv);
+            }
+
+            kStripZeros(&k);
+            weight = kWeight(&k);
+            kSplitAndApply(&ctx, &k, face_id, fi, 0);
+        }
+        const scale: f32 = if (weight != 0.0) 1.0 / (weight * ptexOne(self.datatype)) else 0.0;
         for (0..out.len) |c| out[c] = res_buf[c] * scale;
         return true;
     }
@@ -1128,6 +1203,193 @@ pub const eval = PtexTexture.eval;
 // Separable Cubic B-Spline Kernel Machinery (Upstream Disney Ptex)
 // ============================================================================
 
+// The renderer requests the B-spline filter. Ptex uses a Gaussian over a
+// barycentric ellipse for this and every other non-point filter on triangles.
+const TriangleKernel = struct {
+    const width_sq: f32 = 3.5 * 3.5;
+
+    u: f32,
+    v: f32,
+    lo: [3]f32, // Barycentric bounds for u, v and 1-u-v.
+    hi: [3]f32,
+    a: f32, // a*u^2 + b*u*v + c*v^2 = a*c - b^2/4
+    b: f32,
+    c: f32,
+    log2: i32,
+
+    fn init(u: f32, v: f32, du1: f32, dv1: f32, du2: f32, dv2: f32, log2: u8) TriangleKernel {
+        // Limit large differentials before squaring the covariance determinant.
+        const finite = math.isfinitef(du1) and math.isfinitef(dv1) and math.isfinitef(du2) and math.isfinitef(dv2);
+        const ux = if (finite) sys_types.f32Clamp(du1, -1e8, 1e8) else 0;
+        const vx = if (finite) sys_types.f32Clamp(dv1, -1e8, 1e8) else 0;
+        const uy = if (finite) sys_types.f32Clamp(du2, -1e8, 1e8) else 0;
+        const vy = if (finite) sys_types.f32Clamp(dv2, -1e8, 1e8) else 0;
+
+        const sqrt3: f32 = 1.7320508075688772;
+        var a = (vx * vx + vy * vy) * 0.25;
+        var b = (ux * vx + uy * vy) * -0.5;
+        var c = (ux * ux + uy * uy) * 0.25;
+        // Limit eccentricity to 15:1 and the minor diameter to at least
+        // one texel in Cartesian coordinates before selecting the level.
+        var ac = 0.75 * a;
+        const bc = 0.5 * sqrt3 * (b - a);
+        var cc = 0.25 * a - 0.5 * b + c;
+        const x = math.sqrtf((ac - cc) * (ac - cc) + bc * bc);
+        const half_texel = 0.5 / @as(f32, @floatFromInt(@as(u32, 1) << @intCast(log2)));
+        const ecc_ratio: f32 = (15.0 * 15.0 + 1.0) / (15.0 * 15.0 - 1.0);
+        const blur = @max(0.5 * (ecc_ratio * x - (ac + cc)), half_texel * half_texel);
+        ac += blur;
+        cc += blur;
+        const minor = math.sqrtf(2.0 * (ac * cc - 0.25 * bc * bc) / (ac + cc + x));
+
+        // Return to equilateral coordinates and truncate at 3.5 sigma.
+        a = (4.0 / 3.0) * ac;
+        b = (2.0 / sqrt3) * bc + a;
+        c = -0.25 * a + 0.5 * b + cc;
+        a *= width_sq;
+        b *= width_sq;
+        c *= width_sq;
+        const w = 1.0 - u - v;
+        const du = @min(math.sqrtf(c), 1.0);
+        const dv = @min(math.sqrtf(a), 1.0);
+        const dw = @min(math.sqrtf(a - b + c), 1.0);
+        return .{
+            .u = u,
+            .v = v,
+            .lo = .{ u - du, v - dv, w - dw },
+            .hi = .{ u + du, v + dv, w + dw },
+            .a = a,
+            .b = b,
+            .c = c,
+            .log2 = @max(0, calcResFromWidth(2.0 * minor)),
+        };
+    }
+
+    // Rotate and translate the part of the ellipse across an edge. Edge 0
+    // is opposite v, edge 1 opposite w, and edge 2 opposite u.
+    fn across(k: *TriangleKernel, edge: usize, other_edge: usize) TriangleKernel {
+        const axis = (edge + 1) % 3;
+        const rot = (other_edge + 3 - edge) % 3;
+        var next = k.*;
+        const center = [3]f32{ k.u, k.v, 1.0 - k.u - k.v };
+        for (0..3) |i| {
+            const j = (i + rot) % 3;
+            const base: f32 = if (i == axis) 0 else 1;
+            next.lo[j] = if (i == axis) 0 else base - k.hi[i];
+            next.hi[j] = base - k.lo[i];
+            if (j == 0) next.u = base - center[i];
+            if (j == 1) next.v = base - center[i];
+        }
+        k.lo[axis] = 0;
+        if (rot == 1) {
+            next.a = k.c;
+            next.b = 2.0 * k.c - k.b;
+            next.c = k.a + k.c - k.b;
+        } else if (rot == 2) {
+            next.a = k.a + k.c - k.b;
+            next.b = 2.0 * k.a - k.b;
+            next.c = k.a;
+        }
+        return next;
+    }
+
+    fn apply(kernel: TriangleKernel, ctx: *const PtexFilterCtx, face_id: i32, depth: u8) void {
+        const fi = &ctx.ptx.faceinfos[@intCast(face_id)];
+        if (fi.ulog2 != fi.vlog2 or fi.ulog2 > 12) return;
+        var k = kernel;
+        // Consume u, v, w in order so adjacent faces cannot double count a
+        // corner. Bound recursion for inconsistent adjacency records.
+        for (0..3) |axis| {
+            const e = (axis + 2) % 3;
+            const neighbor = fi.adjFace(@intCast(e));
+            const other = fi.adjEdge(@intCast(e));
+            if (k.lo[axis] < 0 and neighbor >= 0 and neighbor < ctx.ptx.nfaces and other < 3 and depth < 8) {
+                const next = k.across(e, @intCast(other));
+                next.apply(ctx, neighbor, depth + 1);
+            }
+        }
+        k.log2 = @min(k.log2, fi.ulog2);
+        for (&k.lo) |*lower| lower.* = @max(lower.*, 0);
+        for (0..3) |i| {
+            k.hi[i] = @min(k.hi[i], 1.0 - (k.lo[(i + 1) % 3] + k.lo[(i + 2) % 3]));
+            if (k.hi[i] <= k.lo[i]) return;
+        }
+        var fallback: PtexFaceData = undefined;
+        const fd = ctx.ptx.getDataRes(face_id, k.log2, k.log2, &fallback) orelse return;
+        k.accumulate(ctx, fd, false);
+        k.accumulate(ctx, fd, true);
+    }
+
+    // The upper half of the packed square stores inverted triangles
+    // reflected about u + v = 1.
+    fn accumulate(k: *const TriangleKernel, ctx: *const PtexFilterCtx, fd: *const PtexFaceData, inverted: bool) void {
+        const n = @as(i32, 1) << @intCast(k.log2);
+        const scale: f32 = @floatFromInt(n);
+        const area = 1.0 / (scale * scale);
+        const inv = 1.0 / (scale * scale * (k.a * k.c - 0.25 * k.b * k.b));
+        const a = (if (inverted) k.c else k.a) * inv;
+        const b = k.b * inv;
+        const c = (if (inverted) k.a else k.c) * inv;
+        const third: f32 = 1.0 / 3.0;
+        const u = (if (inverted) 1.0 - k.v else k.u) * scale - third;
+        const v = (if (inverted) 1.0 - k.u else k.v) * scale - third;
+        var lo: [3]i32 = undefined;
+        var hi: [3]i32 = undefined;
+        for (0..3) |i| {
+            const j = if (i == 2) 2 else 1 - i;
+            const offset: f32 = if (i == 2) 0 else 1;
+            const lower = if (inverted) offset - k.hi[j] else k.lo[i];
+            const upper = if (inverted) offset - k.lo[j] else k.hi[i];
+            lo[i] = @intFromFloat(math.ceilf(lower * scale - third));
+            hi[i] = @intFromFloat(math.ceilf(upper * scale - third));
+            if (lo[i] >= hi[i]) return;
+        }
+
+        // Accumulate in tile order, multiplying each constant tile once.
+        const tiled = !fd.is_constant and fd.is_tiled;
+        const tw = if (tiled) @as(i32, 1) << fd.tile_u else n;
+        const th = if (tiled) @as(i32, 1) << fd.tile_v else n;
+        const flags = if (tiled) fd.tileFlags(ctx.pxsz) else null;
+        var ty = lo[1] & -th;
+        while (ty < hi[1]) : (ty += th) {
+            var tx = lo[0] & -tw;
+            while (tx < hi[0]) : (tx += tw) {
+                var weight: f32 = 0;
+                const tile = (ty >> fd.tile_v) * (n >> fd.tile_u) + (tx >> fd.tile_u);
+                const constant = fd.is_constant or (flags != null and flags.?[@intCast(tile)] != 0);
+                const yend = @min(hi[1], ty + th);
+                var y: i32 = @max(lo[1], ty);
+                while (y < yend) : (y += 1) {
+                    const begin = @max(lo[0], tx, n - y - hi[2]);
+                    const end = @min(hi[0], tx + tw, n - y - lo[2]);
+                    const du = @as(f32, @floatFromInt(begin - tx)) - (u - @as(f32, @floatFromInt(tx)));
+                    const dv = @as(f32, @floatFromInt(y - ty)) - (v - @as(f32, @floatFromInt(ty)));
+                    // Finite differences of the quadratic along the scanline.
+                    var dq = a * (2.0 * du + 1.0) + b * dv;
+                    var q = a * du * du + (b * du + c * dv) * dv;
+                    var x = begin;
+                    while (x < end) : (x += 1) {
+                        if (q < 1.0) {
+                            const w = math.expf((-0.5 * width_sq) * q) * area;
+                            weight += w;
+                            if (!constant) {
+                                const p = fd.data[@as(usize, @intCast(y * n + x)) * ctx.pxsz ..];
+                                for (0..ctx.nchan) |ch| ctx.result[ch] += ptexRawChan(p, ctx.dt, ch) * w;
+                            }
+                        }
+                        q += dq;
+                        dq += 2.0 * a;
+                    }
+                }
+                if (constant) {
+                    const p = fd.data[@as(usize, @intCast(ty * n + tx)) * ctx.pxsz ..];
+                    for (0..ctx.nchan) |ch| ctx.result[ch] += ptexRawChan(p, ctx.dt, ch) * weight;
+                }
+                ctx.weight.* += weight;
+            }
+        }
+    }
+};
 const PtexKernel = struct {
     ulog2: i32 = 0,
     vlog2: i32 = 0,
@@ -1157,17 +1419,17 @@ const PtexFilterCtx = struct {
 
 inline fn bsplineEval(x_in: f32) f32 {
     const x = math.fabsf(x_in);
-    if (x < 1.0) return (0.5 * x - 1.0) * x * x + (2.0 / 3.0);
-    if (x < 2.0) {
-        const t = 2.0 - x;
-        return t * t * t * (1.0 / 6.0);
-    }
+    // PtexBicubicFilter uses rounded coefficients and Horner evaluation.
+    const third: f32 = 1.0 / 3.0;
+    if (x < 1.0) return (0.5 * x - 1.0) * x * x + (1.0 - third);
+    if (x < 2.0) return (((third - 0.5) * x + 1.0) * x - 2.0) * x + (2.0 - 2.0 * third);
     return 0.0;
 }
 
 inline fn blurEval(x_in: f32) f32 {
     const x = math.fabsf(x_in);
-    return if (x < 1.0) (1.0 - x) else 0.0;
+    // A one- or two-texel axis uses Ptex's cubic Hermite low-pass kernel.
+    return if (x < 1.0) (2.0 * x - 3.0) * x * x + 1.0 else 0.0;
 }
 
 inline fn calcResFromWidth(w: f32) i32 {
@@ -1193,7 +1455,7 @@ fn buildKernelAxis(
         if (uw < 0.5) {
             out_ulog2.* = 2;
             const up = u * 4.0 - 0.5;
-            var idx1: i32 = @intFromFloat(math.floorf(up - 2.0));
+            var idx1: i32 = @intFromFloat(math.ceilf(up - 2.0));
             var idx2: i32 = @intFromFloat(math.ceilf(up + 2.0));
             idx1 = idx1 & -2;
             idx2 = (idx2 + 1) & -2;
@@ -1202,8 +1464,10 @@ fn buildKernelAxis(
             out_uw.* = kw;
             const x1 = @as(f32, @floatFromInt(idx1)) - up;
             var k: i32 = 0;
-            while (k < kw) : (k += 1) {
-                ku[@intCast(k)] = bsplineEval(x1 + @as(f32, @floatFromInt(k)));
+            while (k < kw) : (k += 2) {
+                const xa = x1 + @as(f32, @floatFromInt(k));
+                ku[@intCast(k)] = bsplineEval(xa);
+                ku[@intCast(k + 1)] = bsplineEval(xa + 1.0);
             }
         } else if (uw < 1.0) {
             out_ulog2.* = 1;
@@ -1213,8 +1477,10 @@ fn buildKernelAxis(
             out_uw.* = 4;
             const x1 = @as(f32, @floatFromInt(ku1)) - up;
             const s = 1.0 / (uw * 1.5 + 0.5);
-            for (0..4) |k| {
-                ku[k] = blurEval((x1 + @as(f32, @floatFromInt(k))) * s);
+            for ([_]usize{ 0, 2 }) |k| {
+                const xa = x1 + @as(f32, @floatFromInt(k));
+                ku[k] = blurEval(xa * s);
+                ku[k + 1] = blurEval((xa + 1.0) * s);
             }
         } else {
             out_ulog2.* = 0;
@@ -1626,7 +1892,7 @@ fn kApply(ctx: *const PtexFilterCtx, k: *PtexKernel, faceid: i32, f: *const Ptex
     if (fd.is_constant) {
         const kw = kWeight(k);
         for (0..ctx.nchan) |c| {
-            ctx.result[c] += ptexLoadChan(fd.data, ctx.dt, ctx.first_chan + c) * kw;
+            ctx.result[c] += ptexRawChan(fd.data, ctx.dt, ctx.first_chan + c) * kw;
         }
         return;
     }
@@ -1637,26 +1903,43 @@ fn kApply(ctx: *const PtexFilterCtx, k: *PtexKernel, faceid: i32, f: *const Ptex
 
     const resu: i32 = @as(i32, 1) << @as(u5, @intCast(k.ulog2));
     const resv: i32 = @as(i32, 1) << @as(u5, @intCast(k.vlog2));
-    const row_b: usize = @as(usize, @intCast(resu)) * ctx.pxsz;
-
-    var dy: i32 = 0;
-    while (dy < k.vw) : (dy += 1) {
-        const yv = k.v + dy;
-        if (yv < 0 or yv >= resv) continue;
-        var row_acc: [64]f32 = @splat(0.0);
-        const row_ptr = fd.data[@as(usize, @intCast(yv)) * row_b ..];
-        var dx: i32 = 0;
-        while (dx < k.uw) : (dx += 1) {
-            const xv = k.u + dx;
-            if (xv < 0 or xv >= resu) continue;
-            const wu = k.ku[@intCast(k.kuo + dx)];
-            const px = row_ptr[@as(usize, @intCast(xv)) * ctx.pxsz ..];
-            for (0..ctx.nchan) |c| {
-                row_acc[c] += ptexLoadChan(px, ctx.dt, ctx.first_chan + c) * wu;
+    const tw = if (fd.is_tiled) @as(i32, 1) << fd.tile_u else resu;
+    const th = if (fd.is_tiled) @as(i32, 1) << fd.tile_v else resv;
+    const flags = if (fd.is_tiled) fd.tileFlags(ctx.pxsz) else null;
+    // Combine one tile at a time. A constant tile contributes once even
+    // when several rows of the kernel overlap it.
+    const u_end = @min(k.u + k.uw, resu);
+    const v_end = @min(k.v + k.vw, resv);
+    var v: i32 = @max(k.v, 0);
+    while (v < v_end) {
+        const ve = @min(v_end, (v & -th) + th);
+        var u: i32 = @max(k.u, 0);
+        while (u < u_end) {
+            const ue = @min(u_end, (u & -tw) + tw);
+            const ku = k.kuo + u - k.u;
+            const kv = k.kvo + v - k.v;
+            const data = fd.data[@as(usize, @intCast(v * resu + u)) * ctx.pxsz ..];
+            const itile = (v >> fd.tile_v) * (resu >> fd.tile_u) + (u >> fd.tile_u);
+            if (flags != null and flags.?[@intCast(itile)] != 0) {
+                const kw = kAccum(&k.ku, ku, ue - u) * kAccum(&k.kv, kv, ve - v);
+                for (0..ctx.nchan) |c| dst[c] += ptexRawChan(data, ctx.dt, ctx.first_chan + c) * kw;
+            } else {
+                var y: i32 = 0;
+                while (y < ve - v) : (y += 1) {
+                    const row = data[@as(usize, @intCast(y * resu)) * ctx.pxsz ..];
+                    var row_acc: [4]f32 = @splat(0);
+                    var x: i32 = 0;
+                    while (x < ue - u) : (x += 1) {
+                        const px = row[@as(usize, @intCast(x)) * ctx.pxsz ..];
+                        const wu = k.ku[@intCast(ku + x)];
+                        for (0..ctx.nchan) |c| row_acc[c] += ptexRawChan(px, ctx.dt, ctx.first_chan + c) * wu;
+                    }
+                    for (0..ctx.nchan) |c| dst[c] += row_acc[c] * k.kv[@intCast(kv + y)];
+                }
             }
+            u = ue;
         }
-        const wv = k.kv[@intCast(k.kvo + dy)];
-        for (0..ctx.nchan) |c| dst[c] += row_acc[c] * wv;
+        v = ve;
     }
 
     if (tanvec) {
@@ -2033,4 +2316,84 @@ test "ptex 2-face cross-edge adjacency and diff-zipped decode" {
     const seam = ptx.eval(0, 1.0, 0.5, 0.05, 0.0, 0.0, 0.05);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), seam[0], 1e-4);
     try std.testing.expectEqual(@as(f32, 1.0), seam[3]);
+}
+
+test "Ptex rotated seam and four-face corner" {
+    const ptx = try PtexTexture.open(std.testing.allocator, "../ll/tests/data/test.ptx");
+    defer ptx.deinit();
+    try std.testing.expectEqual(@as(i32, 4), ptx.numFaces());
+    try std.testing.expectEqual(@as(i32, 3), ptx.numChannels());
+
+    // Face 0's bottom edge meets face 1's right edge after a quarter turn.
+    const a = ptx.eval(0, 0.375, 0, 0, 0, 0, 0);
+    const b = ptx.eval(1, 1, 0.625, 0, 0, 0, 0);
+    const seam = [4]f32{ 0.4196614623, 0.3987847269, 0.6003676653, 1 };
+    const corner = ptx.eval(0, 0.9375, 0.0625, 0.125, -0.0625, -0.0625, 0.125);
+    const expected = [4]f32{ 0.6234924197, 0.2495218068, 0.7468634844, 1 };
+    for (0..4) |i| {
+        try std.testing.expectApproxEqAbs(seam[i], a[i], 2e-7);
+        try std.testing.expectApproxEqAbs(seam[i], b[i], 2e-7);
+        try std.testing.expectApproxEqAbs(expected[i], corner[i], 2e-7);
+    }
+}
+
+// Single-channel reference samples from v4 PtexFilter::f_bspline, without mip interpolation.
+fn expectPtexGray(ptx: *const PtexTexture, face: i32, u: f32, v: f32, dudx: f32, dvdx: f32, dudy: f32, dvdy: f32, expected: f32) !void {
+    const rgba = ptx.eval(face, u, v, dudx, dvdx, dudy, dvdy);
+    try std.testing.expectApproxEqAbs(expected, rgba[0], 2e-7);
+    try std.testing.expectEqual([4]f32{ rgba[0], rgba[0], rgba[0], 1 }, rgba);
+}
+
+test "Ptex triangle footprints and a constant neighbor" {
+    const tri = try PtexTexture.open(std.testing.allocator, "../ll/tests/data/triangle-filter.ptx");
+    defer tri.deinit();
+
+    // A constant face still blends with its neighbor at the shared edge.
+    try expectPtexGray(tri, 0, 0.375, 0.375, 0, 0, 0, 0, 0.3948425651);
+    try expectPtexGray(tri, 0, 0.375, 0.375, 1, 0, 0, 1, 0.5765912533);
+    try expectPtexGray(tri, 0, 0.625, 0.25, 0.7, 0.2, -0.25, 0.15, 0.5567013025);
+    try expectPtexGray(tri, 0, 0.625, 0.25, 0.7, -0.2, 0.25, 0.15, 0.5260953307);
+    try expectPtexGray(tri, 0, 0.1875, 0.1875, 0, 0, 0, 0, 0.4043916464);
+    try expectPtexGray(tri, 1, 0.125, 0.25, 0, 0, 0, 0, 0.8173469901);
+    try expectPtexGray(tri, 1, 0.75, 0.125, 0, 0, 0, 0, 231.0 / 255.0);
+}
+
+test "Ptex quad reductions, split edge and five-face corner" {
+    const quad = try PtexTexture.open(std.testing.allocator, "../ll/tests/data/quad-filter.ptx");
+    defer quad.deinit();
+
+    // Clamped 4x4 ramp. Compare reductions in one and both directions.
+    try expectPtexGray(quad, 0, 0, 0, 0, 0, 0, 0, 0.0029632931);
+    try expectPtexGray(quad, 0, 1, 1, 0, 0, 0, 0, 0.8730614781);
+    try expectPtexGray(quad, 0, 0.375, 0.375, 0.5, 0, 0, 0.5, 0.2069716752);
+    try expectPtexGray(quad, 0, 0.375, 0.375, 0.7, 0, 0, 0.85, 0.2370379716);
+    try expectPtexGray(quad, 0, 0.875, 0.375, 0.5, 0, 0, 0, 0.4385620356);
+    try expectPtexGray(quad, 0, 0.875, 0.375, 0, 0, 0, 0.5, 0.5048097968);
+    // Stored 8x8 and 4x4 mip levels of face 1, then its split right edge.
+    try expectPtexGray(quad, 1, 0.375, 0.375, 0.125, 0, 0, 0.125, 0.1903611869);
+    try expectPtexGray(quad, 1, 0.375, 0.375, 0.25, 0, 0, 0.25, 0.1882352978);
+    try expectPtexGray(quad, 1, 1, 0.25, 0, 0, 0, 0, 0.3548611403);
+    try expectPtexGray(quad, 1, 1, 0.75, 0, 0, 0, 0, 0.5589376092);
+    try expectPtexGray(quad, 1, 1, 0.5, 1, 0, 0, 1, 0.4333333671);
+    // Match all three sides at the same physical filter width.
+    try expectPtexGray(quad, 1, 1, 0.5, 0.125, 0, 0, 0.125, 0.4567368329);
+    try expectPtexGray(quad, 2, 0, 1, 0, 0, 0, 0, 0.4567368329);
+    try expectPtexGray(quad, 3, 0, 0, 0, 0, 0, 0, 0.4567368329);
+    try expectPtexGray(quad, 3, 0, 0.75, 2, 0, 0, 2, 0.5265318751);
+    // A corner shared by five quads needs a symmetric corner kernel.
+    try expectPtexGray(quad, 4, 1, 0, 0, 0, 0, 0, 0.3962418139);
+    try expectPtexGray(quad, 4, 0.9375, 0.09375, 0.25, 0, 0, 0.5, 0.3100119531);
+}
+
+test "Ptex half tiles preserve constant regions and midpoint rounding" {
+    // As in cpp ImageIO.QuadPtex, two constant tiles meet two whose rows
+    // average to the midpoint between the half values 0x3800 and 0x3801.
+    const tiled = try PtexTexture.open(std.testing.allocator, "../ll/tests/data/quad-tiled.ptx");
+    defer tiled.deinit();
+    try expectPtexGray(tiled, 0, 0.25, 0.25, 0, 0, 0, 0, 0x1.7d55fcp-1);
+    try expectPtexGray(tiled, 0, 0.75, 0.75, 0.5, 0, 0, 0, 0x1.02e954p-1);
+    try expectPtexGray(tiled, 0, 0.75, 0.625, 0, 0, 0, 0.5, 0x1.243232p-1);
+    try expectPtexGray(tiled, 0, 0.75, 0.75, 0.5, 0, 0, 0.5, 0x1.0b3f92p-1);
+    try expectPtexGray(tiled, 0, 0.75, 0.625, 0.5, 0, 0, 1, 0x1.404p-1);
+    try expectPtexGray(tiled, 0, 0.75, 0.625, 1, 0, 0, 0.5, 0x1.244834p-1);
 }

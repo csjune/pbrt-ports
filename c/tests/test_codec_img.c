@@ -926,6 +926,15 @@ static void test_exr_real_scenes(void) {
 // 8. Ptex Real Asset + Filtering Verification
 // ============================================================================
 
+// Single-channel reference samples from v4 PtexFilter::f_bspline, without mip interpolation.
+static void expect_ptex_gray(CPtexTexture *ptx, i32 face, f32 u, f32 v,
+                             f32 dudx, f32 dvdx, f32 dudy, f32 dvdy, f32 expected) {
+    f32 rgba[4];
+    c_ptex_eval(ptx, face, u, v, dudx, dvdx, dudy, dvdy, rgba);
+    EXPECT_NEAR_F32(rgba[0], expected, 2e-7f);
+    EXPECT_TRUE(rgba[1] == rgba[0] && rgba[2] == rgba[0] && rgba[3] == 1);
+}
+
 static void test_ptex(void) {
     const char *ptx_path = "../ll/tests/data/test.ptx";
     CPtexTexture *ptx = c_ptex_open(ptx_path);
@@ -988,6 +997,18 @@ static void test_ptex(void) {
     EXPECT_NEAR_F32(rgba[0], 0.23437500f, 1e-5f);
     EXPECT_NEAR_F32(rgba[1], 0.51249999f, 1e-5f);
     EXPECT_NEAR_F32(rgba[2], 0.51371437f, 1e-5f);
+
+    // A quarter-turn connects face 0's bottom edge to face 1's right edge.
+    const f32 seam[3] = {0.4196614623f, 0.3987847269f, 0.6003676653f};
+    for (i32 side = 0; side < 2; ++side) {
+        c_ptex_eval(ptx, side, side ? 1 : .375f, side ? .625f : 0, 0, 0, 0, 0, rgba);
+        for (i32 i = 0; i < 3; ++i) EXPECT_NEAR_F32(rgba[i], seam[i], 2e-7f);
+    }
+    // A skewed footprint covers all four incident faces.
+    c_ptex_eval(ptx, 0, .9375f, .0625f, .125f, -.0625f, -.0625f, .125f, rgba);
+    EXPECT_NEAR_F32(rgba[0], .6234924197f, 2e-7f);
+    EXPECT_NEAR_F32(rgba[1], .2495218068f, 2e-7f);
+    EXPECT_NEAR_F32(rgba[2], .7468634844f, 2e-7f);
 
     // Invalid face safety
     c_ptex_eval(ptx, 99, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, rgba);
@@ -1087,6 +1108,62 @@ static void test_ptex(void) {
         c_ptex_close(sp);
         sys_unlink(tmp_ptx);
         sys_free(f0_z); sys_free(tfdh_z); sys_free(fi_z); sys_free(cd_z); sys_free(fdh_z);
+    }
+
+    // Two triangles share a sloping edge. The second face is constant but
+    // samples near its edge still receive a contribution from the first.
+    CPtexTexture *tri = c_ptex_open("../ll/tests/data/triangle-filter.ptx");
+    EXPECT_TRUE(tri != nullptr);
+    if (tri) {
+        expect_ptex_gray(tri, 0, .375f, .375f, 0, 0, 0, 0, .3948425651f);
+        expect_ptex_gray(tri, 0, .375f, .375f, 1, 0, 0, 1, .5765912533f);
+        expect_ptex_gray(tri, 0, .625f, .25f, .7f, .2f, -.25f, .15f, .5567013025f);
+        expect_ptex_gray(tri, 0, .625f, .25f, .7f, -.2f, .25f, .15f, .5260953307f);
+        expect_ptex_gray(tri, 0, .1875f, .1875f, 0, 0, 0, 0, .4043916464f);
+        expect_ptex_gray(tri, 1, .125f, .25f, 0, 0, 0, 0, .8173469901f);
+        expect_ptex_gray(tri, 1, .75f, .125f, 0, 0, 0, 0, 231.f / 255);
+        c_ptex_close(tri);
+    }
+
+    CPtexTexture *quad = c_ptex_open("../ll/tests/data/quad-filter.ptx");
+    EXPECT_TRUE(quad != nullptr);
+    if (quad) {
+        // Clamped 4x4 ramp. Compare reductions in one and both directions.
+        expect_ptex_gray(quad, 0, 0, 0, 0, 0, 0, 0, .0029632931f);
+        expect_ptex_gray(quad, 0, 1, 1, 0, 0, 0, 0, .8730614781f);
+        expect_ptex_gray(quad, 0, .375f, .375f, .5f, 0, 0, .5f, .2069716752f);
+        expect_ptex_gray(quad, 0, .375f, .375f, .7f, 0, 0, .85f, .2370379716f);
+        expect_ptex_gray(quad, 0, .875f, .375f, .5f, 0, 0, 0, .4385620356f);
+        expect_ptex_gray(quad, 0, .875f, .375f, 0, 0, 0, .5f, .5048097968f);
+        // Stored 8x8 and 4x4 mip levels of face 1, then its split right edge.
+        expect_ptex_gray(quad, 1, .375f, .375f, .125f, 0, 0, .125f, .1903611869f);
+        expect_ptex_gray(quad, 1, .375f, .375f, .25f, 0, 0, .25f, .1882352978f);
+        expect_ptex_gray(quad, 1, 1, .25f, 0, 0, 0, 0, .3548611403f);
+        expect_ptex_gray(quad, 1, 1, .75f, 0, 0, 0, 0, .5589376092f);
+        expect_ptex_gray(quad, 1, 1, .5f, 1, 0, 0, 1, .4333333671f);
+        // Match all three sides at the same physical filter width.
+        expect_ptex_gray(quad, 1, 1, .5f, .125f, 0, 0, .125f, .4567368329f);
+        expect_ptex_gray(quad, 2, 0, 1, 0, 0, 0, 0, .4567368329f);
+        expect_ptex_gray(quad, 3, 0, 0, 0, 0, 0, 0, .4567368329f);
+        expect_ptex_gray(quad, 3, 0, .75f, 2, 0, 0, 2, .5265318751f);
+        // A corner shared by five quads needs a symmetric corner kernel.
+        expect_ptex_gray(quad, 4, 1, 0, 0, 0, 0, 0, .3962418139f);
+        expect_ptex_gray(quad, 4, .9375f, .09375f, .25f, 0, 0, .5f, .3100119531f);
+        c_ptex_close(quad);
+    }
+
+    // As in cpp ImageIO.QuadPtex, two constant tiles meet two whose rows
+    // average to the midpoint between the half values 0x3800 and 0x3801.
+    CPtexTexture *tiled = c_ptex_open("../ll/tests/data/quad-tiled.ptx");
+    EXPECT_TRUE(tiled != nullptr);
+    if (tiled) {
+        expect_ptex_gray(tiled, 0, .25f, .25f, 0, 0, 0, 0, 0x1.7d55fcp-1f);
+        expect_ptex_gray(tiled, 0, .75f, .75f, .5f, 0, 0, 0, 0x1.02e954p-1f);
+        expect_ptex_gray(tiled, 0, .75f, .625f, 0, 0, 0, .5f, 0x1.243232p-1f);
+        expect_ptex_gray(tiled, 0, .75f, .75f, .5f, 0, 0, .5f, 0x1.0b3f92p-1f);
+        expect_ptex_gray(tiled, 0, .75f, .625f, .5f, 0, 0, 1, 0x1.404p-1f);
+        expect_ptex_gray(tiled, 0, .75f, .625f, 1, 0, 0, .5f, 0x1.244834p-1f);
+        c_ptex_close(tiled);
     }
 }
 

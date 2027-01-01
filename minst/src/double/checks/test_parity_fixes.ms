@@ -1441,7 +1441,7 @@ fn test_fp_env() {
     ffi.lml_test_record(mem.literal("parity/fp32_environment_rgb_and_density"), ok_value as i32)
 }
 
-fn check_fp_hit(bvh_2: usize, x: f64, y: f64, z: f64, lid: i32) -> bool {
+fn check_fp_hit(bvh_2: usize, x: f64, y: f64, z: f64, lid: i32, expected_face: i32) -> bool {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let o: rec.Vec3f = linalg_shims.vec3_make(x, y, 2.0)
     let d: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -1.0)
@@ -1452,7 +1452,8 @@ fn check_fp_hit(bvh_2: usize, x: f64, y: f64, z: f64, lid: i32) -> bool {
     let actual: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_P + layout.VEC3F_Z)
     let id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
     let a: bool = approx_f(actual, z, 1.9999999949504854e-6)
-    return a && (id == lid)
+    let face: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
+    return a && (id == lid) && (expected_face < 0 || face == expected_face)
 }
 
 // At the same (u,v), SampleLe, PDF_Le, SampleLi and PDF_Li must use
@@ -1585,7 +1586,7 @@ fn test_fp_geometry() {
     let pmf: usize = mem.stack(8, 8)
     scene.scene_init(sc)
     let w0: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt-fp-mixed.ply"), mem.literal("ply\nformat ascii 1.0\nelement vertex 7\nproperty float x\nproperty float y\nproperty float z\nelement face 2\nproperty list uchar int vertex_indices\nproperty int face_indices\nend_header\n0 0 0\n1 0 0\n1 1 1\n0 1 0\n2 0 0\n3 0 0\n2 1 0\n4 0 1 2 3 42\n3 4 5 6 9\n"), 245)
-    let w1: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt-fp-mixed.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"plymesh\" \"string filename\" \"pbrt-fp-mixed.ply\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nAttributeBegin\nTranslate 4 0 0\nShape \"plymesh\" \"string filename\" \"pbrt-fp-mixed.ply\"\nAttributeEnd\nAttributeBegin\nTranslate 10 0 0\nShape \"sphere\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nTranslate 14 0 0\nScale 2 3 1\nShape \"disk\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nTranslate 20 0 0\nShape \"cylinder\" \"float radius\" 1 \"float zmin\" -1 \"float zmax\" 1\nAttributeEnd\nTranslate 24 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0  1 0 0  0 1 0  1 1 1]\n"))
+    let w1: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt-fp-mixed.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"plymesh\" \"string filename\" \"pbrt-fp-mixed.ply\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nAttributeBegin\nTranslate 4 0 0\nShape \"plymesh\" \"string filename\" \"pbrt-fp-mixed.ply\"\nAttributeEnd\nAttributeBegin\nTranslate 10 0 0\nShape \"sphere\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nTranslate 14 0 0\nScale 2 3 1\nShape \"disk\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nTranslate 20 0 0\nShape \"cylinder\" \"float radius\" 1 \"float zmin\" -1 \"float zmax\" 1\nAttributeEnd\nTranslate 24 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0  1 0 0  0 1 0  1 1 1] \"integer faceIndices\" [87 33]\n"))
     let rc: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/pbrt-fp-mixed.pbrt"), sc)
     let rc1: i32 = scene.scene_finalize(sc)
     let nl: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -1599,12 +1600,14 @@ fn test_fp_geometry() {
     var r3: bool = false
     if sizes && ((written & (rc & rc1)) != 0) {
         let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
-        let p0: bool = check_fp_hit(bvh_2, 0.5, 0.5, 0.25, -1)
-        let p1: bool = check_fp_hit(bvh_2, 4.5, 0.5, 0.25, 0)
-        let p2: bool = check_fp_hit(bvh_2, 6.25, 0.25, 0.0, 1)
-        let p3: bool = check_fp_hit(bvh_2, 24.5, 0.5, 0.25, 5)
-        let p4: bool = check_fp_hit(bvh_2, 10.5, 0.0, 0.8660253882408142, 2)
-        let p5: bool = check_fp_hit(bvh_2, 2.25, 0.25, 0.0, -1)
+        // Check PLY face IDs and discard the oversized inline face map.
+        // A sphere has no mesh face map.
+        let p0: bool = check_fp_hit(bvh_2, 0.5, 0.5, 0.25, -1, 42)
+        let p1: bool = check_fp_hit(bvh_2, 4.5, 0.5, 0.25, 0, 42)
+        let p2: bool = check_fp_hit(bvh_2, 6.25, 0.25, 0.0, 1, 9)
+        let p3: bool = check_fp_hit(bvh_2, 24.5, 0.5, 0.25, 5, 0)
+        let p4: bool = check_fp_hit(bvh_2, 10.5, 0.0, 0.8660253882408142, 2, -1)
+        let p5: bool = check_fp_hit(bvh_2, 2.25, 0.25, 0.0, -1, 9)
         let sh: usize = mem.load_usize(sc + layout.PBRT_SCENE_SHAPES)
         let fid: i32 = mem.load_i32(sh + layout.PBRT_SHAPE_P0)
         let face: bool = fid == 42

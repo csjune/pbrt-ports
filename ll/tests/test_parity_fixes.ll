@@ -1531,7 +1531,7 @@ declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
 @fp_ply_file = private unnamed_addr constant [33 x i8] c"build/test_tmp/pbrt-fp-mixed.ply\00", align 1
 @fp_pbrt_file = private unnamed_addr constant [34 x i8] c"build/test_tmp/pbrt-fp-mixed.pbrt\00", align 1
 @fp_mesh = private unnamed_addr constant [246 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 7\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aelement face 2\0Aproperty list uchar int vertex_indices\0Aproperty int face_indices\0Aend_header\0A0 0 0\0A1 0 0\0A1 1 1\0A0 1 0\0A2 0 0\0A3 0 0\0A2 1 0\0A4 0 1 2 3 42\0A3 4 5 6 9\0A\00", align 1
-@fp_scene = private unnamed_addr constant [617 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22plymesh\22 \22string filename\22 \22pbrt-fp-mixed.ply\22\0AAreaLightSource \22diffuse\22 \22rgb L\22 [1 1 1]\0AAttributeBegin\0ATranslate 4 0 0\0AShape \22plymesh\22 \22string filename\22 \22pbrt-fp-mixed.ply\22\0AAttributeEnd\0AAttributeBegin\0ATranslate 10 0 0\0AShape \22sphere\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ATranslate 14 0 0\0AScale 2 3 1\0AShape \22disk\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ATranslate 20 0 0\0AShape \22cylinder\22 \22float radius\22 1 \22float zmin\22 -1 \22float zmax\22 1\0AAttributeEnd\0ATranslate 24 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0  1 0 0  0 1 0  1 1 1]\0A\00", align 1
+@fp_scene = private unnamed_addr constant [647 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22plymesh\22 \22string filename\22 \22pbrt-fp-mixed.ply\22\0AAreaLightSource \22diffuse\22 \22rgb L\22 [1 1 1]\0AAttributeBegin\0ATranslate 4 0 0\0AShape \22plymesh\22 \22string filename\22 \22pbrt-fp-mixed.ply\22\0AAttributeEnd\0AAttributeBegin\0ATranslate 10 0 0\0AShape \22sphere\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ATranslate 14 0 0\0AScale 2 3 1\0AShape \22disk\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ATranslate 20 0 0\0AShape \22cylinder\22 \22float radius\22 1 \22float zmin\22 -1 \22float zmax\22 1\0AAttributeEnd\0ATranslate 24 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0  1 0 0  0 1 0  1 1 1] \22integer faceIndices\22 [87 33]\0A\00", align 1
 
 declare float @pbrt_fresnel_moment1(float) memory(none)
 declare float @pbrt_fresnel_moment2(float) memory(none)
@@ -2429,7 +2429,7 @@ end:
   ret void
 }
 
-define internal i1 @check_fp_hit(ptr %bvh, float %x, float %y, float %z, i32 %lid) nounwind {
+define internal i1 @check_fp_hit(ptr %bvh, float %x, float %y, float %z, i32 %lid, i32 %expected_face) nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 16
   %o = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float 2.0)
@@ -2442,9 +2442,15 @@ check:
   %lp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
   %actual = load float, ptr %zp, align 4
   %id = load i32, ptr %lp, align 4
+  %fp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
+  %face = load i32, ptr %fp, align 4
   %a = call i1 @approx_f(float %actual, float %z, float f0x360637BD)
   %b = icmp eq i32 %id, %lid
-  %ok = and i1 %a, %b
+  %matches = icmp eq i32 %face, %expected_face
+  %analytic = icmp slt i32 %expected_face, 0
+  %face_ok = or i1 %analytic, %matches
+  %hit_ok = and i1 %a, %b
+  %ok = and i1 %hit_ok, %face_ok
   ret i1 %ok
 miss:
   ret i1 false
@@ -2675,12 +2681,14 @@ entry:
 hits:
   ; z = u*v: a triangulation would hit z=0 or z=1/2, not z=1/4.
   %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
-  %p0 = call i1 @check_fp_hit(ptr %bvh, float 0.5, float 0.5, float 0.25, i32 -1)
-  %p1 = call i1 @check_fp_hit(ptr %bvh, float 4.5, float 0.5, float 0.25, i32 0)
-  %p2 = call i1 @check_fp_hit(ptr %bvh, float 6.25, float 0.25, float 0.0, i32 1)
-  %p3 = call i1 @check_fp_hit(ptr %bvh, float 24.5, float 0.5, float 0.25, i32 5)
-  %p4 = call i1 @check_fp_hit(ptr %bvh, float 10.5, float 0.0, float f0x3F5DB3D7, i32 2)
-  %p5 = call i1 @check_fp_hit(ptr %bvh, float 2.25, float 0.25, float 0.0, i32 -1)
+  ; Check PLY face IDs and discard the oversized inline face map.
+  ; A sphere has no mesh face map.
+  %p0 = call i1 @check_fp_hit(ptr %bvh, float 0.5, float 0.5, float 0.25, i32 -1, i32 42)
+  %p1 = call i1 @check_fp_hit(ptr %bvh, float 4.5, float 0.5, float 0.25, i32 0, i32 42)
+  %p2 = call i1 @check_fp_hit(ptr %bvh, float 6.25, float 0.25, float 0.0, i32 1, i32 9)
+  %p3 = call i1 @check_fp_hit(ptr %bvh, float 24.5, float 0.5, float 0.25, i32 5, i32 0)
+  %p4 = call i1 @check_fp_hit(ptr %bvh, float 10.5, float 0.0, float f0x3F5DB3D7, i32 2, i32 -1)
+  %p5 = call i1 @check_fp_hit(ptr %bvh, float 2.25, float 0.25, float 0.0, i32 -1, i32 9)
   %sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 29
   %sh = load ptr, ptr %sp, align 8
   %fidp = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 2

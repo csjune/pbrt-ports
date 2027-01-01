@@ -158,6 +158,12 @@ pub fn bilinear_normal_bounds(shape: usize) -> rec.DirectionCone {
     return rec.DirectionCone { axis: linalg_shims.vec3_normalize(n), cos_theta: ct }
 }
 
+// P0 stores the mesh face index as bits, independent of the traversal shape ID.
+fn blp_face_index(shape: usize) -> i32 {
+    let face_f: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P0)
+    return mem.f32_bits(face_f) as i32
+}
+
 // Pack a BilinearPatch PbrtShape (kind==3) into a 64-byte 1-cache-line HotBLP record
 pub fn blp_pack_hot(shape: usize, shape_id: i32, has_tex: i32, out_hot: usize) {
     let d: usize = mem.load_usize(shape + layout.PBRT_SHAPE_EXTRA)
@@ -167,8 +173,6 @@ pub fn blp_pack_hot(shape: usize, shape_id: i32, has_tex: i32, out_hot: usize) {
     let p11: rec.Vec3f = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_P11)
     let has_n: i32 = mem.load_i32(d + layout.BILINEAR_PATCH_DATA_HAS_NORMALS)
     let has_uv: i32 = mem.load_i32(d + layout.BILINEAR_PATCH_DATA_HAS_UV)
-    let face_f: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P0)
-    let face_idx: i32 = mem.f32_bits(face_f) as i32
     let f11: i32 = mem.load_i32(shape + layout.PBRT_SHAPE_REVERSE_ORIENT)
     let sw: i32 = mem.load_i32(shape + layout.PBRT_SHAPE_SWAPS_HANDEDNESS)
     let abits: i32 = (f11 as u32 >> 1 as u32) as i32
@@ -185,7 +189,7 @@ pub fn blp_pack_hot(shape: usize, shape_id: i32, has_tex: i32, out_hot: usize) {
     codec.write_vec3f(out_hot + layout.HOT_BLP_P11, p11)
     mem.store_i32(out_hot + layout.HOT_BLP_SHAPE_ID, shape_id)
     mem.store_i32(out_hot + layout.HOT_BLP_ALPHA_TEX_ID, atid)
-    mem.store_i32(out_hot + layout.HOT_BLP_FACE_INDEX, face_idx)
+    mem.store_i32(out_hot + layout.HOT_BLP_FACE_INDEX, blp_face_index(shape))
     mem.store_i32(out_hot + layout.HOT_BLP_FLAGS, flags)
 }
 
@@ -692,7 +696,7 @@ pub fn bilinear_fill_si(shape: usize, shape_id: i32, rd: rec.Vec3f, t: f32, u: f
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_MATERIAL, mat_id)
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_LIGHT, al_id)
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_MESH, -1)
-    mem.store_i32(out_si + layout.SURFACE_INTERACTION_FACE, shape_id)
+    mem.store_i32(out_si + layout.SURFACE_INTERACTION_FACE, blp_face_index(shape))
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_INSIDE, in_med)
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_OUTSIDE, out_med)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_DNDU, dnds)

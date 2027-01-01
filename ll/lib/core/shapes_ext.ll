@@ -377,6 +377,15 @@ all:
   ret %struct.DirectionCone { %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float -1.0 }
 }
 
+; P0 stores the mesh face index as bits, independent of the traversal shape ID.
+define internal i32 @blp_face_index(ptr captures(none) %shape) nounwind alwaysinline memory(argmem: read) {
+entry:
+  %p0_p = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %face_f = load float, ptr %p0_p, align 4
+  %face_idx = bitcast float %face_f to i32
+  ret i32 %face_idx
+}
+
 ; Pack a BilinearPatch PbrtShape (kind==3) into a 64-byte 1-cache-line %struct.HotBLP record
 define dso_local void @pbrt_blp_pack_hot(ptr readonly captures(none) %shape, i32 %shape_id, i32 %has_tex, ptr writeonly captures(none) %out_hot) nounwind memory(argmem: readwrite) {
 entry:
@@ -395,11 +404,9 @@ entry:
   %has_n = load i32, ptr %f12, align 4
   %has_uv = load i32, ptr %f13, align 4
 
-  %p0_p = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
   %rv_p = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
   %sw_p = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 12
-  %face_f = load float, ptr %p0_p, align 4
-  %face_idx = bitcast float %face_f to i32
+  %face_idx = call i32 @blp_face_index(ptr %shape)
   %f11 = load i32, ptr %rv_p, align 4
   %sw = load i32, ptr %sw_p, align 4
 
@@ -1160,7 +1167,8 @@ store_si:
   store i32 %mat_id, ptr %s9, align 4
   store i32 %al_id, ptr %s10, align 4
   store i32 -1, ptr %s11, align 4
-  store i32 %shape_id, ptr %s12, align 4
+  %face_idx = call i32 @blp_face_index(ptr %shape)
+  store i32 %face_idx, ptr %s12, align 4
   store i32 %in_med, ptr %s13, align 4
   store i32 %out_med, ptr %s14, align 4
   %s15 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 15

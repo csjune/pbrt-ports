@@ -2184,6 +2184,8 @@ entry:
 @s_edge_stalled = private unnamed_addr constant [299 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0ATranslate 8388608.00000000 0 0\0AScale 1 1e-9 1\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1\0A\00"
 @s_edge_rounding = private unnamed_addr constant [294 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AScale 1.01e18 2e16 1\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1.0101979546543718e18\0A\00"
 
+declare i32 @pbrt_tri_face_index(ptr, i32) nounwind
+
 define internal void @edge_counts(ptr %text, i32 %triangles, i32 %vertices) nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -2205,7 +2207,17 @@ counts:
   %v = icmp eq i32 %nv, %vertices
   call void @p7_chk(i1 %t)
   call void @p7_chk(i1 %v)
-  br label %done
+  %any = icmp sgt i32 %nt, 0
+  br i1 %any, label %faces, label %done
+faces:
+  ; Every descendant of the displaced PLY triangle inherits face 17.
+  %i = phi i32 [ 0, %counts ], [ %next, %faces ]
+  %id = call i32 @pbrt_tri_face_index(ptr %mesh, i32 %i)
+  %same = icmp eq i32 %id, 17
+  call void @p7_chk(i1 %same)
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %nt
+  br i1 %more, label %faces, label %done
 done:
   call void @pbrt_scene_free(ptr %sc)
   ret void

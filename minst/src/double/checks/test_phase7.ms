@@ -25,6 +25,7 @@ use render.gbuffer
 use render.film_aux
 use render.realistic_cam
 use render.film_camera
+use render.shapes_ext
 use scene.parser
 use scene.scene
 use std.native as mem
@@ -964,8 +965,15 @@ fn edge_counts(text: usize, triangles: i32, vertices: i32) {
     p7_chk(ready)
     if ready {
         let mesh = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
-        p7_chk(mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS) == triangles)
+        let count = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS)
+        p7_chk(count == triangles)
         p7_chk(mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS) == vertices)
+        // Every descendant of the displaced PLY triangle inherits face 17.
+        var i: i32 = 0
+        while i < count {
+            p7_chk(shapes_ext.tri_face_index(mesh, i) == 17)
+            i = i + 1
+        }
     }
     scene.scene_free(sc)
 }

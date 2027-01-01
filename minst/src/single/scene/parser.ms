@@ -667,19 +667,14 @@ fn load_ply_worker(start: i64, end: i64, tid: i32, job: usize) {
         mem.fill(tmp_mesh, 0, msz as usize)
         let sx: i32 = mem.load_i32(sx_p)
         if (sx & 1) != 0 {
-            let pok: i32 = image.ply_read(path, tmp_mesh)
-            if pok != 0 {
-                visit_xform = true
-            }
+            visit_xform = read_displaced_ply(path, tmp_mesh)
         } else {
-            let tq: usize = e + layout.DEFERRED_PLY_PENDING
-            let read: i32 = ffi.lml_ply_triquad_read_file(path, tq)
-            if read != 0 {
-                let nq: i32 = mem.load_i32(tq + layout.LML_PLY_TRI_QUAD_MESH_N_QUADS)
+            let tq = e + layout.DEFERRED_PLY_PENDING
+            if read_ply_faces(path, tq, false) {
+                let nq = mem.load_i32(tq + layout.LML_PLY_TRI_QUAD_MESH_N_QUADS)
                 if nq == 0 {
-                    take_triangles(tmp_mesh, tq)
+                    visit_xform = take_triangles(tmp_mesh, tq)
                     ffi.lml_ply_triquad_free(tq)
-                    visit_xform = true
                 }
             }
         }
@@ -851,6 +846,7 @@ fn load_ply_worker(start: i64, end: i64, tid: i32, job: usize) {
                 mem.store_usize(dst + layout.PBRT_TRI_MESH_NORMALS, pN_buf)
                 mem.store_usize(dst + layout.PBRT_TRI_MESH_UV, pUV_buf)
                 mem.store_usize(dst + layout.PBRT_TRI_MESH_INDICES, pI_buf)
+                set_face_map_flag(dst, shapes_ext.tri_has_faces(tmp_mesh))
             } else {
                 ffi.lml_free(pP_buf)
                 ffi.lml_free(pN_buf)
@@ -3594,18 +3590,66 @@ fn tessellate_curve_area_light(ctx: usize, curve: usize, nseg: i32) {
     ffi.lml_free(dstI)
 }
 
-// Transfer only the triangle buffers; keep quad indices and face IDs owned by tq.
-// The six-field mesh prefix leaves the reserved material and medium IDs intact.
-fn take_triangles(mesh: usize, tq: usize) {
+// Split displaced quads while the PLY library still owns Float32 positions.
+// Its splitter duplicates each face ID before further mesh refinement.
+fn read_ply_faces(path: usize, tq: usize, displace: bool) -> bool {
+    if ffi.lml_ply_triquad_read_file(path, tq) == 0 {
+        return false
+    }
+    if displace && mem.load_i32(tq + layout.LML_PLY_TRI_QUAD_MESH_N_QUADS) != 0 {
+        // An untagged mixed mesh must retain the old interleaved primitive order.
+        let mixed = mem.load_i32(tq + layout.LML_PLY_TRI_QUAD_MESH_N_TRIANGLES) != 0
+        let untagged = mem.load_usize(tq + layout.LML_PLY_TRI_QUAD_MESH_FACES) == 0
+        if (mixed && untagged) || ffi.lml_ply_triquad_triangulate_inplace(tq) == 0 {
+            ffi.lml_ply_triquad_free(tq)
+            return false
+        }
+    }
+    return true
+}
+
+fn read_displaced_ply(path: usize, mesh: usize) -> bool {
+    let tq = mem.stack(layout.LML_PLY_TRI_QUAD_MESH_SIZE, 8)
+    if !read_ply_faces(path, tq, true) {
+        // Preserve inputs previously handled by the triangle-only reader.
+        return image.ply_read(path, mesh) != 0
+    }
+    let taken = take_triangles(mesh, tq)
+    ffi.lml_ply_triquad_free(tq)
+    return taken
+}
+
+// Keep the scene or prototype order when copying a temporary mesh's face map.
+fn set_face_map_flag(mesh: usize, mapped: bool) {
+    if mapped {
+        let order = mesh + layout.PBRT_TRI_MESH_ORDER
+        mem.store_i32(order, mem.load_i32(order) | (-2147483647 - 1))
+    }
+}
+
+// PLY stores triangle face IDs before the quad IDs. Append just the triangle
+// IDs to our index buffer, as for inline meshes. On failure tq still owns
+// all buffers, including the original indices.
+fn take_triangles(mesh: usize, tq: usize) -> bool {
     let ip: usize = tq + layout.LML_PLY_TRI_QUAD_MESH_TRIANGLES
     let nt: i32 = mem.load_i32(tq + layout.LML_PLY_TRI_QUAD_MESH_N_TRIANGLES)
     let count: i32 = (nt as u32 / 3 as u32) as i32
-    let idx: usize = mem.load_usize(ip)
+    let ids = mem.load_usize(tq + layout.LML_PLY_TRI_QUAD_MESH_FACES)
+    var idx = mem.load_usize(ip)
+    if ids != 0 {
+        idx = ffi.lml_realloc(idx, count as i64 * 16)
+        if idx == 0 {
+            return false
+        }
+        mem.copy(idx + nt as usize * 4, ids, count as usize * 4)
+    }
     mem.copy(mesh, tq, 32 as usize)
     mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS, count)
     mem.store_usize(mesh + layout.PBRT_TRI_MESH_INDICES, idx)
+    set_face_map_flag(mesh, ids != 0)
     mem.fill(tq + layout.LML_PLY_TRI_QUAD_MESH_POSITIONS, 0, 24 as usize)
     mem.store_usize(ip, 0)
+    return true
 }
 
 // The inline bilinearmesh and PLY loaders both supply p00,p10,p01,p11 indices.
@@ -3699,10 +3743,7 @@ fn append_patches(ctx: usize, proto: usize, ctm: usize, bl_swh: i32, mat_id: i32
                 mem.fill(shape, 0, bshsz as usize)
                 var bl_face: i32 = 0
                 if bpFi != 0 {
-                    let fi_val: i32 = mem.load_i32(bpFi + qi as i64 as usize * 4)
-                    bl_face = fi_val
-                } else {
-                    bl_face = qi
+                    bl_face = mem.load_i32(bpFi + qi as i64 as usize * 4)
                 }
                 let bl_face_f: f32 = mem.f32_from_bits(bl_face as u32)
                 mem.store_i32(shape + layout.PBRT_SHAPE_KIND, 3)
@@ -3763,9 +3804,8 @@ fn install_ply(ctx: usize, proto: usize, ctm: usize, mesh: usize, tq: usize, emi
         let ids: usize = if has_fi { fi + nt as u32 as i64 as usize * 4 } else { 0 }
         append_patches(ctx, proto, ctm, swap, mat, bl_flags, in_value, out, emissive, nv, p, n, uv, nq, ii, ids)
     }
-    let has_t: bool = nt != 0
+    let has_t = nt != 0 && take_triangles(mesh, tq)
     if has_t {
-        take_triangles(mesh, tq)
         transform_ply_triangles(mesh, ctm, rev)
     }
     ffi.lml_ply_triquad_free(tq)
@@ -4249,15 +4289,15 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
             mem.store_i32(mesh + layout.PBRT_TRI_MESH_INSIDE_MED_ID, imed)
             mem.store_i32(mesh + layout.PBRT_TRI_MESH_OUTSIDE_MED_ID, omed)
             if sp_has_d {
-                let pok: i32 = image.ply_read(full, mesh)
+                let loaded = read_displaced_ply(full, mesh)
                 ffi.lml_free(full)
-                if pok == 0 {
+                if !loaded {
                     return
                 }
             } else {
-                let sp_read: i32 = ffi.lml_ply_triquad_read_file(full, tq)
+                let valid = read_ply_faces(full, tq, false)
                 ffi.lml_free(full)
-                if sp_read == 0 {
+                if !valid {
                     return
                 }
                 let sp_tri: bool = install_ply(ctx, 0, ctm, mesh, tq, true)
@@ -4277,6 +4317,7 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
                 ffi.lml_free(pI_buf)
                 return
             }
+            set_face_map_flag(mesh_at(sc, cp_sh, mid_ply), shapes_ext.tri_has_faces(mesh))
             maybe_attach_area_light(ctx, mid_ply)
             if !sp_has_d {
                 return
@@ -4445,8 +4486,7 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
                 if mid_tm >= 0 {
                     if mapped {
                         mem.copy(dstI + nt3 as usize * 4, ids, extra as usize * 4)
-                        let order_p = mesh_at(sc, cp_sh, mid_tm) + layout.PBRT_TRI_MESH_ORDER
-                        mem.store_i32(order_p, mem.load_i32(order_p) | (-2147483647 - 1))
+                        set_face_map_flag(mesh_at(sc, cp_sh, mid_tm), true)
                     }
                     maybe_attach_area_light(ctx, mid_tm)
                     if dstUV == 0 {
@@ -4539,7 +4579,7 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
             let bpFi0: usize = lexer.pl_get_ints(pl, mem.literal("faceIndices"), arr_cnt)
             let bpFc: i32 = mem.load_i32(arr_cnt)
             let has_bfi: bool = bpFi0 != 0
-            let bpFi: usize = if has_bfi && (bpFc >= bl_nq) { bpFi0 } else { 0 }
+            let bpFi: usize = if has_bfi && (bpFc == bl_nq) { bpFi0 } else { 0 }
             let bl_f11: i32 = pack_mesh_flags(ctx, pl, rev)
             append_patches(ctx, cp_sh, ctm, bl_swh, mat_id, bl_f11, imed, omed, is_al_st, bl_nv, bpPf, bpNf, bpUf, bl_nq, bpIi, bpFi)
             return

@@ -186,6 +186,7 @@
 
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare ptr @lml_alloc_zero(i64)
+declare ptr @lml_realloc(ptr, i64)
 declare void @lml_free(ptr)
 declare i32 @lml_str_eq(ptr captures(none), ptr captures(none)) nounwind memory(read)
 declare i64 @lml_murmur_hash64a(ptr captures(none), i64, i64) nounwind memory(read)
@@ -279,7 +280,9 @@ declare void @lml_img_free(ptr)
 declare i32 @pbrt_mipmap_init_ex(ptr, ptr, i32, i32, float, float, i1)
 declare i32 @pbrt_normalmap_take(ptr, ptr)
 declare i32 @pbrt_ply_read(ptr, ptr)
+declare i1 @pbrt_tri_has_faces(ptr) nounwind
 declare i32 @lml_ply_triquad_read_file(ptr, ptr)
+declare i32 @lml_ply_triquad_triangulate_inplace(ptr)
 declare void @lml_ply_triquad_free(ptr)
 
 declare ptr @pbrt_strdup(ptr)
@@ -1685,13 +1688,11 @@ step:
   br i1 %displace, label %triangulate, label %mixed
 triangulate:
   ; Like upstream, geometric displacement operates on triangles in object space.
-  %pok = call i32 @pbrt_ply_read(ptr %path, ptr %tmp_mesh)
-  %ply_ok = icmp ne i32 %pok, 0
+  %ply_ok = call i1 @read_displaced_ply(ptr %path, ptr %tmp_mesh)
   br i1 %ply_ok, label %xform, label %next
 mixed:
   %tq = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 5
-  %read = call i32 @lml_ply_triquad_read_file(ptr %path, ptr %tq)
-  %valid = icmp ne i32 %read, 0
+  %valid = call i1 @read_ply_faces(ptr %path, ptr %tq, i1 false)
   br i1 %valid, label %check_quads, label %next
 check_quads:
   %nqp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 8
@@ -1699,9 +1700,9 @@ check_quads:
   %pending = icmp ne i32 %nq, 0
   br i1 %pending, label %next, label %triangles
 triangles:
-  call void @take_triangles(ptr %tmp_mesh, ptr %tq)
+  %taken = call i1 @take_triangles(ptr %tmp_mesh, ptr %tq)
   call void @lml_ply_triquad_free(ptr %tq)
-  br label %xform
+  br i1 %taken, label %xform, label %next
 xform:
   %pnvp = getelementptr %struct.PbrtTriMesh, ptr %tmp_mesh, i64 0, i32 0
   %pntp = getelementptr %struct.PbrtTriMesh, ptr %tmp_mesh, i64 0, i32 1
@@ -1931,6 +1932,8 @@ do_st:
   store ptr %pN_buf, ptr %df3, align 8
   store ptr %pUV_buf, ptr %df4, align 8
   store ptr %pI_buf, ptr %df5, align 8
+  %mapped = call i1 @pbrt_tri_has_faces(ptr %tmp_mesh)
+  call void @set_face_map_flag(ptr %dst, i1 %mapped)
   br label %next
 free_fail:
   call void @lml_free(ptr %pP_buf)
@@ -5766,24 +5769,110 @@ ret_v:
 ; Shape Handlers (trianglemesh, plymesh)
 ; ============================================================================
 
-; Transfer only the triangle buffers; keep quad indices and face IDs owned by tq.
-; The six-field mesh prefix leaves the reserved material and medium IDs intact.
-define internal void @take_triangles(ptr %mesh, ptr %tq) nounwind {
+; Split displaced quads while the PLY library still owns Float32 positions.
+; Its splitter duplicates each face ID before further mesh refinement.
+define internal i1 @read_ply_faces(ptr %path, ptr %tq, i1 %displace) nounwind {
+entry:
+  %read = call i32 @lml_ply_triquad_read_file(ptr %path, ptr %tq)
+  %valid = icmp ne i32 %read, 0
+  br i1 %valid, label %check, label %fail
+check:
+  %nqp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 8
+  %nq = load i32, ptr %nqp, align 4
+  %quads = icmp ne i32 %nq, 0
+  %must_split = and i1 %displace, %quads
+  br i1 %must_split, label %check_order, label %ply_ready
+check_order:
+  ; An untagged mixed mesh must retain the old interleaved primitive order.
+  %ntp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 5
+  %fp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 13
+  %nt = load i32, ptr %ntp, align 4
+  %ids = load ptr, ptr %fp, align 8
+  %mixed = icmp ne i32 %nt, 0
+  %untagged = icmp eq ptr %ids, null
+  %legacy = and i1 %mixed, %untagged
+  br i1 %legacy, label %discard, label %split
+split:
+  %rc = call i32 @lml_ply_triquad_triangulate_inplace(ptr %tq)
+  %ok = icmp ne i32 %rc, 0
+  br i1 %ok, label %ply_ready, label %discard
+ply_ready:
+  ret i1 true
+discard:
+  call void @lml_ply_triquad_free(ptr %tq)
+  br label %fail
+fail:
+  ret i1 false
+}
+
+define internal i1 @read_displaced_ply(ptr %path, ptr %mesh) nounwind {
+entry:
+  %tq = alloca %struct.LmlPlyTriQuadMesh, align 8
+  %ok = call i1 @read_ply_faces(ptr %path, ptr %tq, i1 true)
+  br i1 %ok, label %take, label %fallback
+take:
+  %taken = call i1 @take_triangles(ptr %mesh, ptr %tq)
+  call void @lml_ply_triquad_free(ptr %tq)
+  ret i1 %taken
+fallback:
+  ; Preserve inputs previously handled by the triangle-only reader.
+  %rc = call i32 @pbrt_ply_read(ptr %path, ptr %mesh)
+  %valid = icmp ne i32 %rc, 0
+  ret i1 %valid
+}
+
+; The low bits of order belong to the scene or prototype, even when a
+; deferred worker supplies a temporary mesh with its own face map flag.
+define internal void @set_face_map_flag(ptr captures(none) %mesh, i1 %mapped) nounwind alwaysinline memory(argmem: readwrite) {
+entry:
+  %order_p = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 11
+  %order = load i32, ptr %order_p, align 4
+  %flag = select i1 %mapped, i32 -2147483648, i32 0
+  %tagged = or i32 %order, %flag
+  store i32 %tagged, ptr %order_p, align 4
+  ret void
+}
+
+; PLY stores triangle face IDs before the quad IDs. Append just the triangle
+; IDs to our index buffer, as for inline meshes. On failure tq still owns
+; all buffers, including the original indices.
+define internal i1 @take_triangles(ptr %mesh, ptr %tq) nounwind {
 entry:
   %ntp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 5
   %ip = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 7
+  %fp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 13
   %nt = load i32, ptr %ntp, align 4
   %count = udiv i32 %nt, 3
-  %idx = load ptr, ptr %ip, align 8
+  %old = load ptr, ptr %ip, align 8
+  %ids = load ptr, ptr %fp, align 8
+  %mapped = icmp ne ptr %ids, null
+  br i1 %mapped, label %grow, label %transfer
+grow:
+  %n64 = zext i32 %count to i64
+  %bytes = shl i64 %n64, 4
+  %grown = call ptr @lml_realloc(ptr %old, i64 %bytes)
+  %oom = icmp eq ptr %grown, null
+  br i1 %oom, label %fail, label %copy
+copy:
+  %nt64 = zext i32 %nt to i64
+  %dst = getelementptr i32, ptr %grown, i64 %nt64
+  %face_bytes = shl i64 %n64, 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %ids, i64 %face_bytes, i1 false)
+  br label %transfer
+transfer:
+  %idx = phi ptr [ %old, %entry ], [ %grown, %copy ]
   call void @llvm.memcpy.p0.p0.i64(ptr %mesh, ptr %tq, i64 32, i1 false)
   %n = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
   %i = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
   store i32 %count, ptr %n, align 4
   store ptr %idx, ptr %i, align 8
+  call void @set_face_map_flag(ptr %mesh, i1 %mapped)
   %vp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 2
   call void @llvm.memset.p0.i64(ptr %vp, i8 0, i64 24, i1 false)
   store ptr null, ptr %ip, align 8
-  ret void
+  ret i1 true
+fail:
+  ret i1 false
 }
 
 ; The inline bilinearmesh and PLY loaders both supply p00,p10,p01,p11 indices.
@@ -5934,7 +6023,7 @@ bl_ld_fi:
 bl_def_fi:
   br label %bl_fill_sh
 bl_fill_sh:
-  %bl_face = phi i32 [ %fi_val, %bl_ld_fi ], [ %qi, %bl_def_fi ]
+  %bl_face = phi i32 [ %fi_val, %bl_ld_fi ], [ 0, %bl_def_fi ]
   %bl_face_f = bitcast i32 %bl_face to float
   %bs0 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 0
   %bs1 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
@@ -6027,12 +6116,15 @@ tri:
   %has_t = icmp ne i32 %nt, 0
   br i1 %has_t, label %move, label %free
 move:
-  call void @take_triangles(ptr %mesh, ptr %tq)
+  %taken = call i1 @take_triangles(ptr %mesh, ptr %tq)
+  br i1 %taken, label %transform, label %free
+transform:
   call void @transform_ply_triangles(ptr %mesh, ptr %ctm, i32 %rev)
   br label %free
 free:
+  %installed = phi i1 [ false, %tri ], [ false, %move ], [ true, %transform ]
   call void @lml_ply_triquad_free(ptr %tq)
-  ret i1 %has_t
+  ret i1 %installed
 }
 
 define internal void @transform_ply_triangles(ptr %mesh, ptr %ctm_m, i32 %rev) nounwind {
@@ -6523,10 +6615,7 @@ tm_copy_faces:
   %face_bytes = shl i64 %extra64, 2
   call void @llvm.memcpy.p0.p0.i64(ptr %face_dst, ptr %face_ids, i64 %face_bytes, i1 false)
   %stored = call ptr @mesh_at(ptr %sc, ptr %cp_sh, i32 %mid_tm)
-  %order_p = getelementptr %struct.PbrtTriMesh, ptr %stored, i64 0, i32 11
-  %order = load i32, ptr %order_p, align 4
-  %face_tag = or i32 %order, -2147483648
-  store i32 %face_tag, ptr %order_p, align 4
+  call void @set_face_map_flag(ptr %stored, i1 true)
   br label %tm_attach
 tm_attach:
   call void @maybe_attach_area_light(ptr %ctx, i32 %mid_tm)
@@ -6645,14 +6734,12 @@ read_ply_go:
   store i32 %omed, ptr %pm10, align 4
   br i1 %sp_has_d, label %sp_triangulate, label %sp_mixed
 sp_triangulate:
-  %pok = call i32 @pbrt_ply_read(ptr %full, ptr %mesh)
+  %ply_ok = call i1 @read_displaced_ply(ptr %full, ptr %mesh)
   call void @lml_free(ptr %full)
-  %ply_ok = icmp ne i32 %pok, 0
   br i1 %ply_ok, label %ply_store, label %done
 sp_mixed:
-  %sp_read = call i32 @lml_ply_triquad_read_file(ptr %full, ptr %tq)
+  %sp_valid = call i1 @read_ply_faces(ptr %full, ptr %tq, i1 false)
   call void @lml_free(ptr %full)
-  %sp_valid = icmp ne i32 %sp_read, 0
   br i1 %sp_valid, label %sp_install, label %done
 sp_install:
   %sp_tri = call i1 @install_ply(ptr %ctx, ptr null, ptr %ctm, ptr %mesh, ptr %tq, i1 true)
@@ -6662,6 +6749,9 @@ ply_store:
   %mid_ply_ok = icmp sge i32 %mid_ply, 0
   br i1 %mid_ply_ok, label %ply_attach, label %ply_fail_add
 ply_attach:
+  %sp_stored = call ptr @mesh_at(ptr %sc, ptr %cp_sh, i32 %mid_ply)
+  %sp_mapped = call i1 @pbrt_tri_has_faces(ptr %mesh)
+  call void @set_face_map_flag(ptr %sp_stored, i1 %sp_mapped)
   call void @maybe_attach_area_light(ptr %ctx, i32 %mid_ply)
   br i1 %sp_has_d, label %sp_push_dq, label %done
 sp_push_dq:
@@ -7083,7 +7173,7 @@ bl_got_uv:
   %bpFi0 = call ptr @pbrt_pl_get_ints(ptr %pl, ptr @k_faceIndices, ptr %arr_cnt)
   %bpFc = load i32, ptr %arr_cnt, align 4
   %has_bfi = icmp ne ptr %bpFi0, null
-  %cnt_bfi = icmp sge i32 %bpFc, %bl_nq
+  %cnt_bfi = icmp eq i32 %bpFc, %bl_nq
   %ok_bfi = and i1 %has_bfi, %cnt_bfi
   %bpFi = select i1 %ok_bfi, ptr %bpFi0, ptr null
   %bl_f11 = call i32 @pack_mesh_flags(ptr %ctx, ptr %pl, i32 %rev)

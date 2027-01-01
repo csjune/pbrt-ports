@@ -5162,19 +5162,18 @@ def patch_parser_ll(text: str) -> str:
         "  %bl_face_64 = zext i32 %bl_face to i64\n  %bl_face_f = bitcast i64 %bl_face_64 to double",
         "parser.ll bl_face_f",
     )
-    # 3. Promote lml_ply_triquad_read_file float arrays to double at both call sites (OOM-safe)
+    # Split displaced quads in the PLY library's native FP32 layout first.
     s = "declare i32 @pbrt_ply_promote_f32_to_f64(ptr) nounwind\n" + s
     s = must_replace(
         s,
-        "  %read = call i32 @lml_ply_triquad_read_file(ptr %path, ptr %tq)\n  %valid = icmp ne i32 %read, 0\n  br i1 %valid, label %check_quads, label %next\ncheck_quads:",
-        "  %read = call i32 @lml_ply_triquad_read_file(ptr %path, ptr %tq)\n  %valid = icmp ne i32 %read, 0\n  br i1 %valid, label %prom_tq1, label %next\nprom_tq1:\n  %pok1 = call i32 @pbrt_ply_promote_f32_to_f64(ptr %tq)\n  %pok1_ok = icmp ne i32 %pok1, 0\n  br i1 %pok1_ok, label %check_quads, label %prom_tq1_oom\nprom_tq1_oom:\n  call void @lml_ply_triquad_free(ptr %tq)\n  br label %next\ncheck_quads:",
-        "parser.ll ply triquad call 1",
-    )
-    s = must_replace(
-        s,
-        "  %sp_read = call i32 @lml_ply_triquad_read_file(ptr %full, ptr %tq)\n  call void @lml_free(ptr %full)\n  %sp_valid = icmp ne i32 %sp_read, 0\n  br i1 %sp_valid, label %sp_install, label %done\nsp_install:",
-        "  %sp_read = call i32 @lml_ply_triquad_read_file(ptr %full, ptr %tq)\n  call void @lml_free(ptr %full)\n  %sp_valid = icmp ne i32 %sp_read, 0\n  br i1 %sp_valid, label %prom_tq2, label %done\nprom_tq2:\n  %pok2 = call i32 @pbrt_ply_promote_f32_to_f64(ptr %tq)\n  %pok2_ok = icmp ne i32 %pok2, 0\n  br i1 %pok2_ok, label %sp_install, label %prom_tq2_oom\nprom_tq2_oom:\n  call void @lml_ply_triquad_free(ptr %tq)\n  br label %done\nsp_install:",
-        "parser.ll ply triquad call 2",
+        "ply_ready:\n  ret i1 true",
+        """ply_ready:
+  %promote = call i32 @pbrt_ply_promote_f32_to_f64(ptr %tq)
+  %promoted = icmp ne i32 %promote, 0
+  br i1 %promoted, label %ready, label %discard
+ready:
+  ret i1 true""",
+        "parser.ll PLY positions, normals and UVs",
     )
     return dedup_declares(s)
 

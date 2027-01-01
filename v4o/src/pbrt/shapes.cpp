@@ -37,9 +37,23 @@ PBRT_CPU_GPU Bounds3f Sphere::Bounds() const {
 }
 
 PBRT_CPU_GPU pstd::optional<ShapeSample> Sphere::Sample(Point2f u) const {
-    Point3f pObj = Point3f(0, 0, 0) + radius * SampleUniformSphere(u);
-    // Reproject _pObj_ to sphere surface and compute _pObjError_
-    pObj *= radius / Distance(pObj, Point3f(0, 0, 0));
+    if (!(Area() > 0))
+        return {};
+    Point3f pObj;
+    Float phi;
+    if (fullSphere) {
+        pObj = Point3f(0, 0, 0) + radius * SampleUniformSphere(u);
+        pObj *= radius / Distance(pObj, Point3f(0, 0, 0));
+        phi = math::atan2(pObj.y, pObj.x);
+        if (phi < 0)
+            phi += 2 * Pi;
+    } else {
+        // dA = radius dz dphi. Preserve the sampled z even at a clipping plane.
+        Float z = Lerp(u.x, zMax, zMin);
+        Float r = SafeSqrt(Sqr(radius) - Sqr(z));
+        phi = r == 0 ? 0 : u.y * phiMax;
+        pObj = Point3f(r * math::cos(phi), r * math::sin(phi), z);
+    }
     Vector3f pObjError = gamma(5) * Abs((Vector3f)pObj);
 
     // Compute surface normal for sphere sample and return _ShapeSample_
@@ -49,9 +63,6 @@ PBRT_CPU_GPU pstd::optional<ShapeSample> Sphere::Sample(Point2f u) const {
         n *= -1;
     // Compute $(u, v)$ coordinates for sphere sample
     Float theta = SafeACos(pObj.z / radius);
-    Float phi = math::atan2(pObj.y, pObj.x);
-    if (phi < 0)
-        phi += 2 * Pi;
     Point2f uv(phi / phiMax, (theta - thetaZMin) / (thetaZMax - thetaZMin));
 
     Point3fi pi = (*renderFromObject)(Point3fi(pObj, pObjError));

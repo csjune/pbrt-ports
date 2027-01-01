@@ -1394,3 +1394,252 @@ TEST(SurfaceInteraction, AnimatedInverseUsesTheShutterTime) {
         EXPECT_EQ(time, original.time);
     }
 }
+
+TEST(Disk, AnnularSectorSampling) {
+    Transform identity;
+    Disk disk(&identity, &identity, true, 2, 3, 1, 180);
+    ShapeSampleContext ctx(Point3f(0, 0, -2), {}, {}, .25f);
+    EXPECT_NEAR(disk.Area(), 4 * Pi, 1e-6);
+    EXPECT_EQ(disk.NormalBounds().w, Vector3f(0, 0, -1));
+    EXPECT_EQ(disk.NormalBounds().cosTheta, 1);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            Point2f u((x + .5f) / 8, (y + .5f) / 8);
+            auto area = disk.Sample(u), solid = disk.Sample(ctx, u);
+            ASSERT_TRUE(area && solid);
+            Float r2 = 1 + u.x * 8, r = std::sqrt(r2);
+            Point3f p = area->intr.p();
+            EXPECT_NEAR(p.x, r * std::cos(Pi * u.y), 2e-6);
+            EXPECT_NEAR(p.y, r * std::sin(Pi * u.y), 2e-6);
+            EXPECT_EQ(p.z, 2);
+            EXPECT_EQ(solid->intr.p(), p);
+            EXPECT_EQ(solid->intr.time, ctx.time);
+            EXPECT_EQ(area->intr.n, Normal3f(0, 0, -1));
+            EXPECT_NEAR(area->intr.uv.x, u.y, 1e-6);
+            EXPECT_NEAR(area->intr.uv.y, (3 - r) / 2, 1e-6);
+            EXPECT_NEAR(area->pdf, 1 / (4 * Pi), 1e-7);
+            EXPECT_EQ(area->pdf, disk.PDF(area->intr));
+            Float pdf = (16 + r2) * std::sqrt(16 + r2) / (16 * Pi);
+            Vector3f wi = Normalize(p - ctx.p());
+            EXPECT_NEAR(solid->pdf, pdf, 5e-6);
+            EXPECT_NEAR(disk.PDF(ctx, wi), pdf, 5e-6);
+        }
+
+    EXPECT_EQ(disk.PDF(ctx, Vector3f(0, 0, 1)), 0);
+    EXPECT_EQ(disk.PDF(ctx, Normalize(Vector3f(0, -2, 4))), 0);
+    Disk ring(&identity, &identity, false, 0, 3, 1, 360);
+    Disk quarter(&identity, &identity, false, 0, 3, 0, 90);
+    auto inner = ring.Sample({0, 0}), outer = ring.Sample({1, 0});
+    auto center = quarter.Sample({0, .75f}), rim = quarter.Sample({1, 1});
+    ASSERT_TRUE(inner && outer && center && rim);
+    EXPECT_EQ(inner->intr.p(), Point3f(1, 0, 0));
+    EXPECT_EQ(outer->intr.p(), Point3f(3, 0, 0));
+    EXPECT_EQ(center->intr.p(), Point3f(0, 0, 0));
+    EXPECT_EQ(center->intr.uv, Point2f(0, 1));
+    EXPECT_EQ(rim->intr.uv, Point2f(1, 0));
+    EXPECT_NEAR(rim->intr.p().y, 3, 1e-6);
+}
+
+TEST(Sphere, ClippedAreaAndInteriorDensity) {
+    Transform identity;
+    Sphere sphere(&identity, &identity, true, 2, -1, .5f, 180);
+    ShapeSampleContext ctx(Point3f(0, 0, 0), {}, {}, .75f);
+    EXPECT_NEAR(sphere.Area(), 3 * Pi, 1e-6);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            Point2f u((x + .5f) / 8, (y + .5f) / 8);
+            auto area = sphere.Sample(u), solid = sphere.Sample(ctx, u);
+            ASSERT_TRUE(area && solid);
+            Float z = .5f - 1.5f * u.x, r = std::sqrt(4 - z * z);
+            Point3f p = area->intr.p();
+            EXPECT_NEAR(p.x, r * std::cos(Pi * u.y), 2e-6);
+            EXPECT_NEAR(p.y, r * std::sin(Pi * u.y), 2e-6);
+            EXPECT_NEAR(p.z, z, 1e-6);
+            EXPECT_EQ(solid->intr.p(), p);
+            EXPECT_EQ(solid->intr.time, ctx.time);
+            Vector3f wi = Normalize(p - ctx.p());
+            EXPECT_NEAR(Dot(solid->intr.n, wi), -1, 1e-6);
+            EXPECT_NEAR(area->intr.uv.x, u.y, 1e-6);
+            Float v = (std::acos(z / 2) - std::acos(Float(-.5))) /
+                      (std::acos(Float(.25)) - std::acos(Float(-.5)));
+            EXPECT_NEAR(area->intr.uv.y, v, 2e-6);
+            EXPECT_NEAR(area->pdf, 1 / (3 * Pi), 1e-7);
+            EXPECT_EQ(area->pdf, sphere.PDF(area->intr));
+            EXPECT_NEAR(solid->pdf, 4 / (3 * Pi), 1e-6);
+            EXPECT_NEAR(sphere.PDF(ctx, wi), 4 / (3 * Pi), 1e-6);
+        }
+    EXPECT_EQ(sphere.PDF(ctx, Vector3f(0, -1, 0)), 0);
+    EXPECT_EQ(sphere.PDF(ctx, Vector3f(0, 0, 1)), 0);
+    auto top = sphere.Sample({0, 1}), bottom = sphere.Sample({1, 0});
+    ASSERT_TRUE(top && bottom);
+    EXPECT_EQ(top->intr.p().z, .5f);
+    EXPECT_EQ(bottom->intr.p().z, -1);
+    EXPECT_NEAR(top->intr.uv.y, 1, 1e-6);
+    EXPECT_NEAR(bottom->intr.uv.y, 0, 1e-6);
+    Sphere cap(&identity, &identity, false, 2, 0, 2, 90);
+    auto pole = cap.Sample({0, .75f});
+    ASSERT_TRUE(pole.has_value());
+    EXPECT_EQ(pole->intr.p(), Point3f(0, 0, 2));
+    EXPECT_EQ(pole->intr.uv, Point2f(0, 1));
+}
+
+TEST(Sphere, ClippedSurfaceAndOffsetOrigins) {
+    Transform identity;
+    Sphere sphere(&identity, &identity, false, 1, -.5f, .5f, 180);
+    ShapeSampleContext surface(Point3f(1, 0, 0), {}, {}, .5f);
+    EXPECT_FALSE(sphere.Sample(surface, {.5f, 0}));
+    EXPECT_EQ(sphere.PDF(surface, Vector3f(1, 0, 0)), 0);
+    auto across = sphere.Sample(surface, {.5f, .5f});
+    ASSERT_TRUE(across.has_value());
+    Vector3f wi = Normalize(Vector3f(-1, 1, 0));
+    EXPECT_NEAR(across->pdf, 2 * std::sqrt(Float(2)) / Pi, 1e-6);
+    EXPECT_NEAR(sphere.PDF(surface, wi), across->pdf, 2e-6);
+
+    // A displaced origin changes which point is hit, even for an axial proposal.
+    ShapeSampleContext displaced(Point3fi(Point3f(0, -3, 0), Vector3f(.125f, 0, 0)),
+                                 Normal3f(1, 0, 0), {}, .375f);
+    auto sample = sphere.Sample(displaced, {0, .25f});
+    ASSERT_TRUE(sample.has_value());
+    EXPECT_NEAR(sample->intr.p().x, .125f, 2e-6);
+    EXPECT_NEAR(sample->intr.p().y, std::sqrt(Float(1 - .125 * .125)), 2e-6);
+    EXPECT_NEAR(sample->pdf, sphere.PDF(displaced, Vector3f(0, 1, 0)), 2e-6);
+    EXPECT_EQ(sample->intr.time, displaced.time);
+}
+
+TEST(Sphere, ClippedConeKeepsTheFirstSurvivingRoot) {
+    Transform shift = Translate(Vector3f(2, -3, 4)), inv = Inverse(shift);
+    Sphere band(&shift, &inv, true, 1, -.5f, .5f, 180);
+    Sphere full(&shift, &inv, true, 1, -1, 1, 360);
+    ShapeSampleContext fromBelow(Point3f(2, -6, 4), {}, {}, .625f);
+    auto far = band.Sample(fromBelow, {0, .125f});
+    ASSERT_TRUE(far.has_value());
+    EXPECT_NEAR(Distance(far->intr.p(), Point3f(2, -2, 4)), 0, 3e-6);
+    EXPECT_NEAR(far->intr.n.y, -1, 1e-6);
+    EXPECT_NEAR(far->intr.uv.x, .5f, 1e-6);
+    EXPECT_NEAR(far->intr.uv.y, .5f, 1e-6);
+    EXPECT_NEAR(far->pdf, 1 / (2 * Pi * (1 - std::sqrt(Float(8) / 9))), 4e-6);
+    ShapeSampleContext fromPole(Point3f(2, -3, 7), {}, {}, .625f);
+    EXPECT_FALSE(band.Sample(fromPole, {0, .75f}));
+    EXPECT_EQ(band.PDF(fromPole, Vector3f(0, 0, -1)), 0);
+
+    int accepted = 0, rejected = 0;
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            Point2f u((x + .5f) / 16, (y + .5f) / 16);
+            auto proposal = full.Sample(fromBelow, u), sample = band.Sample(fromBelow, u);
+            ASSERT_TRUE(proposal.has_value());
+            Vector3f wi = Normalize(proposal->intr.p() - fromBelow.p());
+            auto hit = band.Intersect(fromBelow.SpawnRay(wi));
+            ASSERT_EQ(sample.has_value(), hit.has_value());
+            if (hit) {
+                ++accepted;
+                EXPECT_NEAR(Distance(sample->intr.p(), hit->intr.p()), 0, 2e-5);
+                EXPECT_EQ(sample->intr.time, fromBelow.time);
+                EXPECT_EQ(sample->pdf, proposal->pdf);
+                EXPECT_NEAR(band.PDF(fromBelow, wi), sample->pdf, 5e-6);
+            } else {
+                ++rejected;
+                EXPECT_EQ(band.PDF(fromBelow, wi), 0);
+            }
+        }
+    EXPECT_GT(accepted, 0);
+    EXPECT_GT(rejected, 0);
+}
+
+TEST(Shape, EmptyQuadricsHaveNoSamplingDensity) {
+    Transform identity;
+    Disk ring(&identity, &identity, false, 0, 2, 2, 180);
+    Disk line(&identity, &identity, false, 0, 2, 1, 0);
+    Sphere equator(&identity, &identity, false, 1, 0, 0, 360);
+    Sphere meridian(&identity, &identity, false, 1, -1, 1, 0);
+    ConstantSpectrum one(1);
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    Interaction intr(Point3fi(Point3f(1, 0, 0)), Normal3f(1, 0, 0));
+    Point2f u(.5f, .5f);
+    for (Shape s : {Shape(&ring), Shape(&line), Shape(&equator), Shape(&meridian)}) {
+        EXPECT_EQ(s.Area(), 0);
+        EXPECT_FALSE(s.Sample(u));
+        EXPECT_EQ(s.PDF(intr), 0);
+        DiffuseAreaLight light(identity, {}, &one, 1, s, nullptr, {}, nullptr, false);
+        EXPECT_FALSE(light.SampleLe(u, u, lambda, 0));
+        Float pos, dir;
+        light.PDF_Le(intr, {1, 0, 0}, &pos, &dir);
+        EXPECT_EQ(pos, 0);
+        for (Float z : {0.f, 3.f}) {
+            ShapeSampleContext ctx(Point3f(0, 0, z), {}, {}, 0);
+            EXPECT_FALSE(s.Sample(ctx, u));
+            EXPECT_EQ(s.PDF(ctx, Vector3f(0, 0, -1)), 0);
+            LightSampleContext receiver(ctx.pi, {}, {});
+            EXPECT_FALSE(light.SampleLi(receiver, u, lambda, false));
+            EXPECT_EQ(light.PDF_Li(receiver, {0, 0, -1}, false), 0);
+        }
+    }
+}
+
+TEST(Shape, CompleteQuadricsKeepTheirSampleSequence) {
+    Transform identity;
+    Disk disk(&identity, &identity, false, 1, 3, 0, 360);
+    Sphere sphere(&identity, &identity, false, 3, -3, 3, 360);
+    for (Point2f u : {Point2f(0, 0), Point2f(.25f, .75f), Point2f(.5f, .5f),
+                      Point2f(.625f, .5f), Point2f(.75f, .875f)}) {
+        auto d = disk.Sample(u), s = sphere.Sample(u);
+        ASSERT_TRUE(d && s);
+        Point2f pd = SampleUniformDiskConcentric(u);
+        EXPECT_EQ(d->intr.p(), Point3f(3 * pd.x, 3 * pd.y, 1));
+        Point3f ps = Point3f(0, 0, 0) + 3 * SampleUniformSphere(u);
+        ps *= 3 / Distance(ps, Point3f(0, 0, 0));
+        Point3fi pi = identity(Point3fi(ps, gamma(5) * Abs(Vector3f(ps))));
+        EXPECT_EQ(s->intr.p(), Point3f(pi));
+        EXPECT_EQ(s->intr.pi.Error(), pi.Error());
+        EXPECT_EQ(s->intr.n, Normalize(Normal3f(ps.x, ps.y, ps.z)));
+        EXPECT_EQ(d->pdf, 1 / (9 * Pi));
+        EXPECT_EQ(s->pdf, 1 / (36 * Pi));
+    }
+}
+
+TEST(DiffuseAreaLight, ClippedQuadricsEmitOnlyFromTheirSurface) {
+    Transform identity;
+    Disk disk(&identity, &identity, false, 0, 3, 1, 180);
+    Sphere band(&identity, &identity, true, 1, -.5f, .5f, 180);
+    ConstantSpectrum one(1);
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    for (Shape s : {Shape(&disk), Shape(&band)}) {
+        DiffuseAreaLight light(identity, {}, &one, 2, s, nullptr, {}, nullptr, false);
+        for (Point2f u : {Point2f(.125f, .875f), Point2f(.5f, .5f)}) {
+            auto le = light.SampleLe(u, {.5f, .5f}, lambda, .625f);
+            ASSERT_TRUE(le && le->intr);
+            Point3f p = le->intr->p();
+            EXPECT_GT(p.y, 0);
+            EXPECT_NEAR(le->intr->uv.x, u.y, 1e-6);
+            if (s.Is<Disk>()) {
+                EXPECT_EQ(p.z, 0);
+                EXPECT_NEAR(p.x * p.x + p.y * p.y, 1 + 8 * u.x, 2e-6);
+            } else {
+                EXPECT_NEAR(p.z, .5f - u.x, 1e-6);
+                EXPECT_NEAR(Distance(p, Point3f(0, 0, 0)), 1, 1e-6);
+            }
+            EXPECT_EQ(le->ray.time, .625f);
+            EXPECT_NEAR(Dot(le->intr->n, le->ray.d), 1, 1e-6);
+            EXPECT_EQ(le->pdfPos, 1 / s.Area());
+            EXPECT_NEAR(le->pdfDir, InvPi, 1e-6);
+            Float pos, dir;
+            light.PDF_Le(*le->intr, le->ray.d, &pos, &dir);
+            EXPECT_EQ(pos, le->pdfPos);
+            EXPECT_NEAR(dir, le->pdfDir, 1e-6);
+            EXPECT_EQ(le->L[0], 2);
+        }
+
+        bool isDisk = s.Is<Disk>();
+        LightSampleContext ctx(isDisk ? Point3f(0, 0, 3) : Point3f(0, -3, 0), {}, {});
+        auto li = light.SampleLi(ctx, isDisk ? Point2f(.5f, .5f) : Point2f(0, .25f),
+                                 lambda, false);
+        ASSERT_TRUE(li.has_value());
+        EXPECT_NEAR(li->pLight.p().y, isDisk ? std::sqrt(Float(5)) : 1, 2e-6);
+        EXPECT_EQ(li->L[0], 2);
+        EXPECT_NEAR(light.PDF_Li(ctx, li->wi, false), li->pdf, 5e-6);
+        LightSampleContext above(Point3f(0, 0, 3), {}, {});
+        EXPECT_EQ(light.PDF_Li(above, {0, 0, -1}, false), 0);
+        if (!isDisk)
+            EXPECT_FALSE(light.SampleLi(above, {0, .25f}, lambda, false));
+    }
+}

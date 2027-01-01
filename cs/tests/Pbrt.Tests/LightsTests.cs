@@ -79,6 +79,41 @@ public class LightsTests
         return image;
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GoniometricFilePowerAndRelativeIntensity(bool rgb)
+    {
+        string file = ImageTests.InTestDir($"gonio-{Guid.NewGuid():N}.exr");
+        try
+        {
+            // Both maps give cell weights 1, 2, 3, 4. Change the RGB
+            // proportions per cell to catch selecting a single channel.
+            Image map = rgb ? new Image([3f, 0, 0, 0, 6, 0, 0, 0, 9, 4, 4, 4], new(2, 2), ["R", "G", "B"])
+                            : new Image([1f, 2, 3, 4], new(2, 2), ["Y"]);
+            Assert.True(map.Write(file));
+            ParameterDictionary parameters = Dict(
+                new ParsedParameter(new()) { type = "string", name = "filename", strings = [file] },
+                P("spectrum", "I", 300, 1, 830, 1), P("float", "power", 10));
+            GoniometricLight light = GoniometricLight.Create(new Transform(), null, parameters, RGBColorSpace.sRGB, null);
+            SampledWavelengths lambda = SampledWavelengths.SampleUniform(.5f);
+            Float phi = light.Phi(lambda)[0];
+            Float power = phi * SpectrumToPhotometric(new ConstantSpectrum(1));
+            Assert.InRange(FMath.Abs(power / 10 - 1), 0, 32 * MachineEpsilon);
+            for (int i = 0; i < 4; ++i)
+            {
+                Point2f uv = new((i % 2 + .5f) / 2, (i / 2 + .5f) / 2);
+                Float intensity = light.I(EqualAreaSquareToSphere(uv), lambda)[0];
+                // Each of the four equal-area cells covers pi steradians.
+                Assert.InRange(FMath.Abs(intensity * Pi / phi - (Float)(i + 1) / 10), 0, 32 * MachineEpsilon);
+            }
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
     [Fact]
     public void GoniometricLight_Power()
     {

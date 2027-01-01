@@ -19,9 +19,14 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
-  <!-- Test images (written by Data/gen-exr-dwa.py). -->
+  <!-- Generated images and shared OpenEXR and measured material fixtures. -->
   <ItemGroup>
     <None Include="Data\*.exr" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\ll\tests\data\comp_piz.exr;
+                   ..\..\..\ll\tests\data\comp_dwaa_v1.exr;
+                   ..\..\..\ll\tests\data\comp_dwaa_v2.exr;
+                   ..\..\..\ll\tests\data\measured.bsdf"
+          Link="Data\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

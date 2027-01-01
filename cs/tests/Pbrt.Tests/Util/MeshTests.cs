@@ -166,6 +166,69 @@ public class MeshTests
         Assert.Throws<FatalErrorException>(() => TriQuadMesh.ReadPLY(InTestDir("missing.ply")));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PlyBinaryCallbacksKeepOffsetsAndListIndices(bool unsigned)
+    {
+        // The callback reader has separate scalar and list paths. Use an
+        // odd vertex stride and an unread byte before the float in each row.
+        string fn = InTestDir($"callbacks-{Guid.NewGuid():N}.ply");
+        try
+        {
+            using (BinaryWriter w = new(File.Create(fn)))
+            {
+                w.Write(Encoding.ASCII.GetBytes(
+                    "ply\nformat binary_little_endian 1.0\nelement vertex 2\n" +
+                    "property uchar mask\nproperty float x\nproperty short id\n" +
+                    $"element face 2\nproperty list uchar {(unsigned ? "uint" : "int")} vertex_indices\n" +
+                    "property int face_indices\nend_header\n"));
+                w.Write((byte)42); w.Write(1.25f); w.Write((short)-5);
+                w.Write((byte)17); w.Write(-2.5f); w.Write((short)257);
+                w.Write((byte)0); w.Write(30);
+                w.Write((byte)2); w.Write(7); w.Write(-1); w.Write(40);
+            }
+
+            List<string> errors = [];
+            PlyFile ply = PlyFile.Open(fn, errors.Add)!;
+            Assert.True(ply.ReadHeader());
+            List<(long row, double value)> vertices = [];
+            List<(long row, long length, long index, double value)> faces = [];
+            bool Vertex(PlyArgument a) { vertices.Add((a.instanceIndex, a.value)); return true; }
+            bool Face(PlyArgument a) { faces.Add((a.instanceIndex, a.length, a.valueIndex, a.value)); return true; }
+            Assert.Equal(2, ply.SetReadCb("vertex", "x", Vertex));
+            if (unsigned)
+                Assert.Equal(2, ply.SetReadCb("vertex", "id", Vertex));
+            Assert.Equal(2, ply.SetReadCb("face", "vertex_indices", Face));
+            Assert.Equal(2, ply.SetReadCb("face", "face_indices", Face));
+            Assert.True(ply.Read());
+            Assert.Empty(errors);
+            if (unsigned)
+                Assert.Equal([(0, 1.25), (0, -5), (1, -2.5), (1, 257)], vertices);
+            else
+                Assert.Equal([(0, 1.25), (1, -2.5)], vertices);
+            Assert.Equal([(0, 0, -1, 0), (0, 1, 0, 30),
+                          (1, 2, -1, 2), (1, 2, 0, 7), (1, 2, 1, unsigned ? (double)uint.MaxValue : -1),
+                          (1, 1, 0, 40)], faces);
+
+            // Truncate the second index. The callback must receive the
+            // preceding values but never a partial index or trailing scalar.
+            using (FileStream data = File.OpenWrite(fn))
+                data.SetLength(data.Length - 5);
+            ply = PlyFile.Open(fn, errors.Add)!;
+            Assert.True(ply.ReadHeader());
+            faces.Clear();
+            ply.SetReadCb("face", "vertex_indices", Face);
+            Assert.False(ply.Read());
+            Assert.Equal([(0, 0, -1, 0), (1, 2, -1, 2), (1, 2, 0, 7)], faces);
+            Assert.Contains("value number 2", Assert.Single(errors));
+        }
+        finally
+        {
+            File.Delete(fn);
+        }
+    }
+
     [Fact]
     public void PlyASCIIWriting()
     {

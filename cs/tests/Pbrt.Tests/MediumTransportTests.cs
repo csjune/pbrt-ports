@@ -106,6 +106,64 @@ public class MediumTransportTests
     }
 
     [Fact]
+    public void SubsurfaceWithoutMediaMatchesGeneralVolumePath()
+    {
+        // A smooth dielectric entry and a single planar exit. Only a
+        // transmitted path through the BSSRDF can see the point light.
+        Transform id = new();
+        FloatConstantTexture smooth = new(0);
+        SubsurfaceMaterial material = new(1, new SpectrumConstantTexture(new ConstantSpectrum(1)),
+            new SpectrumConstantTexture(new PiecewiseLinearSpectrum([360, 830], [2, 8])),
+            null, null, 0, 1.33f, smooth, smooth, null, null, false);
+        SimplePrimitive plane = new(new Disk(id, id, true, 2, 8, 0, 360), material);
+        SimplePrimitive boundary = new(new Disk(id, id, true, 1, 8, 0, 360), null);
+        Point2i res = new(4, 4);
+        FilmBaseParameters fp = new(res, new Bounds2i(default, res), new BoxFilter(new Vector2f(.5f, .5f)),
+                                    1, PixelSensor.CreateDefault(), "subsurface.exr");
+        CameraBaseParameters settings = new() { cameraTransform = new(), film = new RGBFilm(fp, RGBColorSpace.sRGB) };
+        OrthographicCamera camera = new(settings, new Bounds2f(new(-1, -1), new(1, 1)), 0, 10);
+        RayDifferential ray = new(new Point3f(.25f, 0, 0), new Vector3f(0, 0, 1), .625f);
+
+        SampledSpectrum Trace(bool general, bool withBoundary, bool indirect)
+        {
+            // Select transmission and project the probe along the normal.
+            // The final value is a sentinel after the exit and roulette draws.
+            var sampler = DebugMLTSampler.Create([
+                ".5", ".5", ".5", ".75", ".25", "0", ".25",
+                ".5", ".5", ".5", ".5", ".5", ".5", ".75", ".125"
+            ], 1);
+            Light light = indirect ? new UniformInfiniteLight(id, new ConstantSpectrum(1), 1)
+                                   : new PointLight(id, default, new ConstantSpectrum(1), 1);
+            BVHAggregate bvh = new(withBoundary ? [plane, boundary] : [plane]);
+            VolPathIntegrator integrator = new(1, camera, sampler, bvh, [light], "uniform", regularize: withBoundary);
+            integrator.SetSceneFlags(hasMedia: general, hasInterface: withBoundary, hasSubsurface: true);
+            SampledWavelengths lambda = Lambda;
+            VisibleSurface visible = default;
+            SampledSpectrum L = integrator.Li(ray, ref lambda, sampler, true, ref visible);
+            Assert.True(visible.set);
+            Assert.Equal(ray.At(2), visible.p);
+            Assert.Equal(ray.time, visible.time);
+            Assert.Equal(.125f, sampler.Get1D());
+            return L;
+        }
+
+        foreach (bool indirect in new[] { false, true })
+        {
+            SampledSpectrum reference = Trace(true, false, indirect);
+            Assert.NotEqual(reference[0], reference[1]);
+            foreach (bool withBoundary in new[] { false, true })
+            {
+                SampledSpectrum actual = Trace(false, withBoundary, indirect);
+                for (int i = 0; i < NSpectrumSamples; ++i)
+                {
+                    Assert.True(Float.IsFinite(actual[i]) && actual[i] > 0);
+                    Assert.InRange(FMath.Abs(actual[i] / reference[i] - 1), 0, 32 * MachineEpsilon);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void HenyeyGreensteinSamplingMatch()
     {
         RNG rng = new();

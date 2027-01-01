@@ -7,6 +7,8 @@
 // The tests write their files to a temporary directory rather than the
 // current one.
 
+using System.Buffers.Binary;
+
 namespace Pbrt.Tests;
 
 public class ImageTests
@@ -1135,6 +1137,40 @@ public class ImageIOTests
         return ms.ToArray();
     }
 
+    [Theory]
+    [InlineData(1, 3, 8)]
+    [InlineData(18, 3, 8)]
+    [InlineData(18, 4, 8)]
+    [InlineData(18, 4, 16)]
+    public void PngAverageFilterRestoresEveryByte(int width, int channels, int bits)
+    {
+        // Include a scalar tail after the SIMD groups. Average rounds down
+        // on odd sums and uses the corresponding byte of the preceding pixel.
+        PngColorType type = channels == 3 ? PngColorType.RGB : PngColorType.RGBA;
+        const int height = 4;
+        int bpp = channels * bits / 8, stride = width * bpp;
+        byte[] pixels = new byte[stride * height], rows = new byte[(stride + 1) * height];
+        for (int y = 0; y < height; ++y)
+        {
+            int row = y * (stride + 1);
+            rows[row] = 3;
+            for (int x = 0; x < stride; ++x)
+            {
+                int i = y * stride + x;
+                pixels[i] = (byte)(113 * x + 197 * y + 31 * x * y);
+                int left = x >= bpp ? pixels[i - bpp] : 0, above = y > 0 ? pixels[i - stride] : 0;
+                rows[row + 1 + x] = (byte)(pixels[i] - (left + above) / 2);
+            }
+        }
+        byte[] png = [
+            137, 80, 78, 71, 13, 10, 26, 10,
+            .. MakePngChunk("IHDR", [0, 0, 0, (byte)width, 0, 0, 0, height, (byte)bits, (byte)type, 0, 0, 0]),
+            .. MakePngChunk("IDAT", MakeZlib(rows)),
+            .. MakePngChunk("IEND", [])
+        ];
+        Assert.Equal(pixels, Png.Decode(png, type, bits));
+    }
+
     [Fact]
     public void PngCorruptOverflowThrowsPngException()
     {
@@ -1257,18 +1293,92 @@ public class ImageIOTests
         return b;
     }
 
-    private static byte[] ExrSingleHalfChannel(string name = "Y")
+    private static byte[] ExrSingleHalfChannel() => ExrChannels(("Y", Exr.PixelType.Half));
+
+    private static byte[] ExrChannels(params (string name, Exr.PixelType type)[] channels)
     {
         using MemoryStream ms = new();
-        ms.Write(System.Text.Encoding.UTF8.GetBytes(name));
-        ms.WriteByte(0);
         Span<byte> b = stackalloc byte[16];
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b, (int)Exr.PixelType.Half);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b[8..], 1);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b[12..], 1);
-        ms.Write(b);
+        b.Clear();
+        BinaryPrimitives.WriteInt32LittleEndian(b[8..], 1);
+        BinaryPrimitives.WriteInt32LittleEndian(b[12..], 1);
+        foreach (var (name, type) in channels)
+        {
+            ms.Write(System.Text.Encoding.UTF8.GetBytes(name));
+            ms.WriteByte(0);
+            BinaryPrimitives.WriteInt32LittleEndian(b, (int)type);
+            ms.Write(b);
+        }
         ms.WriteByte(0);
         return ms.ToArray();
+    }
+
+    private static Exr.File SingleExrBlock(int width, int height, byte[] channels, Exr.Compression compression,
+                                            byte[] data)
+    {
+        byte[] window = ExrBox2i(0, 0, width - 1, height - 1);
+        byte[] header = MakeRawExr(0, [
+            ("channels", "chlist", channels),
+            ("compression", "compression", [(byte)compression]),
+            ("dataWindow", "box2i", window),
+            ("displayWindow", "box2i", window)
+        ]);
+        byte[] chunk = new byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(chunk, header.Length + 8);
+        BinaryPrimitives.WriteInt32LittleEndian(chunk.AsSpan(12), data.Length);
+        return Exr.Read([.. header, .. chunk, .. data]);
+    }
+
+    [Fact]
+    public void ExrPxr24MixedChannels()
+    {
+        // Byte planes of four successive deltas, most significant first.
+        // The predictor restarts on each row and on each channel.
+        byte[] row = [
+            0x3f, 0x80, 0x7f, 0, 0x80, 0, 0x80, 0xff, 0, 0, 0x80, 0x80,
+            0x3c, 0x80, 0x80, 0xfb, 0, 0, 1, 0xff,
+            1, 1, 0xfd, 1, 2, 2, 0xfb, 2, 3, 3, 0xf9, 3, 4, 4, 0xf8, 4
+        ];
+        byte[] channels = ExrChannels(("F", Exr.PixelType.Float), ("H", Exr.PixelType.Half), ("U", Exr.PixelType.UInt));
+        Exr.File f = SingleExrBlock(4, 2, channels, Exr.Compression.PXR24, MakeZlib([.. row, .. row]));
+        byte[] pixels = new byte[8 * 10];
+        f.ReadPixels(pixels);
+        float[] floats = [1, -1, .501953125f, 2];
+        ushort[] halves = [0x3c00, 0xbc00, 0x3c01, 0x3800];
+        uint[] integers = [0x01020304, 0x02040608, 0, 0x01020304];
+        for (int i = 0; i < 8; ++i)
+        {
+            Span<byte> pixel = pixels.AsSpan(10 * i);
+            Assert.Equal(floats[i % 4], BinaryPrimitives.ReadSingleLittleEndian(pixel));
+            Assert.Equal(halves[i % 4], BinaryPrimitives.ReadUInt16LittleEndian(pixel[4..]));
+            Assert.Equal(integers[i % 4], BinaryPrimitives.ReadUInt32LittleEndian(pixel[6..]));
+        }
+    }
+
+    [Fact]
+    public void ExrB44AClipsFlatBlocksToScanlines()
+    {
+        // Two flat blocks encode +1 and -1, both clipped at the bottom.
+        Exr.File f = SingleExrBlock(5, 3, ExrSingleHalfChannel(), Exr.Compression.B44A,
+                                    [0xbc, 0, 0xfc, 0x43, 0xff, 0xfc]);
+        byte[] pixels = new byte[5 * 3 * 2];
+        f.ReadPixels(pixels);
+        for (int i = 0; i < 15; ++i)
+            Assert.Equal(i % 5 < 4 ? 0x3c00 : 0xbc00, BinaryPrimitives.ReadUInt16LittleEndian(pixels.AsSpan(2 * i)));
+    }
+
+    [Fact]
+    public void ExrHalfConversionRoundsTiesAndPreservesSignedZero()
+    {
+        // Halfway above 1 and above its successor, then the smallest
+        // subnormal, the largest finite half and the overflow threshold.
+        float[] values = [-0f, 1 + 1f / 2048, 1 + 3f / 2048, float.ScaleB(1, -24), 65504, 65520];
+        ushort[] bits = new ushort[values.Length];
+        Exr.ConvertFloatToHalf(values, bits);
+        Assert.Equal<ushort>([0x8000, 0x3c00, 0x3c02, 1, 0x7bff, 0x7c00], bits);
+        Exr.ConvertHalfToFloat(bits, values);
+        Assert.True(float.IsNegative(values[0]));
+        Assert.Equal<float>([-0f, 1, 1 + 2f / 1024, float.ScaleB(1, -24), 65504, float.PositiveInfinity], values);
     }
 
     [Fact]

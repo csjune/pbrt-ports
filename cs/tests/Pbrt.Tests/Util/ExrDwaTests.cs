@@ -2,7 +2,7 @@
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
 //
-// Tests for reading DWAA/DWAB-compressed, B44 perceptually linear and
+// Tests for reading DWAA/DWAB-compressed, PIZ, B44 perceptually linear and
 // multi-part OpenEXR files
 // (Util/ExrDwa.cs, Util/Exr.cs). The files in
 // Data/ were written with the OpenEXR Python bindings (Data/gen-exr-dwa.py);
@@ -10,6 +10,7 @@
 // spot-checked pixels are from "imgtool cat", and the hashes cover all pixel
 // values, which matched "imgtool cat" exactly).
 
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -34,6 +35,36 @@ public class ExrDwaTests
         Assert.Equal(expected.Length, image.NChannels());
         for (int c = 0; c < expected.Length; ++c)
             Assert.Equal(expected[c], image.GetChannel(p, c));
+    }
+
+    [Theory]
+    [InlineData("comp_piz.exr", "397E8C1C098AD187A9D3E4AAB427E97EA032E6A8F1DA6DE69F4CD8139190FA9C")]
+    [InlineData("comp_dwaa_v1.exr", "FC4859189232885B2BAEB95E1D8A114C19B8D42624B978F16510BD791EE0407E")]
+    [InlineData("comp_dwaa_v2.exr", "FC4859189232885B2BAEB95E1D8A114C19B8D42624B978F16510BD791EE0407E")]
+    public void CompressedHalfChannels(string file, string expected)
+    {
+        // OpenEXR 3.5.2, interleaved little-endian half values in channel
+        // order. Check every sample, including the short final scanline block.
+        Image image = Image.Read(DataFile(file)).image;
+        Assert.Equal(new Point2i(587, 675), image.Resolution());
+        Assert.Equal(PixelFormat.Half, image.Format());
+        Assert.Equal(["A", "B", "G", "R"], image.ChannelNames());
+        Span<byte> pixels = MemoryMarshal.AsBytes(image.RawHalf());
+        Assert.Equal(expected, Convert.ToHexString(SHA256.HashData(pixels)));
+    }
+
+    [Fact]
+    public void PizSixteenBitWavelet()
+    {
+        // The 18,000 distinct half words force the larger PIZ transform.
+        Image image = Image.Read(DataFile("piz16.exr")).image;
+        Assert.Equal(new Point2i(1024, 32), image.Resolution());
+        Assert.Equal(PixelFormat.Half, image.Format());
+        Assert.Equal(["Y"], image.ChannelNames());
+        Span<Half> pixels = image.RawHalf();
+        Assert.Equal(1024 * 32, pixels.Length);
+        for (int i = 0; i < pixels.Length; ++i)
+            Assert.Equal((ushort)(i % 18000), BitConverter.HalfToUInt16Bits(pixels[i]));
     }
 
     [Fact]

@@ -192,6 +192,67 @@ public class PtexTests
         }
     }
 
+    [Theory]
+    [InlineData(EdgeId.Bottom)]
+    [InlineData(EdgeId.Right)]
+    [InlineData(EdgeId.Top)]
+    [InlineData(EdgeId.Left)]
+    public void BilinearAcrossSplitEdge(EdgeId edge)
+    {
+        // The two 2x2 subfaces attach their left edges to the two halves
+        // of a 4x4 face. Give each a distinct ramp so a wrong rotation,
+        // scale or choice of neighbour is observable in the sample.
+        int e = (int)edge;
+        int[] adj = [-1, -1, -1, -1], edges = [0, 0, 0, 0];
+        adj[e] = 1;
+        edges[e] = (int)EdgeId.Left;
+        string fn = Write(MeshType.Quad, 1, [
+            new Face(2, 2, Ramp(2, 2, 1, 0), adj, edges),
+            new Face(1, 1, Ramp(1, 1, 1, 100), [-1, -1, 2, 0], [0, 0, 0, e], FaceInfo.flag_subface),
+            new Face(1, 1, Ramp(1, 1, 1, 200), [1, -1, -1, 0], [2, 0, 0, e], FaceInfo.flag_subface)
+        ]);
+        try
+        {
+            PtexReader tx = PtexReader.Open(fn, out _)!;
+            PtexFilter f = PtexFilter.getFilter(tx, new FilterOptions(FilterType.Bilinear))!;
+            Span<float> result = stackalloc float[1];
+            for (int i = 0; i < 4; ++i)
+            {
+                float t = (i + .5f) / 4;
+                (float u, float v, int main) = edge switch
+                {
+                    EdgeId.Bottom => (t, 0f, i),
+                    EdgeId.Right => (1f, t, 3 + 10 * i),
+                    EdgeId.Top => (1 - t, 1f, 33 - i),
+                    _ => (0f, 1 - t, 30 - 10 * i)
+                };
+                int subface = 1 + i / 2;
+                float expected = (main + 100 * subface + 10 * (i % 2)) / 2f;
+                f.eval(result, 0, 1, 0, u, v, 0, 0, 0, 0);
+                Assert.Equal(expected, result[0]);
+                f.eval(result, 0, 1, subface, 0, (i % 2 + .5f) / 2, 0, 0, 0, 0);
+                Assert.Equal(expected, result[0]);
+            }
+            // At the split the neighbours each contribute a quarter. Check
+            // both individual texels and the coarsest averages of the faces.
+            (float x, float y) = edge switch
+            {
+                EdgeId.Bottom => (.5f, 0f),
+                EdgeId.Right => (1f, .5f),
+                EdgeId.Top => (.5f, 1f),
+                _ => (0f, .5f)
+            };
+            f.eval(result, 0, 1, 0, x, y, 0, 0, 0, 0);
+            Assert.Equal(.5f * (3 * x + 30 * y) + .25f * (110 + 200), result[0]);
+            f.eval(result, 0, 1, 0, x, y, 1, 0, 0, 1);
+            Assert.Equal(.5f * 16.5f + .25f * (105.5f + 205.5f), result[0]);
+        }
+        finally
+        {
+            Assert.True(RemoveFile(fn));
+        }
+    }
+
     [Fact]
     public void BSplineRamp()
     {

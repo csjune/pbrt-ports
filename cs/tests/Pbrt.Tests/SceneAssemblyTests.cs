@@ -7,6 +7,120 @@ namespace Pbrt.Tests;
 [Collection("Options")]
 public class SceneAssemblyTests
 {
+    [Theory]
+    [InlineData("bezier", 2, "flat")]
+    [InlineData("bezier", 3, "ribbon")]
+    [InlineData("bspline", 2, "ribbon")]
+    [InlineData("bspline", 3, "cylinder")]
+    public void CurveBasisAndSubdivisionKeepTaperedWidth(string basis, int degree, string type)
+    {
+        // Each representation describes two straight unit segments.
+        // Bezier segments share one endpoint, B-splines share a whole span.
+        ParsedParameter points = new(new()) { type = "point3", name = "P" };
+        int count = basis == "bezier" ? 2 * degree + 1 : degree + 2;
+        for (int i = 0; i < count; ++i)
+        {
+            Float x = basis == "bezier" ? (Float)i / degree : i - (degree - 1) * .5f;
+            points.floats.AddRange([x, 0, 2]);
+        }
+        List<ParsedParameter> args = [
+            points,
+            new(new()) { type = "string", name = "basis", strings = [basis] },
+            new(new()) { type = "string", name = "type", strings = [type] },
+            new(new()) { type = "integer", name = "degree", ints = [degree] },
+            new(new()) { type = "integer", name = "splitdepth", ints = [2] },
+            new(new()) { type = "float", name = "width0", floats = [.125f] },
+            new(new()) { type = "float", name = "width1", floats = [.375f] }
+        ];
+        if (type == "ribbon")
+            args.Add(new(new()) { type = "normal", name = "N", floats = [0, 0, -1, 0, -.6f, -.8f, 0, 0, -1] });
+        Transform id = new();
+        List<Shape> parts = Curve.Create(id, id, false, new ParameterDictionary(args, RGBColorSpace.sRGB), null);
+        Assert.Equal(8, parts.Count);
+        // As in v4, conversion to cubic Bezier rounds 1/3 and 2/3 to
+        // binary32 even in a double build. Allow one ulp of 2/3.
+        Float tolerance = FMath.Max(32 * MachineEpsilon, Float.ScaleB(1, -24));
+        for (int i = 0; i < parts.Count; ++i)
+        {
+            Float x = (i + .5f) / 4;
+            Float width = (1 + x) / 8;
+            Assert.InRange(FMath.Abs(parts[i].Area() - width / 4), 0, tolerance);
+            Ray ray = new(new Point3f(x, 0, 0), new Vector3f(0, 0, 1));
+            Assert.True(parts[i].TryIntersect(ray, Infinity, out ShapeIntersection hit));
+            Assert.InRange(FMath.Abs(hit.tHit - 2), 0, 32 * MachineEpsilon);
+            Assert.InRange(FMath.Abs(hit.intr.uv.x - (x % 1)), 0, tolerance);
+        }
+    }
+
+    [Fact]
+    public void HalfCylinderSampleMatchesClippedIntersection()
+    {
+        ParameterDictionary args = new([
+            new(new()) { type = "float", name = "radius", floats = [2] },
+            new(new()) { type = "float", name = "phimax", floats = [180] },
+            new(new()) { type = "float", name = "zmin", floats = [3] },
+            new(new()) { type = "float", name = "zmax", floats = [-1] }
+        ], RGBColorSpace.sRGB);
+        Cylinder cylinder = Cylinder.Create(new(), new(), true, args, null);
+        Assert.Equal(8 * Pi, cylinder.Area());
+        Point2f u = new(.25f, .5f);
+        ShapeSample a = cylinder.Sample(u)!.Value;
+        Assert.InRange(Distance(a.intr.p(), new Point3f(0, 2, 0)), 0, 8 * MachineEpsilon);
+        Assert.Equal(new Point2f(.5f, .25f), a.intr.uv);
+        Assert.Equal(-1, a.intr.n.y);
+        Assert.Equal(1 / (8 * Pi), a.pdf);
+        Assert.Equal(a.pdf, cylinder.PDF(a.intr));
+        // From the axis the distance is two, and the opposite half is clipped.
+        Normal3f n = new(0, 1, 0);
+        ShapeSampleContext ctx = new(new Point3f(0, 0, 0), n, n, .75f);
+        ShapeSample s = cylinder.Sample(ctx, u)!.Value;
+        Assert.Equal(ctx.time, s.intr.time);
+        Assert.Equal(4 * a.pdf, s.pdf);
+        Vector3f wi = new(0, 1, 0);
+        Assert.Equal(s.pdf, cylinder.PDF(ctx, wi));
+        Assert.Equal(0, cylinder.PDF(ctx, -wi));
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(2)]
+    public void BilinearPatchAreaAndSolidAngleDensities(int topWidth)
+    {
+        // A centred rectangle has a known solid angle. The trapezoid's
+        // Jacobian varies linearly, so bilinear area sampling is exact.
+        ParameterDictionary args = new([
+            new(new()) { type = "point3", name = "P", floats = [0, 0, 2, 4, 0, 2, 0, 2, 2, topWidth, 2, 2] },
+            new(new()) { type = "point2", name = "uv", floats = [0, 1, .5f, 1, 0, 0, .5f, 0] },
+            new(new()) { type = "integer", name = "faceIndices", ints = [42] }
+        ], RGBColorSpace.sRGB);
+        BilinearPatchMesh mesh = BilinearPatch.CreateMesh(new Transform(), true, args, null)!;
+        Shape patch = Assert.Single(BilinearPatch.CreatePatches(mesh));
+        DirectionCone cone = patch.NormalBounds();
+        Assert.Equal(new Vector3f(0, 0, -1), cone.w);
+        Assert.Equal(1, cone.cosTheta);
+        Normal3f n = new(0, 0, 1);
+        ShapeSampleContext ctx = new(new Point3f(2, 1, 0), n, n, .625f);
+        Float area = 4 + topWidth;
+        Float omega = 4 * FMath.Atan((Float)1 / 3);
+        const Float tolerance = 128 * MachineEpsilon;
+        foreach (Point2f u in new Point2f[] { new(.125f, .75f), new(.75f, .375f) })
+        {
+            Assert.True(patch.TrySample(u, out var a));
+            Assert.InRange(FMath.Abs(a.pdf * area - 1), 0, tolerance);
+            Assert.InRange(FMath.Abs(patch.PDF(a.intr) * area - 1), 0, tolerance);
+            Assert.True(patch.TrySample(ctx, u, out var s));
+            Assert.Equal(ctx.time, s.intr.time);
+            Assert.Equal(-n, s.intr.n);
+            Vector3f d = s.intr.p() - ctx.p(), wi = Normalize(d);
+            Float expected = topWidth == 4 ? 1 / omega : LengthSquared(d) / (area * wi.z);
+            Assert.InRange(FMath.Abs(s.pdf / expected - 1), 0, tolerance);
+            Assert.InRange(FMath.Abs(patch.PDF(ctx, wi) / expected - 1), 0, tolerance);
+            Assert.True(patch.TryIntersect(ctx.SpawnRay(wi), Infinity, out var hit));
+            Assert.Equal(42, hit.intr.faceIndex);
+            Assert.InRange(Distance(s.intr.uv, hit.intr.uv), 0, tolerance);
+        }
+    }
+
     private static MixMaterial MakeMix(string first, string second, bool textured)
     {
         BasicScene scene = new();

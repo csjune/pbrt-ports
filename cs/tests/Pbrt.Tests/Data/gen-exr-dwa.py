@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# Writes the DWAA/DWAB and multi-part OpenEXR files that ExrDwaTests reads,
-# using the OpenEXR Python bindings (pip install OpenEXR numpy; written with
-# OpenEXR 3.5.2). The expected pixel values in the tests were checked against
-# pbrt-v4's C++ imgtool (OpenEXR 3.3.1) reading these files.
+# Writes the DWAA/DWAB, multi-part, B44 and PIZ files that ExrDwaTests reads,
+# using the OpenEXR Python bindings (pip install OpenEXR numpy, OpenEXR 3.5.2).
+# The PIZ sample has known half bits. The other expected pixel values were
+# checked against pbrt-v4's C++ imgtool (OpenEXR 3.3.1).
 #
 # usage: python3 gen-exr-dwa.py <output directory>
 import os, sys
@@ -81,3 +81,10 @@ for i, name in enumerate(['R', 'G', 'B']):
     chans[name] = c
 OpenEXR.File({'compression': OpenEXR.B44_COMPRESSION, 'type': OpenEXR.scanlineimage},
              chans).write(os.path.join(out, 'b44-plinear.exr'))
+
+# One 32-row PIZ block with 18,000 distinct half bit patterns. The largest
+# lookup table index exceeds 14 bits, forcing the 16-bit wavelet transform.
+h, w = 32, 1024
+bits = (np.arange(h * w, dtype=np.uint16) % 18000).reshape(h, w)
+OpenEXR.File({'compression': OpenEXR.PIZ_COMPRESSION, 'type': OpenEXR.scanlineimage},
+             {'Y': bits.view(np.float16)}).write(os.path.join(out, 'piz16.exr'))

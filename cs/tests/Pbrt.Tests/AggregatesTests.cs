@@ -435,6 +435,39 @@ public class AggregatesTests
         }
     }
 
+    [Theory]
+    [InlineData(BVHAggregate.SplitMethod.SAH)]
+    [InlineData(BVHAggregate.SplitMethod.HLBVH)]
+    public void LargeShuffledGridPreservesEveryFace(BVHAggregate.SplitMethod method)
+    {
+        // Cross the parallel SAH split threshold. The same geometry also
+        // spans many Morton treelets, with input order unrelated to either.
+        const int width = 128, count = width * 64;
+        Point3f[] positions = new Point3f[3 * count];
+        int[] faces = new int[count];
+        for (int i = 0; i < count; ++i)
+        {
+            int cell = (i * 4051 + 17) % count;
+            int x = cell % width, y = cell / width;
+            positions[3 * i] = new(x, y, 4);
+            positions[3 * i + 1] = new(x + .5f, y, 4);
+            positions[3 * i + 2] = new(x, y + .5f, 4);
+            faces[i] = cell + 1;
+        }
+        TriangleMesh mesh = new(new Transform(), false, Enumerable.Range(0, positions.Length).ToArray(),
+                                positions, null, null, null, faces);
+        Primitive[] prims = [.. Triangle.CreateTriangles(mesh).Select(s => new SimplePrimitive(s, null))];
+        BVHAggregate tree = new(prims, 4, method);
+        for (int i = 0; i < count; ++i)
+        {
+            Ray ray = new(new Point3f(i % width + .125f, i / width + .125f, 0), new Vector3f(0, 0, 1));
+            Assert.True(tree.TryIntersect(ray, 4, out var hit));
+            Assert.Equal(i + 1, hit.intr.faceIndex);
+            Assert.Equal(4, hit.tHit);
+            Assert.False(tree.IntersectP(ray, NextFloatDown((Float)4)));
+        }
+    }
+
     private static Primitive HLBVHFace(int index, Point3f[] positions)
     {
         TriangleMesh mesh = new(new Transform(), false, [0, 1, 2], positions, null, null, null, [index]);

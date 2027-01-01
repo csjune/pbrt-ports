@@ -111,6 +111,63 @@ public class MaterialsTests
         Assert.False(lambda.SecondaryTerminated());
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public void ThinGlassSumsInternalReflections(int side)
+    {
+        // One air/glass interface reflects 1/25 at normal incidence.
+        // Summing internal reflections gives 2R/(1+R) = 1/13 for the sheet.
+        var material = Assert.IsType<ThinDielectricMaterial>(Create("thindielectric", null, P("float", "eta", 1.5f)));
+        SampledWavelengths lambda = SampledWavelengths.SampleUniform(.5f);
+        MaterialEvalContext ctx = new(Si(material));
+        var evaluator = new UniversalTextureEvaluator();
+        BSDF bsdf = material.GetBSDF(evaluator, ctx, ref lambda);
+        ThinDielectricBxDF bxdf = material.GetBxDF(evaluator, ctx, ref lambda);
+        Vector3f wo = new(0, 0, side);
+        foreach (bool reflect in new[] { false, true })
+        {
+            Float u = reflect ? .0625f : .125f;
+            Float weight = (Float)(reflect ? 1 : 12) / 13;
+            Assert.True(bsdf.TrySample_f(wo, u, default, out var s));
+            Assert.Equal(reflect ? wo : -wo, s.wi);
+            Assert.InRange(FMath.Abs(s.pdf - weight), 0, 8 * MachineEpsilon);
+            Assert.InRange(FMath.Abs(s.f[0] - weight), 0, 8 * MachineEpsilon);
+            BxDFReflTransFlags mask = reflect ? BxDFReflTransFlags.Reflection : BxDFReflTransFlags.Transmission;
+            var forced = bxdf.Sample_f(wo, 1 - u, default, sampleFlags: mask)!.Value;
+            Assert.Equal(s.wi, forced.wi);
+            Assert.Equal(s.f, forced.f);
+            Assert.Equal(1, forced.pdf);
+            Assert.Equal(default, bxdf.f_and_pdf(wo, s.wi, TransportMode.Radiance, out Float pdf));
+            Assert.Equal(0, pdf);
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    public void DiffuseTransmissionUsesSpectralPeakWeights(int side)
+    {
+        SampledSpectrum r = new([.125f, .25f, 0, 0]), t = new([.5f, 0, .75f, .25f]);
+        DiffuseTransmissionBxDF bxdf = new(r, t);
+        Vector3f wo = new(0, 0, side);
+        const TransportMode mode = TransportMode.Radiance;
+        foreach (bool reflect in new[] { false, true })
+        {
+            // Maxima in different lanes give a split at exactly 1/4.
+            Float u = reflect ? NextFloatDown((Float).25f) : .25f;
+            var s = bxdf.Sample_f(wo, u, new(.5f, .5f))!.Value;
+            Assert.Equal(reflect ? wo : -wo, s.wi);
+            Assert.Equal((reflect ? r : t) * InvPi, s.f);
+            Assert.Equal((reflect ? .25f : .75f) * InvPi, s.pdf);
+            Assert.Equal(s.f, bxdf.f(wo, s.wi, mode));
+            Assert.Equal(s.f, bxdf.f_and_pdf(wo, s.wi, mode, out Float pdf));
+            Assert.Equal(s.pdf, pdf);
+            Assert.Equal(s.pdf, bxdf.PDF(wo, s.wi, mode));
+            Assert.Equal(0, bxdf.PDF(wo, s.wi, mode, reflect ? BxDFReflTransFlags.Transmission : BxDFReflTransFlags.Reflection));
+        }
+    }
+
     [Fact]
     public void InterfaceAndMix()
     {
@@ -131,6 +188,56 @@ public class MaterialsTests
             Create("mix", named, S("string", "materials", "a", "none")));
         // No BSDF for a surface without a material.
         Assert.False(!!GetBSDF(null, ref lambda));
+    }
+
+    [Fact]
+    public void MeasuredFileNormalIncidenceAndWavelengths()
+    {
+        string filename = Path.Combine(AppContext.BaseDirectory, "Data", "measured.bsdf");
+        Material m = Create("measured", null, S("string", "filename", filename))!;
+        SampledWavelengths lambda = SampledWavelengths.SampleUniform(.5f);
+        lambda[0] = 360;
+        lambda[1] = 362.7f;
+        lambda[2] = (lambda[1] + 828.125f) / 2;
+        lambda[3] = 830;
+        BSDF bsdf = GetBSDF(m, ref lambda);
+        Vector3f n = new(0, 0, 1);
+        // At normal incidence the table evaluates at (0, .5), where the
+        // two spectral slices give 3/8 and 25/64, NDF=1/2 and sigma=9/16.
+        SampledSpectrum f = bsdf.f(n, n);
+        SampledSpectrum expected = new SampledSpectrum([.375f, .375f, .3828125f, .390625f]) * 2 / 9;
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            Assert.InRange(FMath.Abs(f[i] - expected[i]), 0, 8 * MachineEpsilon);
+        Assert.True(bsdf.TrySample_f(n, .5f, new Point2f(.328125f, .453125f), out var sample));
+        Assert.True(sample.pdf > 0);
+        // Re-evaluation inverts a CDF whose entries are binary32 in both builds.
+        Float tolerance = FMath.Max(32 * MachineEpsilon, Float.ScaleB(1, -22));
+        Assert.InRange(FMath.Abs(bsdf.PDF(n, sample.wi) / sample.pdf - 1), 0, tolerance);
+        SampledSpectrum eval = bsdf.f(n, sample.wi);
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            Assert.InRange(FMath.Abs(eval[i] / sample.f[i] - 1), 0, tolerance);
+    }
+
+    [Theory]
+    [InlineData(.125f)]
+    [InlineData(.75f)]
+    public void HairPigmentAndStrandPosition(float v)
+    {
+        Material hair = Create("hair", null, P("float", "eumelanin", .75f), P("float", "pheomelanin", .25f),
+            P("float", "beta_m", .25f), P("float", "beta_n", .375f))!;
+        SurfaceInteraction si = Si(hair);
+        si.uv = new Point2f(.2f, v);
+        SampledWavelengths lambda = SampledWavelengths.SampleVisible(.375f);
+        BSDF bsdf = si.GetBSDF(Ray(), ref lambda, null, new IndependentSampler(1));
+        SampledSpectrum absorption = HairBxDF.SampleSigmaAFromConcentration(.75f, .25f, lambda);
+        HairBxDF expected = new(2 * v - 1, 1.55f, absorption, .25f, .375f, 2);
+        Vector3f wo = new(0, 0, 1);
+        Point2f u = new(.375f, .625f);
+        var reference = expected.Sample_f(wo, .5f, u)!.Value;
+        Assert.True(bsdf.TrySample_f(wo, .5f, u, out var sample));
+        Assert.Equal(reference.wi, sample.wi);
+        Assert.Equal(reference.f, sample.f);
+        Assert.Equal(reference.pdf, sample.pdf);
     }
 
     [Fact]

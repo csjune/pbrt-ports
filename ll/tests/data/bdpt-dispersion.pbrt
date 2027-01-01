@@ -1,0 +1,11 @@
+# Every camera or point-light ray first crosses a null boundary, then glass.
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+Integrator "bdpt" "integer maxdepth" 0
+WorldBegin
+LightSource "point" "rgb I" [1 1 1]
+Material "interface"
+Shape "sphere" "float radius" 0.5
+MakeNamedMaterial "plain" "string type" "dielectric" "float eta" 1.5
+MakeNamedMaterial "glass" "string type" "dielectric" "spectrum eta" "glass-BK7"
+Material "mix" "string materials" ["plain" "glass"] "float amount" 1
+Shape "sphere" "float radius" 2

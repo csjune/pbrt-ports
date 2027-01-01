@@ -384,7 +384,9 @@ fn differential_and_vertices() -> bool {
         valid = close3(aux.rx_origin, expected) && close3(aux.ry_origin, expected)
         valid = valid && aux.rx_direction.x > ray.direction.x && aux.ry_direction.y < ray.direction.y
         let path = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
-        let count = bdpt.bdpt_gen_camera_subpath(sc, ray, rec.zero_f64x4(), 0, mem.function(camera.sampler_get_1d), mem.function(camera.sampler_get_2d), 1, path, 0, 1.0, diff)
+        let packet = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
+        codec.write_sampled_wavelengths(packet, rec.zero_sampled_wavelengths())
+        let count = bdpt.bdpt_gen_camera_subpath(sc, ray, packet, 0, mem.function(camera.sampler_get_1d), mem.function(camera.sampler_get_2d), 1, path, 0, 1.0, diff)
         valid = valid && count == 1 && mem.load_f64(path + layout.BDPT_VERTEX_TIME) == ray.time
         valid = valid && codec.read_bdptvertex(path).time == ray.time
     }
@@ -568,7 +570,9 @@ fn camera_vertex(sc: usize, ray: rec.Ray, cos_theta: f64) -> bool {
     }
     // A perspective camera endpoint remains non-delta, even if the
     // reverse strategy has no support for this particular ray.
-    let count = bdpt.bdpt_gen_camera_subpath(sc, ray, rec.zero_f64x4(), 0, mem.function(camera.sampler_get_1d), mem.function(camera.sampler_get_2d), 1, path, 0, 1.0, 0)
+    let packet = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
+    codec.write_sampled_wavelengths(packet, rec.zero_sampled_wavelengths())
+    let count = bdpt.bdpt_gen_camera_subpath(sc, ray, packet, 0, mem.function(camera.sampler_get_1d), mem.function(camera.sampler_get_2d), 1, path, 0, 1.0, 0)
     return count == 1 && mem.load_i32(path + layout.BDPT_VERTEX_DELTA) == 0
 }
 

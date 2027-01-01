@@ -267,22 +267,22 @@ fn test_p7_final_surface() {
     mem.store_i32(flags, 257)
     codec.write_f64x4(pdf, all)
     p7_chk(!path.prepare_surface(mat, swl, true, false))
-    check_surface_pdf(pdf, hero)
+    check_wavelength_lanes(pdf, hero)
     p7_chk(path.prepare_surface(mat, swl, true, true))
-    check_surface_pdf(pdf, hero)
+    check_wavelength_lanes(pdf, hero)
     codec.write_f64x4(pdf, all)
     p7_chk(path.prepare_surface(mat, swl, false, false))
-    check_surface_pdf(pdf, hero)
+    check_wavelength_lanes(pdf, hero)
     // Roughness remapping alone does not indicate dispersion.
     mem.store_i32(flags, 1)
     codec.write_f64x4(pdf, all)
     p7_chk(!path.prepare_surface(mat, swl, true, false))
-    check_surface_pdf(pdf, all)
+    check_wavelength_lanes(pdf, all)
     p7_end()
 }
 
-fn check_surface_pdf(pdf: usize, expected: rec.F64x4) {
-    let v = codec.read_f64x4(pdf)
+fn check_wavelength_lanes(lanes: usize, expected: rec.F64x4) {
+    let v = codec.read_f64x4(lanes)
     p7_chk(v.x == expected.x && v.y == expected.y && v.z == expected.z && v.w == expected.w)
 }
 
@@ -369,10 +369,11 @@ fn check_portal_scatter(text: usize, plane: f64, expected: i32, kind: i32, surfa
         let ls = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
         let path = mem.stack(832, 32) // 2 * BDPT_VERTEX_SIZE
         mem.fill(path, 0, 2 * layout.BDPT_VERTEX_SIZE)
-        let lams = spectrum.swl_sample_visible(0.5).lambda
+        let packet = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
+        codec.write_sampled_wavelengths(packet, spectrum.swl_sample_visible(0.5))
         let dims = mem.stack(4, 4)
         mem.store_i32(dims, 0)
-        let n = bdpt.bdpt_gen_light_subpath(sc, ls, 0.0, lams, dims, mem.function(portal_center_1d), mem.function(portal_center_2d), 2, path, 0, 1.0)
+        let n = bdpt.bdpt_gen_light_subpath(sc, ls, 0.0, packet, dims, mem.function(portal_center_1d), mem.function(portal_center_2d), 2, path, 0, 1.0)
         p7_chk(n == expected)
         let last = path + (expected - 1) as usize * layout.BDPT_VERTEX_SIZE
         p7_chk(mem.load_i32(last + layout.BDPT_VERTEX_KIND) == kind)
@@ -387,7 +388,7 @@ fn check_portal_scatter(text: usize, plane: f64, expected: i32, kind: i32, surfa
             let mask = sc + layout.PBRT_SCENE_DISABLED_JITTER_MASK
             mem.store_i32(mask, mem.load_i32(mask) | 8)
             mem.store_i32(dims, 0)
-            let forced = bdpt.bdpt_gen_light_subpath(sc, ls, 0.0, lams, dims, mem.function(portal_center_1d), mem.function(portal_center_2d), 2, path, 0, 1.0)
+            let forced = bdpt.bdpt_gen_light_subpath(sc, ls, 0.0, packet, dims, mem.function(portal_center_1d), mem.function(portal_center_2d), 2, path, 0, 1.0)
             p7_chk(forced == expected && mem.load_i32(dims) == 8)
         }
     }
@@ -406,6 +407,55 @@ fn test_p7_portal_scatter() {
     p7_end()
 }
 
+fn test_p7_bdpt_dispersion() {
+    p7_begin(mem.literal("phase7/bdpt_dispersion"))
+    rgb2spec_init.colorspace_init_builtins()
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let parsed = parser.parse_scene_file(mem.literal("tests/data/bdpt-dispersion.pbrt"), sc) != 0
+    let ready = parsed && scene.scene_finalize(sc) != 0
+    p7_chk(ready)
+    if ready {
+        let ls = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
+        let path = mem.stack(832, 32) // 2 * BDPT_VERTEX_SIZE
+        mem.fill(path, 0, 2 * layout.BDPT_VERTEX_SIZE)
+        let packet = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
+        let pdf = packet + layout.SAMPLED_WAVELENGTHS_DENSITY
+        let swl = spectrum.swl_sample_visible(0.5)
+        let hero = rec.F64x4 { x: swl.density.x * 0.25 as f64, y: 0.0, z: 0.0, w: 0.0 }
+        let dir = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        let ray = rec.Ray { origin: rec.zero_vec3f(), direction: dir, time: 0.0, medium: -1 }
+        let dims = mem.stack(4, 4)
+        mem.store_i32(dims, 0)
+        let get1 = mem.function(portal_center_1d)
+        let get2 = mem.function(portal_center_2d)
+        // Generic callbacks follow the same walk as MLT. Sampling only the
+        // endpoint leaves the PDF alone. A terminal glass vertex selects it.
+        codec.write_sampled_wavelengths(packet, swl)
+        p7_chk(bdpt.bdpt_gen_light_subpath(sc, ls, 0.0, packet, dims, get1, get2, 1, path, 0, 1.0) == 1)
+        check_wavelength_lanes(pdf, swl.density)
+        p7_chk(bdpt.bdpt_gen_light_subpath(sc, ls, 0.0, packet, dims, get1, get2, 2, path, 0, 1.0) == 2)
+        check_wavelength_lanes(pdf, hero)
+        // A fresh sample starts with all wavelengths. Hitting the glass from
+        // both sides may divide the first density by four only once.
+        codec.write_sampled_wavelengths(packet, swl)
+        p7_chk(bdpt.bdpt_gen_camera_subpath_cached(sc, ray, packet, dims, get1, get2, 2, path, 0, 1.0, 0, 1.0) == 2)
+        check_wavelength_lanes(pdf, hero)
+        p7_chk(bdpt.bdpt_gen_light_subpath(sc, ls, 0.0, packet, dims, get1, get2, 2, path, 0, 1.0) == 2)
+        check_wavelength_lanes(pdf, hero)
+        // Exercise the direct BDPT sampler at maxdepth zero.
+        let samp = mem.stack(layout.PBRT_SAMPLER_SIZE, 32)
+        film_camera.sampler_init(samp, 1, 1, 11)
+        film_camera.sampler_start_pixel(samp, 0, 0, 0, 0)
+        codec.write_sampled_wavelengths(packet, swl)
+        bdpt.bdpt_li(sc, ls, ray, packet, samp)
+        check_wavelength_lanes(pdf, hero)
+        check_wavelength_lanes(packet + layout.SAMPLED_WAVELENGTHS_LAMBDA, swl.lambda)
+    }
+    scene.scene_free(sc)
+    p7_end()
+}
+
 fn test_p7_medium() {
     p7_begin(mem.literal("phase7/bdpt_medium_tracking"))
     rgb2spec_init.colorspace_init_builtins()
@@ -420,7 +470,9 @@ fn test_p7_medium() {
         let path = mem.stack(832, 32) // 2 * BDPT_VERTEX_SIZE
         let next = path + layout.BDPT_VERTEX_SIZE
         mem.fill(path, 0, 2 * layout.BDPT_VERTEX_SIZE)
-        let lams = spectrum.swl_sample_visible(0.5).lambda
+        let packet = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
+        codec.write_sampled_wavelengths(packet, spectrum.swl_sample_visible(0.5))
+        let lams = codec.read_f64x4(packet + layout.SAMPLED_WAVELENGTHS_LAMBDA)
         let get1 = mem.function(film_camera.sampler_get_1d)
         film_camera.sampler_init(samp, 1, 4096, 11)
         let above = rec.Vec3f { x: 0.0, y: 0.0, z: 7.0 }
@@ -461,7 +513,7 @@ fn test_p7_medium() {
         film_camera.sampler_start_pixel(samp, 0, 0, 0, 0)
         let dir = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
         let ray = rec.Ray { origin: rec.zero_vec3f(), direction: dir, time: 0.375, medium: 1 }
-        let n = bdpt.bdpt_gen_camera_subpath_cached(sc, ray, lams, samp, get1, mem.function(film_camera.sampler_get_2d), 2, path, 0, 1.0, 0, 1.0)
+        let n = bdpt.bdpt_gen_camera_subpath_cached(sc, ray, packet, samp, get1, mem.function(film_camera.sampler_get_2d), 2, path, 0, 1.0, 0, 1.0)
         p7_chk(n == 2 && mem.load_i32(samp + layout.PBRT_SAMPLER_DIMENSION) == 4)
         p7_chk(mem.load_i32(next + layout.BDPT_VERTEX_KIND) == 3 && bdpt.vertex_is_connectible(sc, next, lams))
         p7_chk(mem.load_f64(next + layout.BDPT_VERTEX_PHASE_G) == 0.25 && mem.load_f64(next + layout.BDPT_VERTEX_TIME) == 0.375)
@@ -2360,6 +2412,7 @@ pub fn test_phase7_all() {
     test_p7_path_capacity()
     test_p7_hero()
     test_p7_final_surface()
+    test_p7_bdpt_dispersion()
     test_p7_medium()
     test_p7_portal_scatter()
     test_p7_unit()

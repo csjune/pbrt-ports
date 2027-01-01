@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use integrators.diffuse
+use integrators.path as path_integrator
 use formats.image
 use numeric.animated
 use numeric.float_bits
@@ -1670,12 +1671,13 @@ fn bdpt_geometry(v0: usize, v1: usize) -> f64 {
 // Trace bounces starting at path[1..max_verts-1]; path[0] is already initialized.
 // Returns total vertex count in path (1 + bounces).
 // Alwaysinline core specialized for direct sampler_get_1d/2d (BDPT) and generic callbacks (MLT).
-fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, fn_1d: usize, fn_2d: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
+fn bdpt_random_walk_core(sc: usize, packet: usize, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, fn_1d: usize, fn_2d: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let projected_ray: usize = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
     if !(max_verts > 1) {
         return 1
     }
+    let lams = codec.read_f64x4(packet + layout.SAMPLED_WAVELENGTHS_LAMBDA)
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
     let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
@@ -1837,6 +1839,9 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Ve
                     ro = iro
                     continue
                 }
+                // GetBSDF selects the wavelength on the resolved material,
+                // even at the depth limit or before a portal rejection.
+                path_integrator.prepare_surface(mp, packet, false, false)
                 let f17: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                 let hb: bool = (f17 & - 16) != 0
                 if hb {
@@ -2010,13 +2015,13 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Ve
     }
 }
 
-fn bdpt_random_walk_direct(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
-    let r: i32 = bdpt_random_walk_core(sc, lams, ro0, rd0, samp_ctx, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), beta0, pdf0, max_verts, mode, path, cam_md, diff_scale, ray_diff, emitter)
+fn bdpt_random_walk_direct(sc: usize, packet: usize, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
+    let r: i32 = bdpt_random_walk_core(sc, packet, ro0, rd0, samp_ctx, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), beta0, pdf0, max_verts, mode, path, cam_md, diff_scale, ray_diff, emitter)
     return r
 }
 
-fn bdpt_random_walk_generic(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, fn_1d: usize, fn_2d: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
-    let r: i32 = bdpt_random_walk_core(sc, lams, ro0, rd0, samp_ctx, fn_1d, fn_2d, beta0, pdf0, max_verts, mode, path, cam_md, diff_scale, ray_diff, emitter)
+fn bdpt_random_walk_generic(sc: usize, packet: usize, ro0: rec.Vec3f, rd0: rec.Vec3f, samp_ctx: usize, fn_1d: usize, fn_2d: usize, beta0: rec.F64x4, pdf0: f64, max_verts: i32, mode: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, emitter: usize) -> i32 {
+    let r: i32 = bdpt_random_walk_core(sc, packet, ro0, rd0, samp_ctx, fn_1d, fn_2d, beta0, pdf0, max_verts, mode, path, cam_md, diff_scale, ray_diff, emitter)
     return r
 }
 
@@ -2031,7 +2036,7 @@ pub fn bdpt_camera_diffs(sc: usize, ray: rec.Ray, pf: rec.Vec2f, lens: rec.Vec2f
     return storage_value
 }
 
-fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, use_direct: bool, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
+fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, packet: usize, samp_ctx: usize, fn_1d: usize, fn_2d: usize, use_direct: bool, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
     let pdf_pos: usize = mem.stack(8, 8)
     let pdf_dir: usize = mem.stack(8, 8)
     if max_verts <= 0 {
@@ -2061,31 +2066,31 @@ fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_c
     }
     var n: i32 = 0
     if use_direct {
-        let nd: i32 = bdpt_random_walk_direct(sc, lams, ro, rd, samp_ctx, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff, 0)
+        let nd: i32 = bdpt_random_walk_direct(sc, packet, ro, rd, samp_ctx, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff, 0)
         n = nd
     } else {
-        let ng: i32 = bdpt_random_walk_generic(sc, lams, ro, rd, samp_ctx, fn_1d, fn_2d, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff, 0)
+        let ng: i32 = bdpt_random_walk_generic(sc, packet, ro, rd, samp_ctx, fn_1d, fn_2d, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff, 0)
         n = ng
     }
     return n
 }
 
-fn bdpt_gen_camera_subpath_direct(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
-    let r: i32 = bdpt_gen_camera_subpath_core(sc, ray, lams, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), true, max_verts, path, cam_md, diff_scale, ray_diff, cached)
+fn bdpt_gen_camera_subpath_direct(sc: usize, ray: rec.Ray, packet: usize, samp: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
+    let r: i32 = bdpt_gen_camera_subpath_core(sc, ray, packet, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), true, max_verts, path, cam_md, diff_scale, ray_diff, cached)
     return r
 }
 
-pub fn bdpt_gen_camera_subpath_cached(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
-    let r: i32 = bdpt_gen_camera_subpath_core(sc, ray, lams, samp_ctx, fn_1d, fn_2d, false, max_verts, path, cam_md, diff_scale, ray_diff, cached)
+pub fn bdpt_gen_camera_subpath_cached(sc: usize, ray: rec.Ray, packet: usize, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
+    let r: i32 = bdpt_gen_camera_subpath_core(sc, ray, packet, samp_ctx, fn_1d, fn_2d, false, max_verts, path, cam_md, diff_scale, ray_diff, cached)
     return r
 }
 
-pub fn bdpt_gen_camera_subpath(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> i32 {
-    let r: i32 = bdpt_gen_camera_subpath_cached(sc, ray, lams, samp_ctx, fn_1d, fn_2d, max_verts, path, cam_md, diff_scale, ray_diff, 0.0)
+pub fn bdpt_gen_camera_subpath(sc: usize, ray: rec.Ray, packet: usize, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> i32 {
+    let r: i32 = bdpt_gen_camera_subpath_cached(sc, ray, packet, samp_ctx, fn_1d, fn_2d, max_verts, path, cam_md, diff_scale, ray_diff, 0.0)
     return r
 }
 
-fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f64, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, use_direct: bool, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64) -> i32 {
+fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f64, packet: usize, samp_ctx: usize, fn_1d: usize, fn_2d: usize, use_direct: bool, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64) -> i32 {
     let p_l_a: usize = mem.stack(8, 8)
     let les: usize = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
     if max_verts <= 0 {
@@ -2114,6 +2119,7 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f64, lams: rec.
         return 0
     }
     let lt: usize = lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE
+    let lams = codec.read_f64x4(packet + layout.SAMPLED_WAVELENGTHS_LAMBDA)
     let ok_le: i32 = light_sample_le(lt, meshes, ul0, ul1, u_tri, lams, les)
     if ok_le == 0 {
         return 0
@@ -2167,10 +2173,10 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f64, lams: rec.
     let beta0 = vec.fdiv_f64x4(emitted, splat4(pl_pos * le_pd))
     var nv: i32 = 0
     if use_direct {
-        let nvd: i32 = bdpt_random_walk_direct(sc, lams, ro_start, le_d, samp_ctx, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0, lt)
+        let nvd: i32 = bdpt_random_walk_direct(sc, packet, ro_start, le_d, samp_ctx, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0, lt)
         nv = nvd
     } else {
-        let nvg: i32 = bdpt_random_walk_generic(sc, lams, ro_start, le_d, samp_ctx, fn_1d, fn_2d, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0, lt)
+        let nvg: i32 = bdpt_random_walk_generic(sc, packet, ro_start, le_d, samp_ctx, fn_1d, fn_2d, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0, lt)
         nv = nvg
     }
     if is_inf_l == 0 {
@@ -2197,13 +2203,13 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f64, lams: rec.
     return nv
 }
 
-fn bdpt_gen_light_subpath_direct(sc: usize, power_ls: usize, time: f64, lams: rec.F64x4, samp: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64) -> i32 {
-    let r: i32 = bdpt_gen_light_subpath_core(sc, power_ls, time, lams, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), true, max_verts, path, cam_md, diff_scale)
+fn bdpt_gen_light_subpath_direct(sc: usize, power_ls: usize, time: f64, packet: usize, samp: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64) -> i32 {
+    let r: i32 = bdpt_gen_light_subpath_core(sc, power_ls, time, packet, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), true, max_verts, path, cam_md, diff_scale)
     return r
 }
 
-pub fn bdpt_gen_light_subpath(sc: usize, power_ls: usize, time: f64, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64) -> i32 {
-    let r: i32 = bdpt_gen_light_subpath_core(sc, power_ls, time, lams, samp_ctx, fn_1d, fn_2d, false, max_verts, path, cam_md, diff_scale)
+pub fn bdpt_gen_light_subpath(sc: usize, power_ls: usize, time: f64, packet: usize, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64) -> i32 {
+    let r: i32 = bdpt_gen_light_subpath_core(sc, power_ls, time, packet, samp_ctx, fn_1d, fn_2d, false, max_verts, path, cam_md, diff_scale)
     return r
 }
 
@@ -2844,24 +2850,27 @@ fn finite_spectrum(v: rec.F64x4) -> bool {
     return v.x - v.x == 0.0 && v.y - v.y == 0.0 && v.z - v.z == 0.0 && v.w - v.w == 0.0
 }
 
-fn bdpt_li_ex(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths, samp: usize, has_iface: i32, splat_sc: f64, cam_verts: usize, light_verts: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64, camera_weight: f64, strategies: usize, px: i32, py: i32, filter_weight: f64) -> rec.F64x4 {
+fn bdpt_li_ex(sc: usize, power_ls: usize, ray: rec.Ray, packet: usize, samp: usize, has_iface: i32, splat_sc: f64, cam_verts: usize, light_verts: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64, camera_weight: f64, strategies: usize, px: i32, py: i32, filter_weight: f64) -> rec.F64x4 {
     let pr_new = mem.stack(layout.VEC2F_SIZE, 8)
     let has_pr = mem.stack(4, 4)
     let mis = mem.stack(8, 8)
-    let lams = swl.lambda
     let md = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     let max_depth = if md < 0 { 0 } else { md }
     let max_cam = max_depth + 2
     let max_light = max_depth + 1
     var n_cam: i32 = 1
     if camera_weight > 0.0 {
-        n_cam = bdpt_gen_camera_subpath_direct(sc, ray, lams, samp, max_cam, cam_verts, cam_md, diff_scale, ray_diff, cached)
+        n_cam = bdpt_gen_camera_subpath_direct(sc, ray, packet, samp, max_cam, cam_verts, cam_md, diff_scale, ray_diff, cached)
     } else {
         // A vignetted primary ray does not preclude a sampled t=1 connection.
         mem.fill(cam_verts, 0, layout.BDPT_VERTEX_SIZE)
         mem.store_f64(cam_verts + layout.BDPT_VERTEX_TIME, ray.time)
     }
-    let emitted = bdpt_gen_light_subpath_direct(sc, power_ls, ray.time, lams, samp, max_light, light_verts, cam_md, diff_scale)
+    let emitted = bdpt_gen_light_subpath_direct(sc, power_ls, ray.time, packet, samp, max_light, light_verts, cam_md, diff_scale)
+    // Both walks share the wavelength PDF. All strategies, including the
+    // independent s=1 draw, use the packet after the light walk.
+    let swl = codec.read_sampled_wavelengths(packet)
+    let lams = swl.lambda
     // Direct illumination samples its own light even if emission failed.
     let n_light = if emitted < 1 { 1 } else { emitted }
     let film = sc + layout.PBRT_SCENE_FILM
@@ -2911,7 +2920,7 @@ fn bdpt_li_ex(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWaveleng
     return if finite_spectrum(scaled) { scaled } else { rec.zero_f64x4() }
 }
 
-fn bdpt_li(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths, samp: usize) -> rec.F64x4 {
+pub fn bdpt_li(sc: usize, power_ls: usize, ray: rec.Ray, packet: usize, samp: usize) -> rec.F64x4 {
     let local_paths: usize = mem.stack(layout.BDPT_LOCAL_PATH_BYTES, 32)
     let min_diffs: usize = mem.stack(layout.PBRT_CAM_MIN_DIFF_SIZE, 8)
     film_camera.camera_find_min_diffs(sc + layout.PBRT_SCENE_CAMERA, min_diffs)
@@ -2923,12 +2932,13 @@ fn bdpt_li(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths
     let paths: rec.AddrAddrAddrResult = bdpt_paths(local_paths, max_depth)
     let hi: i32 = scene_has_interface(sc)
     let splat_scale = bdpt_compute_splat_scale(sc, false)
-    let r: rec.F64x4 = bdpt_li_ex(sc, power_ls, ray, swl, samp, hi, splat_scale, paths.a, paths.b, min_diffs, ds, 0, 0.0, 1.0, 0, 0, 0, 1.0)
+    let r: rec.F64x4 = bdpt_li_ex(sc, power_ls, ray, packet, samp, hi, splat_scale, paths.a, paths.b, min_diffs, ds, 0, 0.0, 1.0, 0, 0, 0, 1.0)
     ffi.lml_free(paths.c)
     return r
 }
 
 fn bdpt_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize) {
+    let packet = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
     let rd_storage: usize = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
     let local_paths: usize = mem.stack(layout.BDPT_LOCAL_PATH_BYTES, 32)
     let samp: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
@@ -2978,7 +2988,7 @@ fn bdpt_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize) {
                 film_camera.sampler_start_pixel(samp, px, py, s, 0)
                 let sampled_lam: f64 = film_camera.sampler_get_1d(samp)
                 let fixed_wave: bool = scene.scene_jitter_disabled(sc, 2)
-                let swl: rec.SampledWavelengths = film_aux.film_wavelengths(film, if fixed_wave { 0.5 } else { sampled_lam })
+                codec.write_sampled_wavelengths(packet, film_aux.film_wavelengths(film, if fixed_wave { 0.5 } else { sampled_lam }))
                 let cs_sample: rec.CameraSample = scene.scene_camera_sample(sc, samp, flt)
                 let foff: rec.Vec2f = cs_sample.offset
                 let fw: f64 = cs_sample.weight
@@ -2994,8 +3004,9 @@ fn bdpt_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize) {
                 if w_cam > 0.0 {
                     ray_diff = bdpt_camera_diffs(sc, ray, p_film, u_lens, u_time, diff_scale, rd_storage)
                 }
-                let L = bdpt_li_ex(sc, power_ls, ray, swl, samp, has_iface, splat_sc, cam_verts, light_verts, cmd_p, diff_scale,
+                let L = bdpt_li_ex(sc, power_ls, ray, packet, samp, has_iface, splat_sc, cam_verts, light_verts, cmd_p, diff_scale,
                     ray_diff, mem.load_f64(cached), w_cam, strategies, px, py, fw)
+                let swl = codec.read_sampled_wavelengths(packet)
                 film_aux.spectral_sample(film, px, py, L, swl, fw)
                 let acc_next: rec.F64x4 = film_camera.film_accum_sample(acc_rgbw, sensor_lut, L, swl, fw, ir, mc)
                 let s1: i32 = s + 1

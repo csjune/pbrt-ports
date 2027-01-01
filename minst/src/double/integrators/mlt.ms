@@ -300,13 +300,13 @@ fn mlt_eval_l(sc: usize, power_ls: usize, ms: usize, depth: i32, has_iface: i32,
             return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
         }
         let ray_diff: usize = bdpt.bdpt_camera_diffs(sc, ray, pr, u_lens, u_time, scale, rd_storage)
-        let n_cam: i32 = bdpt.bdpt_gen_camera_subpath_cached(sc, ray, lams, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), t, cam_verts, cam_md, fallback, ray_diff, mem.load_f64(cached))
+        let n_cam: i32 = bdpt.bdpt_gen_camera_subpath_cached(sc, ray, out_swl, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), t, cam_verts, cam_md, fallback, ray_diff, mem.load_f64(cached))
         if n_cam != t {
             return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
         }
     }
     mlt_sampler_start_stream(ms, 1)
-    let n_light: i32 = bdpt.bdpt_gen_light_subpath(sc, power_ls, time, lams, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), s, light_verts, cam_md, fallback)
+    let n_light: i32 = bdpt.bdpt_gen_light_subpath(sc, power_ls, time, out_swl, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), s, light_verts, cam_md, fallback)
     // s == 1 obtains a new light sample from the camera subpath.
     if s > 1 && n_light != s {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }

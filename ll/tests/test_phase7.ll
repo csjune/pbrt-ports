@@ -178,7 +178,7 @@ declare float @pbrt_sample_exponential(float, float)
 declare float @pbrt_hg_sample(%struct.Vec3f, float, %struct.Vec2f, ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
 declare <4 x float> @pbrt_bdpt_transmittance(ptr, ptr, ptr, <4 x float>, ptr, ptr, i32)
-declare i32 @pbrt_bdpt_gen_camera_subpath(ptr, %struct.Ray, <4 x float>, ptr, ptr, ptr, i32, ptr, ptr, float, ptr, float)
+declare i32 @pbrt_bdpt_gen_camera_subpath(ptr, %struct.Ray, ptr, ptr, ptr, ptr, i32, ptr, ptr, float, ptr, float)
 declare void @pbrt_mlt_sampler_init(ptr, i64, i32, float, float, i32)
 declare void @pbrt_mlt_sampler_free(ptr)
 declare void @pbrt_mlt_sampler_start_iteration(ptr)
@@ -584,28 +584,28 @@ entry:
   %last = call i1 @pbrt_path_prepare_surface(ptr %mat, ptr %swl, i1 true, i1 false)
   %stopped = xor i1 %last, true
   call void @p7_chk(i1 %stopped)
-  call void @check_surface_pdf(ptr %pdf, <4 x float> %hero)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %hero)
   %capture = call i1 @pbrt_path_prepare_surface(ptr %mat, ptr %swl, i1 true, i1 true)
   call void @p7_chk(i1 %capture)
-  call void @check_surface_pdf(ptr %pdf, <4 x float> %hero)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %hero)
   store <4 x float> %all, ptr %pdf, align 16
   %next = call i1 @pbrt_path_prepare_surface(ptr %mat, ptr %swl, i1 false, i1 false)
   call void @p7_chk(i1 %next)
-  call void @check_surface_pdf(ptr %pdf, <4 x float> %hero)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %hero)
   ; Roughness remapping alone does not indicate dispersion.
   store i32 1, ptr %flags, align 4
   store <4 x float> %all, ptr %pdf, align 16
   %plain = call i1 @pbrt_path_prepare_surface(ptr %mat, ptr %swl, i1 true, i1 false)
   %plain_stop = xor i1 %plain, true
   call void @p7_chk(i1 %plain_stop)
-  call void @check_surface_pdf(ptr %pdf, <4 x float> %all)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %all)
   call void @p7_end()
   ret void
 }
 
-define internal void @check_surface_pdf(ptr %pdf, <4 x float> %expected) nounwind {
+define internal void @check_wavelength_lanes(ptr %lanes, <4 x float> %expected) nounwind {
 entry:
-  %actual = load <4 x float>, ptr %pdf, align 16
+  %actual = load <4 x float>, ptr %lanes, align 16
   %equal = fcmp oeq <4 x float> %actual, %expected
   %mask = bitcast <4 x i1> %equal to i4
   %ok = icmp eq i4 %mask, -1
@@ -774,7 +774,7 @@ entry:
 @scatter_case_2 = private unnamed_addr constant [442 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22spectrum sigma_a\22 [360 0 830 0] \22spectrum sigma_s\22 [360 4 830 4]\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [1 1 1] \22point3 portal\22 [-1 -1 1 -1 1 1 1 1 1 1 -1 1]\0AAttributeBegin\0AMaterial \22interface\22\0AMediumInterface \22fog\22 \22\22\0AShape \22disk\22 \22float height\22 2 \22float radius\22 4\0AAttributeEnd\0AMaterial \22diffuse\22\0AShape \22disk\22 \22float radius\22 4\0A\00"
 @scatter_case_3 = private unnamed_addr constant [442 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22spectrum sigma_a\22 [360 0 830 0] \22spectrum sigma_s\22 [360 4 830 4]\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [1 1 1] \22point3 portal\22 [-1 -1 3 -1 1 3 1 1 3 1 -1 3]\0AAttributeBegin\0AMaterial \22interface\22\0AMediumInterface \22fog\22 \22\22\0AShape \22disk\22 \22float height\22 2 \22float radius\22 4\0AAttributeEnd\0AMaterial \22diffuse\22\0AShape \22disk\22 \22float radius\22 4\0A\00"
 
-declare i32 @pbrt_bdpt_gen_light_subpath(ptr, ptr, <4 x float>, ptr, ptr, ptr, i32, ptr, ptr, float, float)
+declare i32 @pbrt_bdpt_gen_light_subpath(ptr, ptr, ptr, ptr, ptr, ptr, i32, ptr, ptr, float, float)
 define internal float @portal_center_1d(ptr %ctx) nounwind {
 entry:
   %old = load i32, ptr %ctx, align 4
@@ -794,6 +794,7 @@ entry:
 ; Trace just one axial light subpath, stopping after the first scatter.
 define internal void @check_portal_scatter(ptr %text, float %plane, i32 %expected, i32 %kind, i1 %surface) nounwind {
 entry:
+  %packet = alloca %struct.SampledWavelengths, align 16
   %dims = alloca i32, align 4
   %sc = alloca %struct.PbrtScene, align 32
   %path = alloca [2 x %struct.BDPTVertex], align 32
@@ -808,9 +809,9 @@ trace:
   %ls = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 22
   store [2 x %struct.BDPTVertex] zeroinitializer, ptr %path, align 32
   %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
-  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  store %struct.SampledWavelengths %swl, ptr %packet, align 16
   store i32 0, ptr %dims, align 4
-  %n = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, <4 x float> %lams, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
+  %n = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, ptr %packet, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
   %count_ok = icmp eq i32 %n, %expected
   call void @p7_chk(i1 %count_ok)
   %index = sub i32 %expected, 1
@@ -830,7 +831,7 @@ force:
   %enabled = or i32 %old, 8
   store i32 %enabled, ptr %flags, align 4
   store i32 0, ptr %dims, align 4
-  %forced = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, <4 x float> %lams, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
+  %forced = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, ptr %packet, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
   %same = icmp eq i32 %forced, %expected
   %forced_dims = load i32, ptr %dims, align 4
   %eight = icmp eq i32 %forced_dims, 8
@@ -865,8 +866,82 @@ entry:
   ret void
 }
 
+declare <4 x float> @pbrt_bdpt_li(ptr, ptr, %struct.Ray, ptr, ptr)
+@p7_dispersion_name = private unnamed_addr constant [23 x i8] c"phase7/bdpt_dispersion\00", align 1
+@p7_dispersion_file = private unnamed_addr constant [32 x i8] c"tests/data/bdpt-dispersion.pbrt\00", align 1
+
+define internal void @test_p7_bdpt_dispersion() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %samp = alloca %struct.PbrtSampler, align 32
+  %path = alloca [2 x %struct.BDPTVertex], align 32
+  %packet = alloca %struct.SampledWavelengths, align 32
+  %dims = alloca i32, align 4
+  call void @p7_begin(ptr @p7_dispersion_name)
+  call void @pbrt_colorspace_init_builtins()
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @p7_dispersion_file, ptr %sc)
+  %loaded = icmp ne i32 %parsed, 0
+  call void @p7_chk(i1 %loaded)
+  br i1 %loaded, label %finalize, label %done
+finalize:
+  %status = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %status, 0
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %trace, label %done
+trace:
+  %ls = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 22
+  %pdf = getelementptr %struct.SampledWavelengths, ptr %packet, i64 0, i32 1
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %all = extractvalue %struct.SampledWavelengths %swl, 1
+  %first = extractelement <4 x float> %all, i32 0
+  %quarter = fmul float %first, 0.25
+  %hero = insertelement <4 x float> zeroinitializer, float %quarter, i32 0
+  %dir = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %r = insertvalue %struct.Ray zeroinitializer, %struct.Vec3f %dir, 1
+  %ray = insertvalue %struct.Ray %r, i32 -1, 3
+  store [2 x %struct.BDPTVertex] zeroinitializer, ptr %path, align 32
+  store i32 0, ptr %dims, align 4
+  ; Generic callbacks follow the same walk as MLT. Sampling only the
+  ; endpoint leaves the PDF alone. A terminal glass vertex selects it.
+  store %struct.SampledWavelengths %swl, ptr %packet, align 32
+  %one = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, ptr %packet, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 1, ptr %path, ptr null, float 1.0, float 0.0)
+  %one_ok = icmp eq i32 %one, 1
+  call void @p7_chk(i1 %one_ok)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %all)
+  %two = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, ptr %packet, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
+  %two_ok = icmp eq i32 %two, 2
+  call void @p7_chk(i1 %two_ok)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %hero)
+  ; A fresh sample starts with all wavelengths. Hitting the glass from
+  ; both sides may divide the first density by four only once.
+  store %struct.SampledWavelengths %swl, ptr %packet, align 32
+  %eye = call i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, ptr %packet, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, ptr null, float 1.0)
+  %eye_ok = icmp eq i32 %eye, 2
+  call void @p7_chk(i1 %eye_ok)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %hero)
+  %light = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, ptr %packet, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
+  %both_ok = icmp eq i32 %light, 2
+  call void @p7_chk(i1 %both_ok)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %hero)
+  ; Exercise the direct BDPT sampler at maxdepth zero.
+  call void @pbrt_sampler_init(ptr %samp, i32 1, i32 1, i32 11)
+  call void @pbrt_sampler_start_pixel(ptr %samp, i32 0, i32 0, i32 0, i32 0)
+  store %struct.SampledWavelengths %swl, ptr %packet, align 32
+  call <4 x float> @pbrt_bdpt_li(ptr %sc, ptr %ls, %struct.Ray %ray, ptr %packet, ptr %samp)
+  call void @check_wavelength_lanes(ptr %pdf, <4 x float> %hero)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  call void @check_wavelength_lanes(ptr %packet, <4 x float> %lams)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_medium() nounwind {
 entry:
+  %packet = alloca %struct.SampledWavelengths, align 16
   %sc = alloca %struct.PbrtScene, align 32
   %samp = alloca %struct.PbrtSampler, align 32
   %ms = alloca %struct.MLTSampler, align 8
@@ -893,6 +968,7 @@ setup:
   %size = ptrtoint ptr %endp to i64
   call void @llvm.memset.p0.i64(ptr %path, i8 0, i64 %size, i1 false)
   %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  store %struct.SampledWavelengths %swl, ptr %packet, align 16
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
   call void @pbrt_sampler_init(ptr %samp, i32 1, i32 4096, i32 11)
   call void @check_simplevol_tracking(ptr %sc, ptr %samp, <4 x float> %lams)
@@ -959,7 +1035,7 @@ check:
   %r0 = insertvalue %struct.Ray zeroinitializer, %struct.Vec3f %dir, 1
   %r1 = insertvalue %struct.Ray %r0, float 0.375, 2
   %ray = insertvalue %struct.Ray %r1, i32 1, 3
-  %count = call i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, <4 x float> %lams, ptr %samp, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, i32 2, ptr %path, ptr null, float 1.0, ptr null, float 1.0)
+  %count = call i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, ptr %packet, ptr %samp, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, i32 2, ptr %path, ptr null, float 1.0, ptr null, float 1.0)
   %count_ok = icmp eq i32 %count, 2
   call void @p7_chk(i1 %count_ok)
   %dim_p = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 5
@@ -4458,6 +4534,7 @@ entry:
   call void @test_p7_budget()
   call void @test_p7_hero()
   call void @test_p7_final_surface()
+  call void @test_p7_bdpt_dispersion()
   call void @test_p7_medium()
   call void @test_p7_portal_scatter()
   call void @test_p7_unit()

@@ -130,8 +130,8 @@ declare i32 @pbrt_scene_has_interface(ptr)
 declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
 declare ptr @pbrt_bdpt_camera_diffs(ptr, %struct.Ray, %struct.Vec2f, %struct.Vec2f, float, float, ptr)
-declare i32 @pbrt_bdpt_gen_camera_subpath(ptr, %struct.Ray, <4 x float>, ptr, ptr, ptr, i32, ptr, ptr, float, ptr, float)
-declare i32 @pbrt_bdpt_gen_light_subpath(ptr, ptr, <4 x float>, ptr, ptr, ptr, i32, ptr, ptr, float, float)
+declare i32 @pbrt_bdpt_gen_camera_subpath(ptr, %struct.Ray, ptr, ptr, ptr, ptr, i32, ptr, ptr, float, ptr, float)
+declare i32 @pbrt_bdpt_gen_light_subpath(ptr, ptr, ptr, ptr, ptr, ptr, i32, ptr, ptr, float, float)
 declare <4 x float> @pbrt_bdpt_connect_ex(ptr, ptr, <4 x float>, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, i32)
 declare void @pbrt_film_scale_splats(ptr, float)
 
@@ -517,7 +517,7 @@ done:
   ret void
 }
 
-define internal <4 x float> @mlt_eval_L(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %power_ls, ptr noalias captures(none) %ms, i32 %depth, i32 %has_iface, ptr noalias writeonly captures(none) %out_praster, ptr noalias writeonly captures(none) %out_swl, ptr noalias captures(none) %cam_verts, ptr noalias captures(none) %light_verts, ptr %cam_md, float %scale, float %fallback) nounwind {
+define internal <4 x float> @mlt_eval_L(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %power_ls, ptr noalias captures(none) %ms, i32 %depth, i32 %has_iface, ptr noalias writeonly captures(none) %out_praster, ptr noalias captures(none) %out_swl, ptr noalias captures(none) %cam_verts, ptr noalias captures(none) %light_verts, ptr %cam_md, float %scale, float %fallback) nounwind {
 entry:
   %rd_storage = alloca %struct.PbrtRayDiff, align 4
   %pr_new = alloca %struct.Vec2f, align 4
@@ -614,7 +614,7 @@ cam_w_ok:
   ; fallback approximation checks the disabled pixel jitter flag.
   %ray_diff = call ptr @pbrt_bdpt_camera_diffs(ptr %sc, %struct.Ray %ray, %struct.Vec2f %pr, %struct.Vec2f %u_lens, float %u_time, float %scale, ptr %rd_storage)
   %cached_pdf = load float, ptr %cached, align 4
-  %n_cam = call i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, <4 x float> %lams, ptr %ms, ptr @pbrt_mlt_sampler_get_1d, ptr @pbrt_mlt_sampler_get_2d, i32 %t, ptr %cam_verts, ptr %cam_md, float %fallback, ptr %ray_diff, float %cached_pdf)
+  %n_cam = call i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, ptr %out_swl, ptr %ms, ptr @pbrt_mlt_sampler_get_1d, ptr @pbrt_mlt_sampler_get_2d, i32 %t, ptr %cam_verts, ptr %cam_md, float %fallback, ptr %ray_diff, float %cached_pdf)
   %cam_ok = icmp eq i32 %n_cam, %t
   br i1 %cam_ok, label %gen_light, label %ret_zero
 
@@ -622,7 +622,7 @@ gen_light:
   %camera_weight = phi float [ 1.0, %have_lambda ], [ %w_cam, %cam_w_ok ]
   call void @pbrt_mlt_sampler_start_stream(ptr %ms, i32 1)
   %path_time = call float @pbrt_camera_sample_time(ptr %cam, float %u_time)
-  %n_light = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %power_ls, <4 x float> %lams, ptr %ms, ptr @pbrt_mlt_sampler_get_1d, ptr @pbrt_mlt_sampler_get_2d, i32 %s, ptr %light_verts, ptr %cam_md, float %fallback, float %path_time)
+  %n_light = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %power_ls, ptr %out_swl, ptr %ms, ptr @pbrt_mlt_sampler_get_1d, ptr @pbrt_mlt_sampler_get_2d, i32 %s, ptr %light_verts, ptr %cam_md, float %fallback, float %path_time)
   ; s == 1 obtains its own sample from the camera subpath.
   %independent_light = icmp eq i32 %s, 1
   %complete_light = icmp eq i32 %n_light, %s

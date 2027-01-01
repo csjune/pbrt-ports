@@ -231,6 +231,7 @@ declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
 declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
 declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
+declare i1 @pbrt_path_prepare_surface(ptr, ptr, i1, i1)
 declare i32 @pbrt_resolve_mix_material_diff(ptr, i32, i32, ptr, ptr, %struct.TextureDiffs)
 declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
 declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(read, argmem: readwrite)
@@ -2993,7 +2994,7 @@ ret0:
 ; Trace bounces starting at path[1..max_verts-1]; path[0] is already initialized.
 ; Returns total vertex count in path (1 + bounces).
 ; Alwaysinline core specialized for direct @pbrt_sampler_get_1d/2d (BDPT) and generic callbacks (MLT).
-define internal i32 @bdpt_random_walk_core(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind alwaysinline {
+define internal i32 @bdpt_random_walk_core(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %packet, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind alwaysinline {
 entry:
   %rng = alloca %struct.PbrtRNG, align 8
   %med_weight = alloca <4 x float>, align 32
@@ -3007,6 +3008,7 @@ entry:
 ret1:
   ret i32 1
 setup:
+  %lams = load <4 x float>, ptr %packet, align 16
   %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %time_p = getelementptr %struct.BDPTVertex, ptr %path, i64 0, i32 2
   %time = load float, ptr %time_p, align 4
@@ -3232,6 +3234,9 @@ iface_pass:
   br label %loop
 
 apply_bump:
+  ; GetBSDF selects the wavelength on the resolved material, including
+  ; a terminal hit and a hit later rejected by the portal.
+  call i1 @pbrt_path_prepare_surface(ptr %mp, ptr %packet, i1 false, i1 false)
   ; Inline bump-map guard: skip cross-module call when material has neither disp nor normal map
   %f17_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %f17 = load i32, ptr %f17_p, align 4
@@ -3436,15 +3441,15 @@ done_inc:
   ret i32 %idx_next
 }
 
-define internal i32 @bdpt_random_walk_direct(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind {
+define internal i32 @bdpt_random_walk_direct(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %packet, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind {
 entry:
-  %r = call i32 @bdpt_random_walk_core(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %samp_ctx, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr %emitter)
+  %r = call i32 @bdpt_random_walk_core(ptr %sc, ptr %packet, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %samp_ctx, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr %emitter)
   ret i32 %r
 }
 
-define internal i32 @bdpt_random_walk_generic(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind {
+define internal i32 @bdpt_random_walk_generic(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %packet, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, ptr readonly captures(none) %emitter) nounwind {
 entry:
-  %r = call i32 @bdpt_random_walk_core(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr %emitter)
+  %r = call i32 @bdpt_random_walk_core(ptr %sc, ptr %packet, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr %emitter)
   ret i32 %r
 }
 
@@ -3466,7 +3471,7 @@ none:
   ret ptr null
 }
 
-define internal i32 @bdpt_gen_camera_subpath_core(ptr noalias readonly captures(none) %sc, %struct.Ray %ray, <4 x float> %lams, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, i1 %use_direct, i32 %max_verts, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, float %cached) nounwind alwaysinline {
+define internal i32 @bdpt_gen_camera_subpath_core(ptr noalias readonly captures(none) %sc, %struct.Ray %ray, ptr noalias captures(none) %packet, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, i1 %use_direct, i32 %max_verts, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, float %cached) nounwind alwaysinline {
 entry:
   %pdf_pos = alloca float, align 4
   %pdf_dir = alloca float, align 4
@@ -3517,29 +3522,29 @@ density:
   %pdir = phi float [ %evaluated, %evaluate ], [ %cached, %init ]
   br i1 %use_direct, label %walk_d, label %walk_g
 walk_d:
-  %nd = call i32 @bdpt_random_walk_direct(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %samp_ctx, <4 x float> %one4, float %pdir, i32 %max_verts, i32 0, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr null)
+  %nd = call i32 @bdpt_random_walk_direct(ptr %sc, ptr %packet, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %samp_ctx, <4 x float> %one4, float %pdir, i32 %max_verts, i32 0, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr null)
   br label %walk_done
 walk_g:
-  %ng = call i32 @bdpt_random_walk_generic(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %one4, float %pdir, i32 %max_verts, i32 0, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr null)
+  %ng = call i32 @bdpt_random_walk_generic(ptr %sc, ptr %packet, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %one4, float %pdir, i32 %max_verts, i32 0, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, ptr null)
   br label %walk_done
 walk_done:
   %n = phi i32 [ %nd, %walk_d ], [ %ng, %walk_g ]
   ret i32 %n
 }
 
-define internal i32 @bdpt_gen_camera_subpath_direct(ptr noalias readonly captures(none) %sc, %struct.Ray %ray, <4 x float> %lams, ptr noalias captures(none) %samp, i32 %max_verts, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, float %cached) nounwind {
+define internal i32 @bdpt_gen_camera_subpath_direct(ptr noalias readonly captures(none) %sc, %struct.Ray %ray, ptr noalias captures(none) %packet, ptr noalias captures(none) %samp, i32 %max_verts, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, float %cached) nounwind {
 entry:
-  %r = call i32 @bdpt_gen_camera_subpath_core(ptr %sc, %struct.Ray %ray, <4 x float> %lams, ptr %samp, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, i1 true, i32 %max_verts, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, float %cached)
+  %r = call i32 @bdpt_gen_camera_subpath_core(ptr %sc, %struct.Ray %ray, ptr %packet, ptr %samp, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, i1 true, i32 %max_verts, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, float %cached)
   ret i32 %r
 }
 
-define dso_local i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, <4 x float> %lams, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, i32 %max_verts, ptr %path, ptr captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, float %cached) nounwind {
+define dso_local i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, ptr noalias captures(none) %packet, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, i32 %max_verts, ptr %path, ptr captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, float %cached) nounwind {
 entry:
-  %r = call i32 @bdpt_gen_camera_subpath_core(ptr %sc, %struct.Ray %ray, <4 x float> %lams, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, i1 false, i32 %max_verts, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, float %cached)
+  %r = call i32 @bdpt_gen_camera_subpath_core(ptr %sc, %struct.Ray %ray, ptr %packet, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, i1 false, i32 %max_verts, ptr %path, ptr %cam_md, float %diff_scale, ptr %ray_diff, float %cached)
   ret i32 %r
 }
 
-define internal i32 @bdpt_gen_light_subpath_core(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %power_ls, <4 x float> %lams, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, i1 %use_direct, i32 %max_verts, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, float %path_time) nounwind alwaysinline {
+define internal i32 @bdpt_gen_light_subpath_core(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %power_ls, ptr noalias captures(none) %packet, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, i1 %use_direct, i32 %max_verts, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, float %path_time) nounwind alwaysinline {
 entry:
   %p_l_a = alloca float, align 4
   %les = alloca %struct.LightLeSample, align 16
@@ -3578,6 +3583,7 @@ sample_le:
 sample_le_go:
   %l64 = sext i32 %lid to i64
   %lt = getelementptr inbounds %struct.PbrtLight, ptr %lights, i64 %l64
+  %lams = load <4 x float>, ptr %packet, align 16
   %ok_le = call i32 @pbrt_light_sample_le(ptr %lt, ptr %meshes, %struct.Vec2f %ul0, %struct.Vec2f %ul1, float %u_tri, <4 x float> %lams, ptr %les)
   %is_ok = icmp ne i32 %ok_le, 0
   br i1 %is_ok, label %chk_le, label %ret0
@@ -3669,10 +3675,10 @@ start_walk:
 
   br i1 %use_direct, label %walk_d, label %walk_g
 walk_d:
-  %nvd = call i32 @bdpt_random_walk_direct(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro_start, %struct.Vec3f %le_d, ptr %samp_ctx, <4 x float> %beta0, float %le_pd, i32 %max_verts, i32 1, ptr %path, ptr %cam_md, float %diff_scale, ptr null, ptr %lt)
+  %nvd = call i32 @bdpt_random_walk_direct(ptr %sc, ptr %packet, %struct.Vec3f %ro_start, %struct.Vec3f %le_d, ptr %samp_ctx, <4 x float> %beta0, float %le_pd, i32 %max_verts, i32 1, ptr %path, ptr %cam_md, float %diff_scale, ptr null, ptr %lt)
   br label %walk_done
 walk_g:
-  %nvg = call i32 @bdpt_random_walk_generic(ptr %sc, <4 x float> %lams, %struct.Vec3f %ro_start, %struct.Vec3f %le_d, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %le_pd, i32 %max_verts, i32 1, ptr %path, ptr %cam_md, float %diff_scale, ptr null, ptr %lt)
+  %nvg = call i32 @bdpt_random_walk_generic(ptr %sc, ptr %packet, %struct.Vec3f %ro_start, %struct.Vec3f %le_d, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %le_pd, i32 %max_verts, i32 1, ptr %path, ptr %cam_md, float %diff_scale, ptr null, ptr %lt)
   br label %walk_done
 walk_done:
   %nv = phi i32 [ %nvd, %walk_d ], [ %nvg, %walk_g ]
@@ -3708,15 +3714,15 @@ ret_nv:
   ret i32 %nv
 }
 
-define internal i32 @bdpt_gen_light_subpath_direct(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %power_ls, <4 x float> %lams, ptr noalias captures(none) %samp, i32 %max_verts, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, float %path_time) nounwind {
+define internal i32 @bdpt_gen_light_subpath_direct(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %power_ls, ptr noalias captures(none) %packet, ptr noalias captures(none) %samp, i32 %max_verts, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, float %path_time) nounwind {
 entry:
-  %r = call i32 @bdpt_gen_light_subpath_core(ptr %sc, ptr %power_ls, <4 x float> %lams, ptr %samp, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, i1 true, i32 %max_verts, ptr %path, ptr %cam_md, float %diff_scale, float %path_time)
+  %r = call i32 @bdpt_gen_light_subpath_core(ptr %sc, ptr %power_ls, ptr %packet, ptr %samp, ptr @pbrt_sampler_get_1d, ptr @pbrt_sampler_get_2d, i1 true, i32 %max_verts, ptr %path, ptr %cam_md, float %diff_scale, float %path_time)
   ret i32 %r
 }
 
-define dso_local i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %power_ls, <4 x float> %lams, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, i32 %max_verts, ptr %path, ptr captures(none) %cam_md, float %diff_scale, float %path_time) nounwind {
+define dso_local i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %power_ls, ptr noalias captures(none) %packet, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, i32 %max_verts, ptr %path, ptr captures(none) %cam_md, float %diff_scale, float %path_time) nounwind {
 entry:
-  %r = call i32 @bdpt_gen_light_subpath_core(ptr %sc, ptr %power_ls, <4 x float> %lams, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, i1 false, i32 %max_verts, ptr %path, ptr %cam_md, float %diff_scale, float %path_time)
+  %r = call i32 @bdpt_gen_light_subpath_core(ptr %sc, ptr %power_ls, ptr %packet, ptr %samp_ctx, ptr %fn_1d, ptr %fn_2d, i1 false, i32 %max_verts, ptr %path, ptr %cam_md, float %diff_scale, float %path_time)
   ret i32 %r
 }
 
@@ -4751,12 +4757,11 @@ entry:
   ret i1 %ok
 }
 
-define internal <4 x float> @bdpt_li_ex(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %power_ls, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr noalias captures(none) %samp, i32 %has_iface, float %splat_sc, ptr noalias captures(none) %cam_verts, ptr noalias captures(none) %light_verts, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, float %cached, float %camera_weight, ptr %strategies, i32 %px, i32 %py, float %filter_weight) nounwind {
+define internal <4 x float> @bdpt_li_ex(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %power_ls, %struct.Ray %ray, ptr noalias captures(none) %packet, ptr noalias captures(none) %samp, i32 %has_iface, float %splat_sc, ptr noalias captures(none) %cam_verts, ptr noalias captures(none) %light_verts, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff, float %cached, float %camera_weight, ptr %strategies, i32 %px, i32 %py, float %filter_weight) nounwind {
 entry:
   %pr_new = alloca %struct.Vec2f, align 4
   %has_pr = alloca i32, align 4
   %mis = alloca float, align 4
-  %lams = extractvalue %struct.SampledWavelengths %swl, 0
   %md_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
   %md_raw = load i32, ptr %md_p, align 4
   %md_lt = icmp slt i32 %md_raw, 0
@@ -4767,7 +4772,7 @@ entry:
   %accepted = fcmp ogt float %camera_weight, 0.0
   br i1 %accepted, label %primary, label %rejected
 primary:
-  %generated = call i32 @bdpt_gen_camera_subpath_direct(ptr %sc, %struct.Ray %ray, <4 x float> %lams, ptr %samp, i32 %max_cam, ptr %cam_verts, ptr %cam_md, float %diff_scale, ptr %ray_diff, float %cached)
+  %generated = call i32 @bdpt_gen_camera_subpath_direct(ptr %sc, %struct.Ray %ray, ptr %packet, ptr %samp, i32 %max_cam, ptr %cam_verts, ptr %cam_md, float %diff_scale, ptr %ray_diff, float %cached)
   br label %emit
 rejected:
   ; A vignetted primary ray still allows independent t=1 connections.
@@ -4777,7 +4782,11 @@ rejected:
   br label %emit
 emit:
   %n_cam = phi i32 [ %generated, %primary ], [ 1, %rejected ]
-  %emitted = call i32 @bdpt_gen_light_subpath_direct(ptr %sc, ptr %power_ls, <4 x float> %lams, ptr %samp, i32 %max_light, ptr %light_verts, ptr %cam_md, float %diff_scale, float %path_time)
+  %emitted = call i32 @bdpt_gen_light_subpath_direct(ptr %sc, ptr %power_ls, ptr %packet, ptr %samp, i32 %max_light, ptr %light_verts, ptr %cam_md, float %diff_scale, float %path_time)
+  ; Both walks share the wavelength PDF. All strategies, including the
+  ; independent s=1 draw, use the packet after the light walk.
+  %swl = load %struct.SampledWavelengths, ptr %packet, align 16
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
   ; A direct lighting connection samples its own light when s=1.
   %empty = icmp slt i32 %emitted, 1
   %n_light = select i1 %empty, i32 1, i32 %emitted
@@ -4886,7 +4895,7 @@ done:
   ret <4 x float> %radiance
 }
 
-define dso_local <4 x float> @pbrt_bdpt_li(ptr %sc, ptr %power_ls, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp) nounwind {
+define dso_local <4 x float> @pbrt_bdpt_li(ptr %sc, ptr %power_ls, %struct.Ray %ray, ptr %packet, ptr %samp) nounwind {
 entry:
   %local_paths = alloca [128 x %struct.BDPTVertex], align 16
   %min_diffs = alloca %struct.PbrtCamMinDiff, align 4
@@ -4905,13 +4914,14 @@ entry:
   %heap = extractvalue { ptr, ptr, ptr } %paths, 2
   %hi = call i32 @pbrt_scene_has_interface(ptr %sc)
   %splat_sc = call float @bdpt_compute_splat_scale(ptr %sc, i1 false)
-  %r = call <4 x float> @bdpt_li_ex(ptr %sc, ptr %power_ls, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %hi, float %splat_sc, ptr %cam_verts, ptr %light_verts, ptr %min_diffs, float %ds, ptr null, float 0.0, float 1.0, ptr null, i32 0, i32 0, float 1.0)
+  %r = call <4 x float> @bdpt_li_ex(ptr %sc, ptr %power_ls, %struct.Ray %ray, ptr %packet, ptr %samp, i32 %hi, float %splat_sc, ptr %cam_verts, ptr %light_verts, ptr %min_diffs, float %ds, ptr null, float 0.0, float 1.0, ptr null, i32 0, i32 0, float 1.0)
   call void @lml_free(ptr %heap)
   ret <4 x float> %r
 }
 
 define internal void @bdpt_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %vctx) nounwind {
 entry:
+  %packet = alloca %struct.SampledWavelengths, align 16
   %rd_storage = alloca %struct.PbrtRayDiff, align 4
   %local_paths = alloca [128 x %struct.BDPTVertex], align 16
   %samp = alloca %struct.PbrtSampler, align 8
@@ -5001,7 +5011,8 @@ s_step:
   %sampled_lam = call float @pbrt_sampler_get_1d(ptr %samp)
   %fixed_wave = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 2)
   %u_lam = select i1 %fixed_wave, float 0.5, float %sampled_lam
-  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
+  %initial = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
+  store %struct.SampledWavelengths %initial, ptr %packet, align 16
   %cs_sample = call %struct.CameraSample @pbrt_scene_camera_sample(ptr %sc, ptr %samp, ptr %flt)
   %foff = extractvalue %struct.CameraSample %cs_sample, 0
   %fw = extractvalue %struct.CameraSample %cs_sample, 1
@@ -5027,7 +5038,8 @@ s_trace:
   br label %s_acc
 s_acc:
   %ray_diff = phi ptr [ null, %s_step ], [ %detected_diff, %s_trace ]
-  %L = call <4 x float> @bdpt_li_ex(ptr %sc, ptr %power_ls, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %has_iface, float %splat_sc, ptr %cam_verts, ptr %light_verts, ptr %cmd_p, float %diff_scale, ptr %ray_diff, float %cached, float %w_cam, ptr %strategies, i32 %px, i32 %py, float %fw)
+  %L = call <4 x float> @bdpt_li_ex(ptr %sc, ptr %power_ls, %struct.Ray %ray, ptr %packet, ptr %samp, i32 %has_iface, float %splat_sc, ptr %cam_verts, ptr %light_verts, ptr %cmd_p, float %diff_scale, ptr %ray_diff, float %cached, float %w_cam, ptr %strategies, i32 %px, i32 %py, float %fw)
+  %swl = load %struct.SampledWavelengths, ptr %packet, align 16
   call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw)
   %acc_next = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc_rgbw, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   %s1 = add nuw nsw i32 %s, 1

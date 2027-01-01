@@ -1260,7 +1260,9 @@ set (PBRT_TEST_SOURCE
   src/pbrt/media_test.cpp
   src/pbrt/parser_test.cpp
   src/pbrt/samplers_test.cpp
+  src/pbrt/scene_test.cpp
   src/pbrt/shapes_test.cpp
+  src/pbrt/surface_test.cpp
 
   src/pbrt/cpu/aggregates_test.cpp
   src/pbrt/cpu/integrators_test.cpp

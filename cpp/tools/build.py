@@ -141,7 +141,9 @@ PBRT_TEST_SRCS = [
     'src/pbrt/media_test.cpp',
     'src/pbrt/parser_test.cpp',
     'src/pbrt/samplers_test.cpp',
+    'src/pbrt/scene_test.cpp',
     'src/pbrt/shapes_test.cpp',
+    'src/pbrt/surface_test.cpp',
     'src/pbrt/cpu/aggregates_test.cpp',
     'src/pbrt/cpu/integrators_test.cpp',
     'src/pbrt/wavefront/workitems_test.cpp',
@@ -598,6 +600,15 @@ def main() -> int:
 
         if args.check_zero_crt:
             check_zero_crt(cfg, exe, name, readobj)
+
+    # The test runner works in the binary directory, which can be outside
+    # the source tree. Keep the shared fixtures next to the test executable.
+    if 'pbrt_test' in selected:
+        data_dir = out_dir / 'testdata'
+        data_dir.mkdir(exist_ok=True)
+        for filename in ('triangle-filter.ptx', 'quad-filter.ptx', 'rgb-filter.ptx', 'comp_piz.exr'):
+            shutil.copyfile(ROOT.parent / 'll/tests/data' / filename, data_dir / filename)
+        shutil.copyfile(ROOT.parent / 'cs/tests/Pbrt.Tests/Data/piz16.exr', data_dir / 'piz16.exr')
 
     if args.test:
         for name in TESTS:

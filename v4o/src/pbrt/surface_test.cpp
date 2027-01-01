@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include <gtest/gtest.h>
+
+#include <pbrt/bsdf.h>
+#include <pbrt/bssrdf.h>
+#include <pbrt/textures.h>
+#include <pbrt/util/colorspace.h>
+#include <pbrt/util/file.h>
+#include <pbrt/util/image.h>
+
+namespace {
+using namespace pbrt;
+
+TEST(Hair, AbsorptionCoefficients) {
+    auto lambda = SampledWavelengths::SampleVisible(.25f);
+    // One part pheomelanin and half a part eumelanin, in linear RGB.
+    auto fromPigment = HairBxDF::SigmaAFromConcentration(.5f, 1).Sample(lambda);
+    RGBUnboundedSpectrum reference(*RGBColorSpace::sRGB, RGB(.3965f, .7485f, 1.735f));
+    auto expected = reference.Sample(lambda);
+    // At beta_n = 1/2 the effective path length is 5.50928125. A
+    // reflectance of 2^-k therefore gives k^2 (log 2 / 5.50928125)^2.
+    SampledSpectrum r;
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        r[i] = Float(1) / (1 << (i % 4));
+    auto fromColor = HairBxDF::SigmaAFromReflectance(r, .5f, lambda);
+    for (int i = 0; i < NSpectrumSamples; ++i) {
+        EXPECT_NEAR(expected[i], fromPigment[i], 2e-6);
+        EXPECT_NEAR(Sqr(i % 4) * .015829275381012833, fromColor[i], 1e-7);
+    }
+}
+
+TEST(Hair, TiltedScaleDensity) {
+    auto mode = TransportMode::Radiance;
+    auto flags = BxDFReflTransFlags::All;
+    for (Float h : {-.625f, .375f}) {
+        Vector3f wo(.6f, 0, .8f);
+        HairBxDF hair(h, 1.55f, SampledSpectrum(0), .35f, .4f, 3);
+        for (Float uc : {.003f, .5f, .985f, .9999f}) {
+            auto s = hair.Sample_f(wo, uc, {.375f, .625f}, mode, flags);
+            ASSERT_TRUE(s.has_value());
+            Float pdf = hair.PDF(wo, s->wi, mode, flags);
+            EXPECT_GT(pdf, 0);
+            EXPECT_NEAR(1, LengthSquared(s->wi), 1e-6);
+            EXPECT_NEAR(s->pdf, pdf, 5e-6 * pdf);
+            // Without absorption the lobe weights sum to one, so the PDF
+            // also equals the projected scattering function in each channel.
+            auto f = hair.f(wo, s->wi, mode);
+            for (int i = 0; i < NSpectrumSamples; ++i)
+                EXPECT_NEAR(pdf, f[i] * AbsCosTheta(s->wi), 3e-5 * pdf);
+        }
+    }
+}
+
+TEST(BxDF, DirectionalAndHemisphericalAlbedo) {
+    // Equal peak reflectance and transmittance give a 50/50 split.
+    // For each lobe the two outgoing cosines sum to one.
+    SampledSpectrum r(.25f), t(.25f);
+    r[0] = .125f;
+    t[1] = .0625f;
+    DiffuseTransmissionBxDF diffuse(r, t);
+    BxDF bxdf = &diffuse;
+    const Float uc[] = {.25f, .75f, .75f, .25f};
+    const Point2f wo[] = {{.125f, 0}, {.375f, .5f}, {.625f, .5f}, {.875f, 0}};
+    const Point2f wi[] = {{.5f, .5f}, {.25f, .75f}, {.5f, .25f}, {.75f, .25f}};
+    EXPECT_EQ(SampledSpectrum(0), bxdf.rho(Vector3f(1, 0, 0), uc, wi));
+    for (SampledSpectrum a : {bxdf.rho(Vector3f(.6f, 0, .8f), uc, wi),
+                              bxdf.rho(Vector3f(.6f, 0, -.8f), uc, wi),
+                              bxdf.rho(wo, uc, wi)})
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            EXPECT_NEAR(r[i] + t[i], a[i], 1e-6);
+}
+
+TEST(ThinDielectric, MultipleInternalReflections) {
+    ThinDielectricBxDF sheet(1.5f);
+    Vector3f n(0, 0, 1);
+    auto mode = TransportMode::Radiance;
+    auto all = BxDFReflTransFlags::All;
+    // Each interface reflects 1/25 at normal incidence. Summing all
+    // internal round trips gives reflectance 2*(1/25)/(1+1/25) = 1/13.
+    for (bool reflect : {true, false}) {
+        Vector3f wi = reflect ? n : -n;
+        Float expected = reflect ? Float(1) / 13 : Float(12) / 13;
+        auto flags = reflect ? BxDFReflTransFlags::Reflection
+                             : BxDFReflTransFlags::Transmission;
+        for (auto allowed : {all, flags}) {
+            auto s = sheet.Sample_f(n, reflect ? .06f : .08f, {}, mode, allowed);
+            ASSERT_TRUE(s.has_value());
+            EXPECT_EQ(wi, s->wi);
+            EXPECT_EQ(reflect, s->IsReflection());
+            EXPECT_TRUE(s->IsSpecular());
+            EXPECT_NEAR(allowed == all ? expected : 1, s->pdf, 1e-6);
+            EXPECT_NEAR(expected, s->f[0], 1e-6);
+            EXPECT_EQ(0, sheet.PDF(n, wi, mode, allowed));
+            EXPECT_EQ(SampledSpectrum(0), sheet.f(n, wi, mode));
+        }
+    }
+}
+
+TEST(BSSRDF, UniformDiskProfileAndProbe) {
+    // A uniform disk of unit optical radius has radial marginal 2*r*rho,
+    // cumulative mass rho*r^2 and effective albedo rho. Linear samples
+    // allow the Catmull-Rom interpolant to reproduce it exactly.
+    BSSRDFTable table(5, 5, {});
+    for (int i = 0; i < 5; ++i) {
+        Float rho = i * .25f;
+        table.rhoEff[i] = table.rhoSamples[i] = rho;
+        for (int j = 0; j < 5; ++j) {
+            Float r = table.radiusSamples[j] = j * .25f;
+            table.profile[5 * i + j] = 2 * r * rho;
+            table.profileCDF[5 * i + j] = rho * r * r;
+        }
+    }
+    SampledSpectrum a, s, rho(.375f), mfp(.5f);
+    mfp[1] = 1;
+    rho[1] = .625f;
+    SubsurfaceFromDiffuse(table, rho, mfp, &a, &s);
+    Point3f po(1, 2, 3);
+    Normal3f n(0, 0, 1);
+    TabulatedBSSRDF disk(po, n, Vector3f(n), 1.3f, a, s, &table);
+    BSSRDF model = &disk;
+    auto profile = disk.Sr(.1875f);
+    auto density = disk.PDF_Sr(.1875f);
+    for (int i = 0; i < NSpectrumSamples; ++i) {
+        EXPECT_NEAR(rho[i] / mfp[i], s[i], 1e-6);
+        EXPECT_NEAR((1 - rho[i]) / mfp[i], a[i], 1e-6);
+        EXPECT_NEAR(rho[i] / (Pi * Sqr(mfp[i])), profile[i], 2e-6);
+        EXPECT_NEAR(1 / (Pi * Sqr(mfp[i])), density[i], 2e-6);
+    }
+    EXPECT_EQ(SampledSpectrum(0), disk.Sr(2));
+    EXPECT_EQ(SampledSpectrum(0), disk.PDF_Sr(2));
+    // Radius and segment endpoints are sampled from wavelength zero.
+    Vector3f firstAxis;
+    for (Float u : {.125f, .375f, .75f}) {
+        auto seg = model.SampleSp(u, {.25f, 0});
+        ASSERT_TRUE(seg.has_value());
+        auto middle = Lerp(.5f, seg->p0, seg->p1);
+        EXPECT_NEAR(.25f, Distance(po, middle), 2e-6);
+        EXPECT_NEAR(.5f * std::sqrt(.999), Distance(po, seg->p0), 3e-6);
+        EXPECT_NEAR(.5f * std::sqrt(.999), Distance(po, seg->p1), 3e-6);
+        Vector3f axis = Normalize(seg->p1 - seg->p0);
+        EXPECT_NEAR(u >= .5f ? 1 : 0, AbsDot(n, axis), 1e-6);
+        if (u < .25f)
+            firstAxis = axis;
+        else
+            EXPECT_NEAR(0, Dot(axis, firstAxis), 1e-6);
+    }
+    EXPECT_FALSE(model.SampleSp(.5f, {.9999f, 0}));
+    TabulatedBSSRDF empty(po, n, Vector3f(n), 1.3f, SampledSpectrum(0),
+                          SampledSpectrum(0), &table);
+    EXPECT_FALSE(empty.SampleSr(.25f));
+    // Distinct geometric and shading normals separate the PDF projection
+    // weights (0.25 * 0.6 + 0.5 * 0.8) from the exit direction.
+    SubsurfaceInteraction si;
+    si.pi = Point3fi(po + Vector3f(.125f, .125f, .125f));
+    si.n = Normal3f(.6f, 0, .8f);
+    si.ns = n;
+    si.dpdus = Vector3f(1, 0, 0);
+    ScratchBuffer scratch;
+    auto sample = model.ProbeIntersectionToSample(si, scratch);
+    EXPECT_EQ(Vector3f(n), sample.wo);
+    auto exit = sample.Sw.Sample_f(sample.wo, .5f, {.5f, .5f});
+    ASSERT_TRUE(exit.has_value());
+    EXPECT_EQ(sample.wo, exit->wi);
+    EXPECT_NEAR(InvPi, exit->pdf, 1e-6);
+    EXPECT_EQ(0, sample.Sw.PDF(sample.wo, -sample.wo));
+    auto importance = sample.Sw.f(sample.wo, exit->wi, TransportMode::Importance);
+    EXPECT_GT(importance[0], 0);
+    EXPECT_NEAR(Sqr(1.3f) * importance[0], exit->f[0], 1e-6);
+    for (int i = 0; i < NSpectrumSamples; ++i) {
+        EXPECT_NEAR(profile[i], sample.Sp[i], 2e-6);
+        EXPECT_NEAR(.55f * density[i], sample.pdf[i], 2e-6);
+    }
+}
+
+TEST(Marble, TransformedSplineEndpoints) {
+    PointTransformMapping mapping(Translate({0, -1, 0}));
+    MarbleTexture marble(&mapping, 4, .5f, 2, 0);
+    auto lambda = SampledWavelengths::SampleVisible(.375f);
+    // Zero variation isolates sin(2(y-1)). At -1, 0 and +1 the spline
+    // selects the first, fourth and last Bezier control colors.
+    auto check = [&](Float y, RGB c) {
+        TextureEvalContext ctx;
+        ctx.p = Point3f(0, y, 0);
+        auto ref = RGBAlbedoSpectrum(*RGBColorSpace::sRGB, 1.5f * c).Sample(lambda);
+        auto s = marble.Evaluate(ctx, lambda);
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            EXPECT_NEAR(ref[i], s[i], 3e-6);
+    };
+    check(1 - Pi / 4, RGB(.58f, .58f, .6f));
+    check(1, RGB(.5f, .5f, .5f));
+    check(1 + Pi / 4, RGB(.58f, .58f, .6f));
+    // At phase pi/6 the fifth segment is evaluated with weights (1,3,3,1)/8.
+    check(1 + Pi / 12, RGB(.535f, .53375f, .56375f));
+}
+
+// Use immutable fixtures because the Ptex cache can keep its files open.
+std::string PtexPath(const char *name) {
+    std::string source(__FILE__);
+    return source.substr(0, source.find_last_of("/\\") + 1) + "../../../ll/tests/data/" + name;
+}
+
+TEST(Ptex, SharedEdgesAndAnisotropicFootprints) {
+    auto triangles = PtexPath("triangle-filter.ptx");
+    auto quads = PtexPath("quad-filter.ptx");
+    ASSERT_TRUE(FileExists(triangles));
+    ASSERT_TRUE(FileExists(quads));
+    FloatPtexTexture tri(triangles, ColorEncoding::Linear, 1);
+    FloatPtexTexture quad(quads, ColorEncoding::Linear, 1);
+    SpectrumPtexTexture mono(quads, ColorEncoding::Linear, 2, SpectrumType::Albedo);
+    auto lambda = SampledWavelengths::SampleVisible(.375f);
+    // Reference values from PtexFilter::f_bspline with the given face,
+    // (u,v), and two screen derivative vectors.
+    auto check = [&](const FloatPtexTexture &texture, int face, Point2f uv,
+                     Vector2f dx, Vector2f dy, Float expected) {
+        TextureEvalContext ctx;
+        ctx.faceIndex = face;
+        ctx.uv = uv;
+        ctx.dudx = dx.x;
+        ctx.dvdx = dx.y;
+        ctx.dudy = dy.x;
+        ctx.dvdy = dy.y;
+        EXPECT_NEAR(expected, texture.Evaluate(ctx), 3e-7) << face;
+        if (&texture == &quad) {
+            auto s = mono.Evaluate(ctx, lambda);
+            for (int i = 0; i < NSpectrumSamples; ++i)
+                EXPECT_NEAR(2 * expected, s[i], 6e-7) << face;
+        }
+    };
+    // Rotating a sheared footprint changes the neighboring triangle's weight.
+    check(tri, 0, {.625f, .25f}, {.7f, .2f}, {-.25f, .15f}, .5567013025f);
+    check(tri, 0, {.625f, .25f}, {.7f, -.2f}, {.25f, .15f}, .5260953307f);
+    check(tri, 1, {.125f, .25f}, {}, {}, .8173469901f);
+    // The right edge of face 1 meets two smaller subfaces.
+    check(quad, 1, {1, .25f}, {}, {}, .3548611403f);
+    check(quad, 1, {1, .75f}, {}, {}, .5589376092f);
+    check(quad, 2, {0, .5f}, {}, {}, .3529786468f);
+    check(quad, 3, {0, .5f}, {}, {}, .5577223301f);
+    check(quad, 3, {0, .75f}, {2, 0}, {0, 2}, .5265318751f);
+    // Five faces share this vertex.
+    check(quad, 4, {1, 0}, {}, {}, .3962418139f);
+    check(quad, 4, {.9375f, .09375f}, {.25f, 0}, {0, .5f}, .3100119531f);
+}
+
+TEST(Ptex, ColorEncodingAndScale) {
+    // Two 4x4 quad faces. First face: R = 16 + 48*x, G = 32 + 64*y,
+    // B = 128. Second face: constant (255,128,32).
+    std::string rgb = PtexPath("rgb-filter.ptx");
+    ASSERT_TRUE(FileExists(rgb));
+    FloatPtexTexture c(rgb, ColorEncoding::Linear, 2);
+    TextureEvalContext ctx;
+    auto lambda = SampledWavelengths::SampleVisible(.375f);
+    // A cubic B-spline reproduces a linear ramp at an interior texel.
+    ctx.faceIndex = 0;
+    ctx.uv = Point2f(.375f, .625f);
+    EXPECT_NEAR(2 * (64 + 160 + 128) / (3 * 255.f), c.Evaluate(ctx), 1e-6);
+    // A one-face footprint averages all 16 texels.
+    ctx.dudx = ctx.dvdy = 1;
+    EXPECT_NEAR(2 * (88 + 128 + 128) / (3 * 255.f), c.Evaluate(ctx), 1e-6);
+    // Decode the constant face to linear sRGB before scaling.
+    ctx.faceIndex = 1;
+    FloatPtexTexture srgb(rgb, ColorEncoding::sRGB, 2);
+    float values[3];
+    ASSERT_EQ(3, srgb.SampleTexture(ctx, values));
+    EXPECT_NEAR(2, values[0], 1e-6);
+    EXPECT_NEAR(.431721, values[1], 2e-7);
+    EXPECT_NEAR(.02888769, values[2], 1e-7);
+    RGB linear(values[0], values[1], values[2]);
+    const auto &cs = *RGBColorSpace::sRGB;
+    for (auto type : {SpectrumType::Albedo, SpectrumType::Unbounded,
+                      SpectrumType::Illuminant}) {
+        SpectrumPtexTexture texture(rgb, ColorEncoding::sRGB, 2, type);
+        auto s = texture.Evaluate(ctx, lambda);
+        SampledSpectrum ref;
+        if (type == SpectrumType::Albedo)
+            ref = RGBAlbedoSpectrum(cs, Clamp(linear, 0, 1)).Sample(lambda);
+        else if (type == SpectrumType::Unbounded)
+            ref = RGBUnboundedSpectrum(cs, linear).Sample(lambda);
+        else
+            ref = RGBIlluminantSpectrum(cs, linear).Sample(lambda);
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            EXPECT_NEAR(ref[i], s[i], 2e-6);
+    }
+}
+
+}  // namespace

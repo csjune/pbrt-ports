@@ -122,7 +122,7 @@ static void test_function_reports_and_previews(void) {
     };
     test_ensure_tmp_dir();
     char report[128], preview[128];
-    u64 tid = sys_current_tid();
+    const unsigned long long tid = sys_current_tid();
     c_snprintf(report, sizeof(report), "build/test_tmp/step-%llu.txt", tid);
     PbrtScene scene = {};
     scene.film.pixel_bounds = (Bounds2i){ pt2i(3, 7), pt2i(7, 9) };

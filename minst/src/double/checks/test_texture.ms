@@ -1,6 +1,7 @@
 use abi.calls as ffi
 use abi.layout
 use abi.records as rec
+use formats.ewa
 use formats.image
 use formats.pyramid
 use formats.texture
@@ -49,6 +50,13 @@ fn check_rgba() -> bool {
         success = (mem.f64_bits(gray) == 0x3fe001b00d27b6a8) && (mem.f64_bits(rgb.x) == 0x3fe4aeab55898802)
         success = success && mem.f64_bits(last) == 0x3fd451c1d9a279b2
         image.mipmap_free(mm)
+        // Explicit EWA overrides the nearest filter on the same image.
+        if pyramid.build(mm, src, 0, 0, 8.0, z, false) != 0 {
+            let nearest = image.mipmap_lookup_rgb(mm, 0.3125, 0.75, 0.5, 0.125, 0.03125, 0.0625)
+            let forced = ewa.evaluate(mm, 0.3125, 0.75, 0.5, 0.125, 0.03125, 0.0625, false)
+            success = success && nearest.x != rgb.x && forced.x == rgb.x
+            image.mipmap_free(mm)
+        } else { success = false }
     }
     let gamma: f64 = texture_io.gamma_value(mem.literal("gamma 2.2"))
     if pyramid.build(mm, src, 1, 0, 8.0 as f64, gamma, false) != 0 {
@@ -119,17 +127,40 @@ fn check_tga() -> bool {
     return left == 1.0 as f64 && right == 1.0 as f64
 }
 
-// At zero footprint the requested bilinear filter still interpolates the
-// first two texels. Forcing nearest would give zero at this location.
-fn check_disabled_filter_mode() -> bool {
-    let src = mem.stack(layout.LML_IMAGE_SIZE, 8)
-    let mm = mem.stack(layout.PBRT_MIP_MAP_SIZE, 8)
+fn ramp_image(src: usize) -> bool {
     if ffi.lml_img_init(src, 2, 2, 1, 2, 0) == 0 { return false }
     let px = mem.load_usize(src + layout.LML_IMAGE_PIXELS)
     mem.store_f32(px, 0.0)
     mem.store_f32(px + 4, 1.0)
     mem.store_f32(px + 8, 0.0)
     mem.store_f32(px + 12, 1.0)
+    return true
+}
+
+// Disabling image textures retains just the average level of this 2x2 ramp.
+fn check_disabled_images() -> bool {
+    let src = mem.stack(layout.LML_IMAGE_SIZE, 8)
+    let mm = mem.stack(layout.PBRT_MIP_MAP_SIZE, 8)
+    if !ramp_image(src) { return false }
+    let old = mem.load_i32(storage.disable_img_tex())
+    image.set_disable_image_textures(1)
+    let built = pyramid.build(mm, src, 1, 0, 8.0, 0.0, false)
+    image.set_disable_image_textures(old)
+    ffi.lml_img_free(src)
+    if built == 0 { return false }
+    let levels = mem.load_i32(mm)
+    let left = image.mipmap_lookup_scalar(mm, 0.25, 0.25, 0.0, 0.0, 0.0, 0.0)
+    let right = image.mipmap_lookup_scalar(mm, 0.75, 0.75, 0.0, 0.0, 0.0, 0.0)
+    image.mipmap_free(mm)
+    return levels == 1 && left == 0.5 && right == 0.5
+}
+
+// At zero footprint the requested bilinear filter still interpolates the
+// first two texels. Forcing nearest would give zero at this location.
+fn check_disabled_filter_mode() -> bool {
+    let src = mem.stack(layout.LML_IMAGE_SIZE, 8)
+    let mm = mem.stack(layout.PBRT_MIP_MAP_SIZE, 8)
+    if !ramp_image(src) { return false }
     let old = mem.load_i32(storage.disable_tex_filter())
     image.set_disable_texture_filtering(1)
     let built = pyramid.build(mm, src, 1, 1, 8.0, 0.0, false)
@@ -142,6 +173,9 @@ fn check_disabled_filter_mode() -> bool {
 }
 
 pub fn test_texture() {
+    let byte_value = (texture.encode_srgb(0.25) * 255.0 + 0.5) as i32
+    ffi.lml_test_record(mem.literal("texture/srgb_gain"), (byte_value == 137) as i32)
+    ffi.lml_test_record(mem.literal("texture/disabled_images"), check_disabled_images() as i32)
     ffi.lml_test_record(mem.literal("texture/disabled_filter_mode"), check_disabled_filter_mode() as i32)
     ffi.lml_test_record(mem.literal("texture/one_axis_resize"), (check_resize(false) && check_resize(true)) as i32)
     ffi.lml_test_record(mem.literal("texture/rgba_ewa_gamma"), check_rgba() as i32)

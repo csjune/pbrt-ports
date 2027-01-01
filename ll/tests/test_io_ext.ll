@@ -57,6 +57,8 @@ declare %struct.Bounds3f @pbrt_nanovdb_world_bounds_f32(ptr)
 declare void @pbrt_nanovdb_index_bounds(ptr, ptr, ptr)
 declare void @pbrt_nanovdb_extrema(ptr, ptr, ptr)
 declare %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr, %struct.Vec3f)
+declare float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr, ptr, ptr, i64, <4 x float>)
 declare void @pbrt_nanovdb_accessor_init(ptr, ptr)
 declare float @pbrt_nanovdb_accessor_get(ptr, i32, i32, i32)
 declare float @pbrt_nanovdb_get_value(ptr, i32, i32, i32)
@@ -1028,6 +1030,17 @@ chk_bounds:
   call void @ie_check(i1 %kwti0)
   call void @ie_check(i1 %kwti1)
   call void @ie_check(i1 %kwti2)
+  ; A vector uses the same inverse scale, but omits the translation.
+  %iv = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr %grid, %struct.Vec3f %wp)
+  %ivx = extractvalue %struct.Vec3f %iv, 0
+  %ivy = extractvalue %struct.Vec3f %iv, 1
+  %ivz = extractvalue %struct.Vec3f %iv, 2
+  %iv0 = fcmp oeq float %ivx, 3.0
+  %iv1 = fcmp oeq float %ivy, 1.0
+  %iv2 = fcmp oeq float %ivz, 3.0
+  call void @ie_check(i1 %iv0)
+  call void @ie_check(i1 %iv1)
+  call void @ie_check(i1 %iv2)
   call void @nvdb_tracking_checks(ptr %grid, ptr %acc)
 
   ; Probe both cached leaf and tile-edge interpolation. Rounding each
@@ -1042,6 +1055,19 @@ chk_bounds:
   %want_edge = fptrunc double f0x4011607B34E3FEB2 to float
   %same_edge = fcmp oeq float %val_edge, %want_edge
   call void @ie_check(i1 %same_edge)
+
+  ; Packed coordinates use xyz only. Revisit both stencils through the
+  ; prevalidated path after the accessor has crossed the tile boundary.
+  %stencil_buf = load ptr, ptr %grid, align 8
+  %stencil_size_p = getelementptr %struct.PbrtNanoVDBGrid, ptr %grid, i64 0, i32 1
+  %stencil_size = load i64, ptr %stencil_size_p, align 8
+  %packed_leaf = call float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr %acc, ptr %grid, ptr %stencil_buf, i64 %stencil_size, <4 x float> <float f0x3FD013D5, float f0x402FC78B, float f0x407998C2, float -37.0>)
+  %packed_edge = call float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr %acc, ptr %grid, ptr %stencil_buf, i64 %stencil_size, <4 x float> <float f0x40EC10B0, float f0x4000507B, float f0x4048A57D, float 19.0>)
+  %leaf_match = fcmp oeq float %packed_leaf, %want_leaf
+  %edge_match = fcmp oeq float %packed_edge, %want_edge
+  call void @ie_check(i1 %leaf_match)
+  call void @ie_check(i1 %edge_match)
+
   ; The synthetic leaf has no active voxels, but stores nonzero values.
   %stored_max = call float @pbrt_nanovdb_max_nonnegative_in_index_box(ptr %grid, ptr %acc, i32 0, i32 0, i32 0, i32 7, i32 7, i32 7)
   %max_expected = call float @nvdb_test_leaf_val(i32 7, i32 7, i32 7)

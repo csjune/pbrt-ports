@@ -12,6 +12,8 @@ declare i32 @pbrt_mipmap_init_ex(ptr, ptr, i32, i32, float, float, i1)
 declare void @pbrt_mipmap_free(ptr)
 declare float @pbrt_mipmap_lookup_scalar(ptr, float, float, float, float, float, float)
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr, float, float, float, float, float, float)
+declare %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr, float, float, float, float, float, float)
+declare void @pbrt_set_disable_image_textures(i32)
 declare float @pbrt_texture_gamma(ptr)
 declare float @pbrt_texture_channel(ptr, i32, i32, i32, i32)
 declare i32 @pbrt_texture_decode(ptr, i64, ptr, i32, ptr, ptr)
@@ -69,7 +71,21 @@ sample:
   %srgb = fcmp oeq float %red, f0x3F25755A
   %edge = fcmp oeq float %last, f0x3EA28E0E
   %both = and i1 %alpha, %srgb
-  %ewa = and i1 %both, %edge
+  %configured = and i1 %both, %edge
+  ; Explicit EWA overrides the nearest filter on the same image.
+  %point_map = call i32 @pbrt_mipmap_init_ex(ptr %mm, ptr @rgba, i32 0, i32 0, float 8.0, float 0.0, i1 false)
+  %point_ready = icmp ne i32 %point_map, 0
+  br i1 %point_ready, label %explicit, label %fail
+explicit:
+  %nearest = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm, float 0.3125, float 0.75, float 0.5, float 0.125, float 0.03125, float 0.0625)
+  %forced = call %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr %mm, float 0.3125, float 0.75, float 0.5, float 0.125, float 0.03125, float 0.0625)
+  %point_r = extractvalue %struct.Vec3f %nearest, 0
+  %ewa_r = extractvalue %struct.Vec3f %forced, 0
+  call void @pbrt_mipmap_free(ptr %mm)
+  %diff = fcmp one float %point_r, %red
+  %same = fcmp oeq float %ewa_r, %red
+  %filtered = and i1 %diff, %same
+  %ewa = and i1 %configured, %filtered
   %power = call float @pbrt_texture_gamma(ptr @gamma_name)
   %second = call i32 @pbrt_mipmap_init_ex(ptr %mm, ptr @rgba, i32 1, i32 0, float 8.0, float %power, i1 false)
   %made = icmp ne i32 %second, 0
@@ -176,6 +192,32 @@ fail:
   ret i1 false
 }
 
+@disabled_label = private unnamed_addr constant [24 x i8] c"texture/disabled_images\00"
+
+; Disabling image textures retains just the average level of this 2x2 ramp.
+define internal i1 @check_disabled_images() nounwind {
+entry:
+  %mm = alloca %struct.LmlMIPMap, align 8
+  call void @pbrt_set_disable_image_textures(i32 1)
+  %built = call i32 @pbrt_mipmap_init_ex(ptr %mm, ptr @ramp_image, i32 1, i32 0, float 8.0, float 0.0, i1 false)
+  call void @pbrt_set_disable_image_textures(i32 0)
+  %ok = icmp ne i32 %built, 0
+  br i1 %ok, label %lookup, label %fail
+lookup:
+  %levels = load i32, ptr %mm, align 8
+  %single = icmp eq i32 %levels, 1
+  %left = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.25, float 0.25, float 0.0, float 0.0, float 0.0, float 0.0)
+  %right = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.75, float 0.75, float 0.0, float 0.0, float 0.0, float 0.0)
+  call void @pbrt_mipmap_free(ptr %mm)
+  %a = fcmp oeq float %left, 0.5
+  %b = fcmp oeq float %right, 0.5
+  %both = and i1 %a, %b
+  %valid = and i1 %single, %both
+  ret i1 %valid
+fail:
+  ret i1 false
+}
+
 define dso_local void @test_texture() nounwind {
 entry:
   %quarter = call float @pbrt_encode_srgb(float 0.25)
@@ -199,6 +241,9 @@ entry:
   %tga = call i1 @check_tga()
   %t = zext i1 %tga to i32
   call void @lml_test_record(ptr @tga_label, i32 %t)
+  %collapsed = call i1 @check_disabled_images()
+  %mean_ok = zext i1 %collapsed to i32
+  call void @lml_test_record(ptr @disabled_label, i32 %mean_ok)
   %filtered = call i1 @check_disabled_filter_mode()
   %good = zext i1 %filtered to i32
   call void @lml_test_record(ptr @filter_label, i32 %good)

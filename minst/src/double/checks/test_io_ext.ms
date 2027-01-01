@@ -564,6 +564,9 @@ fn t_nanovdb() {
             ie_check(kwti0)
             ie_check(kwti1)
             ie_check(kwti2)
+            // A vector uses the inverse scale without the translation.
+            let iv = nanovdb.nanovdb_world_to_index_vector(grid, wp)
+            ie_check(iv.x == 3.0 && iv.y == 1.0 && iv.z == 3.0)
             nvdb_tracking_checks(grid, acc)
             // Non-fused Z-Y-X interpolation in the leaf and across a tile edge.
             let pt_leaf: rec.Vec3f = linalg_shims.vec3_make(1.6256052255630493, 2.746554136276245, 3.8999485969543457)
@@ -572,6 +575,14 @@ fn t_nanovdb() {
             let pt_edge: rec.Vec3f = linalg_shims.vec3_make(7.377037048339844, 2.0049121379852295, 3.1351006031036377)
             let val_edge: f64 = nanovdb.nanovdb_sample_trilinear_index_with_accessor(acc, pt_edge)
             ie_check(val_edge == 4.344219995895104)
+            // Packed coordinates use xyz only. Revisit both stencils after
+            // the accessor has crossed the tile boundary.
+            let stencil_buf = mem.load_usize(grid + layout.PBRT_NANO_VDB_GRID_BUFFER)
+            let stencil_size = mem.load_i64(grid + layout.PBRT_NANO_VDB_GRID_DATA_SIZE)
+            let packed_leaf = rec.F64x4 { x: pt_leaf.x, y: pt_leaf.y, z: pt_leaf.z, w: -37.0 }
+            let packed_edge = rec.F64x4 { x: pt_edge.x, y: pt_edge.y, z: pt_edge.z, w: 19.0 }
+            ie_check(nanovdb.nanovdb_sample_trilinear_prevalidated_f32x4(acc, grid, stencil_buf, stencil_size, packed_leaf) == val_leaf)
+            ie_check(nanovdb.nanovdb_sample_trilinear_prevalidated_f32x4(acc, grid, stencil_buf, stencil_size, packed_edge) == val_edge)
             // Stored values count even when the leaf has no active voxels.
             ie_check(nanovdb.nanovdb_max_nonnegative_in_index_box(grid, acc, 0, 0, 0, 7, 7, 7) == nvdb_test_leaf_val(7, 7, 7))
             let vc: rec.Vec3f = linalg_shims.vec3_make(5.0, 6.0, 1.0)

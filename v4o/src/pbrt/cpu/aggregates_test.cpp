@@ -1044,15 +1044,37 @@ TEST(BVHAggregate, SharedEdgeSplitOrder) {
     for (Shape s : triangles) storage.emplace_back(s, nullptr);
     std::vector<Primitive> prims;
     for (auto &p : storage) prims.push_back(&p);
-    BVHAggregate bvh({prims[0], prims[1], prims[2], prims[3]}, 1,
-                     BVHAggregate::SplitMethod::EqualCounts);
-    KdTreeAggregate kd(prims);
-    for (Primitive tree : {Primitive(&bvh), Primitive(&kd)}) {
-        for (Float x : {-.25f, 0.f, .25f}) {
-            auto hit = tree.Intersect(Ray({x, 0, 0}, {0, 0, 1}), Infinity);
-            ASSERT_TRUE(hit.has_value());
-            EXPECT_EQ(4, hit->tHit);
-            EXPECT_EQ(x < 0 ? 2 : 1, hit->intr.faceIndex);
-        }
+    // Both faces intersect the diagonal at t = 4. Equal centroids and
+    // equal start edges have no prescribed order in nth_element and sort.
+    // Exchanging just these faces leaves all split keys unchanged, so the
+    // selected input slot must stay the same and its face ID must change.
+    int bvhFace = 0, kdFace = 0;
+    for (bool reverse : {false, true}) {
+        if (reverse)
+            std::swap(prims[0], prims[1]);
+        BVHAggregate bvh({prims[0], prims[1], prims[2], prims[3]}, 1,
+                         BVHAggregate::SplitMethod::EqualCounts);
+        KdTreeAggregate kd(prims);
+        auto check = [&](Primitive tree, int &diagonal) {
+            for (Float x : {-.25f, 0.f, .25f}) {
+                Ray ray({x, 0, 0}, {0, 0, 1});
+                EXPECT_FALSE(tree.IntersectP(ray, NextFloatDown(Float(4))));
+                EXPECT_TRUE(tree.IntersectP(ray, 4));
+                auto hit = tree.Intersect(ray, Infinity);
+                ASSERT_TRUE(hit.has_value());
+                EXPECT_EQ(4, hit->tHit);
+                int face = hit->intr.faceIndex;
+                if (x != 0)
+                    EXPECT_EQ(x < 0 ? 2 : 1, face);
+                else if (reverse)
+                    EXPECT_EQ(3 - diagonal, face);
+                else {
+                    ASSERT_TRUE(face == 1 || face == 2);
+                    diagonal = face;
+                }
+            }
+        };
+        check(&bvh, bvhFace);
+        check(&kd, kdFace);
     }
 }

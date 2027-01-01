@@ -7961,3 +7961,48 @@ test "MLT quick mode scales mutations once independently of ZSobol" {
         try t.expectEqual(if (opts.quick) @as(i32, 20) else 320, scene.integrator.mlt_bootstrap);
     }
 }
+
+test "portal without an image or L uses the active color space illuminant" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+        \\WorldBegin
+        \\ColorSpace "srgb"
+        \\LightSource "infinite" "point3 portal" [-1 -1 2 1 -1 2 1 1 2 -1 1 2]
+        \\LightSource "infinite" "point3 portal" [-1 -1 2 1 -1 2 1 1 2 -1 1 2] "spectrum L" "stdillum-D65"
+        \\ColorSpace "aces2065-1"
+        \\LightSource "infinite" "point3 portal" [-1 -1 2 1 -1 2 1 1 2 -1 1 2]
+        \\LightSource "infinite" "point3 portal" [-1 -1 2 1 -1 2 1 1 2 -1 1 2] "spectrum L" "illum-acesD60"
+    ;
+    var scene = try loadSceneString(t.allocator, src, "portal.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expectEqual(4, scene.lights.len);
+    try t.expectEqual(4, scene.infinite_lights.len);
+    const swl = SampledWavelengths{ .lambda = .{ 450, 520, 610, 700 }, .pdf = spec.specSplat(1) };
+    const ray = Ray.init(Vec3.init(0, 0, 4), Vec3.init(0, 0, -1), 0, -1);
+    for (scene.lights, 0..) |*l, i| {
+        try t.expect(l.* == .portal_image_infinite);
+        const portal = &l.portal_image_infinite;
+        try t.expect(portal.scale > 0);
+        try t.expectEqual(1, portal.image.width);
+        try t.expectEqual(1, portal.image.height);
+        try t.expectEqual(3, portal.image.n_channels);
+        const rgb = portal.image.pixels_f32 orelse return error.TestUnexpectedResult;
+        if (i < 2) {
+            for (rgb[0..3]) |v| try t.expectApproxEqAbs(@as(f32, 1), v, 1e-5);
+        } else {
+            try t.expect(rgb[0] > 1 and rgb[2] < 1);
+        }
+        if (i % 2 == 1) {
+            const implicit = &scene.lights[i - 1].portal_image_infinite;
+            try t.expectEqual(portal.scale, implicit.scale);
+            try t.expectEqualSlices(f32, rgb[0..3], implicit.image.pixels_f32.?[0..3]);
+            const le = implicit.le(ray, &swl);
+            const expected = portal.le(ray, &swl);
+            inline for (0..4) |ch| {
+                try t.expect(le[ch] > 0);
+                try t.expectEqual(expected[ch], le[ch]);
+            }
+        }
+    }
+}

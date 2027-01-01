@@ -2598,6 +2598,52 @@ static void test_mlt_quick_mutation_count(void) {
     }
 }
 
+static void test_portal_default_illuminant(void) {
+    static const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n"
+        "WorldBegin\n"
+        "ColorSpace \"srgb\"\n"
+        "LightSource \"infinite\" \"point3 portal\" [-1 -1 2 1 -1 2 1 1 2 -1 1 2]\n"
+        "LightSource \"infinite\" \"point3 portal\" [-1 -1 2 1 -1 2 1 1 2 -1 1 2] \"spectrum L\" \"stdillum-D65\"\n"
+        "ColorSpace \"aces2065-1\"\n"
+        "LightSource \"infinite\" \"point3 portal\" [-1 -1 2 1 -1 2 1 1 2 -1 1 2]\n"
+        "LightSource \"infinite\" \"point3 portal\" [-1 -1 2 1 -1 2 1 1 2 -1 1 2] \"spectrum L\" \"illum-acesD60\"\n";
+
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "portal.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok && !err.has_error && scene.n_lights == 4 && scene.n_infinite_lights == 4);
+    if (ok && scene.n_lights == 4) {
+        const SampledWavelengths swl = { .lambda = {450, 520, 610, 700}, .pdf = {1, 1, 1, 1} };
+        const Ray ray = { vec3(0, 0, 4), vec3(0, 0, -1), 0, -1 };
+        for (int i = 0; i < 4; i += 2) {
+            const PbrtLight *l = &scene.lights[i], *ref = &scene.lights[i + 1];
+            bool valid = true;
+            for (int j = i; j <= i + 1; ++j) {
+                const PbrtLight *p = &scene.lights[j];
+                valid &= p->kind == PBRT_LIGHT_PORTAL_IMAGE_INFINITE && p->image.width == 1 &&
+                         p->image.height == 1 && p->image.n_channels == 3 && p->image.pixels_f32;
+            }
+            EXPECT_TRUE(valid);
+            if (!valid) continue;
+            EXPECT_TRUE(l->scale > 0 && l->scale == ref->scale);
+            const f32 *rgb = l->image.pixels_f32;
+            for (int ch = 0; ch < 3; ++ch) EXPECT_TRUE(rgb[ch] == ref->image.pixels_f32[ch]);
+            if (i == 0) {
+                for (int ch = 0; ch < 3; ++ch) EXPECT_NEAR_F32(rgb[ch], 1, 1e-5f);
+            } else {
+                EXPECT_TRUE(rgb[0] > 1 && rgb[2] < 1);
+            }
+            SampledSpectrum le = pbrt_light_le(l, ray, &swl);
+            SampledSpectrum expected = pbrt_light_le(ref, ray, &swl);
+            for (int ch = 0; ch < 4; ++ch) EXPECT_TRUE(le[ch] > 0 && le[ch] == expected[ch]);
+        }
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
@@ -2605,6 +2651,7 @@ int c_main(int argc, char **argv) {
     c_printf("=== P4-B C23 Scene Builder, Asset Loader & Real-Scene Test Suite ===\n");
 
     if (!filter || c_streq(filter, "synth")) {
+        TEST_RUN(portal_default_illuminant);
         TEST_RUN(zsobol_integer_sample_count);
         TEST_RUN(sampler_quick_override_order);
         TEST_RUN(mlt_quick_mutation_count);

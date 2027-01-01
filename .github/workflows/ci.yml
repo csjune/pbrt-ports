@@ -557,8 +557,10 @@ jobs:
       - name: Check CPU math sources, tables and linked renderers
         run: |
           set -euo pipefail
-          # A cached reference contains the executables but no sources.
+          # Cached executables still need the CPU math sources and the PIZ
+          # and DWAA fixtures in the pinned OpenEXR submodule.
           git submodule update --init --depth 1 v4
+          git -C v4 submodule update --init --depth 1 -- src/ext/openexr
           python3 tools/check_cpu_math.py --binary _build-v4/pbrt --binary v4o/build/pbrt
 
       - name: Verify both RGB fitters and the four generated v4 tables

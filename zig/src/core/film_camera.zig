@@ -5586,9 +5586,11 @@ test "Realistic minimum footprint needs a complete aperture probe" {
             try t.expect(cam.generateRayDifferential(sample, null, &rd) > 0 and !rd.has_diffs);
             try t.expect(d.dpdx.len() == 0 and d.dpdy.len() == 0);
         } else {
-            try t.expect(complete > 0 and partial > 0);
-            try t.expect(std.math.isFinite(d.dpdx.len()) and d.dpdx.len() > 0);
-            try t.expect(std.math.isFinite(d.dpdy.len()) and d.dpdy.len() > 0);
+            try t.expectEqual(15, complete);
+            try t.expectEqual(1, partial);
+            try t.expectApproxEqAbs(@as(Float, 0.059255), d.dpdx.x, 4e-6);
+            try t.expectApproxEqAbs(@as(Float, -0.059237), d.dpdy.y, 4e-6);
+            try t.expect(std.math.isFinite(d.dpdx.len()) and std.math.isFinite(d.dpdy.len()));
         }
     }
 }

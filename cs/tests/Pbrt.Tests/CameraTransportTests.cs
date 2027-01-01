@@ -347,9 +347,12 @@ public class CameraTransportTests
         }
         else
         {
-            Assert.True(complete > 0 && partial > 0);
-            Assert.True(Float.IsFinite(Length(dx)) && Length(dx) > 0);
-            Assert.True(Float.IsFinite(Length(dy)) && Length(dy) > 0);
+            // The one incomplete probe has a smaller x value than any of the 15 pairs.
+            Assert.Equal(15, complete);
+            Assert.Equal(1, partial);
+            Assert.InRange(FMath.Abs(dx.x - .059255f), 0, 4e-6f);
+            Assert.InRange(FMath.Abs(dy.y + .059237f), 0, 4e-6f);
+            Assert.True(Float.IsFinite(Length(dx)) && Float.IsFinite(Length(dy)));
         }
     }
 

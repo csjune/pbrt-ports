@@ -2081,9 +2081,11 @@ static void test_minimum_aperture_differentials(void) {
                 EXPECT_TRUE(pbrt_camera_generate_ray_diff(&cam, sample, &swl, &rd) > 0 && !rd.has_diffs);
                 EXPECT_TRUE(v3_len_sq(dx) == 0 && v3_len_sq(dy) == 0);
             } else {
-                EXPECT_TRUE(complete > 0 && partial > 0);
-                EXPECT_TRUE(cf_isfinite(v3_len(dx)) && v3_len(dx) > 0);
-                EXPECT_TRUE(cf_isfinite(v3_len(dy)) && v3_len(dy) > 0);
+                EXPECT_EQ_I64(complete, 15);
+                EXPECT_EQ_I64(partial, 1);
+                EXPECT_NEAR_F64(dx.x, .059255, 4e-6);
+                EXPECT_NEAR_F64(dy.y, -.059237, 4e-6);
+                EXPECT_TRUE(cf_isfinite(v3_len(dx)) && cf_isfinite(v3_len(dy)));
             }
             pbrt_camera_destroy(&cam);
         }

@@ -1,0 +1,1466 @@
+; SPDX-License-Identifier: Apache-2.0
+
+%struct.Vec2f = type { float, float }
+%struct.Vec3f = type { float, float, float }
+%struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
+%struct.SquareMatrix4 = type { [4 x <4 x float>] }
+%struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
+%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
+%struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
+%struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
+%struct.PbrtFilm = type {
+  i32, i32, i32, i32, i32, i32,
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
+}
+%struct.PbrtCamera = type {
+  { i32, i32, ptr }, %struct.Transform, float, float,
+  float, float, float, float,
+  float, float, float, float,
+  i32, i32, i32, %struct.Vec3f
+}
+%struct.PowerAlias = type { ptr, ptr, ptr, double }
+%struct.PbrtLightSampler = type {
+  i32, i32, ptr, %struct.PowerAlias,
+  ptr, i32, ptr, i32, ptr, ptr, ptr
+}
+%struct.PbrtScene = type {
+  %struct.PbrtCamera, %struct.PbrtFilm,
+  i32, i32, i32, i32, i32, ptr, ptr,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  %struct.PbrtBVH, %struct.PbrtLightSampler,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  i32, i32, i32, float,
+  ptr, i32, i32,
+  ptr, i32, i32, ptr,
+  i32, float,
+  i32, i32, i32, i32, i32, i32
+}
+%struct.PbrtLight = type {
+  i32, %struct.Transform, %struct.Vec3f, float,
+  %struct.Vec3f, %struct.Vec3f, float, float,
+  i32, i32, i32, ptr, ptr, ptr, %struct.Vec3f, float,
+  [4 x float], i32, ptr
+}
+%struct.PbrtTriMeshData = type { i32, i32, ptr, ptr, ptr, ptr }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
+%struct.SurfaceInteraction = type {
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f, ; shading dndu, dndv
+  %struct.Vec3f, %struct.Vec3f  ; shading dpdu, dpdv (5,6 stay geometric)
+}
+%struct.PbrtInstance = type { ptr, %struct.Transform, i32, ptr }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
+%struct.SquareMatrix3 = type { [9 x float] }
+%struct.RGBColorSpace = type {
+  %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f,
+  %struct.SquareMatrix3, %struct.SquareMatrix3,
+  ptr, ptr
+}
+%struct.BSDFSample = type { <4 x float>, %struct.Vec3f, float, i32, float }
+%struct.PbrtMaterial = type {
+  i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float, float, float, float, i32,
+  [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32, ptr
+}
+%struct.PbrtPtex = type { ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
+%struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
+%struct.PbrtMedium = type {
+  i32, %struct.Transform, %struct.Bounds3f,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float, float, float, float,
+  i32, i32, i32,
+  ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+  i32, float, float, float, [3 x ptr], ptr, ptr
+}
+
+declare void @lml_test_record(ptr, i32)
+declare void @pbrt_colorspace_init_builtins()
+declare ptr @lml_alloc_zero(i64)
+declare void @lml_free(ptr)
+declare float @llvm.fabs.f32(float)
+declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
+declare void @pbrt_light_preprocess(ptr, ptr, %struct.Bounds3f)
+declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
+declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
+declare void @pbrt_light_sampler_free(ptr)
+declare i1 @pbrt_simplevol_supported_lights(ptr)
+declare i32 @pbrt_medium_event_mode(float, float, float, float)
+declare i32 @pbrt_fast_owen_scramble(i32, i32)
+declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_eval_spectrum_pairs_clamped(ptr, i32, float)
+declare float @pbrt_densely_sampled_eval(ptr, float)
+declare <4 x float> @pbrt_densely_sampled_eval4(ptr, <4 x float>)
+declare <4 x float> @pbrt_rgb_albedo_bake(%struct.Vec3f)
+declare <4 x float> @pbrt_rgb_poly4_eval(<4 x float>, <4 x float>)
+declare <4 x float> @pbrt_rgb_poly4_illum_eval(<4 x float>, <4 x float>)
+declare ptr @pbrt_colorspace_for_image(i32)
+
+declare i32 @pbrt_dielectric_is_smooth(ptr)
+declare <4 x float> @pbrt_bsdf_f_and_pdf_diff(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, ptr)
+declare <4 x float> @pbrt_bsdf_f_and_pdf_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, ptr)
+declare <4 x float> @pbrt_bsdf_f_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
+declare float @pbrt_bsdf_pdf_diff(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare float @pbrt_bsdf_pdf_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare %struct.BSDFSample @pbrt_bsdf_sample_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
+declare <4 x float> @pbrt_bsdf_f_mode(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
+declare %struct.BSDFSample @pbrt_bsdf_sample_mode(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
+
+declare i32 @pbrt_bvh_build(ptr, ptr, i32)
+declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
+declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare void @pbrt_bvh_free(ptr)
+declare void @pbrt_xform_scale(float, float, float, ptr)
+declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
+declare void @pbrt_xform_mul(ptr, ptr, ptr)
+declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
+
+declare i32 @lml_fs_remove(ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare i32 @pbrt_image_init(ptr, i32, i32, i32, i32, i32)
+declare void @pbrt_image_free(ptr)
+declare void @pbrt_image_set_channel(ptr, i32, i32, i32, float)
+declare float @pbrt_image_bilerp(ptr, float, float, i32, i32)
+declare float @pbrt_image_bilerp_channel(ptr, float, float, i32, i32)
+declare %struct.Vec3f @pbrt_image_bilerp_rgb(ptr, float, float, i32)
+declare i32 @pbrt_image_has_nonfinite(ptr)
+declare float @pbrt_aces_filmic_fit(float)
+declare void @pbrt_exr_dwa_idct8x8_inplace(ptr, i32)
+declare i32 @pbrt_ply_read_buf(ptr, i64, ptr)
+declare i32 @pbrt_ply_read_file(ptr, ptr)
+declare i32 @pbrt_ply_write_file(ptr, ptr)
+declare void @pbrt_ply_free(ptr)
+
+declare i32 @pbrt_measured_bsdf_load(ptr)
+declare <4 x float> @pbrt_measured_bsdf_f(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare float @pbrt_measured_bsdf_pdf(ptr, %struct.Vec3f, %struct.Vec3f)
+declare %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>)
+declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
+
+declare void @pbrt_mat3_identity(ptr)
+declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
+declare void @pbrt_xform_perspective_fov_deg(float, float, float, ptr)
+declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
+declare void @pbrt_cpu_sincosf(float, ptr, ptr)
+declare { float, float } @pbrt_cpu_sincos_pairf(float)
+declare float @pbrt_cpu_safe_asinf(float)
+declare float @pbrt_cpu_safe_acosf(float)
+declare float @pbrt_cpu_cbrtf(float)
+declare float @pbrt_cpu_erfinvf(float)
+declare <4 x float> @pbrt_cpu_log4f(<4 x float>)
+declare <4 x float> @pbrt_cpu_exp4f(<4 x float>)
+
+declare i32 @pbrt_ptex_open(ptr, ptr)
+declare void @pbrt_ptex_free(ptr)
+declare i32 @pbrt_ptex_num_faces(ptr)
+declare i32 @pbrt_ptex_num_channels(ptr)
+declare i32 @pbrt_ptex_face_is_constant(ptr, i32)
+declare float @pbrt_ptex_eval_scalar(ptr, i32, float, float, float, float, float, float)
+declare %struct.Vec3f @pbrt_proc_tex_eval_rgb_face(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, i32)
+declare float @pbrt_proc_tex_eval_float_face(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, i32)
+declare %struct.Vec3f @pbrt_eval_texture_rgb(ptr, i32, %struct.Vec3f, %struct.Vec2f)
+declare %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr, i32, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f)
+
+declare i32 @test_write_scene(ptr, ptr)
+declare void @pbrt_scene_init(ptr)
+declare void @pbrt_scene_free(ptr)
+declare i32 @pbrt_render_space_for_name(ptr)
+declare i32 @pbrt_parse_scene_file(ptr, ptr)
+declare i32 @pbrt_parse_scene_in_space(ptr, ptr, i32)
+declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
+
+; At 8:1 spacing the first 30 splits peel off one point at a time.
+; The balanced fallback divides the last 16 points at depths 30..33.
+; Check every CDF midpoint, including right turns above bit 31.
+define internal i1 @deep_light_tree() nounwind {
+entry:
+  %ls = alloca %struct.PbrtLightSampler, align 16
+  %mass = alloca float, align 4
+  %end = getelementptr %struct.PbrtLight, ptr null, i64 46
+  %size = ptrtoint ptr %end to i64
+  %points = call ptr @lml_alloc_zero(i64 %size)
+  %allocated = icmp ne ptr %points, null
+  br i1 %allocated, label %fill, label %failed
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %fill ]
+  %x = phi float [ f0x17000000, %entry ], [ %larger, %fill ] ; 2^-81
+  %rgb = getelementptr %struct.PbrtLight, ptr %points, i32 %i, i32 2
+  %scale = getelementptr %struct.PbrtLight, ptr %points, i32 %i, i32 3
+  %pos = getelementptr %struct.PbrtLight, ptr %points, i32 %i, i32 4
+  %one = insertvalue %struct.Vec3f zeroinitializer, float %x, 0
+  %xy = insertvalue %struct.Vec3f %one, float %x, 1
+  %next = add nuw nsw i32 %i, 1
+  %power = uitofp i32 %next to float
+  store %struct.Vec3f { float 1.0, float 1.0, float 1.0 }, ptr %rgb, align 4
+  store float %power, ptr %scale, align 4
+  store %struct.Vec3f %xy, ptr %pos, align 4
+  %light = getelementptr %struct.PbrtLight, ptr %points, i32 %i
+  call void @pbrt_light_preprocess(ptr %light, ptr null, %struct.Bounds3f { %struct.Vec3f zeroinitializer, %struct.Vec3f { float 18014398509481984.0, float 18014398509481984.0, float 0.0 } })
+  %larger = fmul float %x, 8.0
+  %more = icmp ult i32 %next, 46
+  br i1 %more, label %fill, label %build
+build:
+  call void @pbrt_light_sampler_init(ptr %ls, i32 2, ptr %points, i32 46, ptr null)
+  %tp = getelementptr %struct.PbrtLightSampler, ptr %ls, i32 0, i32 8
+  %dp = getelementptr %struct.PbrtLightSampler, ptr %ls, i32 0, i32 9
+  %trails = load ptr, ptr %tp, align 8
+  %depths = load ptr, ptr %dp, align 8
+  %t = icmp ne ptr %trails, null
+  %d = icmp ne ptr %depths, null
+  %ready = and i1 %t, %d
+  %q = insertvalue %struct.Vec3f zeroinitializer, float 18014398509481984.0, 2
+  br i1 %ready, label %sample, label %free
+sample:
+  %j = phi i32 [ 0, %build ], [ %after, %advance ]
+  %sum = phi float [ 0.0, %build ], [ %cdf, %advance ]
+  %seen = phi i1 [ false, %build ], [ %high, %advance ]
+  %pmf = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %q, %struct.Vec3f zeroinitializer, i32 %j)
+  %half = fmul float %pmf, 0.5
+  %mid = fadd float %sum, %half
+  %selected = call i32 @pbrt_light_sampler_sample(ptr %ls, %struct.Vec3f %q, %struct.Vec3f zeroinitializer, float %mid, ptr %mass)
+  %actual = load float, ptr %mass, align 4
+  %id = icmp eq i32 %selected, %j
+  %nonzero = fcmp ogt float %pmf, 0.0
+  %same = fcmp oeq float %actual, %pmf
+  %supported = and i1 %nonzero, %same
+  %valid = and i1 %id, %supported
+  br i1 %valid, label %advance, label %free
+advance:
+  %a = getelementptr i64, ptr %trails, i32 %j
+  %b = getelementptr i32, ptr %depths, i32 %j
+  %trail = load i64, ptr %a, align 8
+  %depth = load i32, ptr %b, align 4
+  %bit = and i64 %trail, 8589934592
+  %right = icmp ne i64 %bit, 0
+  %deep = icmp sge i32 %depth, 34
+  %used = and i1 %deep, %right
+  %high = or i1 %seen, %used
+  %cdf = fadd float %sum, %pmf
+  %after = add nuw nsw i32 %j, 1
+  %last = icmp eq i32 %after, 46
+  br i1 %last, label %finish, label %sample
+finish:
+  %diff = fsub float %cdf, 1.0
+  %err = call float @llvm.fabs.f32(float %diff)
+  %close = fcmp olt float %err, f0x3727C5AC
+  %pass = and i1 %close, %high
+  br label %free
+free:
+  %result = phi i1 [ false, %build ], [ false, %sample ], [ %pass, %finish ]
+  call void @pbrt_light_sampler_free(ptr %ls)
+  call void @lml_free(ptr %points)
+  ret i1 %result
+failed:
+  ret i1 false
+}
+
+; Area and infinite lights are valid in SimpleVolPath. A constant
+; zero-alpha area source (bit 1) is a delta light on either side.
+define internal i1 @delta_lights() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %light = alloca %struct.PbrtLight, align 32
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 32
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 18
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 19
+  store ptr %light, ptr %lp, align 8
+  store i32 1, ptr %np, align 4
+  br label %kind
+kind:
+  %k = phi i32 [ 0, %entry ], [ %next, %step ]
+  store i32 %k, ptr %light, align 4
+  %valid = call i1 @pbrt_simplevol_supported_lights(ptr %sc)
+  %shifted = sub i32 %k, 3
+  %basic = icmp ult i32 %shifted, 3
+  %portal = icmp eq i32 %k, 8
+  %allowed = or i1 %basic, %portal
+  %same = icmp eq i1 %valid, %allowed
+  br i1 %same, label %step, label %failed
+step:
+  %next = add nuw nsw i32 %k, 1
+  %more = icmp ult i32 %next, 9
+  br i1 %more, label %kind, label %area
+area:
+  store i32 3, ptr %light, align 4
+  %flags = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 9
+  store i32 1, ptr %flags, align 4
+  %two = call i1 @pbrt_simplevol_supported_lights(ptr %sc)
+  store i32 2, ptr %flags, align 4
+  %one_zero = call i1 @pbrt_simplevol_supported_lights(ptr %sc)
+  store i32 3, ptr %flags, align 4
+  %two_zero = call i1 @pbrt_simplevol_supported_lights(ptr %sc)
+  %any = or i1 %one_zero, %two_zero
+  %neither = xor i1 %any, true
+  %ok = and i1 %two, %neither
+  ret i1 %ok
+failed:
+  ret i1 false
+}
+
+define internal i1 @delta_intervals() nounwind {
+entry:
+  %v0 = call i32 @pbrt_medium_event_mode(float 0.25, float 0.5, float 1.0, float 0.0)
+  %c0 = icmp eq i32 %v0, 0
+  %v1 = call i32 @pbrt_medium_event_mode(float 0.25, float 0.5, float 1.0, float 0.25)
+  %c1 = icmp eq i32 %v1, 1
+  %v2 = call i32 @pbrt_medium_event_mode(float 0.25, float 0.5, float 1.0, float 0.75)
+  %c2 = icmp eq i32 %v2, 2
+  %v3 = call i32 @pbrt_medium_event_mode(float 0.0, float 0.0, float 1.0, float 0.0)
+  %c3 = icmp eq i32 %v3, 2
+  %v4 = call i32 @pbrt_medium_event_mode(float 0.5, float 0.75, float 1.0, float f0x3ECCCCCD)
+  %c4 = icmp eq i32 %v4, 1
+  %v5 = call i32 @pbrt_medium_event_mode(float 0.5, float 0.5, float 1.0, float 1.0)
+  %c5 = icmp eq i32 %v5, 1
+  %ok1 = and i1 %c0, %c1
+  %ok2 = and i1 %ok1, %c2
+  %ok3 = and i1 %ok2, %c3
+  %ok4 = and i1 %ok3, %c4
+  %ok5 = and i1 %ok4, %c5
+  ret i1 %ok5
+}
+
+define internal i1 @absolute_dot() nounwind {
+entry:
+  %v0 = call float @pbrt_vec3_abs_dot(%struct.Vec3f { float 1.0, float -2.0, float 3.0 }, %struct.Vec3f { float -4.0, float 1.0, float 1.0 })
+  %c0 = fcmp oeq float %v0, 3.0
+  %v1 = call float @pbrt_vec3_abs_dot(%struct.Vec3f { float -4.0, float 1.0, float 1.0 }, %struct.Vec3f { float 1.0, float -2.0, float 3.0 })
+  %c1 = fcmp oeq float %v1, 3.0
+  %v2 = call float @pbrt_vec3_abs_dot(%struct.Vec3f { float 1.0, float -2.0, float 3.0 }, %struct.Vec3f { float 1.0, float -2.0, float 3.0 })
+  %c2 = fcmp oeq float %v2, 14.0
+  %ok1 = and i1 %c0, %c1
+  %ok2 = and i1 %ok1, %c2
+  ret i1 %ok2
+}
+
+; Exact 32-bit permutations from v4's FastOwenScrambler.
+define internal i1 @fast_owen() nounwind {
+entry:
+  %v0 = call i32 @pbrt_fast_owen_scramble(i32 0, i32 17)
+  %c0 = icmp eq i32 %v0, -651002447
+  %v1 = call i32 @pbrt_fast_owen_scramble(i32 -1431655766, i32 305419896)
+  %c1 = icmp eq i32 %v1, -1203589609
+  %v2 = call i32 @pbrt_fast_owen_scramble(i32 -559038737, i32 -19088744)
+  %c2 = icmp eq i32 %v2, -1003703702
+  %v3 = call i32 @pbrt_fast_owen_scramble(i32 305419896, i32 0)
+  %c3 = icmp eq i32 %v3, 362466969
+  %v4 = call i32 @pbrt_fast_owen_scramble(i32 -1, i32 -1)
+  %c4 = icmp eq i32 %v4, 348117882
+  %ok1 = and i1 %c0, %c1
+  %ok2 = and i1 %ok1, %c2
+  %ok3 = and i1 %ok2, %c3
+  %ok4 = and i1 %ok3, %c4
+  ret i1 %ok4
+}
+
+@pairs = private constant [6 x float] [float 400.0, float 0.25, float 500.0, float 0.75, float 700.0, float 0.5]
+
+define internal i1 @clamped_pairs() nounwind {
+entry:
+  %v0 = call float @pbrt_eval_spectrum_pairs_clamped(ptr @pairs, i32 6, float 350.0)
+  %c0 = fcmp oeq float %v0, 0.25
+  %v1 = call float @pbrt_eval_spectrum_pairs_clamped(ptr @pairs, i32 6, float 425.0)
+  %c1 = fcmp oeq float %v1, 0.375
+  %v2 = call float @pbrt_eval_spectrum_pairs_clamped(ptr @pairs, i32 6, float 500.0)
+  %c2 = fcmp oeq float %v2, 0.75
+  %v3 = call float @pbrt_eval_spectrum_pairs_clamped(ptr @pairs, i32 6, float 600.0)
+  %c3 = fcmp oeq float %v3, 0.625
+  %v4 = call float @pbrt_eval_spectrum_pairs_clamped(ptr @pairs, i32 6, float 810.0)
+  %c4 = fcmp oeq float %v4, 0.5
+  %v5 = call float @pbrt_eval_spectrum_pairs_clamped(ptr @pairs, i32 2, float 810.0)
+  %c5 = fcmp oeq float %v5, 0.25
+  %ok1 = and i1 %c0, %c1
+  %ok2 = and i1 %ok1, %c2
+  %ok3 = and i1 %ok2, %c3
+  %ok4 = and i1 %ok3, %c4
+  %ok5 = and i1 %ok4, %c5
+  ret i1 %ok5
+}
+
+; Scalar and vector binning round before testing the support.
+define internal i1 @dense_bins() nounwind {
+entry:
+  %bins = alloca [472 x float], align 32
+  store float 1.0, ptr %bins, align 8
+  %second = getelementptr float, ptr %bins, i32 1
+  %last = getelementptr float, ptr %bins, i32 470
+  %past = getelementptr float, ptr %bins, i32 471
+  store float 2.0, ptr %second, align 4
+  store float 3.0, ptr %last, align 4
+  store float 4.0, ptr %past, align 4
+  %v = call <4 x float> @pbrt_densely_sampled_eval4(ptr %bins, <4 x float> <float 359.5, float 360.5, float 830.25, float 830.5>)
+  %cmp = fcmp oeq <4 x float> %v, <float 1.0, float 2.0, float 3.0, float 0.0>
+  %all = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp)
+  %v0 = call float @pbrt_densely_sampled_eval(ptr %bins, float 359.25)
+  %c0 = fcmp oeq float %v0, 0.0
+  %v1 = call float @pbrt_densely_sampled_eval(ptr %bins, float 359.5)
+  %c1 = fcmp oeq float %v1, 1.0
+  %v2 = call float @pbrt_densely_sampled_eval(ptr %bins, float 360.5)
+  %c2 = fcmp oeq float %v2, 2.0
+  %v3 = call float @pbrt_densely_sampled_eval(ptr %bins, float 830.25)
+  %c3 = fcmp oeq float %v3, 3.0
+  %v4 = call float @pbrt_densely_sampled_eval(ptr %bins, float 830.5)
+  %c4 = fcmp oeq float %v4, 0.0
+  %ok1 = and i1 %all, %c0
+  %ok2 = and i1 %ok1, %c1
+  %ok3 = and i1 %ok2, %c2
+  %ok4 = and i1 %ok3, %c3
+  %ok5 = and i1 %ok4, %c4
+  ret i1 %ok5
+}
+
+define internal i1 @all_channels(<4 x float> %v, float %expected) nounwind memory(none) {
+entry:
+  %x = insertelement <4 x float> poison, float %expected, i32 0
+  %ref = shufflevector <4 x float> %x, <4 x float> poison, <4 x i32> zeroinitializer
+  %cmp = fcmp oeq <4 x float> %v, %ref
+  %ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp)
+  ret i1 %ok
+}
+
+; At 60 degrees the cosine PDF and the grey Lambertian BRDF are 1/(2 pi).
+define internal i1 @diffuse_dispatch() nounwind {
+entry:
+  %pdf = alloca float, align 8
+  %mat = alloca %struct.PbrtMaterial, align 16
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  store i32 0, ptr %mat, align 4
+  %tid = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  store i32 -1, ptr %tid, align 4
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %t = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %uv = insertvalue %struct.Vec2f { float 0.5, float poison }, float 0.5, 1
+  %wl = insertelement <4 x float> <float 420.0, float 505.0, float 590.0, float poison>, float 675.0, i32 3
+  %rgb = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 4
+  store %struct.Vec3f { float 0.5, float 0.5, float 0.5 }, ptr %rgb, align 4
+  %wi = insertvalue %struct.Vec3f { float poison, float 0.0, float 0.5 }, float f0x3F5DB3D7, 0
+  %back = insertvalue %struct.Vec3f zeroinitializer, float -1.0, 2
+  store float -1.0, ptr %pdf, align 4
+  %a = call <4 x float> @pbrt_bsdf_f_and_pdf_diff(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl, i32 0, ptr %pdf)
+  %pa = load float, ptr %pdf, align 4
+  store float -1.0, ptr %pdf, align 4
+  %b = call <4 x float> @pbrt_bsdf_f_and_pdf_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl, i32 1, ptr %pdf)
+  %pb = load float, ptr %pdf, align 4
+  %c = call <4 x float> @pbrt_bsdf_f_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl, i32 0)
+  %da = call float @pbrt_bsdf_pdf_diff(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl)
+  %db = call float @pbrt_bsdf_pdf_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl)
+  %target.lo = fcmp ogt float %pa, f0x3E22F981
+  %target.hi = fcmp olt float %pa, f0x3E22F986
+  %target = and i1 %target.lo, %target.hi
+  %p1 = fcmp oeq float %pa, %pb
+  %p2 = fcmp oeq float %pa, %da
+  %p3 = fcmp oeq float %pa, %db
+  %f1 = call i1 @all_channels(<4 x float> %a, float %pa)
+  %f2 = call i1 @all_channels(<4 x float> %b, float %pa)
+  %f3 = call i1 @all_channels(<4 x float> %c, float %pa)
+  %off = call <4 x float> @pbrt_bsdf_f_and_pdf_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, %struct.Vec3f %back, <4 x float> %wl, i32 0, ptr %pdf)
+  %poff = load float, ptr %pdf, align 4
+  %zero = fcmp oeq float %poff, 0.0
+  %black = call i1 @all_channels(<4 x float> %off, float 0.0)
+  %sample = call %struct.BSDFSample @pbrt_bsdf_sample_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, float 0.25, %struct.Vec2f %uv, <4 x float> %wl, i32 0)
+  %twice = fadd float %pa, %pa
+  %valid = call i1 @sample_matches(%struct.BSDFSample %sample, float 1.0, float %twice, float %pa, i32 1, float 1.0)
+  %ok1 = and i1 %target, %p1
+  %ok2 = and i1 %ok1, %p2
+  %ok3 = and i1 %ok2, %p3
+  %ok4 = and i1 %ok3, %f1
+  %ok5 = and i1 %ok4, %f2
+  %ok6 = and i1 %ok5, %f3
+  %ok7 = and i1 %ok6, %zero
+  %ok8 = and i1 %ok7, %black
+  %ok9 = and i1 %ok8, %valid
+  ret i1 %ok9
+}
+
+define internal i1 @sample_matches(%struct.BSDFSample %s, float %z, float %pdf, float %value, i32 %flags, float %eta) nounwind {
+entry:
+  %f = extractvalue %struct.BSDFSample %s, 0
+  %x = extractvalue %struct.BSDFSample %s, 1, 0
+  %y = extractvalue %struct.BSDFSample %s, 1, 1
+  %wz = extractvalue %struct.BSDFSample %s, 1, 2
+  %p = extractvalue %struct.BSDFSample %s, 2
+  %bits = extractvalue %struct.BSDFSample %s, 3
+  %ior = extractvalue %struct.BSDFSample %s, 4
+  %a = call i1 @all_channels(<4 x float> %f, float %value)
+  %b = fcmp oeq float %x, 0.0
+  %c = fcmp oeq float %y, 0.0
+  %d = fcmp oeq float %wz, %z
+  %e = fcmp oeq float %p, %pdf
+  %fok = icmp eq i32 %bits, %flags
+  %g = fcmp oeq float %ior, %eta
+  %ok1 = and i1 %a, %b
+  %ok2 = and i1 %ok1, %c
+  %ok3 = and i1 %ok2, %d
+  %ok4 = and i1 %ok3, %e
+  %ok5 = and i1 %ok4, %fok
+  %ok6 = and i1 %ok5, %g
+  ret i1 %ok6
+}
+
+; A thin sheet at normal incidence reflects 1/13 after summing all
+; internal reflections, and transmits 12/13 without changing eta.
+define internal i1 @thin_sheet() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  store i32 8, ptr %mat, align 4
+  %tid = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  store i32 -1, ptr %tid, align 4
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %t = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %uv = insertvalue %struct.Vec2f { float 0.5, float poison }, float 0.5, 1
+  %wl = insertelement <4 x float> <float 420.0, float 505.0, float 590.0, float poison>, float 675.0, i32 3
+  %eta = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
+  store float 1.5, ptr %eta, align 4
+  %r = call %struct.BSDFSample @pbrt_bsdf_sample_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, float 0.0, %struct.Vec2f %uv, <4 x float> %wl, i32 0)
+  %s = call %struct.BSDFSample @pbrt_bsdf_sample_full(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 3, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, float 0.5, %struct.Vec2f %uv, <4 x float> %wl, i32 0)
+  %rp = extractvalue %struct.BSDFSample %r, 2
+  %tp = fsub float 1.0, %rp
+  %expected.lo = fcmp ogt float %rp, f0x3D9D89D6
+  %expected.hi = fcmp olt float %rp, f0x3D9D89DC
+  %expected = and i1 %expected.lo, %expected.hi
+  %reflected = call i1 @sample_matches(%struct.BSDFSample %r, float 1.0, float %rp, float %rp, i32 5, float 1.0)
+  %transmitted = call i1 @sample_matches(%struct.BSDFSample %s, float -1.0, float %tp, float %tp, i32 6, float 1.0)
+  store i32 2, ptr %mat, align 4
+  %a = call i32 @pbrt_dielectric_is_smooth(ptr %mat)
+  %u = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 7
+  %v = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 8
+  store float 0.25, ptr %u, align 4
+  store float 0.5, ptr %v, align 4
+  %b = call i32 @pbrt_dielectric_is_smooth(ptr %mat)
+  store float 1.0, ptr %eta, align 4
+  %c = call i32 @pbrt_dielectric_is_smooth(ptr %mat)
+  %smooth = icmp eq i32 %a, 1
+  %rough = icmp eq i32 %b, 0
+  %matched = icmp eq i32 %c, 1
+  %ok1 = and i1 %expected, %reflected
+  %ok2 = and i1 %ok1, %transmitted
+  %ok3 = and i1 %ok2, %smooth
+  %ok4 = and i1 %ok3, %rough
+  %ok5 = and i1 %ok4, %matched
+  ret i1 %ok5
+}
+
+; Radiance and importance differ by eta^2 across a dielectric boundary.
+define internal i1 @transport_modes() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  store i32 2, ptr %mat, align 4
+  %tid = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  store i32 -1, ptr %tid, align 4
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %t = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %uv = insertvalue %struct.Vec2f { float 0.5, float poison }, float 0.5, 1
+  %wl = insertelement <4 x float> <float 420.0, float 505.0, float 590.0, float poison>, float 675.0, i32 3
+  %eta = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
+  store float 1.5, ptr %eta, align 4
+  %rad = call %struct.BSDFSample @pbrt_bsdf_sample_mode(ptr %mat, i32 0, ptr null, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, float 0.5, %struct.Vec2f %uv, <4 x float> %wl, i32 0)
+  %imp = call %struct.BSDFSample @pbrt_bsdf_sample_mode(ptr %mat, i32 0, ptr null, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, float 0.5, %struct.Vec2f %uv, <4 x float> %wl, i32 1)
+  %wi = extractvalue %struct.BSDFSample %imp, 1
+  %pdf = extractvalue %struct.BSDFSample %imp, 2
+  %delta = call <4 x float> @pbrt_bsdf_f_mode(ptr %mat, i32 0, ptr null, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec2f %uv, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl, i32 1)
+  %expected.lo = fcmp ogt float %pdf, f0x3F75C28E
+  %expected.hi = fcmp olt float %pdf, f0x3F75C291
+  %expected = and i1 %expected.lo, %expected.hi
+  %ft = fdiv float %pdf, 2.25
+  %radiance = call i1 @sample_matches(%struct.BSDFSample %rad, float -1.0, float %pdf, float %ft, i32 6, float 1.5)
+  %importance = call i1 @sample_matches(%struct.BSDFSample %imp, float -1.0, float %pdf, float %pdf, i32 6, float 1.5)
+  %black = call i1 @all_channels(<4 x float> %delta, float 0.0)
+  %ok1 = and i1 %expected, %radiance
+  %ok2 = and i1 %ok1, %importance
+  %ok3 = and i1 %ok2, %black
+  ret i1 %ok3
+}
+
+define internal i1 @near3(%struct.Vec3f %a, %struct.Vec3f %b) nounwind {
+entry:
+  %v = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %a, %struct.Vec3f %b)
+  %d = call float @pbrt_vec3_dot(%struct.Vec3f %v, %struct.Vec3f %v)
+  %ok = fcmp olt float %d, f0x2EDBE6FF
+  ret i1 %ok
+}
+
+define internal i1 @hit_frame(ptr %tree, %struct.Vec3f %p, %struct.Vec3f %du, %struct.Vec3f %dv, %struct.Vec3f %n) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %z = extractvalue %struct.Vec3f %p, 2
+  %above = fadd float %z, 1.0
+  %ro = insertvalue %struct.Vec3f %p, float %above, 2
+  %hit = call i32 @pbrt_bvh_intersect(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, float 2.0, ptr %si)
+  %found = icmp ne i32 %hit, 0
+  br i1 %found, label %inspect, label %failed
+inspect:
+  %uvp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %uv = load %struct.Vec2f, ptr %uvp, align 4
+  %u = extractvalue %struct.Vec2f %uv, 0
+  %v = extractvalue %struct.Vec2f %uv, 1
+  %uok = fcmp oeq float %u, 0.25
+  %vok = fcmp oeq float %v, 0.25
+  %ep = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
+  %e = load %struct.Vec3f, ptr %ep, align 4
+  %ex = extractvalue %struct.Vec3f %e, 0
+  %ey = extractvalue %struct.Vec3f %e, 1
+  %ez = extractvalue %struct.Vec3f %e, 2
+  %xok = fcmp oge float %ex, 0.0
+  %yok = fcmp oge float %ey, 0.0
+  %zok = fcmp ogt float %ez, 0.0
+  %point.slot = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 0
+  %point = load %struct.Vec3f, ptr %point.slot, align 4
+  %point.ok = call i1 @near3(%struct.Vec3f %point, %struct.Vec3f %p)
+  %wo.slot = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %wo = load %struct.Vec3f, ptr %wo.slot, align 4
+  %wo.ok = call i1 @near3(%struct.Vec3f %wo, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  %normal.slot = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %normal = load %struct.Vec3f, ptr %normal.slot, align 4
+  %normal.ok = call i1 @near3(%struct.Vec3f %normal, %struct.Vec3f %n)
+  %shading.slot = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %shading = load %struct.Vec3f, ptr %shading.slot, align 4
+  %shading.ok = call i1 @near3(%struct.Vec3f %shading, %struct.Vec3f %n)
+  %dpdu.slot = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 5
+  %dpdu = load %struct.Vec3f, ptr %dpdu.slot, align 4
+  %dpdu.ok = call i1 @near3(%struct.Vec3f %dpdu, %struct.Vec3f %du)
+  %dpdv.slot = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 6
+  %dpdv = load %struct.Vec3f, ptr %dpdv.slot, align 4
+  %dpdv.ok = call i1 @near3(%struct.Vec3f %dpdv, %struct.Vec3f %dv)
+  %ok1 = and i1 %uok, %vok
+  %ok2 = and i1 %ok1, %xok
+  %ok3 = and i1 %ok2, %yok
+  %ok4 = and i1 %ok3, %zok
+  %ok5 = and i1 %ok4, %point.ok
+  %ok6 = and i1 %ok5, %wo.ok
+  %ok7 = and i1 %ok6, %normal.ok
+  %ok8 = and i1 %ok7, %shading.ok
+  %ok9 = and i1 %ok8, %dpdu.ok
+  %ok10 = and i1 %ok9, %dpdv.ok
+  ret i1 %ok10
+failed:
+  ret i1 false
+}
+
+@tilted = private constant [3 x %struct.Vec3f] [
+  %struct.Vec3f { float 0.0, float 0.0, float 1.0 },
+  %struct.Vec3f { float 2.0, float 0.0, float 2.0 },
+  %struct.Vec3f { float 0.0, float 2.0, float 1.0 }
+], align 16
+@domain = private constant [3 x %struct.Vec2f] [
+  %struct.Vec2f zeroinitializer,
+  %struct.Vec2f { float 1.0, float 0.0 },
+  %struct.Vec2f { float 0.0, float 1.0 }
+], align 16
+@triangle = private constant [3 x i32] [i32 0, i32 1, i32 2], align 4
+
+; A second instance applies the exact inverse to the first hit's entire
+; surface interaction. Translation affects the point alone, nonuniform
+; scale affects the tangent and normal by different factors.
+define internal i1 @instance_frame_round_trip() nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 16
+  %base = alloca %struct.PbrtBVH, align 16
+  %shifted = alloca %struct.PbrtBVH, align 16
+  %nested = alloca %struct.PbrtBVH, align 16
+  %inst = alloca %struct.PbrtInstance, align 32
+  %inverse = alloca %struct.PbrtInstance, align 32
+  %s = alloca %struct.Transform, align 32
+  %t = alloca %struct.Transform, align 32
+  store %struct.PbrtTriMesh { i32 3, i32 1, ptr @tilted, ptr null, ptr @domain, ptr @triangle, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %mesh, align 16
+  %rc = call i32 @pbrt_bvh_build(ptr %base, ptr %mesh, i32 1)
+  %ready = icmp ne i32 %rc, 0
+  br i1 %ready, label %transform, label %failed
+transform:
+  store %struct.PbrtInstance zeroinitializer, ptr %inst, align 32
+  store %struct.PbrtInstance zeroinitializer, ptr %inverse, align 32
+  store ptr %base, ptr %inst, align 8
+  store ptr %shifted, ptr %inverse, align 8
+  %xf = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 1
+  %inv = getelementptr %struct.PbrtInstance, ptr %inverse, i64 0, i32 1
+  call void @pbrt_xform_scale(float 2.0, float 4.0, float 0.5, ptr %s)
+  call void @pbrt_xform_translate(%struct.Vec3f { float 4.0, float -3.0, float 2.0 }, ptr %t)
+  call void @pbrt_xform_mul(ptr %t, ptr %s, ptr %xf)
+  %mi = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  %im = getelementptr %struct.Transform, ptr %inv, i64 0, i32 1
+  %fwd = load %struct.SquareMatrix4, ptr %xf, align 16
+  %rev = load %struct.SquareMatrix4, ptr %mi, align 16
+  store %struct.SquareMatrix4 %rev, ptr %inv, align 16
+  store %struct.SquareMatrix4 %fwd, ptr %im, align 16
+  %p = insertvalue %struct.Vec3f { float 0.5, float 0.5, float poison }, float 1.25, 2
+  %q = insertvalue %struct.Vec3f { float 5.0, float -1.0, float poison }, float 2.625, 2
+  %back = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %inv, %struct.Vec3f %q)
+  %point = call i1 @near3(%struct.Vec3f %back, %struct.Vec3f %p)
+  %local = call i1 @hit_frame(ptr %base, %struct.Vec3f %p, %struct.Vec3f { float 2.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 2.0, float 0.0 }, %struct.Vec3f { float f0xBEE4F92E, float 0.0, float f0x3F64F92E })
+  %rc1 = call i32 @pbrt_bvh_build_ex(ptr %shifted, ptr null, i32 0, ptr null, i32 0, ptr null, i32 0, ptr %inst, i32 1, ptr null)
+  %valid1 = icmp ne i32 %rc1, 0
+  br i1 %valid1, label %first, label %free_base
+first:
+  %world = call i1 @hit_frame(ptr %shifted, %struct.Vec3f %q, %struct.Vec3f { float 4.0, float 0.0, float 0.5 }, %struct.Vec3f { float 0.0, float 8.0, float 0.0 }, %struct.Vec3f { float f0xBDFE05EC, float 0.0, float f0x3F7E05EC })
+  %rc2 = call i32 @pbrt_bvh_build_ex(ptr %nested, ptr null, i32 0, ptr null, i32 0, ptr null, i32 0, ptr %inverse, i32 1, ptr null)
+  %valid2 = icmp ne i32 %rc2, 0
+  br i1 %valid2, label %second, label %free_shifted
+second:
+  %round = call i1 @hit_frame(ptr %nested, %struct.Vec3f %p, %struct.Vec3f { float 2.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 2.0, float 0.0 }, %struct.Vec3f { float f0xBEE4F92E, float 0.0, float f0x3F64F92E })
+  %a = and i1 %point, %local
+  %b = and i1 %world, %round
+  %pass = and i1 %a, %b
+  call void @pbrt_bvh_free(ptr %nested)
+  br label %free_shifted
+free_shifted:
+  %both = phi i1 [ %pass, %second ], [ false, %first ]
+  call void @pbrt_bvh_free(ptr %shifted)
+  br label %free_base
+free_base:
+  %result = phi i1 [ %both, %free_shifted ], [ false, %transform ]
+  call void @pbrt_bvh_free(ptr %base)
+  ret i1 %result
+failed:
+  ret i1 false
+}
+
+define internal i1 @neutral_albedo() nounwind {
+entry:
+  %wl = fadd <4 x float> zeroinitializer, <float 438.25, float 504.5, float 575.0, float 620.5>
+  %grey = call <4 x float> @pbrt_rgb_albedo_bake(%struct.Vec3f { float 0.5, float 0.5, float 0.5 })
+  %r = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %grey, <4 x float> %wl)
+  %lit = call <4 x float> @pbrt_rgb_poly4_illum_eval(<4 x float> %grey, <4 x float> %wl)
+  %space = call ptr @pbrt_colorspace_for_image(i32 1)
+  %slot = getelementptr %struct.RGBColorSpace, ptr %space, i64 0, i32 6
+  %illuminant = load ptr, ptr %slot, align 8
+  %white = call <4 x float> @pbrt_densely_sampled_eval4(ptr %illuminant, <4 x float> %wl)
+  %expected = fmul <4 x float> %white, <float 0.5, float 0.5, float 0.5, float 0.5>
+  %a = fcmp oeq <4 x float> %r, <float 0.5, float 0.5, float 0.5, float 0.5>
+  %b = fcmp ogt <4 x float> %white, zeroinitializer
+  %c = fcmp oeq <4 x float> %lit, %expected
+  %ab = and <4 x i1> %a, %b
+  %abc = and <4 x i1> %ab, %c
+  %ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %abc)
+  ret i1 %ok
+}
+
+define internal i1 @bilerp_channels() nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  %rc = call i32 @pbrt_image_init(ptr %img, i32 2, i32 2, i32 3, i32 2, i32 0)
+  %ready = icmp ne i32 %rc, 0
+  br i1 %ready, label %fill, label %failed
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %fill ]
+  %x = and i32 %i, 1
+  %y = lshr i32 %i, 1
+  %r = uitofp i32 %i to float
+  %offset = fmul float %r, 2.0
+  %g = fsub float 8.0, %offset
+  %last = icmp eq i32 %i, 3
+  %b = select i1 %last, float 1.0, float 0.0
+  call void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 0, float %r)
+  call void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 1, float %g)
+  call void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 2, float %b)
+  %next = add nuw nsw i32 %i, 1
+  br i1 %last, label %sample, label %fill
+sample:
+  ; (1/4,3/4) in texel coordinates gives weights 3,1,9,3 over 16.
+  %red = call float @pbrt_image_bilerp(ptr %img, float 0.375, float 0.625, i32 0, i32 3)
+  %green = call float @pbrt_image_bilerp_channel(ptr %img, float 0.375, float 0.625, i32 1, i32 3)
+  %blue = call float @pbrt_image_bilerp_channel(ptr %img, float 0.375, float 0.625, i32 2, i32 3)
+  %rgb = call %struct.Vec3f @pbrt_image_bilerp_rgb(ptr %img, float 0.375, float 0.625, i32 3)
+  %bad = call i32 @pbrt_image_has_nonfinite(ptr %img)
+  %finite = icmp eq i32 %bad, 0
+  call void @pbrt_image_free(ptr %img)
+  %c0 = extractvalue %struct.Vec3f %rgb, 0
+  %v0 = fcmp oeq float %red, 1.75
+  %s0 = fcmp oeq float %c0, %red
+  %c1 = extractvalue %struct.Vec3f %rgb, 1
+  %v1 = fcmp oeq float %green, 4.5
+  %s1 = fcmp oeq float %c1, %green
+  %c2 = extractvalue %struct.Vec3f %rgb, 2
+  %v2 = fcmp oeq float %blue, 0.1875
+  %s2 = fcmp oeq float %c2, %blue
+  %ok1 = and i1 %finite, %s0
+  %ok2 = and i1 %ok1, %s1
+  %ok3 = and i1 %ok2, %s2
+  %ok4 = and i1 %ok3, %v0
+  %ok5 = and i1 %ok4, %v1
+  %ok6 = and i1 %ok5, %v2
+  ret i1 %ok6
+failed:
+  ret i1 false
+}
+
+define internal i1 @filmic_fit() nounwind {
+entry:
+  %neg = call float @pbrt_aces_filmic_fit(float -0.5)
+  %zero = call float @pbrt_aces_filmic_fit(float 0.0)
+  %unit = call float @pbrt_aces_filmic_fit(float 1.0)
+  %high = call float @pbrt_aces_filmic_fit(float 16.0)
+  %clip = call float @pbrt_aces_filmic_fit(float 1024.0)
+  %a = fcmp oeq float %neg, 0.0
+  %b = fcmp oeq float %zero, 0.0
+  ; (2.51 + 0.03) / (2.43 + 0.59 + 0.14)
+  %c = fcmp ogt float %unit, f0x3F4DC5A9
+  %d = fcmp olt float %unit, f0x3F4DC5AE
+  %e = fcmp oeq float %high, 1.0
+  %f = fcmp oeq float %clip, 1.0
+  %ok1 = and i1 %a, %b
+  %ok2 = and i1 %ok1, %c
+  %ok3 = and i1 %ok2, %d
+  %ok4 = and i1 %ok3, %e
+  %ok5 = and i1 %ok4, %f
+  ret i1 %ok5
+}
+
+; The DWA transform is binary32 for both renderer precisions.
+; DctA is 0x3eb504fa. Round (4 * DctA) * DctA to binary32.
+define internal i1 @dwa_dc() nounwind {
+entry:
+  %block = alloca [64 x i32], align 32
+  br label %transform
+transform:
+  %omitted = phi i32 [ 0, %entry ], [ %more, %advance ]
+  call void @llvm.memset.p0.i64(ptr align 32 %block, i8 0, i64 256, i1 false)
+  store i32 1082130432, ptr %block, align 32
+  call void @pbrt_exr_dwa_idct8x8_inplace(ptr %block, i32 %omitted)
+  br label %validate
+validate:
+  %i = phi i32 [ 0, %transform ], [ %next, %step ]
+  %p = getelementptr i32, ptr %block, i32 %i
+  %bits = load i32, ptr %p, align 4
+  %same = icmp eq i32 %bits, 1056964618
+  br i1 %same, label %step, label %failed
+step:
+  %next = add nuw nsw i32 %i, 1
+  %all = icmp eq i32 %next, 64
+  br i1 %all, label %advance, label %validate
+advance:
+  %more = add nuw nsw i32 %omitted, 1
+  %end = icmp eq i32 %more, 8
+  br i1 %end, label %done, label %transform
+done:
+  ret i1 true
+failed:
+  ret i1 false
+}
+
+@tri_data = private unnamed_addr constant [305 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 3\0Aproperty float v\0Aproperty float y\0Aproperty float z\0Aproperty float nx\0Aproperty float ny\0Aproperty float nz\0Aproperty float u\0Aproperty float x\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 2 0 0 -1 0 0\0A0 0 2 0 0 -1 1 2\0A0.75 3 2 0 0 -1 0 0\0A3 2 0 1\0A\00"
+@ply_file = private unnamed_addr constant [30 x i8] c"build/test_tmp/attributes.ply\00"
+
+define internal i1 @triangle_fields(ptr %mesh) nounwind {
+entry:
+  %nv = load i32, ptr %mesh, align 4
+  %ntp = getelementptr %struct.PbrtTriMeshData, ptr %mesh, i32 0, i32 1
+  %nt = load i32, ptr %ntp, align 4
+  %vertices = icmp eq i32 %nv, 3
+  %faces = icmp eq i32 %nt, 1
+  %counts = and i1 %vertices, %faces
+  %p.slot = getelementptr %struct.PbrtTriMeshData, ptr %mesh, i32 0, i32 2
+  %p = load ptr, ptr %p.slot, align 8
+  %p.valid = icmp ne ptr %p, null
+  %ready0 = and i1 %counts, %p.valid
+  %n.slot = getelementptr %struct.PbrtTriMeshData, ptr %mesh, i32 0, i32 3
+  %n = load ptr, ptr %n.slot, align 8
+  %n.valid = icmp ne ptr %n, null
+  %ready1 = and i1 %ready0, %n.valid
+  %uv.slot = getelementptr %struct.PbrtTriMeshData, ptr %mesh, i32 0, i32 4
+  %uv = load ptr, ptr %uv.slot, align 8
+  %uv.valid = icmp ne ptr %uv, null
+  %ready2 = and i1 %ready1, %uv.valid
+  %idx.slot = getelementptr %struct.PbrtTriMeshData, ptr %mesh, i32 0, i32 5
+  %idx = load ptr, ptr %idx.slot, align 8
+  %idx.valid = icmp ne ptr %idx, null
+  %ready3 = and i1 %ready2, %idx.valid
+  br i1 %ready3, label %verify, label %failed
+verify:
+  %slot0 = getelementptr float, ptr %p, i32 3
+  %val0 = load float, ptr %slot0, align 4
+  %cmp0 = fcmp oeq float %val0, 2.0
+  %slot1 = getelementptr float, ptr %p, i32 7
+  %val1 = load float, ptr %slot1, align 4
+  %cmp1 = fcmp oeq float %val1, 3.0
+  %slot2 = getelementptr float, ptr %n, i32 2
+  %val2 = load float, ptr %slot2, align 4
+  %cmp2 = fcmp oeq float %val2, -1.0
+  %slot3 = getelementptr float, ptr %uv, i32 5
+  %val3 = load float, ptr %slot3, align 4
+  %cmp3 = fcmp oeq float %val3, 0.75
+  %slot4 = getelementptr i32, ptr %idx, i32 0
+  %val4 = load i32, ptr %slot4, align 4
+  %cmp4 = icmp eq i32 %val4, 2
+  %slot5 = getelementptr i32, ptr %idx, i32 1
+  %val5 = load i32, ptr %slot5, align 4
+  %cmp5 = icmp eq i32 %val5, 0
+  %slot6 = getelementptr i32, ptr %idx, i32 2
+  %val6 = load i32, ptr %slot6, align 4
+  %cmp6 = icmp eq i32 %val6, 1
+  %ok1 = and i1 %cmp0, %cmp1
+  %ok2 = and i1 %ok1, %cmp2
+  %ok3 = and i1 %ok2, %cmp3
+  %ok4 = and i1 %ok3, %cmp4
+  %ok5 = and i1 %ok4, %cmp5
+  %ok6 = and i1 %ok5, %cmp6
+  ret i1 %ok6
+failed:
+  ret i1 false
+}
+
+; Reordered ASCII fields must survive a binary PLY round trip.
+define internal i1 @ply_attributes() nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMeshData, align 8
+  %read = call i32 @pbrt_ply_read_buf(ptr @tri_data, i64 304, ptr %mesh)
+  %ready = icmp ne i32 %read, 0
+  br i1 %ready, label %write, label %failed
+write:
+  %valid = call i1 @triangle_fields(ptr %mesh)
+  %rc = call i32 @pbrt_ply_write_file(ptr @ply_file, ptr %mesh)
+  call void @pbrt_ply_free(ptr %mesh)
+  %written = icmp ne i32 %rc, 0
+  %both = and i1 %valid, %written
+  br i1 %both, label %readback, label %remove
+readback:
+  %result = call i32 @pbrt_ply_read_file(ptr @ply_file, ptr %mesh)
+  %complete = icmp ne i32 %result, 0
+  br i1 %complete, label %verify, label %remove
+verify:
+  %pass = call i1 @triangle_fields(ptr %mesh)
+  call void @pbrt_ply_free(ptr %mesh)
+  br label %remove
+remove:
+  %ok = phi i1 [ false, %write ], [ false, %readback ], [ %pass, %verify ]
+  call i32 @lml_fs_remove(ptr @ply_file)
+  ret i1 %ok
+failed:
+  ret i1 false
+}
+
+@measured_file = private unnamed_addr constant [25 x i8] c"tests/data/measured.bsdf\00"
+
+; At normal incidence the RGL table gives NDF=1/2, sigma=9/16, and
+; spectral values 3/8 and 25/64 at the two stored binary32 knots.
+define internal i1 @measured_normal() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  %id = call i32 @pbrt_measured_bsdf_load(ptr @measured_file)
+  %loaded = icmp sge i32 %id, 0
+  br i1 %loaded, label %evaluate, label %failed
+evaluate:
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  %slot = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  store i32 %id, ptr %slot, align 4
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %back = insertvalue %struct.Vec3f zeroinitializer, float -1.0, 2
+  %sum = fadd float 362.70001220703125, 828.125
+  %mid = fmul float %sum, 0.5
+  %wl = insertelement <4 x float> <float 360.0, float 362.70001220703125, float poison, float 830.0>, float %mid, i32 2
+  %f = call <4 x float> @pbrt_measured_bsdf_f(ptr %mat, %struct.Vec3f %n, %struct.Vec3f %n, <4 x float> %wl)
+  %x = extractelement <4 x float> %f, i32 0
+  %y = extractelement <4 x float> %f, i32 1
+  %clamped = fcmp oeq float %x, %y
+  %expected = fdiv <4 x float> <float 0.75, float 0.75, float 0.765625, float 0.78125>, <float 9.0, float 9.0, float 9.0, float 9.0>
+  %near = fcmp oeq <4 x float> %f, %expected
+  %blocked = call <4 x float> @pbrt_measured_bsdf_f(ptr %mat, %struct.Vec3f %n, %struct.Vec3f %back, <4 x float> %wl)
+  %black = fcmp oeq <4 x float> %blocked, zeroinitializer
+  %off = call float @pbrt_measured_bsdf_pdf(ptr %mat, %struct.Vec3f %n, %struct.Vec3f %back)
+  %zero = fcmp oeq float %off, 0.0
+  %s = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mat, %struct.Vec3f %n, %struct.Vec2f { float 0.328125, float 0.453125 }, <4 x float> %wl)
+  %sf = extractvalue %struct.BSDFSample %s, 0
+  %wi = extractvalue %struct.BSDFSample %s, 1
+  %sp = extractvalue %struct.BSDFSample %s, 2
+  %eval = call <4 x float> @pbrt_measured_bsdf_f(ptr %mat, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl)
+  %pdf = call float @pbrt_measured_bsdf_pdf(ptr %mat, %struct.Vec3f %n, %struct.Vec3f %wi)
+  ; Inverting a sample uses binary32 CDF entries even in double precision.
+  ; Pin the reference separately, then bound relative differences by 2^-22.
+  %lo = fcmp ogt float %sp, f0x3DF3ADA4
+  %hi = fcmp olt float %sp, f0x3DF3ADAC
+  %reference = and i1 %lo, %hi
+  %min = fcmp ogt <4 x float> %sf, <float f0x3DFD4EF8, float f0x3DFD4EF8, float f0x3E0B2F9C, float f0x3E17B7BD>
+  %max = fcmp olt <4 x float> %sf, <float f0x3DFD4EFF, float f0x3DFD4EFF, float f0x3E0B2FA1, float f0x3E17B7C1>
+  %within = and <4 x i1> %min, %max
+  %ratio = fdiv float %pdf, %sp
+  %offset = fsub float %ratio, 1.0
+  %ad = call float @llvm.fabs.f32(float %offset)
+  %same_pdf = fcmp ole float %ad, f0x34800000
+  %fr = fdiv <4 x float> %eval, %sf
+  %fd = fsub <4 x float> %fr, <float 1.0, float 1.0, float 1.0, float 1.0>
+  %fa = call <4 x float> @llvm.fabs.v4f32(<4 x float> %fd)
+  %match = fcmp ole <4 x float> %fa, <float f0x34800000, float f0x34800000, float f0x34800000, float f0x34800000>
+  %same_f = and <4 x i1> %match, %within
+  %both = and <4 x i1> %near, %black
+  %all = and <4 x i1> %both, %same_f
+  %spectra = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %all)
+  %ok1 = and i1 %clamped, %zero
+  %ok2 = and i1 %ok1, %reference
+  %ok3 = and i1 %ok2, %same_pdf
+  %ok4 = and i1 %ok3, %spectra
+  ret i1 %ok4
+failed:
+  ret i1 false
+}
+
+; A 90 degree perspective maps z to 9/8 * (1 - 1/z).
+define internal i1 @projection() nounwind {
+entry:
+  %m = alloca %struct.SquareMatrix3, align 32
+  %xf = alloca %struct.Transform, align 32
+  %mi = getelementptr %struct.Transform, ptr %xf, i32 0, i32 1
+  call void @pbrt_mat3_identity(ptr %m)
+  %v = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %m, %struct.Vec3f { float 1.0, float -0.5, float 3.0 })
+  %identity = call i1 @near3(%struct.Vec3f %v, %struct.Vec3f { float 1.0, float -0.5, float 3.0 })
+  call void @pbrt_xform_perspective_fov_deg(float 90.0, float 1.0, float 9.0, ptr %xf)
+  %near = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f { float 1.0, float -0.5, float 1.0 })
+  %middle = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f { float 1.0, float -0.5, float 3.0 })
+  %far = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f { float 0.0, float 0.0, float 9.0 })
+  %restored = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi, %struct.Vec3f %middle)
+  %a = call i1 @near3(%struct.Vec3f %near, %struct.Vec3f { float 1.0, float -0.5, float 0.0 })
+  %b = call i1 @near3(%struct.Vec3f %middle, %struct.Vec3f { float f0x3EAAAAAB, float f0xBE2AAAAB, float 0.75 })
+  %c = call i1 @near3(%struct.Vec3f %far, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  %d = call i1 @near3(%struct.Vec3f %restored, %struct.Vec3f { float 1.0, float -0.5, float 3.0 })
+  %ok1 = and i1 %identity, %a
+  %ok2 = and i1 %ok1, %b
+  %ok3 = and i1 %ok2, %c
+  %ok4 = and i1 %ok3, %d
+  ret i1 %ok4
+}
+
+define internal i1 @cpu_helpers() nounwind {
+entry:
+  %sp = alloca float, align 8
+  %cp = alloca float, align 8
+  call void @pbrt_cpu_sincosf(float -0.5, ptr %sp, ptr %cp)
+  %s = load float, ptr %sp, align 8
+  %c = load float, ptr %cp, align 8
+  %pair = call { float, float } @pbrt_cpu_sincos_pairf(float -0.5)
+  %s0 = extractvalue { float, float } %pair, 0
+  %c0 = extractvalue { float, float } %pair, 1
+  %same_s = fcmp oeq float %s, %s0
+  %same_c = fcmp oeq float %c, %c0
+  %asin = call float @pbrt_cpu_safe_asinf(float -1.25)
+  %acos = call float @pbrt_cpu_safe_acosf(float 1.25)
+  %root = call float @pbrt_cpu_cbrtf(float -27.0)
+  %erf = call float @pbrt_cpu_erfinvf(float 0.5)
+  %s_err = fsub float %s, f0xBEF57744
+  %s_abs = call float @llvm.fabs.f32(float %s_err)
+  %s_ok = fcmp olt float %s_abs, f0x3456BF95
+  %c_err = fsub float %c, f0x3F60A940
+  %c_abs = call float @llvm.fabs.f32(float %c_err)
+  %c_ok = fcmp olt float %c_abs, f0x3456BF95
+  %asin_err = fsub float %asin, f0xBFC90FDB
+  %asin_abs = call float @llvm.fabs.f32(float %asin_err)
+  %asin_ok = fcmp olt float %asin_abs, f0x3456BF95
+  %acos_err = fsub float %acos, f0x00000000
+  %acos_abs = call float @llvm.fabs.f32(float %acos_err)
+  %acos_ok = fcmp olt float %acos_abs, f0x3456BF95
+  %root_err = fsub float %root, f0xC0400000
+  %root_abs = call float @llvm.fabs.f32(float %root_err)
+  %root_ok = fcmp olt float %root_abs, f0x3456BF95
+  %erf_err = fsub float %erf, f0x3EF430FE
+  %erf_abs = call float @llvm.fabs.f32(float %erf_err)
+  %erf_ok = fcmp olt float %erf_abs, f0x3456BF95
+  %x = call <4 x float> @pbrt_cpu_log4f(<4 x float> <float 0.25, float 0.5, float 1.0, float 4.0>)
+  %y = call <4 x float> @pbrt_cpu_exp4f(<4 x float> <float -2.0, float -1.0, float 0.0, float 2.0>)
+  %x_err = fsub <4 x float> %x, <float f0xBFB17218, float f0xBF317218, float f0x00000000, float f0x3FB17218>
+  %x_abs = call <4 x float> @llvm.fabs.v4f32(<4 x float> %x_err)
+  %x_mask = fcmp olt <4 x float> %x_abs, splat (float f0x358637BD)
+  %x_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %x_mask)
+  %y_err = fsub <4 x float> %y, <float f0x3E0A9555, float f0x3EBC5AB2, float f0x3F800000, float f0x40EC7326>
+  %y_abs = call <4 x float> @llvm.fabs.v4f32(<4 x float> %y_err)
+  %y_mask = fcmp olt <4 x float> %y_abs, splat (float f0x358637BD)
+  %y_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %y_mask)
+  %ok1 = and i1 %same_s, %same_c
+  %ok2 = and i1 %ok1, %s_ok
+  %ok3 = and i1 %ok2, %c_ok
+  %ok4 = and i1 %ok3, %asin_ok
+  %ok5 = and i1 %ok4, %acos_ok
+  %ok6 = and i1 %ok5, %root_ok
+  %ok7 = and i1 %ok6, %erf_ok
+  %ok8 = and i1 %ok7, %x_ok
+  %ok9 = and i1 %ok8, %y_ok
+  ret i1 %ok9
+}
+
+@ptex_file = private unnamed_addr constant [26 x i8] c"tests/data/rgb-filter.ptx\00"
+
+; Face 0 is a 4x4 byte ramp. Face 1 is a constant (255, 128, 32).
+; Scalar lookups average RGB and a full-face footprint averages the ramp.
+define internal i1 @ptex_rgb() nounwind {
+entry:
+  %pt = alloca %struct.PbrtPtex, align 8
+  %tex = alloca %struct.PbrtTexture, align 16
+  %rc = call i32 @pbrt_ptex_open(ptr @ptex_file, ptr %pt)
+  %opened = icmp ne i32 %rc, 0
+  br i1 %opened, label %inspect, label %failed
+inspect:
+  %count = call i32 @pbrt_ptex_num_faces(ptr %pt)
+  %channels = call i32 @pbrt_ptex_num_channels(ptr %pt)
+  %a = call i32 @pbrt_ptex_face_is_constant(ptr %pt, i32 0)
+  %b = call i32 @pbrt_ptex_face_is_constant(ptr %pt, i32 1)
+  %two = icmp eq i32 %count, 2
+  %three = icmp eq i32 %channels, 3
+  %ramp = icmp eq i32 %a, 0
+  %constant = icmp ne i32 %b, 0
+  %point = call float @pbrt_ptex_eval_scalar(ptr %pt, i32 0, float 0.375, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
+  %full = call float @pbrt_ptex_eval_scalar(ptr %pt, i32 0, float 0.375, float 0.625, float 1.0, float 0.0, float 0.0, float 1.0)
+  store %struct.PbrtTexture { i32 12, i32 0, %struct.Vec3f zeroinitializer, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null }, ptr %tex, align 16
+  %extra = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 8
+  store ptr %pt, ptr %extra, align 8
+  %uv = insertvalue %struct.Vec2f { float 0.375, float poison }, float 0.625, 1
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %rgb = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_face(ptr %tex, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec3f %n, %struct.Vec2f %uv, i32 1)
+  %grey = call float @pbrt_proc_tex_eval_float_face(ptr %tex, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec3f %n, %struct.Vec2f %uv, i32 1)
+  %fallback = call %struct.Vec3f @pbrt_eval_texture_rgb(ptr %tex, i32 -1, %struct.Vec3f { float 0.5, float 0.25, float 0.75 }, %struct.Vec2f %uv)
+  %first = call %struct.Vec3f @pbrt_eval_texture_rgb(ptr %tex, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv)
+  %second = call %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr %tex, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 1, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n)
+  call void @pbrt_ptex_free(ptr %pt)
+  %default = call i1 @near3(%struct.Vec3f %fallback, %struct.Vec3f { float 0.5, float 0.25, float 0.75 })
+  %same = call i1 @near3(%struct.Vec3f %second, %struct.Vec3f %rgb)
+  %point.ref = fdiv float 352.0, 765.0
+  %point.diff = fsub float %point, %point.ref
+  %point.err = call float @llvm.fabs.f32(float %point.diff)
+  %point.ok = fcmp olt float %point.err, f0x33D6BF95
+  %full.ref = fdiv float 344.0, 765.0
+  %full.diff = fsub float %full, %full.ref
+  %full.err = call float @llvm.fabs.f32(float %full.diff)
+  %full.ok = fcmp olt float %full.err, f0x33D6BF95
+  %grey.ref = fdiv float 415.0, 765.0
+  %grey.diff = fsub float %grey, %grey.ref
+  %grey.err = call float @llvm.fabs.f32(float %grey.diff)
+  %grey.ok = fcmp olt float %grey.err, f0x33D6BF95
+  %rgb0 = extractvalue %struct.Vec3f %rgb, 0
+  %rgb0.ref = fdiv float 255.0, 255.0
+  %rgb0.diff = fsub float %rgb0, %rgb0.ref
+  %rgb0.err = call float @llvm.fabs.f32(float %rgb0.diff)
+  %rgb0.ok = fcmp olt float %rgb0.err, f0x33D6BF95
+  %rgb1 = extractvalue %struct.Vec3f %rgb, 1
+  %rgb1.ref = fdiv float 128.0, 255.0
+  %rgb1.diff = fsub float %rgb1, %rgb1.ref
+  %rgb1.err = call float @llvm.fabs.f32(float %rgb1.diff)
+  %rgb1.ok = fcmp olt float %rgb1.err, f0x33D6BF95
+  %rgb2 = extractvalue %struct.Vec3f %rgb, 2
+  %rgb2.ref = fdiv float 32.0, 255.0
+  %rgb2.diff = fsub float %rgb2, %rgb2.ref
+  %rgb2.err = call float @llvm.fabs.f32(float %rgb2.diff)
+  %rgb2.ok = fcmp olt float %rgb2.err, f0x33D6BF95
+  %first0 = extractvalue %struct.Vec3f %first, 0
+  %first0.ref = fdiv float 64.0, 255.0
+  %first0.diff = fsub float %first0, %first0.ref
+  %first0.err = call float @llvm.fabs.f32(float %first0.diff)
+  %first0.ok = fcmp olt float %first0.err, f0x33D6BF95
+  %first1 = extractvalue %struct.Vec3f %first, 1
+  %first1.ref = fdiv float 160.0, 255.0
+  %first1.diff = fsub float %first1, %first1.ref
+  %first1.err = call float @llvm.fabs.f32(float %first1.diff)
+  %first1.ok = fcmp olt float %first1.err, f0x33D6BF95
+  %first2 = extractvalue %struct.Vec3f %first, 2
+  %first2.ref = fdiv float 128.0, 255.0
+  %first2.diff = fsub float %first2, %first2.ref
+  %first2.err = call float @llvm.fabs.f32(float %first2.diff)
+  %first2.ok = fcmp olt float %first2.err, f0x33D6BF95
+  %ok1 = and i1 %two, %three
+  %ok2 = and i1 %ok1, %ramp
+  %ok3 = and i1 %ok2, %constant
+  %ok4 = and i1 %ok3, %default
+  %ok5 = and i1 %ok4, %same
+  %ok6 = and i1 %ok5, %point.ok
+  %ok7 = and i1 %ok6, %full.ok
+  %ok8 = and i1 %ok7, %grey.ok
+  %ok9 = and i1 %ok8, %rgb0.ok
+  %ok10 = and i1 %ok9, %rgb1.ok
+  %ok11 = and i1 %ok10, %rgb2.ok
+  %ok12 = and i1 %ok11, %first0.ok
+  %ok13 = and i1 %ok12, %first1.ok
+  %ok14 = and i1 %ok13, %first2.ok
+  ret i1 %ok14
+failed:
+  ret i1 false
+}
+
+@scene_path = private unnamed_addr constant [32 x i8] c"build/test_tmp/conformance.pbrt\00"
+@render_name0 = private unnamed_addr constant [12 x i8] c"cameraworld\00"
+@render_name1 = private unnamed_addr constant [6 x i8] c"world\00"
+@render_name2 = private unnamed_addr constant [7 x i8] c"camera\00"
+@render_name3 = private unnamed_addr constant [7 x i8] c"Camera\00"
+@render_name4 = private unnamed_addr constant [1 x i8] c"\00"
+@space_scene0 = private unnamed_addr constant [119 x i8] c"LookAt 3 4 5  4 4 5  0 1 0\0ACamera \22perspective\22\0AFilm \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AWorldBegin\0A\00"
+@space_scene1 = private unnamed_addr constant [151 x i8] c"Option \22rendercoordsys\22 \22world\22\0ALookAt 3 4 5  4 4 5  0 1 0\0ACamera \22perspective\22\0AFilm \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AWorldBegin\0A\00"
+@space_scene2 = private unnamed_addr constant [151 x i8] c"LookAt 3 4 5  4 4 5  0 1 0\0ACamera \22perspective\22\0AOption \22rendercoordsys\22 \22world\22\0AFilm \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AWorldBegin\0A\00"
+@space_scene3 = private unnamed_addr constant [407 x i8] c"Film \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AMakeNamedMedium \22before\22 \22string type\22 \22homogeneous\22\0ATranslate -3 0 0\0ACamera \22perspective\22\0AIdentity\0AMakeNamedMedium \22first\22 \22string type\22 \22homogeneous\22\0AOption \22rendercoordsys\22 \22world\22\0AMakeNamedMedium \22between\22 \22string type\22 \22homogeneous\22\0ATranslate -4 0 0\0ACamera \22perspective\22\0AIdentity\0AMakeNamedMedium \22last\22 \22string type\22 \22homogeneous\22\0AWorldBegin\0A\00"
+@space_scene4 = private unnamed_addr constant [88 x i8] c"Translate -3 0 0\0AFilm \22rgb\22 \22integer xresolution\22 2 \22integer yresolution\22 2\0AWorldBegin\0A\00"
+
+define internal i1 @read_scene(ptr %sc, ptr %src, i32 %space) nounwind {
+entry:
+  %rc = call i32 @test_write_scene(ptr @scene_path, ptr %src)
+  %wrote = icmp ne i32 %rc, 0
+  br i1 %wrote, label %choose, label %failed
+choose:
+  %default = icmp slt i32 %space, 0
+  br i1 %default, label %basic, label %explicit
+basic:
+  %a = call i32 @pbrt_parse_scene_file(ptr @scene_path, ptr %sc)
+  br label %done
+explicit:
+  %b = call i32 @pbrt_parse_scene_in_space(ptr @scene_path, ptr %sc, i32 %space)
+  br label %done
+done:
+  %status = phi i32 [ %a, %basic ], [ %b, %explicit ]
+  call i32 @lml_fs_remove(ptr @scene_path)
+  %ok = icmp ne i32 %status, 0
+  ret i1 %ok
+failed:
+  ret i1 false
+}
+
+; Camera position (3,4,5) distinguishes camera-world from world space.
+; Looking along +X distinguishes camera space from the other two.
+define internal i1 @check_space(ptr %src, i32 %space, i32 %expected) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i1 @read_scene(ptr %sc, ptr %src, i32 %space)
+  br i1 %parsed, label %inspect, label %free
+inspect:
+  %mp = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 1
+  %op = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 15
+  %origin = load %struct.Vec3f, ptr %op, align 4
+  %position = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mp, %struct.Vec3f zeroinitializer)
+  %forward = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mp, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  %world = icmp eq i32 %expected, 1
+  %camera = icmp eq i32 %expected, 2
+  %o = select i1 %world, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 3.0, float 4.0, float 5.0 }
+  %p = select i1 %world, %struct.Vec3f { float 3.0, float 4.0, float 5.0 }, %struct.Vec3f zeroinitializer
+  %f = select i1 %camera, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }
+  %a = call i1 @near3(%struct.Vec3f %origin, %struct.Vec3f %o)
+  %b = call i1 @near3(%struct.Vec3f %position, %struct.Vec3f %p)
+  %c = call i1 @near3(%struct.Vec3f %forward, %struct.Vec3f %f)
+  %ab = and i1 %a, %b
+  %all = and i1 %ab, %c
+  br label %free
+free:
+  %valid = phi i1 [ false, %entry ], [ %all, %inspect ]
+  call void @pbrt_scene_free(ptr %sc)
+  ret i1 %valid
+}
+
+define internal i1 @render_spaces() nounwind {
+entry:
+  %mode0 = call i32 @pbrt_render_space_for_name(ptr @render_name0)
+  %name0 = icmp eq i32 %mode0, 0
+  %mode1 = call i32 @pbrt_render_space_for_name(ptr @render_name1)
+  %name1 = icmp eq i32 %mode1, 1
+  %mode2 = call i32 @pbrt_render_space_for_name(ptr @render_name2)
+  %name2 = icmp eq i32 %mode2, 2
+  %mode3 = call i32 @pbrt_render_space_for_name(ptr @render_name3)
+  %name3 = icmp eq i32 %mode3, -1
+  %mode4 = call i32 @pbrt_render_space_for_name(ptr @render_name4)
+  %name4 = icmp eq i32 %mode4, -1
+  %case0 = call i1 @check_space(ptr @space_scene0, i32 -1, i32 0)
+  %case1 = call i1 @check_space(ptr @space_scene0, i32 %mode0, i32 0)
+  %case2 = call i1 @check_space(ptr @space_scene0, i32 %mode1, i32 1)
+  %case3 = call i1 @check_space(ptr @space_scene0, i32 %mode2, i32 2)
+  %case4 = call i1 @check_space(ptr @space_scene1, i32 %mode2, i32 1)
+  %case5 = call i1 @check_space(ptr @space_scene2, i32 %mode2, i32 2)
+  %ok1 = and i1 %name0, %name1
+  %ok2 = and i1 %ok1, %name2
+  %ok3 = and i1 %ok2, %name3
+  %ok4 = and i1 %ok3, %name4
+  %ok5 = and i1 %ok4, %case0
+  %ok6 = and i1 %ok5, %case1
+  %ok7 = and i1 %ok6, %case2
+  %ok8 = and i1 %ok7, %case3
+  %ok9 = and i1 %ok8, %case4
+  %ok10 = and i1 %ok9, %case5
+  ret i1 %ok10
+}
+
+; Each medium snapshots the frame at declaration. A later Option only
+; affects the following Camera, and an absent Camera keeps the default.
+define internal i1 @declarations() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %read = call i1 @read_scene(ptr %sc, ptr @space_scene3, i32 0)
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 24
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 23
+  %n = load i32, ptr %np, align 4
+  %media = load ptr, ptr %mp, align 8
+  %four = icmp eq i32 %n, 4
+  %valid = and i1 %read, %four
+  br i1 %valid, label %medium, label %reset
+medium:
+  %i = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %m = getelementptr %struct.PbrtMedium, ptr %media, i32 %i, i32 1
+  %offset = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %m, %struct.Vec3f zeroinitializer)
+  %middle = sub i32 %i, 1
+  %translated = icmp ult i32 %middle, 2
+  %expected = select i1 %translated, %struct.Vec3f { float -3.0, float 0.0, float 0.0 }, %struct.Vec3f zeroinitializer
+  %same = call i1 @near3(%struct.Vec3f %offset, %struct.Vec3f %expected)
+  br i1 %same, label %advance, label %reset
+advance:
+  %next = add nuw nsw i32 %i, 1
+  %done = icmp eq i32 %next, 4
+  br i1 %done, label %reset, label %medium
+reset:
+  %all = phi i1 [ false, %entry ], [ false, %medium ], [ true, %advance ]
+  call void @pbrt_scene_free(ptr %sc)
+  call void @pbrt_scene_init(ptr %sc)
+  %implicit = call i1 @read_scene(ptr %sc, ptr @space_scene4, i32 2)
+  %xf = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 1
+  %op = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 15
+  %origin = load %struct.Vec3f, ptr %op, align 4
+  %position = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f zeroinitializer)
+  %o = call i1 @near3(%struct.Vec3f %origin, %struct.Vec3f zeroinitializer)
+  %p = call i1 @near3(%struct.Vec3f %position, %struct.Vec3f zeroinitializer)
+  call void @pbrt_scene_free(ptr %sc)
+  %ok1 = and i1 %all, %implicit
+  %ok2 = and i1 %ok1, %o
+  %ok3 = and i1 %ok2, %p
+  ret i1 %ok3
+}
+
+@opts_prefix = private unnamed_addr constant [178 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ASampler \22independent\22 \22integer seed\22 5\0AIntegrator \22sppm\22\0AOption \22seed\22 4\0AOption \22disablePixelJitter\22 false\0AWorldBegin\0A\00"
+@opts_explicit = private unnamed_addr constant [213 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AOption \22seed\22 10\0ASampler \22halton\22 \22integer seed\22 0\0AIntegrator \22sppm\22 \22integer seed\22 11\0AOption \22seed\22 8\0AOption \22disablewavelengthjitter\22 false\0AWorldBegin\0A\00"
+@opts_repeated = private unnamed_addr constant [176 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ASampler \22halton\22 \22integer seed\22 4\0AIntegrator \22sppm\22 \22integer seed\22 13\0ASampler \22zsobol\22\0AIntegrator \22sppm\22\0AWorldBegin\0A\00"
+
+define internal i1 @option_case(ptr %src, i32 %sampler, i32 %photon, i32 %flags, i32 %global) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 32
+  %pp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
+  %fp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 48
+  %gp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 50
+  store i32 7, ptr %sp, align 4
+  store i32 3, ptr %fp, align 4
+  %parsed = call i1 @read_scene(ptr %sc, ptr %src, i32 -1)
+  %s = load i32, ptr %sp, align 4
+  %p = load i32, ptr %pp, align 4
+  %f = load i32, ptr %fp, align 4
+  %g = load i32, ptr %gp, align 4
+  call void @pbrt_scene_free(ptr %sc)
+  %a = icmp eq i32 %s, %sampler
+  %b = icmp eq i32 %p, %photon
+  %c = icmp eq i32 %f, %flags
+  %d = icmp eq i32 %g, %global
+  %ok1 = and i1 %parsed, %a
+  %ok2 = and i1 %ok1, %b
+  %ok3 = and i1 %ok2, %c
+  %ok4 = and i1 %ok3, %d
+  ret i1 %ok4
+}
+
+define internal i1 @option_precedence() nounwind {
+entry:
+  %a = call i1 @option_case(ptr @opts_prefix, i32 5, i32 4, i32 2, i32 4)
+  %b = call i1 @option_case(ptr @opts_explicit, i32 0, i32 11, i32 1, i32 8)
+  %c = call i1 @option_case(ptr @opts_repeated, i32 7, i32 7, i32 3, i32 7)
+  %ok1 = and i1 %a, %b
+  %ok2 = and i1 %ok1, %c
+  ret i1 %ok2
+}
+
+@name_deep_bit_trail = private unnamed_addr constant [22 x i8] c"lights/deep_bit_trail\00"
+@name_delta_lights = private unnamed_addr constant [25 x i8] c"integrators/delta_lights\00"
+@name_delta_intervals = private unnamed_addr constant [28 x i8] c"integrators/delta_intervals\00"
+@name_absolute_dot = private unnamed_addr constant [18 x i8] c"math/absolute_dot\00"
+@name_fast_owen = private unnamed_addr constant [19 x i8] c"sampling/fast_owen\00"
+@name_clamped_pairs = private unnamed_addr constant [23 x i8] c"spectrum/clamped_pairs\00"
+@name_dense_bins = private unnamed_addr constant [20 x i8] c"spectrum/dense_bins\00"
+@name_diffuse_dispatch = private unnamed_addr constant [22 x i8] c"bsdf/diffuse_dispatch\00"
+@name_thin_sheet = private unnamed_addr constant [16 x i8] c"bsdf/thin_sheet\00"
+@name_transport_modes = private unnamed_addr constant [21 x i8] c"bsdf/transport_modes\00"
+@name_instance_frame_round_trip = private unnamed_addr constant [39 x i8] c"intersection/instance_frame_round_trip\00"
+@name_neutral_albedo = private unnamed_addr constant [24 x i8] c"spectrum/neutral_albedo\00"
+@name_bilerp_channels = private unnamed_addr constant [19 x i8] c"io/bilerp_channels\00"
+@name_filmic_fit = private unnamed_addr constant [14 x i8] c"io/filmic_fit\00"
+@name_dwa_dc = private unnamed_addr constant [10 x i8] c"io/dwa_dc\00"
+@name_ply_attributes = private unnamed_addr constant [18 x i8] c"io/ply_attributes\00"
+@name_measured_normal = private unnamed_addr constant [25 x i8] c"material/measured_normal\00"
+@name_projection = private unnamed_addr constant [16 x i8] c"math/projection\00"
+@name_cpu_helpers = private unnamed_addr constant [17 x i8] c"math/cpu_helpers\00"
+@name_ptex_rgb = private unnamed_addr constant [17 x i8] c"texture/ptex_rgb\00"
+@name_render_coordinate_system = private unnamed_addr constant [30 x i8] c"core/render_coordinate_system\00"
+@name_render_coordinate_declarations = private unnamed_addr constant [36 x i8] c"core/render_coordinate_declarations\00"
+@name_option_precedence = private unnamed_addr constant [30 x i8] c"integrators/option_precedence\00"
+
+define dso_local void @test_conformance() nounwind {
+entry:
+  call void @pbrt_colorspace_init_builtins()
+  %deep_bit_trail = call i1 @deep_light_tree()
+  %deep_bit_trail.ok = zext i1 %deep_bit_trail to i32
+  call void @lml_test_record(ptr @name_deep_bit_trail, i32 %deep_bit_trail.ok)
+  %delta_lights = call i1 @delta_lights()
+  %delta_lights.ok = zext i1 %delta_lights to i32
+  call void @lml_test_record(ptr @name_delta_lights, i32 %delta_lights.ok)
+  %delta_intervals = call i1 @delta_intervals()
+  %delta_intervals.ok = zext i1 %delta_intervals to i32
+  call void @lml_test_record(ptr @name_delta_intervals, i32 %delta_intervals.ok)
+  %absolute_dot = call i1 @absolute_dot()
+  %absolute_dot.ok = zext i1 %absolute_dot to i32
+  call void @lml_test_record(ptr @name_absolute_dot, i32 %absolute_dot.ok)
+  %fast_owen = call i1 @fast_owen()
+  %fast_owen.ok = zext i1 %fast_owen to i32
+  call void @lml_test_record(ptr @name_fast_owen, i32 %fast_owen.ok)
+  %clamped_pairs = call i1 @clamped_pairs()
+  %clamped_pairs.ok = zext i1 %clamped_pairs to i32
+  call void @lml_test_record(ptr @name_clamped_pairs, i32 %clamped_pairs.ok)
+  %dense_bins = call i1 @dense_bins()
+  %dense_bins.ok = zext i1 %dense_bins to i32
+  call void @lml_test_record(ptr @name_dense_bins, i32 %dense_bins.ok)
+  %diffuse_dispatch = call i1 @diffuse_dispatch()
+  %diffuse_dispatch.ok = zext i1 %diffuse_dispatch to i32
+  call void @lml_test_record(ptr @name_diffuse_dispatch, i32 %diffuse_dispatch.ok)
+  %thin_sheet = call i1 @thin_sheet()
+  %thin_sheet.ok = zext i1 %thin_sheet to i32
+  call void @lml_test_record(ptr @name_thin_sheet, i32 %thin_sheet.ok)
+  %transport_modes = call i1 @transport_modes()
+  %transport_modes.ok = zext i1 %transport_modes to i32
+  call void @lml_test_record(ptr @name_transport_modes, i32 %transport_modes.ok)
+  %instance_frame_round_trip = call i1 @instance_frame_round_trip()
+  %instance_frame_round_trip.ok = zext i1 %instance_frame_round_trip to i32
+  call void @lml_test_record(ptr @name_instance_frame_round_trip, i32 %instance_frame_round_trip.ok)
+  %neutral_albedo = call i1 @neutral_albedo()
+  %neutral_albedo.ok = zext i1 %neutral_albedo to i32
+  call void @lml_test_record(ptr @name_neutral_albedo, i32 %neutral_albedo.ok)
+  %bilerp_channels = call i1 @bilerp_channels()
+  %bilerp_channels.ok = zext i1 %bilerp_channels to i32
+  call void @lml_test_record(ptr @name_bilerp_channels, i32 %bilerp_channels.ok)
+  %filmic_fit = call i1 @filmic_fit()
+  %filmic_fit.ok = zext i1 %filmic_fit to i32
+  call void @lml_test_record(ptr @name_filmic_fit, i32 %filmic_fit.ok)
+  %dwa_dc = call i1 @dwa_dc()
+  %dwa_dc.ok = zext i1 %dwa_dc to i32
+  call void @lml_test_record(ptr @name_dwa_dc, i32 %dwa_dc.ok)
+  %ply_attributes = call i1 @ply_attributes()
+  %ply_attributes.ok = zext i1 %ply_attributes to i32
+  call void @lml_test_record(ptr @name_ply_attributes, i32 %ply_attributes.ok)
+  %measured_normal = call i1 @measured_normal()
+  %measured_normal.ok = zext i1 %measured_normal to i32
+  call void @lml_test_record(ptr @name_measured_normal, i32 %measured_normal.ok)
+  %projection = call i1 @projection()
+  %projection.ok = zext i1 %projection to i32
+  call void @lml_test_record(ptr @name_projection, i32 %projection.ok)
+  %cpu_helpers = call i1 @cpu_helpers()
+  %cpu_helpers.ok = zext i1 %cpu_helpers to i32
+  call void @lml_test_record(ptr @name_cpu_helpers, i32 %cpu_helpers.ok)
+  %ptex_rgb = call i1 @ptex_rgb()
+  %ptex_rgb.ok = zext i1 %ptex_rgb to i32
+  call void @lml_test_record(ptr @name_ptex_rgb, i32 %ptex_rgb.ok)
+  %render_coordinate_system = call i1 @render_spaces()
+  %render_coordinate_system.ok = zext i1 %render_coordinate_system to i32
+  call void @lml_test_record(ptr @name_render_coordinate_system, i32 %render_coordinate_system.ok)
+  %render_coordinate_declarations = call i1 @declarations()
+  %render_coordinate_declarations.ok = zext i1 %render_coordinate_declarations to i32
+  call void @lml_test_record(ptr @name_render_coordinate_declarations, i32 %render_coordinate_declarations.ok)
+  %option_precedence = call i1 @option_precedence()
+  %option_precedence.ok = zext i1 %option_precedence to i32
+  call void @lml_test_record(ptr @name_option_precedence, i32 %option_precedence.ok)
+  ret void
+}

@@ -57,7 +57,10 @@ def modules(manifest, visited):
 def minst_sources(src, variant):
     """Resolve emitted symbols to declarations. The compiler emits no line table."""
     locations = {}
-    for directory in (variant, 'common'):
+    # pbrt_test appends module-local checks to the original modules. The
+    # emitted names share the module prefix, but the lines belong to the
+    # check files. Keep production locations unchanged across both trees.
+    for directory in (variant, 'common', 'module_checks'):
         base = src / 'src' / directory
         for file in base.rglob('*.ms'):
             module = '.'.join(file.relative_to(base).with_suffix('').parts)
@@ -68,6 +71,8 @@ def minst_sources(src, variant):
                     symbol = f'minst_mod_{module}.{match[1]}'
                     if module == 'pbrt' and match[1] == 'main':
                         symbol = 'minst_fn_main'
+                    if symbol in locations:
+                        raise ValueError(f'duplicate Minst symbol: {symbol}')
                     locations[symbol] = (file.relative_to(src.parent).as_posix(), i)
     return locations
 

@@ -11,6 +11,7 @@ use checks.test_phase5
 use checks.test_phase6
 use checks.test_phase7
 use checks.test_runtime
+use common.check_conformance
 use common.check_render
 use std.native as mem
 
@@ -23,6 +24,7 @@ pub fn entry() -> i32 {
     test_io_ext.test_io_ext_all()
     test_core.test_core_all()
     check_render.run()
+    check_conformance.run()
     test_intersection.test_intersection()
     test_motion.test_motion_all()
     test_integrators.test_integrators_all()

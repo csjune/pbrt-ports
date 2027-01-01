@@ -85,6 +85,24 @@ def stage_tables(packer, assets, variants):
         shutil.copyfile(rgb / name, assets / "rgbspectrum" / name)
 
 
+def entry_path(sources, variant, name):
+    """Select the same staged module tree for builds and test instrumentation."""
+    directory = ("test-" + variant) if name == "pbrt_test" else variant
+    return sources / directory / (name + ".ms")
+
+
+def stage_test_sources(sources, variant):
+    """Compile module-local checks only into pbrt_test, in its own source tree."""
+    tests = entry_path(sources, variant, "pbrt_test").parent
+    shutil.copytree(sources / variant, tests)
+    checks = PORT / "src" / "module_checks"
+    for check in sorted(checks.rglob("*.ms")):
+        module = tests / check.relative_to(checks)
+        with module.open("r+b") as f:
+            f.seek(0, os.SEEK_END)
+            f.write(b"\n" + check.read_bytes())
+
+
 def run_tests(program, directory):
     # The suites write image files and temporary scenes. Keep each run isolated.
     with tempfile.TemporaryDirectory(prefix="suite-", dir=directory) as tmp:
@@ -185,10 +203,12 @@ class Build:
             common = PORT / "src" / "common"
             if common.is_dir():
                 shutil.copytree(common, self.sources / variant / "common")
+        if "pbrt_test" in variants:
+            stage_test_sources(self.sources, self.variant)
         if goals == {"tables"}:
             return
         for name, variant in variants.items():
-            source = self.sources / variant / (name + ".ms")
+            source = entry_path(self.sources, variant, name)
             if "check" in goals:
                 run([self.minst, "lint", source], source.parent)
             if goals == {"check"}:

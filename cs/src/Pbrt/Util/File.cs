@@ -170,6 +170,15 @@ public static partial class Util
         }
     }
 
+    // A malformed next header can terminate GZipStream successfully. On
+    // seekable input the runtime leaves those unconsumed bytes in the file.
+    internal static void CheckGzipEnd(GZipStream gzip)
+    {
+        Stream file = gzip.BaseStream;
+        if (file.Position != file.Length)
+            throw new InvalidDataException("Invalid data after gzip member");
+    }
+
     public static byte[] ReadDecompressedFileContents(string filename)
     {
         try
@@ -181,11 +190,15 @@ public static partial class Util
             gz.ReadExactly(result);
             int extra = gz.ReadByte();
             if (extra < 0)
+            {
+                CheckGzipEnd(gz);
                 return result;
+            }
             using MemoryStream combined = new();
             combined.Write(result);
             combined.WriteByte((byte)extra);
             gz.CopyTo(combined);
+            CheckGzipEnd(gz);
             return combined.ToArray();
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)

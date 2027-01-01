@@ -10,6 +10,12 @@
     <TieredPGO>true</TieredPGO>
   </PropertyGroup>
 
+  <!-- Require a complete trailer for every gzip member in the scene and PLY
+       readers. Set this at startup, before the runtime caches the switch. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Pbrt.Cmd' Or '$(MSBuildProjectName)' == 'Pbrt.PlyTool' Or '$(MSBuildProjectName)' == 'Pbrt.Tests'">
+    <RuntimeHostConfigurationOption Include="System.IO.Compression.UseStrictValidation" Value="true" />
+  </ItemGroup>
+
   <!-- pbrt.h: Float type definition. Float is float unless built with
        -p:PbrtFloatAsDouble=true (pbrt's PBRT_FLOAT_AS_DOUBLE), which makes it
        double. That build goes to bin-double/ and obj-double/ so both can sit

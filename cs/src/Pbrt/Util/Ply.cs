@@ -107,23 +107,11 @@ internal sealed class PlyFile
             if (name.Length > 3 && name[^3] == '.' && char.ToLower(name[^2]) == 'g' &&
                 char.ToLower(name[^1]) == 'z')
             {
-                using FileStream fs = File.OpenRead(name);
-                int capacity = 0;
-                if (fs.CanSeek && fs.Length >= 18)
-                {
-                    fs.Seek(-4, SeekOrigin.End);
-                    Span<byte> isizeBuf = stackalloc byte[4];
-                    if (fs.Read(isizeBuf) == 4)
-                    {
-                        uint isize = BinaryPrimitives.ReadUInt32LittleEndian(isizeBuf);
-                        if (isize > 0 && isize <= 256u * 1024u * 1024u)
-                            capacity = (int)isize;
-                    }
-                    fs.Seek(0, SeekOrigin.Begin);
-                }
-                using GZipStream gz = new(fs, CompressionMode.Decompress);
+                using GZipStream gz = OpenGzip(name, out uint size);
+                int capacity = size <= 256u * 1024u * 1024u ? (int)size : 0;
                 using MemoryStream ms = capacity > 0 ? new(capacity) : new();
                 gz.CopyTo(ms);
+                CheckGzipEnd(gz);
                 data = ms.Length == ms.Capacity ? ms.GetBuffer() : ms.ToArray();
             }
             else

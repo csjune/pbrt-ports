@@ -206,6 +206,8 @@ public sealed class Tokenizer : IDisposable
         end = keep + n;
         if (n < space)
         {
+            if (input is System.IO.Compression.GZipStream gzip)
+                CheckGzipEnd(gzip);
             input.Dispose();
             input = null;
         }

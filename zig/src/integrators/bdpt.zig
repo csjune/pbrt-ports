@@ -1316,6 +1316,11 @@ inline fn bdptBufferIndex(s: i32, t: i32) i32 {
     return s + @divTrunc(above * (5 + above), 2);
 }
 
+fn bdptFilmName(buf: *[64]u8, depth: u32, s: u32, t: u32) []const u8 {
+    // Zero-padded signed decimals include a '+' in Zig. The indices are nonnegative.
+    return std.fmt.bufPrint(buf, "bdpt_d{d:0>2}_s{d:0>2}_t{d:0>2}.exr", .{ depth, s, t }) catch unreachable;
+}
+
 const BdptTileCtx = struct {
     scene: *sc.Scene,
     power_ls: *const lights.LightSampler,
@@ -1530,11 +1535,10 @@ pub fn integrateBdpt(
                 if (bi >= 0 and @as(usize, @intCast(bi)) < weight_films.len) {
                     if (weight_films[@intCast(bi)]) |*wf| {
                         var fname_buf: [64]u8 = undefined;
-                        if (std.fmt.bufPrint(&fname_buf, "bdpt_d{d:0>2}_s{d:0>2}_t{d:0>2}.exr", .{ depth, s, t })) |fname| {
-                            wf.writeImage(alloc, fname, inv_spp) catch |err| {
-                                std.debug.print("Warning: failed to write BDPT debug image '{s}': {s}\n", .{ fname, @errorName(err) });
-                            };
-                        } else |_| {}
+                        const fname = bdptFilmName(&fname_buf, @intCast(depth), @intCast(s), @intCast(t));
+                        wf.writeImage(alloc, fname, inv_spp) catch |err| {
+                            std.debug.print("Warning: failed to write BDPT debug image '{s}': {s}\n", .{ fname, @errorName(err) });
+                        };
                     }
                 }
             }
@@ -2513,6 +2517,13 @@ fn checkFilmFiniteAndMean(film: *const fc.Film, splat_scale: Float) !f64 {
         }
     }
     return if (count > 0) sum / @as(f64, @floatFromInt(count)) else 0.0;
+}
+
+test "bdpt film names use zero-padded strategy indices without signs" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("bdpt_d00_s00_t02.exr", bdptFilmName(&buf, 0, 0, 2));
+    try std.testing.expectEqualStrings("bdpt_d01_s02_t01.exr", bdptFilmName(&buf, 1, 2, 1));
+    try std.testing.expectEqualStrings("bdpt_d05_s01_t06.exr", bdptFilmName(&buf, 5, 1, 6));
 }
 
 test "bdpt cornell box renders finite positive radiance with zero leaks" {

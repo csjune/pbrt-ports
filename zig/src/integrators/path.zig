@@ -374,10 +374,7 @@ fn runRayIntegrator(
 
     ensureThreadPool(opts);
 
-    var spp: i32 = scene.sampler.spp;
-    if (opts.spp_override > 0) spp = opts.spp_override;
-    if (opts.quick) spp = 1;
-    if (spp < 1) spp = 1;
+    const spp = scene.renderSpp(opts);
 
     var max_depth: i32 = scene.integrator.max_depth;
     if (opts.max_depth_override >= 0) max_depth = opts.max_depth_override;

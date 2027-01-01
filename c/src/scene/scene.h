@@ -186,6 +186,18 @@ PBRT_INLINE i32 pbrt_scene_sampler_seed(const PbrtScene *scene, const PbrtSceneO
     return scene->sampler.seed;
 }
 
+PBRT_INLINE i32 pbrt_scene_render_spp(const PbrtScene *scene, const PbrtSceneOptions *opts) {
+    i32 requested = opts && opts->spp_override > 0 ? opts->spp_override : scene->sampler.spp;
+    return pbrt_sampler_sample_count(scene->sampler.kind, requested, opts && opts->quick_render);
+}
+
+/* The parsed MLT count already includes quick mode unless replaced at render time. */
+PBRT_INLINE i32 pbrt_scene_mlt_mutations(const PbrtScene *scene, const PbrtSceneOptions *opts) {
+    if (opts && opts->spp_override > 0)
+        return opts->quick_render ? i32_max(1, opts->spp_override / 16) : opts->spp_override;
+    return scene->integrator.mutations_per_pixel > 0 ? scene->integrator.mutations_per_pixel : 100;
+}
+
 /* ============================================================================
  * 3. Scene Lifecycle & Integrator Query Helpers
  * ============================================================================ */

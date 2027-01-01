@@ -1187,8 +1187,7 @@ void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
 
     ensure_worker_pool(opts);
 
-    i32 spp = (opts && opts->spp_override > 0) ? opts->spp_override : scene->sampler.spp;
-    if (spp < 1) spp = 1;
+    i32 spp = pbrt_scene_render_spp(scene, opts);
     i32 max_depth = scene->integrator.max_depth >= 0 ? scene->integrator.max_depth : 5;
     bool vis_strat = scene->integrator.visualize_strategies;
     bool vis_wt    = scene->integrator.visualize_weights;
@@ -1464,8 +1463,7 @@ void pbrt_integrate_lightpath(PbrtScene *scene, const PbrtSceneOptions *opts,
 
     ensure_worker_pool(opts);
 
-    i32 spp = (opts && opts->spp_override > 0) ? opts->spp_override : scene->sampler.spp;
-    if (spp < 1) spp = 1;
+    i32 spp = pbrt_scene_render_spp(scene, opts);
     i32 max_depth = scene->integrator.max_depth >= 0 ? scene->integrator.max_depth : 5;
     i32 seed = pbrt_scene_sampler_seed(scene, opts);
 
@@ -1966,12 +1964,7 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
     i32 max_depth = scene->integrator.max_depth >= 0 ? scene->integrator.max_depth : 5;
     if (max_depth > __INT_MAX__ - 3) mlt_size_error();
     i32 n_depths  = max_depth + 1;
-    i32 mut_pp    = (opts && opts->spp_override > 0)
-                        ? opts->spp_override
-                        : (scene->integrator.mutations_per_pixel > 0
-                               ? scene->integrator.mutations_per_pixel
-                               : 100);
-    if (mut_pp < 1) mut_pp = 1;
+    i32 mut_pp = pbrt_scene_mlt_mutations(scene, opts);
 
     i32 n_bootstrap = scene->integrator.bootstrap_samples > 0
                           ? scene->integrator.bootstrap_samples

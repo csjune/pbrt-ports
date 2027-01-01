@@ -2505,6 +2505,99 @@ static void test_integrator_replacement_and_wavefront(void) {
     }
 }
 
+static void test_zsobol_integer_sample_count(void) {
+    const struct { i32 requested, actual; } cases[] = {
+        {0, 1}, {1, 1}, {2, 2}, {3, 2}, {15, 8}, {16, 16}, {17, 16}, {31, 16},
+        {32, 32}, {33, 32}, {16777215, 8388608}, {__INT_MAX__, 1 << 30},
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PbrtSampler s;
+        pbrt_sampler_init(&s, PBRT_SAMPLER_ZSOBOL, cases[i].requested, pt2i(8, 8), PBRT_RAND_FAST_OWEN, 41);
+        EXPECT_TRUE(s.spp == cases[i].actual);
+        EXPECT_TRUE((1 << s.zsobol_log2_spp) == cases[i].actual);
+        pbrt_sampler_destroy(&s);
+    }
+    PbrtSampler a, b;
+    pbrt_sampler_init(&a, PBRT_SAMPLER_ZSOBOL, 17, pt2i(8, 8), PBRT_RAND_FAST_OWEN, 41);
+    pbrt_sampler_init(&b, PBRT_SAMPLER_ZSOBOL, 16, pt2i(8, 8), PBRT_RAND_FAST_OWEN, 41);
+    for (i32 i = 0; i < 16; ++i) {
+        pbrt_sampler_start_pixel(&a, pt2i(1, 0), i, 0);
+        pbrt_sampler_start_pixel(&b, pt2i(1, 0), i, 0);
+        Vec2f pa = pbrt_sampler_get_pixel_2d(&a), pb = pbrt_sampler_get_pixel_2d(&b);
+        EXPECT_TRUE(pa.x == pb.x && pa.y == pb.y);
+        EXPECT_TRUE(pbrt_sampler_get_1d(&a) == pbrt_sampler_get_1d(&b));
+    }
+    pbrt_sampler_destroy(&a);
+    pbrt_sampler_destroy(&b);
+}
+
+static void test_sampler_quick_override_order(void) {
+    const struct { const char *sampler; PbrtSamplerKind kind; i32 scene, cli, quick, both; } cases[] = {
+        {"\"independent\"", PBRT_SAMPLER_INDEPENDENT, 4, 33, 4, 33},
+        {"\"independent\" \"integer pixelsamples\" 17", PBRT_SAMPLER_INDEPENDENT, 17, 33, 17, 33},
+        {"\"random\" \"integer pixelsamples\" 17", PBRT_SAMPLER_INDEPENDENT, 17, 33, 17, 33},
+        {"\"zsobol\" \"integer pixelsamples\" 17", PBRT_SAMPLER_ZSOBOL, 16, 32, 1, 1},
+        {"\"halton\" \"integer pixelsamples\" 17", PBRT_SAMPLER_HALTON, 17, 33, 1, 1},
+        {"\"sobol\" \"integer pixelsamples\" 17", PBRT_SAMPLER_SOBOL, 17, 33, 1, 1},
+        {"\"paddedsobol\" \"integer pixelsamples\" 17", PBRT_SAMPLER_PADDED_SOBOL, 17, 33, 1, 1},
+        {"\"pmj02bn\" \"integer pixelsamples\" 17", PBRT_SAMPLER_PMJ02BN, 17, 33, 1, 1},
+        {"\"stratified\" \"integer xsamples\" 3 \"integer ysamples\" 5", PBRT_SAMPLER_STRATIFIED, 15, 33, 1, 1},
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char src[256];
+        c_snprintf(src, sizeof(src),
+            "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nSampler %s\nWorldBegin\n",
+            cases[i].sampler);
+        const i32 counts[] = {cases[i].scene, cases[i].cli, cases[i].quick, cases[i].both};
+        for (i32 j = 0; j < 4; ++j) {
+            PbrtSceneOptions opts = pbrt_scene_options_default();
+            opts.quiet = true;
+            opts.quick_render = j >= 2;
+            opts.spp_override = (j & 1) ? 33 : 0;
+            PbrtScene scene = {};
+            PbrtParseError err = {};
+            bool ok = pbrt_scene_build_string(src, strlen(src), "spp.pbrt", &opts, &scene, &err);
+            EXPECT_TRUE(ok && !err.has_error);
+            if (ok) {
+                EXPECT_TRUE(scene.sampler.kind == cases[i].kind);
+                EXPECT_TRUE(scene.sampler.spp == counts[j]);
+                EXPECT_TRUE(pbrt_scene_render_spp(&scene, &opts) == counts[j]);
+                EXPECT_TRUE(scene.film.full_resolution.x == (opts.quick_render ? 2 : 8));
+                opts.spp_override = 33;
+                EXPECT_TRUE(pbrt_scene_render_spp(&scene, &opts) == counts[j | 1]);
+            }
+            pbrt_scene_destroy(&scene);
+        }
+    }
+}
+
+static void test_mlt_quick_mutation_count(void) {
+    const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\n"
+        "Sampler \"zsobol\" \"integer pixelsamples\" 17\n"
+        "Integrator \"mlt\" \"integer mutationsperpixel\" 81 \"integer bootstrapsamples\" 320\n"
+        "WorldBegin\n";
+    const struct { i32 override; bool quick; i32 mutations; } cases[] = {
+        {0, false, 81}, {17, false, 17}, {0, true, 5}, {33, true, 2}, {3, true, 1},
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        opts.quiet = true;
+        opts.quick_render = cases[i].quick;
+        opts.spp_override = cases[i].override;
+        PbrtScene scene = {};
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "mlt.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(ok && !err.has_error);
+        if (ok) {
+            EXPECT_TRUE(scene.integrator.mutations_per_pixel == cases[i].mutations);
+            EXPECT_TRUE(pbrt_scene_mlt_mutations(&scene, &opts) == cases[i].mutations);
+            EXPECT_TRUE(scene.integrator.bootstrap_samples == (opts.quick_render ? 20 : 320));
+        }
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
@@ -2512,6 +2605,9 @@ int c_main(int argc, char **argv) {
     c_printf("=== P4-B C23 Scene Builder, Asset Loader & Real-Scene Test Suite ===\n");
 
     if (!filter || c_streq(filter, "synth")) {
+        TEST_RUN(zsobol_integer_sample_count);
+        TEST_RUN(sampler_quick_override_order);
+        TEST_RUN(mlt_quick_mutation_count);
         TEST_RUN(final_integrator_name_validation);
         TEST_RUN(integrator_replacement_and_wavefront);
         TEST_RUN(unknown_color_space_preserves_selection);

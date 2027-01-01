@@ -1379,7 +1379,7 @@ void pbrt_sampler_init(PbrtSampler *s, PbrtSamplerKind kind, i32 spp, Point2i fu
     memset(s, 0, sizeof(*s));
     s->kind = kind;
     s->randomize = randomize;
-    s->spp = spp < 1 ? 1 : spp;
+    s->spp = pbrt_sampler_sample_count(kind, spp, false);
     s->seed = seed;
     s->full_res = (Point2i){ full_res.x < 1 ? 1 : full_res.x, full_res.y < 1 ? 1 : full_res.y };
     s->rng = pbrt_rng_default();

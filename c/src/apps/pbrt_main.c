@@ -427,9 +427,9 @@ int c_main(int argc, char **argv) {
         sys_parallel_cleanup();
         return 1;
     }
-    i32 eff_spp = (opts.spp_override > 0) ? opts.spp_override : scene.sampler.spp;
-    if (opts.quick_render && opts.spp_override <= 0)
-        eff_spp = i32_max(1, eff_spp / 4);
+    i32 eff_spp = scene.integrator.kind == PBRT_INTEGRATOR_MLT && !scene.use_wavefront && !opts.use_wavefront
+                      ? scene.integrator.mutations_per_pixel
+                      : scene.sampler.spp;
 
     if (!opts.quiet) {
         c_printf("Scene: %dx%d, %d spp, integrator=%s, lights=%d, shapes=%lld, inst=%lld "

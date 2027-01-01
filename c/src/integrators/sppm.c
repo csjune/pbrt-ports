@@ -939,8 +939,7 @@ void pbrt_integrate_sppm(PbrtScene *scene, const PbrtSceneOptions *opts,
     i64 n_pixels = (i64)cw * (i64)ch;
     const PbrtIntegratorConfig *cfg = &scene->integrator;
 
-    i32 n_iterations = (opts && opts->spp_override > 0) ? opts->spp_override : scene->sampler.spp;
-    if (n_iterations < 1) n_iterations = 1;
+    i32 n_iterations = pbrt_scene_render_spp(scene, opts);
 
     i32 max_depth = cfg->max_depth < 0 ? 0 : cfg->max_depth;
     i64 photons_per_iter = (cfg->photons_per_iter > 0) ? (i64)cfg->photons_per_iter : n_pixels;

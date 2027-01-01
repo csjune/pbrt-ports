@@ -2659,9 +2659,7 @@ pub fn integrateWavefront(
         thread.setNumThreads(@intCast(opts.n_threads));
     }
 
-    var spp: i32 = if (opts.spp_override > 0) opts.spp_override else scene.sampler.spp;
-    if (opts.quick and opts.spp_override <= 0) spp = 1;
-    if (spp < 1) spp = 1;
+    const spp = scene.renderSpp(opts);
 
     var max_depth: i32 = if (opts.max_depth_override >= 0) opts.max_depth_override else scene.integrator.max_depth;
     if (max_depth < 0) max_depth = 0;

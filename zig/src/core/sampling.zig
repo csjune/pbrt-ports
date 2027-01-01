@@ -1274,6 +1274,14 @@ pub const SamplerKind = enum(u8) {
     stratified = 6,
 };
 
+// ZSobol stores the sample index in the low floor(log2(spp)) bits.
+// IndependentSampler keeps the requested count even in quick renders.
+pub inline fn sampleCount(kind: SamplerKind, requested: i32, quick: bool) i32 {
+    if (requested <= 1 or (quick and kind != .independent)) return 1;
+    if (kind == .zsobol) return @as(i32, 1) << @intCast(vm.log2Int(@intCast(requested)));
+    return requested;
+}
+
 pub const max_halton_resolution: i32 = 128;
 pub const prime_table_size: usize = 1000;
 pub const sobol_dimensions: usize = 1024;
@@ -1751,7 +1759,7 @@ pub const Sampler = struct {
         var s = Sampler{
             .kind = kind,
             .randomize = randomize,
-            .spp = @max(@as(i32, 1), spp_in),
+            .spp = sampleCount(kind, spp_in, false),
             .seed = seed,
             .full_res = .{ .x = @max(@as(i32, 1), full_res_in.x), .y = @max(@as(i32, 1), full_res_in.y) },
         };

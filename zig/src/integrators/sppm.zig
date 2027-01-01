@@ -1083,8 +1083,7 @@ pub fn integrateSppm(
     const n_pixels_u: usize = @intCast(n_pixels);
     const cfg = &scene.integrator;
 
-    var n_iterations: i32 = if (opts.spp_override > 0) opts.spp_override else scene.sampler.spp;
-    if (n_iterations < 1) n_iterations = 1;
+    const n_iterations = scene.renderSpp(opts);
 
     var max_depth: i32 = if (opts.max_depth_override >= 0) opts.max_depth_override else cfg.max_depth;
     if (max_depth < 0) max_depth = 0;

@@ -315,6 +315,18 @@ pub const Scene = struct {
         return self.sampler.seed;
     }
 
+    pub fn renderSpp(self: *const Scene, opts: *const SceneOverrides) i32 {
+        const requested = if (opts.spp_override > 0) opts.spp_override else self.sampler.spp;
+        return sampling.sampleCount(self.sampler.kind, requested, opts.quick);
+    }
+
+    // The parsed MLT count already includes quick mode unless replaced at render time.
+    pub fn mltMutations(self: *const Scene, opts: *const SceneOverrides) i32 {
+        if (opts.spp_override > 0)
+            return if (opts.quick) @max(1, @divTrunc(opts.spp_override, 16)) else opts.spp_override;
+        return if (self.integrator.mlt_mutations_per_pixel > 0) self.integrator.mlt_mutations_per_pixel else 100;
+    }
+
     pub fn deinit(self: *Scene) void {
         const alloc = self.allocator;
 
@@ -1303,6 +1315,7 @@ const SceneBuilder = struct {
     camera_transform_error: ?[]const u8 = null,
     in_world: bool = false,
     sampler_name: []const u8 = "zsobol",
+    sampler_loc: FileLoc = .{},
     sampler_params: ParamList = .{},
     integrator_name: []const u8 = "volpath",
     integrator_params: ParamList = .{},
@@ -2214,8 +2227,8 @@ fn cbPixelFilter(user: ?*anyopaque, name: []const u8, params: *const ParamList, 
 }
 
 fn cbSampler(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
-    _ = loc;
     const b = getBuilder(user);
+    b.sampler_loc = b.internLoc(loc);
     b.sampler_name = b.arenaDup(if (name.len > 0) name else "zsobol") catch return;
     b.sampler_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
 }
@@ -4306,7 +4319,7 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
     const independent = std.mem.eql(u8, sname, "independent") or std.mem.eql(u8, sname, "random");
     var spp = spl.getOneInt("pixelsamples", if (independent) 4 else 16);
     if (b.opts.spp_override > 0) spp = b.opts.spp_override;
-    if (b.opts.quick) spp = 1;
+    if (b.opts.quick and !independent) spp = 1;
     if (spp < 1) spp = 1;
 
     const rand_s = spl.getOneString(
@@ -4453,6 +4466,10 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
         errdefer alloc.free(ic.function_output);
         ic.function_image = try alloc.dupe(u8, ipl.getOneString("imagefilename", ""));
     }
+    if (s.sampler.kind == .zsobol and spp != s.sampler.spp and
+        (ic.kind != .mlt or b.use_wavefront or b.opts.use_wavefront))
+        b.warn(b.sampler_loc, "ZSobolSampler requires a power-of-two sample count. " ++
+            "Requested {d} samples per pixel, using {d}.", .{ spp, s.sampler.spp });
     s.integrator = ic;
 }
 
@@ -7864,4 +7881,83 @@ test "integrator replacement, aliases and wavefront preserve effective selection
     , "override.pbrt", .{ .quiet = true, .integrator_override = "bdpt" }, null);
     defer scene.deinit();
     try t.expectEqual(IntegratorKind.bdpt, scene.integrator.kind);
+}
+
+test "ZSobol rounds integer counts down and preserves the complete sample sequence" {
+    const t = std.testing;
+    const cases = [_]struct { i32, i32 }{
+        .{ 0, 1 },   .{ 1, 1 },   .{ 2, 2 },   .{ 3, 2 },   .{ 15, 8 },             .{ 16, 16 },
+        .{ 17, 16 }, .{ 31, 16 }, .{ 32, 32 }, .{ 33, 32 }, .{ 16777215, 8388608 }, .{ std.math.maxInt(i32), 1 << 30 },
+    };
+    for (cases) |case| {
+        var s = try Sampler.init(t.allocator, .zsobol, case[0], Point2i.init(8, 8), .fast_owen, 41);
+        defer s.deinit(t.allocator);
+        try t.expectEqual(case[1], s.spp);
+        try t.expectEqual(case[1], @as(i32, 1) << @intCast(s.zsobol_log2_spp));
+    }
+    var a = try Sampler.init(t.allocator, .zsobol, 17, Point2i.init(8, 8), .fast_owen, 41);
+    defer a.deinit(t.allocator);
+    var b = try Sampler.init(t.allocator, .zsobol, 16, Point2i.init(8, 8), .fast_owen, 41);
+    defer b.deinit(t.allocator);
+    for (0..16) |i| {
+        a.startPixel(Point2i.init(1, 0), @intCast(i), 0);
+        b.startPixel(Point2i.init(1, 0), @intCast(i), 0);
+        try t.expectEqual(a.getPixel2D(), b.getPixel2D());
+        try t.expectEqual(a.get1D(), b.get1D());
+    }
+}
+
+test "sampler quick and CLI overrides follow per-sampler precedence at parse and render time" {
+    const t = std.testing;
+    const cases = [_]struct { []const u8, sampling.SamplerKind, [4]i32 }{
+        .{ "\"independent\"", .independent, .{ 4, 33, 4, 33 } },
+        .{ "\"independent\" \"integer pixelsamples\" 17", .independent, .{ 17, 33, 17, 33 } },
+        .{ "\"random\" \"integer pixelsamples\" 17", .independent, .{ 17, 33, 17, 33 } },
+        .{ "\"zsobol\" \"integer pixelsamples\" 17", .zsobol, .{ 16, 32, 1, 1 } },
+        .{ "\"halton\" \"integer pixelsamples\" 17", .halton, .{ 17, 33, 1, 1 } },
+        .{ "\"sobol\" \"integer pixelsamples\" 17", .sobol, .{ 17, 33, 1, 1 } },
+        .{ "\"paddedsobol\" \"integer pixelsamples\" 17", .padded_sobol, .{ 17, 33, 1, 1 } },
+        .{ "\"pmj02bn\" \"integer pixelsamples\" 17", .pmj02bn, .{ 17, 33, 1, 1 } },
+        .{ "\"stratified\" \"integer xsamples\" 3 \"integer ysamples\" 5", .stratified, .{ 15, 33, 1, 1 } },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+            \\Sampler {s}
+            \\WorldBegin
+        , .{case[0]});
+        for (case[2], 0..) |count, j| {
+            var opts = SceneOverrides{ .quiet = true, .quick = j >= 2, .spp_override = if (j & 1 != 0) 33 else 0 };
+            var scene = try loadSceneString(t.allocator, src, "spp.pbrt", opts, null);
+            defer scene.deinit();
+            try t.expectEqual(case[1], scene.sampler.kind);
+            try t.expectEqual(count, scene.sampler.spp);
+            try t.expectEqual(count, scene.renderSpp(&opts));
+            try t.expectEqual(if (opts.quick) @as(i32, 2) else 8, scene.film.full_resolution.x);
+            opts.spp_override = 33;
+            try t.expectEqual(case[2][j | 1], scene.renderSpp(&opts));
+        }
+    }
+}
+
+test "MLT quick mode scales mutations once independently of ZSobol" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+        \\Sampler "zsobol" "integer pixelsamples" 17
+        \\Integrator "mlt" "integer mutationsperpixel" 81 "integer bootstrapsamples" 320
+        \\WorldBegin
+    ;
+    const cases = [_]struct { i32, bool, i32 }{
+        .{ 0, false, 81 }, .{ 17, false, 17 }, .{ 0, true, 5 }, .{ 33, true, 2 }, .{ 3, true, 1 },
+    };
+    for (cases) |case| {
+        const opts = SceneOverrides{ .quiet = true, .quick = case[1], .spp_override = case[0] };
+        var scene = try loadSceneString(t.allocator, src, "mlt.pbrt", opts, null);
+        defer scene.deinit();
+        try t.expectEqual(case[2], scene.integrator.mlt_mutations_per_pixel);
+        try t.expectEqual(case[2], scene.mltMutations(&opts));
+        try t.expectEqual(if (opts.quick) @as(i32, 20) else 320, scene.integrator.mlt_bootstrap);
+    }
 }

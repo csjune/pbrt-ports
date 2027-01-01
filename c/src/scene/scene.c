@@ -704,6 +704,7 @@ typedef struct SceneBuilder {
     bool                 in_world;
     PbrtAccelOptions     accelerator;
     const char          *sampler_name;
+    PbrtFileLoc          sampler_loc;
     PbrtParamList        sampler_params;
     const char          *integrator_name;
     PbrtParamList        integrator_params;
@@ -1179,7 +1180,7 @@ static void cb_pixel_filter(void *user, const char *name, const PbrtParamList *p
 
 static void cb_sampler(void *user, const char *name, const PbrtParamList *params, PbrtFileLoc loc) {
     SceneBuilder *b = (SceneBuilder *)user;
-    (void)loc;
+    b->sampler_loc = builder_intern_loc(b, loc);
     b->sampler_name = arena_strdup(&b->arena, name ? name : "zsobol");
     (void)clone_merged_param_list(&b->arena, nullptr, params, &b->sampler_params);
 }
@@ -3474,7 +3475,7 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
     bool independent = c_streq(sname, "independent") || c_streq(sname, "random");
     i32 spp = pbrt_param_get_one_int(spl, "pixelsamples", independent ? 4 : 16);
     if (b->opts.spp_override > 0) spp = b->opts.spp_override;
-    if (b->opts.quick_render)     spp = 1;
+    if (b->opts.quick_render && !independent) spp = 1;
     if (spp < 1) spp = 1;
 
     const char *rand_s = pbrt_param_get_one_string(spl, "randomization",
@@ -3616,6 +3617,11 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
     if ((ic.visualize_strategies || ic.visualize_weights) && ic.max_depth > 5)
         ic.max_depth = 5;
 
+    if (s->sampler.kind == PBRT_SAMPLER_ZSOBOL && spp != s->sampler.spp &&
+        (ic.kind != PBRT_INTEGRATOR_MLT || b->use_wavefront || b->opts.use_wavefront))
+        builder_warn(b, b->sampler_loc,
+                     "ZSobolSampler requires a power-of-two sample count. "
+                     "Requested %d samples per pixel, using %d.", spp, s->sampler.spp);
     s->integrator = ic;
     return true;
 }

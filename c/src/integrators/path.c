@@ -439,10 +439,7 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
 
     ensure_thread_pool(opts);
 
-    i32 spp = scene->sampler.spp;
-    if (opts && opts->spp_override > 0) spp = opts->spp_override;
-    if (opts && opts->quick_render)     spp = 1;
-    if (spp < 1) spp = 1;
+    i32 spp = pbrt_scene_render_spp(scene, opts);
 
     i32 nthreads = sys_parallel_nthreads();
     if (nthreads < 1) nthreads = 1;

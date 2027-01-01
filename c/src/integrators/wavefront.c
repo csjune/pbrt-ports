@@ -1897,8 +1897,7 @@ void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts,
         return;
     }
 
-    i32 spp = (opts && opts->spp_override > 0) ? opts->spp_override : scene->sampler.spp;
-    if (spp < 1) spp = 1;
+    i32 spp = pbrt_scene_render_spp(scene, opts);
 
     i32 max_depth = scene->integrator.max_depth;
     if (max_depth < 0) max_depth = 0;

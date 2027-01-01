@@ -1449,8 +1449,7 @@ pub fn integrateBdpt(
     ensureWorkerPool(opts);
 
     const alloc = scene.allocator;
-    var spp: i32 = if (opts.spp_override > 0) opts.spp_override else scene.sampler.spp;
-    if (spp < 1) spp = 1;
+    const spp = scene.renderSpp(opts);
 
     var max_depth: i32 = if (opts.max_depth_override >= 0)
         opts.max_depth_override
@@ -1746,8 +1745,7 @@ pub fn integrateLightPath(
     ensureWorkerPool(opts);
 
     const alloc = scene.allocator;
-    var spp: i32 = if (opts.spp_override > 0) opts.spp_override else scene.sampler.spp;
-    if (spp < 1) spp = 1;
+    const spp = scene.renderSpp(opts);
     const max_depth: i32 = if (opts.max_depth_override >= 0)
         opts.max_depth_override
     else if (scene.integrator.max_depth >= 0)
@@ -2367,13 +2365,7 @@ pub fn integrateMlt(
     if (max_depth > std.math.maxInt(i32) - 3) mltSizeError();
     const n_depths: i32 = max_depth + 1;
 
-    var mut_pp: i32 = if (opts.spp_override > 0)
-        opts.spp_override
-    else if (scene.integrator.mlt_mutations_per_pixel > 0)
-        scene.integrator.mlt_mutations_per_pixel
-    else
-        100;
-    if (mut_pp < 1) mut_pp = 1;
+    const mut_pp = scene.mltMutations(opts);
 
     const n_bootstrap: i32 = if (scene.integrator.mlt_bootstrap > 0)
         scene.integrator.mlt_bootstrap

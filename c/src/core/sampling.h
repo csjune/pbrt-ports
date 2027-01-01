@@ -356,6 +356,15 @@ typedef enum PbrtSamplerKind {
     PBRT_SAMPLER_STRATIFIED = 6
 } PbrtSamplerKind;
 
+/* ZSobol stores the sample index in the low floor(log2(spp)) bits.
+ * IndependentSampler keeps the requested count even in quick renders. */
+PBRT_INLINE i32 pbrt_sampler_sample_count(PbrtSamplerKind kind, i32 requested, bool quick) {
+    if (requested <= 1 || (quick && kind != PBRT_SAMPLER_INDEPENDENT)) return 1;
+    if (kind == PBRT_SAMPLER_ZSOBOL)
+        return (i32)(1u << pbrt_log2_int((u32)requested));
+    return requested;
+}
+
 #define PBRT_MAX_HALTON_RESOLUTION 128
 #define PBRT_PRIME_TABLE_SIZE      1000
 #define PBRT_SOBOL_DIMENSIONS      1024

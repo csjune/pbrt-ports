@@ -3049,6 +3049,59 @@ entry:
   ret i1 %ok
 }
 
+@cone_uv_test = private unnamed_addr constant [22 x i8] c"parity/sphere_cone_uv\00"
+
+declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
+declare void @pbrt_xform_mul(ptr, ptr, ptr)
+declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
+declare float @pbrt_safe_acosf(float)
+
+; Sphere::Sample evaluates UV on the unrounded point with the forward
+; objectFromRender transform. A shuffled reduction changes v after rotation.
+define internal void @test_sphere_cone_uv() nounwind {
+entry:
+  %shape = alloca %struct.PbrtShape, align 16
+  %translation = alloca %struct.Transform, align 16
+  %rotation = alloca %struct.Transform, align 16
+  %p = alloca %struct.Vec3f, align 4
+  %n = alloca %struct.Vec3f, align 4
+  %uv = alloca %struct.Vec2f, align 4
+  %err = alloca %struct.Vec3f, align 4
+  store %struct.PbrtShape zeroinitializer, ptr %shape, align 16
+  %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
+  %center = insertvalue %struct.Vec3f zeroinitializer, float 4.0, 2
+  call void @pbrt_xform_translate(%struct.Vec3f %center, ptr %translation)
+  call void @pbrt_xform_rotate_deg(float 60.0, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, ptr %rotation)
+  call void @pbrt_xform_mul(ptr %translation, ptr %rotation, ptr %xf)
+  %r = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %zmax = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 4
+  %pm = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
+  %t0 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 6
+  store float 1.0, ptr %r, align 4
+  store float 1.0, ptr %zmax, align 4
+  store float f0x40C90FDB, ptr %pm, align 4
+  store float f0x3FC90FDB, ptr %t0, align 4
+  %pdf = call float @pbrt_sphere_cone(ptr %shape, %struct.Vec3f zeroinitializer, %struct.Vec2f { float 0.625, float 0.15625 }, ptr %p, ptr %n, ptr %uv, ptr %err)
+  %normal = load %struct.Vec3f, ptr %n, align 4
+  %point = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %center, %struct.Vec3f %normal)
+  %inv = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  %obj = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %inv, %struct.Vec3f %point)
+  %z = extractvalue %struct.Vec3f %obj, 2
+  %theta = call float @pbrt_safe_acosf(float %z)
+  %theta0 = load float, ptr %t0, align 4
+  %offset = fsub float %theta, %theta0
+  %span = fneg float %theta0
+  %expected = fdiv float %offset, %span
+  %st = load %struct.Vec2f, ptr %uv, align 4
+  %v = extractvalue %struct.Vec2f %st, 1
+  %uv_ok = fcmp oeq float %v, %expected
+  %valid = fcmp ogt float %pdf, 0.0
+  %ok = and i1 %valid, %uv_ok
+  %pass = zext i1 %ok to i32
+  call void @lml_test_record(ptr @cone_uv_test, i32 %pass)
+  ret void
+}
+
 @emit_test = private unnamed_addr constant [24 x i8] c"parity/quadric_emission\00"
 
 ; v4 Shape::Sample({.625,.5}), translated by (0,0,4), phiMax 90 degrees.
@@ -3738,6 +3791,7 @@ entry:
   call void @test_displaced_xform()
   call void @test_normal_reduction()
   call void @test_quadric_emission()
+  call void @test_sphere_cone_uv()
   call void @test_quadric_intervals()
   call void @test_sphere_wo_norm()
   call void @test_fp_geometry()

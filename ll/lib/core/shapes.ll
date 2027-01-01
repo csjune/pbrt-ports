@@ -38,7 +38,6 @@ declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare double @llvm.fabs.f64(double)
 declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.fmuladd.f32(float, float, float)
-declare i1 @llvm.expect.i1(i1, i1)
 declare float @pbrt_gamma(i32) memory(none)
 declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
 declare %struct.Vec3f @pbrt_scaled_cross(%struct.Vec3f, %struct.Vec3f, ptr) nounwind memory(argmem: write)
@@ -1092,66 +1091,6 @@ define dso_local i32 @pbrt_mat4_swaps_handedness(ptr readonly captures(none) %m)
 define dso_local %struct.Bounds3f @pbrt_xform_apply_bounds(ptr readonly captures(none) %m, %struct.Bounds3f %b) nounwind memory(argmem: read) alwaysinline {
   %r = call %struct.Bounds3f @lml_xform_apply_bounds(ptr %m, %struct.Bounds3f %b)
   ret %struct.Bounds3f %r
-}
-
-define internal %struct.Vec3f @mat4_apply_point_affine(ptr noalias readonly captures(none) %m, %struct.Vec3f %p) nounwind memory(argmem: read) alwaysinline {
-entry:
-  %px = extractvalue %struct.Vec3f %p, 0
-  %py = extractvalue %struct.Vec3f %p, 1
-  %pz = extractvalue %struct.Vec3f %p, 2
-  %vp0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %px, i32 0
-  %vp1 = insertelement <4 x float> %vp0, float %py, i32 1
-  %vp = insertelement <4 x float> %vp1, float %pz, i32 2
-  %r0p = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 0
-  %r1p = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 1
-  %r2p = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 2
-  %r3p = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 3
-  %r0 = load <4 x float>, ptr %r0p, align 16
-  %r1 = load <4 x float>, ptr %r1p, align 16
-  %r2 = load <4 x float>, ptr %r2p, align 16
-  %r3 = load <4 x float>, ptr %r3p, align 16
-  %p0 = fmul <4 x float> %r0, %vp
-  %p1 = fmul <4 x float> %r1, %vp
-  %p2 = fmul <4 x float> %r2, %vp
-  %a0 = shufflevector <4 x float> %p0, <4 x float> %p1, <4 x i32> <i32 0, i32 1, i32 4, i32 5>
-  %a1 = shufflevector <4 x float> %p0, <4 x float> %p1, <4 x i32> <i32 2, i32 3, i32 6, i32 7>
-  %s01 = fadd <4 x float> %a0, %a1
-  %b0 = shufflevector <4 x float> %p2, <4 x float> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 4, i32 5>
-  %b1 = shufflevector <4 x float> %p2, <4 x float> zeroinitializer, <4 x i32> <i32 2, i32 3, i32 6, i32 7>
-  %s23 = fadd <4 x float> %b0, %b1
-  %even = shufflevector <4 x float> %s01, <4 x float> %s23, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
-  %odd = shufflevector <4 x float> %s01, <4 x float> %s23, <4 x i32> <i32 1, i32 3, i32 5, i32 7>
-  %res4 = fadd <4 x float> %even, %odd
-  %ne3 = fcmp une <4 x float> %r3, <float 0.0, float 0.0, float 0.0, float 1.0>
-  %m3 = bitcast <4 x i1> %ne3 to i4
-  %is_aff0 = icmp eq i4 %m3, 0
-  %is_aff = call i1 @llvm.expect.i1(i1 %is_aff0, i1 true)
-  br i1 %is_aff, label %ret_aff, label %proj_div
-ret_aff:
-  %xpf = extractelement <4 x float> %res4, i32 0
-  %ypf = extractelement <4 x float> %res4, i32 1
-  %zpf = extractelement <4 x float> %res4, i32 2
-  %ra = call %struct.Vec3f @pbrt_vec3_make(float %xpf, float %ypf, float %zpf)
-  ret %struct.Vec3f %ra
-proj_div:
-  %p3 = fmul <4 x float> %r3, %vp
-  %w_sh1 = shufflevector <4 x float> %p3, <4 x float> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>
-  %w_s1 = fadd <4 x float> %p3, %w_sh1
-  %w_sh2 = shufflevector <4 x float> %w_s1, <4 x float> poison, <4 x i32> <i32 1, i32 0, i32 3, i32 2>
-  %w_s2 = fadd <4 x float> %w_s1, %w_sh2
-  %wpf = extractelement <4 x float> %w_s2, i32 0
-  %is1 = fcmp oeq float %wpf, 1.0
-  br i1 %is1, label %ret_aff, label %do_div
-do_div:
-  %inv = fdiv float 1.0, %wpf
-  %vinv0 = insertelement <4 x float> poison, float %inv, i32 0
-  %vinv = shufflevector <4 x float> %vinv0, <4 x float> poison, <4 x i32> zeroinitializer
-  %rdiv = fmul <4 x float> %res4, %vinv
-  %rx = extractelement <4 x float> %rdiv, i32 0
-  %ry = extractelement <4 x float> %rdiv, i32 1
-  %rz = extractelement <4 x float> %rdiv, i32 2
-  %rp = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rz)
-  ret %struct.Vec3f %rp
 }
 
 define internal %struct.Vec3f @mat4_apply_normal_inline(ptr noalias readonly captures(none) %mi, %struct.Vec3f %n) nounwind memory(argmem: read) alwaysinline {
@@ -2486,7 +2425,7 @@ bounds:
   %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
   %rp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
   %r = load float, ptr %rp, align 4
-  %center = call %struct.Vec3f @mat4_apply_point_affine(ptr %xf, %struct.Vec3f zeroinitializer)
+  %center = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f zeroinitializer)
   %to = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %center, %struct.Vec3f %ref)
   %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %to)
   %r2 = fmul float %r, %r
@@ -2551,7 +2490,8 @@ sample:
   %world = extractvalue { %struct.Vec3f, %struct.Vec3f } %pi, 0
   %pe = extractvalue { %struct.Vec3f, %struct.Vec3f } %pi, 1
   %mi = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
-  %obj = call %struct.Vec3f @mat4_apply_point_affine(ptr %mi, %struct.Vec3f %p)
+  ; objectFromRender is applied forward to the point before interval rounding.
+  %obj = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %p)
   %uv = call %struct.Vec2f @emitter_sphere_uv(ptr %shape, %struct.Vec3f %obj, float %r)
   %rvp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
   %rv = load i32, ptr %rvp, align 4

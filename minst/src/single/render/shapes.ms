@@ -706,46 +706,6 @@ pub fn xform_apply_bounds(m: usize, b: rec.Bounds3f) -> rec.Bounds3f {
     return r
 }
 
-fn mat4_apply_point_affine(m: usize, p: rec.Vec3f) -> rec.Vec3f {
-    let vp0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 1.0 as f32 }, p.x)
-    let vp1: rec.F32x4 = vec.with_f32x4_1(vp0, p.y)
-    let vp: rec.F32x4 = vec.with_f32x4_2(vp1, p.z)
-    let r0: rec.F32x4 = codec.read_f32x4(m + layout.SQUARE_MATRIX4_ROWS)
-    let r1: rec.F32x4 = codec.read_f32x4(m + layout.SQUARE_MATRIX4_ROWS + 16)
-    let r2: rec.F32x4 = codec.read_f32x4(m + layout.SQUARE_MATRIX4_ROWS + 32)
-    let r3: rec.F32x4 = codec.read_f32x4(m + layout.SQUARE_MATRIX4_ROWS + 48)
-    let p0: rec.F32x4 = vec.fmul_f32x4(r0, vp)
-    let p1: rec.F32x4 = vec.fmul_f32x4(r1, vp)
-    let p2: rec.F32x4 = vec.fmul_f32x4(r2, vp)
-    let a0: rec.F32x4 = vec.swizzle_f32x4_0_1_4_5(p0, p1)
-    let a1: rec.F32x4 = vec.swizzle_f32x4_2_3_6_7(p0, p1)
-    let s01: rec.F32x4 = vec.fadd_f32x4(a0, a1)
-    let b0: rec.F32x4 = vec.swizzle_f32x4_0_1_4_5(p2, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
-    let b1: rec.F32x4 = vec.swizzle_f32x4_2_3_6_7(p2, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
-    let s23: rec.F32x4 = vec.fadd_f32x4(b0, b1)
-    let even: rec.F32x4 = vec.swizzle_f32x4_0_2_4_6(s01, s23)
-    let odd: rec.F32x4 = vec.swizzle_f32x4_1_3_5_7(s01, s23)
-    let res4: rec.F32x4 = vec.fadd_f32x4(even, odd)
-    let ne3: rec.Flagx4 = vec.une_f32x4_to_flagx4(r3, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 1.0 as f32 })
-    let is_aff: bool = vec.pack_flagx4(ne3) == 0
-    if !is_aff {
-        let p3: rec.F32x4 = vec.fmul_f32x4(r3, vp)
-        let w_sh1: rec.F32x4 = vec.swizzle_f32x4_2_3_0_1(p3, rec.zero_f32x4())
-        let w_s1: rec.F32x4 = vec.fadd_f32x4(p3, w_sh1)
-        let w_sh2: rec.F32x4 = vec.swizzle_f32x4_1_0_3_2(w_s1, rec.zero_f32x4())
-        let wpf: f32 = vec.fadd_f32x4(w_s1, w_sh2).x
-        if !(wpf == 1.0 as f32) {
-            let vinv0: rec.F32x4 = rec.F32x4 { x: (1.0 as f32 / wpf), y: 0.0, z: 0.0, w: 0.0 }
-            let vinv: rec.F32x4 = vec.swizzle_f32x4_0_0_0_0(vinv0, rec.zero_f32x4())
-            let rdiv: rec.F32x4 = vec.fmul_f32x4(res4, vinv)
-            let rp: rec.Vec3f = linalg_shims.vec3_make(rdiv.x, rdiv.y, rdiv.z)
-            return rp
-        }
-    }
-    let ra: rec.Vec3f = linalg_shims.vec3_make(res4.x, res4.y, res4.z)
-    return ra
-}
-
 fn mat4_apply_normal_inline(mi: usize, n: rec.Vec3f) -> rec.Vec3f {
     let r0: rec.F32x4 = codec.read_f32x4(mi + layout.SQUARE_MATRIX4_ROWS)
     let r1: rec.F32x4 = codec.read_f32x4(mi + layout.SQUARE_MATRIX4_ROWS + 16)
@@ -1724,7 +1684,7 @@ pub fn sphere_cone(shape: usize, ref: rec.Vec3f, u: rec.Vec2f, out_p: usize, out
     }
     let xf: usize = shape + layout.PBRT_SHAPE_RENDER_FROM_OBJECT
     let r: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P0)
-    let center: rec.Vec3f = mat4_apply_point_affine(xf, rec.zero_vec3f())
+    let center: rec.Vec3f = linalg_shims.mat4_apply_point(xf, rec.zero_vec3f())
     let to: rec.Vec3f = linalg_shims.vec3_sub(center, ref)
     let d2: f32 = linalg_shims.vec3_len_sq(to)
     let r2: f32 = r * r
@@ -1766,7 +1726,8 @@ pub fn sphere_cone(shape: usize, ref: rec.Vec3f, u: rec.Vec2f, out_p: usize, out
     let p: rec.Vec3f = linalg_shims.vec3_add(center, offset)
     let rp_err: rec.Vec3f = emitter_error(p, 5)
     let pi: rec.Vec3fVec3fResult = linalg_shims.point_bounds(p, rp_err)
-    let obj: rec.Vec3f = mat4_apply_point_affine(xf + layout.TRANSFORM_INVERSE, p)
+    // objectFromRender is applied forward to the point before interval rounding.
+    let obj: rec.Vec3f = linalg_shims.mat4_apply_point(xf + layout.TRANSFORM_INVERSE, p)
     let uv: rec.Vec2f = emitter_sphere_uv(shape, obj, r)
     let rv: i32 = mem.load_i32(shape + layout.PBRT_SHAPE_REVERSE_ORIENT)
     let nn: rec.Vec3f = linalg_shims.vec3_neg(n)

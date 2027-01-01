@@ -9,6 +9,7 @@ use formats.nanovdb
 use integrators.bdpt
 use integrators.volpath
 use integrators.wavefront
+use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
@@ -1873,6 +1874,35 @@ fn check_sphere_cone(shape: usize, distance: f32, px: f32, forward: f32, reverse
     return a && (f_ok && r_ok)
 }
 
+// Sphere::Sample computes UV from the unrounded point. Rotating the
+// sphere exposes a different sum if translation is added too early.
+fn test_sphere_cone_uv() {
+    let shape: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 16)
+    let translation: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let rotation: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let p: usize = mem.stack(layout.VEC3F_SIZE, 4)
+    let n: usize = mem.stack(layout.VEC3F_SIZE, 4)
+    let uv: usize = mem.stack(layout.VEC2F_SIZE, 4)
+    let err_value: usize = mem.stack(layout.VEC3F_SIZE, 4)
+    codec.write_pbrt_shape(shape, rec.zero_pbrt_shape())
+    let xf: usize = shape + layout.PBRT_SHAPE_RENDER_FROM_OBJECT
+    let center: rec.Vec3f = rec.Vec3f { x: 0.0, y: 0.0, z: 4.0 }
+    linalg_shims.xform_translate(center, translation)
+    linalg_shims.xform_rotate_deg(60.0, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }, rotation)
+    linalg_shims.xform_mul(translation, rotation, xf)
+    let theta0: f32 = 1.5707964
+    mem.store_f32(shape + layout.PBRT_SHAPE_P0, 1.0)
+    mem.store_f32(shape + layout.PBRT_SHAPE_P2, 1.0)
+    mem.store_f32(shape + layout.PBRT_SHAPE_P3, 6.2831855)
+    mem.store_f32(shape + layout.PBRT_SHAPE_P4, theta0)
+    let pdf: f32 = shapes.sphere_cone(shape, rec.zero_vec3f(), rec.Vec2f { x: 0.625, y: 0.15625 }, p, n, uv, err_value)
+    let point: rec.Vec3f = linalg_shims.vec3_add(center, codec.read_vec3f(n))
+    let obj: rec.Vec3f = linalg_shims.mat4_apply_point(xf + layout.TRANSFORM_INVERSE, point)
+    let expected: f32 = (float_bits.safe_acosf(obj.z) - theta0) / -theta0
+    let uv_ok: bool = pdf > 0.0 && codec.read_vec2f(uv).y == expected
+    ffi.lml_test_record(mem.literal("parity/sphere_cone_uv"), uv_ok as i32)
+}
+
 // v4 Shape::Sample({.625,.5}), translated by (0,0,4), phiMax 90 degrees.
 // Clipped spheres/disks still sample the full surface. UV may be outside [0,1].
 fn test_quadric_emission() {
@@ -2352,6 +2382,7 @@ pub fn test_parity_fixes_all() {
     test_displaced_xform()
     test_normal_reduction()
     test_quadric_emission()
+    test_sphere_cone_uv()
     test_quadric_intervals()
     test_sphere_wo_norm()
     test_fp_geometry()

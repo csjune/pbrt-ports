@@ -79,22 +79,25 @@ LightSource "infinite" "rgb L" [1 1 1]
                                  f'{result.stderr[-512:]}')
 
 
+def render_probe(command, scene, text, size, threads=1, *, allow_black=False):
+    """Render a fixed set of rays without reusing any previous output."""
+    scene.write_text(text, encoding='ascii')
+    image = scene.with_suffix('.pfm')
+    image.unlink(missing_ok=True)
+    result = subprocess.run([*command, '--quiet', '--nthreads', str(threads), '--disable-pixel-jitter',
+                             '--disable-wavelength-jitter', '--outfile', image, scene],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            encoding='utf-8', errors='replace', timeout=30)
+    if result.returncode or not image.is_file():
+        raise AssertionError(f'{scene.name}: expected a successful render, got exit {result.returncode}\n'
+                             f'{result.stdout[-512:]}')
+    return decode_pfm(image.read_bytes(), *size, allow_black=allow_black)
+
+
 def check_deep_traversal(command, root):
     """Only the deferred face emits. Dropping it turns a bright pixel black."""
-    scene = root / 'pending-hit.pbrt'
-    image = root / 'pending-hit.pfm'
-
     def render(text):
-        scene.write_text(text, encoding='ascii')
-        image.unlink(missing_ok=True)
-        result = subprocess.run([*command, '--quiet', '--nthreads', '1', '--disable-pixel-jitter',
-                                 '--disable-wavelength-jitter', '--outfile', image, scene],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                encoding='utf-8', errors='replace', timeout=30)
-        if result.returncode or not image.is_file():
-            raise AssertionError(f'Expected a successful render, got exit {result.returncode}\n'
-                                 f'{result.stdout[-512:]}')
-        return decode_pfm(image.read_bytes(), 1, 1)
+        return render_probe(command, root / 'pending-hit.pbrt', text, (1, 1))
 
     for kd in (False, True):
         # Look down the long branch before testing its oldest pending sibling.
@@ -124,6 +127,47 @@ AttributeEnd
         mesh = f'Shape "trianglemesh" "point3 P" [{points}] "integer indices" [{indices}]\n'
         if render(base) != render(base + mesh):
             raise AssertionError(f'{accelerator}: deferred emitter changed behind missed triangles')
+
+
+def check_displacement_normals(command, root):
+    """Moving the plane along +z should expose all nine samples of a disk."""
+    # 128 x 128 pairs reach the parallel normal reduction threshold. Leave
+    # normals unspecified so the displacement needs all three components.
+    n = 128
+    lines = ['ply', 'format ascii 1.0', f'element vertex {(n + 1) ** 2}',
+             'property float x', 'property float y', 'property float z',
+             'property float u', 'property float v', f'element face {2 * n * n}',
+             'property list uchar int vertex_indices', 'end_header']
+    for j in range(n + 1):
+        for i in range(n + 1):
+            u, v = i / n, j / n
+            lines.append(f'{4 * u - 2} {4 * v - 2} 0 {u} {v}')
+    for j in range(n):
+        for i in range(n):
+            a = j * (n + 1) + i
+            b = a + n + 1
+            lines.extend([f'3 {a} {a + 1} {b + 1}', f'3 {a} {b + 1} {b}'])
+    (root / 'grid.ply').write_text('\n'.join(lines) + '\n', encoding='ascii')
+
+    for height in (0, 0.5):
+        text = f'''Film "rgb" "integer xresolution" 3 "integer yresolution" 3
+PixelFilter "box"
+LookAt 0.007 0.011 -4  0.007 0.011 0  0 1 0
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+WorldBegin
+Texture "height" "float" "constant" "float value" {height}
+Shape "plymesh" "string filename" "grid.ply" "texture displacement" "height" "float edgelength" 1
+AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
+Shape "disk" "float height" 0.25 "float radius" 4
+'''
+        scene = root / 'displace.pbrt'
+        # The disk lies between the original and displaced positions.
+        rgb = render_probe(command, scene, text, (3, 3), 4, allow_black=True)
+        visible = sum(max(pixel) > 0 for pixel in struct.iter_unpack('<3f', rgb))
+        if visible != (9 if height else 0):
+            raise AssertionError(f'displacement {height}: saw {visible}/9 disk samples')
 
 
 def check_filtered_faces(command, root):
@@ -202,6 +246,7 @@ def check(command, *, inputs_only=False):
     with tempfile.TemporaryDirectory() as tmp:
         check_ply_inputs(command, Path(tmp))
         check_deep_traversal(command, Path(tmp))
+        check_displacement_normals(command, Path(tmp))
         check_filtered_faces(command, Path(tmp))
         check_patch_images(command, Path(tmp))
         if inputs_only:

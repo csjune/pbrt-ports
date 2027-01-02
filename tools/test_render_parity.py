@@ -11,7 +11,8 @@ import unittest
 from unittest.mock import patch
 
 from check_cli_flags import run_tev_preview
-from check_mesh_cli import check_deep_traversal, check_filtered_faces, check_patch_images, check_ply_inputs
+from check_mesh_cli import (check_deep_traversal, check_displacement_normals, check_filtered_faces,
+                            check_patch_images, check_ply_inputs)
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
@@ -584,6 +585,32 @@ class OutputTests(unittest.TestCase):
             for fail, error in [('exit', AssertionError), ('wrong', AssertionError), ('black', ValueError)]:
                 with self.subTest(fail=fail), self.assertRaises(error):
                     check_deep_traversal(['renderer'], Path(tmp))
+
+    @patch('check_mesh_cli.subprocess.run')
+    def test_displacement_requires_all_rays_to_cross_the_emitter(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wrong_height = None
+
+            def exercise(args, **kwargs):
+                text = args[-1].read_text(encoding='ascii')
+                height = 0.5 if '"float value" 0.5' in text else 0
+                last = height != 0
+                if height == wrong_height:
+                    last = not last
+                args[-2].write_bytes(b'PF\n3 3\n-1\n' + pixel(bool(height)) * 8 + pixel(last))
+                return subprocess.CompletedProcess(args, 0, '')
+
+            run.side_effect = exercise
+            check_displacement_normals(['renderer'], root)
+            header, data = (root / 'grid.ply').read_text(encoding='ascii').split('end_header\n')
+            self.assertIn('element face 32768\n', header)
+            self.assertNotIn('property float nz', header)
+            self.assertEqual(len(data.splitlines()), 129**2 + 32768)
+            self.assertEqual(run.call_count, 2)
+            for wrong_height in (0, 0.5):
+                with self.subTest(height=wrong_height), self.assertRaisesRegex(AssertionError, 'disk samples'):
+                    check_displacement_normals(['renderer'], root)
 
     @patch('check_mesh_cli.subprocess.run')
     def test_filtered_ply_controls(self, run):

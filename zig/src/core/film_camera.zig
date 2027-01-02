@@ -5842,3 +5842,64 @@ test "spherical camera mappings cover both hemispheres and sort the shutter time
         try t.expect(sum.len() / 512 < 1e-5);
     }
 }
+
+test "film output reports open and write failures before a clean PFM or EXR retry" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const swl = SampledWavelengths{ .lambda = spec.specSplat(555), .pdf = spec.specSplat(1) };
+    const cases = [_]struct { kind: FilmKind, name: []const u8 }{
+        .{ .kind = .rgb, .name = "film.pfm" },
+        .{ .kind = .rgb, .name = "film.exr" },
+        .{ .kind = .gbuffer, .name = "gbuffer.exr" },
+        .{ .kind = .spectral, .name = "spectral.exr" },
+    };
+    for (cases) |case| {
+        var cfg = FilmConfig.default(5, 4);
+        cfg.kind = case.kind;
+        cfg.pixel_bounds = .{ .pmin = Point2i.init(2, 1), .pmax = Point2i.init(4, 3) };
+        cfg.write_fp16 = false;
+        var film = try Film.init(t.allocator, &cfg, &box);
+        defer film.deinit(t.allocator);
+        film.spp = 7;
+        var expected: [4][3]f32 = undefined;
+        for (&expected, 0..) |*value, i| {
+            const p = Point2i.init(@intCast(2 + i % 2), @intCast(1 + i / 2));
+            film.addSample(p, spec.specSplat(@floatFromInt(i + 1)), &swl, null, 2);
+            const rgb = film.getPixelRgb(p, 1);
+            value.* = .{ @floatCast(rgb.x), @floatCast(rgb.y), @floatCast(rgb.z) };
+        }
+        try t.expect(expected[0][1] > 0 and expected[3][1] > expected[0][1]);
+
+        const io = fs.defaultIo();
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [4096]u8 = undefined;
+        const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+        const path = try std.fs.path.join(t.allocator, &.{ dir, "output", case.name });
+        defer t.allocator.free(path);
+        try t.expectError(error.FileNotFound, film.writeImage(t.allocator, path, 1));
+        try tmp.dir.createDir(io, "output", .default_dir);
+        if (@import("builtin").os.tag == .linux and fs.fileExists("/dev/full")) {
+            // Keep the extension for format dispatch. /dev/full opens normally
+            // but rejects the encoded bytes with ENOSPC.
+            try std.Io.Dir.symLinkAbsolute(io, "/dev/full", path, .{});
+            try t.expectError(error.NoSpaceLeft, film.writeImage(t.allocator, path, 1));
+            try std.Io.Dir.deleteFileAbsolute(io, path);
+        }
+        try film.writeImage(t.allocator, path, 1);
+        var img = try codec.readImage(t.allocator, path, .linear, 0);
+        defer img.deinit(t.allocator);
+        const channels: usize = switch (case.kind) {
+            .rgb => 3,
+            .gbuffer => 25,
+            .spectral => @intCast(3 + cfg.n_buckets),
+        };
+        try t.expect(img.width == 2 and img.height == 2 and img.n_channels == channels);
+        const pixels = img.pixels_f32 orelse return error.TestUnexpectedResult;
+        for (&expected, 0..) |*rgb, i| try t.expectEqualSlices(f32, rgb, pixels[i * channels ..][0..3]);
+        if (std.mem.endsWith(u8, case.name, ".exr")) {
+            try t.expect(img.full_w == 5 and img.full_h == 4 and img.spp == 7);
+            try t.expect(img.data_x0 == 2 and img.data_y0 == 1 and img.data_x1 == 4 and img.data_y1 == 3);
+        }
+    }
+}

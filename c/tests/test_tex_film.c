@@ -2674,12 +2674,76 @@ static void test_spherical_mapping_and_shutter(void) {
     pbrt_filter_destroy(&box);
 }
 
+static void test_film_output_open_failure_and_retry(void) {
+    const struct { PbrtFilmKind kind; const char *ext; } cases[] = {
+        {PBRT_FILM_RGB, "pfm"}, {PBRT_FILM_RGB, "exr"},
+        {PBRT_FILM_GBUFFER, "exr"}, {PBRT_FILM_SPECTRAL, "exr"}
+    };
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(.5f, .5f));
+    const SampledWavelengths swl = {.lambda = {555, 555, 555, 555}, .pdf = {1, 1, 1, 1}};
+    for (usize k = 0; k < ARRAY_LEN(cases); ++k) {
+        PbrtFilmConfig cfg = pbrt_film_config_default(5, 4);
+        cfg.kind = cases[k].kind;
+        cfg.pixel_bounds = bounds2i_make(pt2i(2, 1), pt2i(4, 3));
+        cfg.write_fp16 = false;
+        PbrtFilm film;
+        bool ok = pbrt_film_init(&film, &cfg, &box);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        film.spp = 7;
+        f32 expected[12];
+        for (i32 i = 0; i < 4; ++i) {
+            Point2i p = pt2i(2 + i % 2, 1 + i / 2);
+            pbrt_film_add_sample(&film, p, spec_splat((Float)(i + 1)), &swl, nullptr, 2);
+            Vec3f rgb = pbrt_film_get_pixel_rgb(&film, p, 1);
+            expected[3 * i] = (f32)rgb.x;
+            expected[3 * i + 1] = (f32)rgb.y;
+            expected[3 * i + 2] = (f32)rgb.z;
+        }
+        EXPECT_TRUE(expected[1] > 0 && expected[10] > expected[1]);
+
+        char name[80], path[128];
+        c_snprintf(name, sizeof(name), "film-retry-%llu-%d.%s",
+                   (unsigned long long)sys_current_tid(), (int)k, cases[k].ext);
+        test_tmp_path(path, sizeof(path), name);
+        // An existing directory at the output path prevents opening the file.
+        bool blocked = sys_mkdir(path) == 0;
+        EXPECT_TRUE(blocked);
+        if (!blocked) {
+            pbrt_film_destroy(&film);
+            continue;
+        }
+        EXPECT_TRUE(!pbrt_film_write_image(&film, path, 1));
+        EXPECT_TRUE(sys_rmdir(path) == 0);
+        CImage img = {};
+        bool read = pbrt_film_write_image(&film, path, 1) && c_image_read(path, CIMG_ENC_LINEAR, 0, &img);
+        EXPECT_TRUE(sys_unlink(path) == 0);
+        i32 channels = cfg.kind == PBRT_FILM_GBUFFER ? 25 : cfg.kind == PBRT_FILM_SPECTRAL ? 3 + cfg.n_buckets : 3;
+        bool valid = read && img.width == 2 && img.height == 2 && img.n_channels == channels && img.pixels_f32;
+        EXPECT_TRUE(valid);
+        if (valid) {
+            for (i32 i = 0; i < 4; ++i)
+                for (i32 c = 0; c < 3; ++c)
+                    EXPECT_TRUE(img.pixels_f32[i * channels + c] == expected[3 * i + c]);
+            if (c_streq(cases[k].ext, "exr")) {
+                EXPECT_TRUE(img.full_w == 5 && img.full_h == 4 && img.spp == 7);
+                EXPECT_TRUE(img.data_x0 == 2 && img.data_y0 == 1 && img.data_x1 == 4 && img.data_y1 == 3);
+            }
+        }
+        c_image_free(&img);
+        pbrt_film_destroy(&film);
+    }
+    pbrt_filter_destroy(&box);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
     (void)argv;
     c_printf("=== C23 Textures, MIPMap, Film & Cameras Test Suite ===\n");
 
+    TEST_RUN(film_output_open_failure_and_retry);
     TEST_RUN(perspective_missing_differentials);
     TEST_RUN(orthographic_animated_screen_window);
     TEST_RUN(spherical_mapping_and_shutter);

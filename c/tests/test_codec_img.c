@@ -1632,6 +1632,51 @@ static void test_exr_chunk_errors_and_recovery(void) {
     }
 }
 
+static void test_pfm_exr_write_failure_and_retry(void) {
+    const char marker[] = "previous output";
+    const f32 expected[] = {-2, 0, 0.25f, 4, 0.5f, 131072};
+    f32 pixels[ARRAY_LEN(expected)];
+    for (int exr = 0; exr < 2; ++exr) {
+        char name[80], path[128];
+        c_snprintf(name, sizeof(name), "codec-retry-%llu.%s",
+                   (unsigned long long)sys_current_tid(), exr ? "exr" : "pfm");
+        test_tmp_path(path, sizeof(path), name);
+        CImage src = {.width = 1, .height = 2, .n_channels = 3, .fmt = CIMG_FMT_FLOAT};
+
+        // Reject a missing pixel buffer before truncating the old output.
+        EXPECT_TRUE(sys_write_entire_file(path, marker, sizeof(marker)));
+        EXPECT_TRUE(!c_image_write(path, &src));
+        usize len = 0;
+        u8 *bytes = sys_read_entire_file(path, &len);
+        EXPECT_TRUE(bytes && len == sizeof(marker) && memcmp(bytes, marker, len) == 0);
+        sys_free(bytes);
+
+        memcpy(pixels, expected, sizeof(pixels));
+        src.pixels_f32 = pixels;
+#if defined(__linux__)
+        // /dev/full opens successfully but rejects writes. Use the specific
+        // encoder here since the device name has no file extension.
+        if (sys_file_exists("/dev/full")) {
+            i32 fd = sys_open_wo_trunc("/dev/full");
+            EXPECT_TRUE(fd >= 0);
+            if (fd >= 0) {
+                EXPECT_TRUE(sys_write(fd, marker, 1) < 0);
+                EXPECT_EQ_I64(sys_close(fd), 0);
+            }
+            bool wrote = exr ? c_exr_write("/dev/full", &src, false) : c_pfm_write("/dev/full", &src);
+            EXPECT_TRUE(!wrote);
+            EXPECT_TRUE(memcmp(pixels, expected, sizeof(pixels)) == 0);
+        }
+#endif
+        CImage out = {};
+        bool read = c_image_write(path, &src) && c_image_read(path, CIMG_ENC_LINEAR, 0, &out);
+        EXPECT_TRUE(sys_unlink(path) == 0);
+        EXPECT_TRUE(read && out.width == 1 && out.height == 2 && out.n_channels == 3 &&
+                    out.pixels_f32 && memcmp(out.pixels_f32, expected, sizeof(expected)) == 0);
+        c_image_free(&out);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     for (int i = 1; i < argc; ++i) {
@@ -1642,6 +1687,7 @@ int c_main(int argc, char **argv) {
     sys_parallel_init(4);
 
     c_printf("=== C23 Zero-CRT Codec & Image Test Suite ===\n");
+    TEST_RUN(pfm_exr_write_failure_and_retry);
     TEST_RUN(exr_chunk_errors_and_recovery);
     TEST_RUN(gzip_member_boundaries);
     TEST_RUN(png_gray_paeth_ties);

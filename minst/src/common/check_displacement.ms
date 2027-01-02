@@ -3,6 +3,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use numeric.lanes as vec
 use numeric.linalg_shims as lin
 use render.shapes
 use render.shapes_ext
@@ -11,6 +12,18 @@ use tables.fixtures
 
 fn close(value: f64, expected: f64) -> bool {
     return ffi.fabs_f64(value - expected) < 1e-6
+}
+
+fn normal_words_match(seq: usize, par: usize) -> bool {
+    // Four xyz normals span one 12-word block in FP32 and two in FP64.
+    var offset: usize = 0
+    while offset < 4 * layout.VEC3F_SIZE {
+        let a = codec.read_i32x12(seq + offset)
+        let b = codec.read_i32x12(par + offset)
+        if vec.pack_flagx12(vec.eq_i32x12_to_flagx12(a, b)) != 4095 { return false }
+        offset = offset + 48
+    }
+    return true
 }
 
 fn normal_reduction() -> bool {
@@ -25,13 +38,11 @@ fn normal_reduction() -> bool {
     }
     shapes_ext.displacement_accum_normals(fixtures.normal_vertices(), seq, 4, indices, 32767)
     shapes_ext.displacement_accum_normals(fixtures.normal_vertices(), par, 4, indices, 32768)
-    // Check all four vectors bit for bit, including the upper half in FP64.
-    var offset: usize = 0
-    while offset < 4 * layout.VEC3F_SIZE {
-        if mem.load_u32(seq + offset) != mem.load_u32(par + offset) { return false }
-        offset = offset + 4
-    }
-    return codec.read_vec3f(seq).z != 0.0
+    if !normal_words_match(seq, par) || codec.read_vec3f(seq).z == 0.0 { return false }
+    // Make sure the comparison reaches the final lane of the last block.
+    let last = par + 4 * layout.VEC3F_SIZE - 4
+    mem.store_u32(last, mem.load_u32(last) ^ 0x80000000)
+    return !normal_words_match(seq, par)
 }
 
 fn axis_sums(sums: usize, z: f64) -> bool {

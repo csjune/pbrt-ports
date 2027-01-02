@@ -1775,6 +1775,57 @@ public class ImageIOTests
     }
 #endif
 
+    [Theory]
+    [InlineData("exr")]
+    [InlineData("pfm")]
+    [InlineData("png")]
+    [InlineData("qoi")]
+    public void FailedWriteCanBeRetriedAtTheSamePath(string format)
+    {
+        string dir = Directory.CreateTempSubdirectory("pbrt-write-").FullName;
+        string path = Path.Combine(dir, $"image.{format}");
+        try
+        {
+            Image image = new(PixelFormat.Float, new Point2i(2, 1), ["R", "G", "B"]);
+            image.SetChannels(new Point2i(0, 0), [1, 0, 0]);
+            image.SetChannels(new Point2i(1, 0), [0, 1, 1]);
+
+            // Opening a directory as a file must fail even for privileged test runs.
+            Directory.CreateDirectory(path);
+            string marker = Path.Combine(path, "marker");
+            File.WriteAllText(marker, "keep");
+            Assert.False(image.Write(path));
+            Assert.Equal("keep", File.ReadAllText(marker));
+            File.Delete(marker);
+            Directory.Delete(path);
+
+            // The tiny image fits in the stream buffer. The error may be delayed
+            // until the stream is disposed, after the encoder returned successfully.
+            if (OperatingSystem.IsLinux() && File.Exists("/dev/full"))
+            {
+                File.CreateSymbolicLink(path, "/dev/full");
+                Assert.False(image.Write(path));
+                File.Delete(path);
+            }
+
+            Assert.True(image.Write(path));
+            Image stored = Image.Read(path).image;
+            Assert.Equal(image.Resolution(), stored.Resolution());
+            ImageChannelDesc rgb = stored.GetChannelDesc(["R", "G", "B"]);
+            for (int x = 0; x < 2; ++x)
+            {
+                Point2i p = new(x, 0);
+                ImageChannelValues values = stored.GetChannels(p, rgb);
+                for (int c = 0; c < 3; ++c)
+                    Assert.Equal(image.GetChannel(p, c), values[c]);
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public void WritePFMNonRGBFailsCleanly()
     {

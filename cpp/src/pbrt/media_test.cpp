@@ -200,7 +200,8 @@ TEST(NanoVDBMedium, NamedGridsAndOptionalTemperature) {
     std::vector<nanovdb::GridHandle<NanoVDBBuffer>> grids;
     grids.push_back(grid("heat", 50, 2050));
     grids.push_back(grid("mist", 1, 3));
-    nanovdb::io::writeGrids(path, grids, nanovdb::io::Codec::ZIP);
+    nanovdb::io::writeGrids<NanoVDBBuffer, std::vector>(path, grids,
+                                                        nanovdb::io::Codec::ZIP);
 
     auto check = [&](bool useHeat, Float emissionScale) {
         pstd::pmr::monotonic_buffer_resource arena;

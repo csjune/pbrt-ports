@@ -2623,12 +2623,13 @@ public sealed class FormattingParserTarget(bool toPly, bool upgrade, TextWriter?
             }
             else
             {
-                string plyPrefix = Environment.GetEnvironmentVariable("PLY_PREFIX") ?? "mesh";
-                string fn = $"{plyPrefix}_{plyCount++:00000}.ply";
-
                 Transform identity = new();
                 TriangleMesh? mesh = Triangle.CreateMesh(identity, false, dict, loc);
-                if (!mesh!.WritePLY(fn))
+                if (mesh == null)
+                    ErrorExit(loc, $"{name}: unable to create shape.");
+                string plyPrefix = Environment.GetEnvironmentVariable("PLY_PREFIX") ?? "mesh";
+                string fn = $"{plyPrefix}_{plyCount++:00000}.ply";
+                if (!mesh.WritePLY(fn))
                     ErrorExit(loc, $"{fn}: unable to write PLY file.");
 
                 dict.RemoveInt("indices");

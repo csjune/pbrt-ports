@@ -365,6 +365,47 @@ TEST(BVHLightSampling, PointVaryPower) {
     }
 }
 
+TEST(BVHLightSampling, PairedAreaLightsRespectBackFacesAndShadingNormals) {
+    Transform id;
+    TriangleMesh mesh(id, false, {0, 1, 2, 3, 4, 5},
+                      {{-4, -1, 0}, {-2, -1, 0}, {-3, 1, 0},
+                       {2, -1, 0}, {4, -1, 0}, {3, 1, 0}},
+                      {}, {}, {}, {}, {});
+    auto faces = Triangle::CreateTriangles(&mesh, {});
+    ConstantSpectrum white(1);
+    DiffuseAreaLight left(id, {}, &white, 1, faces[0], nullptr, {}, nullptr, false);
+    DiffuseAreaLight right(id, {}, &white, 3, faces[1], nullptr, {}, nullptr, true);
+    std::vector<Light> lights{&left, &right};
+    BVHLightSampler sampler(lights, {});
+    Bounds3f bounds = Union(left.Bounds()->bounds, right.Bounds()->bounds);
+    CompactLightBounds a(*left.Bounds(), bounds), b(*right.Bounds(), bounds);
+    EXPECT_FALSE(a.TwoSided());
+    EXPECT_TRUE(b.TwoSided());
+
+    for (Point3f p : {Point3f(0, 0, 4), Point3f(1, 0, 4), Point3f(0, 0, -4)})
+        for (Normal3f ns : {Normal3f(), Normal3f(1, 0, 0), Normal3f(0, 0, 1)}) {
+            LightSampleContext ctx(Point3fi(p), Normal3f(0, 1, 0), ns);
+            Float ia = a.Importance(p, ns, bounds), ib = b.Importance(p, ns, bounds);
+            ASSERT_GT(ib, 0);
+            EXPECT_EQ(p.z > 0, ia > 0);
+            // Compare the paired BVH evaluation with each compact bound in isolation.
+            EXPECT_NEAR(ia / (ia + ib), sampler.PMF(ctx, &left), 1e-5);
+            EXPECT_NEAR(ib / (ia + ib), sampler.PMF(ctx, &right), 1e-5);
+            if (p.x == 0 && p.z > 0)
+                EXPECT_NEAR(.25f, sampler.PMF(ctx, &left), .001f);
+            bool sawLeft = false, sawRight = false;
+            for (Float u : {.001f, .999f}) {
+                auto sample = sampler.Sample(ctx, u);
+                ASSERT_TRUE(bool(sample));
+                EXPECT_EQ(sampler.PMF(ctx, sample->light), sample->p);
+                sawLeft |= sample->light == Light(&left);
+                sawRight |= sample->light == Light(&right);
+            }
+            EXPECT_EQ(p.z > 0, sawLeft);
+            EXPECT_TRUE(sawRight);
+        }
+}
+
 TEST(BVHLightSampling, OneTri) {
     RNG rng(5251);
     Transform id;

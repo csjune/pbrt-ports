@@ -42,6 +42,25 @@ struct CroppedFilm {
     CameraTransform transform{AnimatedTransform(Transform())};
 };
 
+TEST(RealisticCamera, RejectsMissingAndIncompleteLensData) {
+    CroppedFilm f;
+    SceneParameters params;
+    auto create = [&]() {
+        return RealisticCamera::Create(params.Dict(), f.transform, &f.film, nullptr,
+                                       nullptr, {});
+    };
+    EXPECT_EQ(nullptr, create());
+    std::string path = TestPath("incomplete-lens.dat");
+    ASSERT_FALSE(FileExists(path));
+    params.Add("string", "lensfile").AddString(path);
+    EXPECT_EQ(nullptr, create());
+    for (const char *contents : {"# No elements\n", "50 5 1.5 20\n-50 2 1\n"}) {
+        ASSERT_TRUE(WriteFileContents(path, contents));
+        EXPECT_EQ(nullptr, create());
+        EXPECT_TRUE(RemoveFile(path));
+    }
+}
+
 TEST(RealisticCamera, LensFileAndSquareAperture) {
     CroppedFilm f;
     std::string path = TestPath("lens.dat");
@@ -215,6 +234,12 @@ TEST(MeasuredMaterial, TensorSpectrumAndSampling) {
     ASSERT_NE(nullptr, material);
     auto lambda = SampledWavelengths::SampleUniform(0, 400, 800);
     auto bxdf = material->GetBxDF(UniversalTextureEvaluator(), {}, lambda);
+    EXPECT_TRUE(material->CanEvaluateTextures(BasicTextureEvaluator{}));
+    EXPECT_FALSE(material->HasSubsurfaceScattering());
+    EXPECT_FALSE(material->GetDisplacement());
+    EXPECT_EQ(nullptr, material->GetNormalMap());
+    EXPECT_EQ(BxDFFlags::GlossyReflection, bxdf.Flags());
+    bxdf.Regularize();
     Vector3f n(0, 0, 1);
     auto mode = TransportMode::Radiance;
     auto flags = BxDFReflTransFlags::Reflection;
@@ -234,6 +259,65 @@ TEST(MeasuredMaterial, TensorSpectrumAndSampling) {
     EXPECT_NEAR(s->pdf, bxdf.PDF(n, s->wi, mode, flags), 1e-6);
     for (int i = 0; i < NSpectrumSamples; ++i)
         EXPECT_NEAR(normal[i], s->f[i] * s->wi.z, 1e-6);
+    auto transmit = BxDFReflTransFlags::Transmission;
+    EXPECT_FALSE(bxdf.Sample_f(n, .5f, {.5f, .5f}, mode, transmit));
+    EXPECT_EQ(0, bxdf.PDF(n, s->wi, mode, transmit));
+    EXPECT_EQ(0, bxdf.PDF(n, -s->wi, mode, flags));
+    EXPECT_EQ(SampledSpectrum(0), bxdf.f(n, -s->wi, mode));
+    auto back = bxdf.Sample_f(-n, .5f, {.5f, .5f}, mode, flags);
+    ASSERT_TRUE(back.has_value());
+    EXPECT_EQ(-s->wi, back->wi);
+    EXPECT_EQ(s->pdf, back->pdf);
+    EXPECT_EQ(s->f, back->f);
+    ASSERT_TRUE(material->HasConstantBxDF());
+    EXPECT_FALSE(material->NeedsDifferentials());
+    auto cached = material->GetBxDFConstant({}, lambda);
+    Float pdf = -1;
+    EXPECT_EQ(bxdf.f(n, s->wi, mode), cached.f_and_PDF(n, s->wi, &pdf, mode));
+    EXPECT_NEAR(s->pdf, pdf, 1e-6);
+    EXPECT_EQ(SampledSpectrum(0), cached.f_and_PDF(n, -s->wi, &pdf, mode));
+    EXPECT_EQ(0, pdf);
+}
+
+TEST(PlyMesh, FactoryDisplacesFromInterpolatedCoordinates) {
+    std::string path = TestPath("displaced.ply");
+    ASSERT_FALSE(FileExists(path));
+    // z = u / 2 before the render-space transform. The long edges require
+    // subdivision, so the midpoint UVs must be interpolated before evaluation.
+    ASSERT_TRUE(WritePLY(path, {0, 1, 2}, {}, {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}},
+                         {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}},
+                         {{0, 0}, {1, 0}, {0, 1}}, {17}));
+    SceneParameters params;
+    params.Add("string", "filename").AddString(path);
+    params.Add("texture", "displacement").AddString("ramp");
+    params.Floats("float", "edgelength", {.75f});
+    UVMapping uv;
+    FloatBilerpTexture ramp(&uv, 0, 0, .5f, .5f);
+    Transform render = Translate({1, 0, 2}) * Scale(2, 1, 4), object = Inverse(render);
+    auto shapes = Shape::Create("plymesh", &render, &object, false, params.Dict(),
+                                {{"ramp", &ramp}}, nullptr, {});
+    EXPECT_TRUE(RemoveFile(path));
+    ASSERT_GT(shapes.size(), 1u);
+    Float area = 0;
+    for (Shape shape : shapes)
+        area += shape.Area();
+    EXPECT_NEAR(std::sqrt(2.), area, 2e-6);
+    for (Float u : {.125f, .375f, .6875f}) {
+        Ray ray({1 + 2 * u, .15625f, 0}, {0, 0, 1});
+        bool found = false;
+        for (Shape shape : shapes) {
+            auto hit = shape.Intersect(ray);
+            if (!hit)
+                continue;
+            found = true;
+            EXPECT_EQ(17, hit->intr.faceIndex);
+            EXPECT_NEAR(u, hit->intr.uv.x, 1e-6);
+            EXPECT_NEAR(.15625f, hit->intr.uv.y, 1e-6);
+            EXPECT_NEAR(2 + 2 * u, hit->tHit, 2e-6);
+            EXPECT_FALSE(shape.IntersectP(ray, 2));
+        }
+        EXPECT_TRUE(found);
+    }
 }
 
 TEST(BilinearPatch, AreaAndSolidAngleDensities) {
@@ -838,6 +922,34 @@ TEST(SceneBuilder, DefaultsAndOptionDirectives) {
     EXPECT_TRUE(scene.shapes.empty());
 }
 
+TEST(SceneBuilder, ReplacementCameraClearsInvalidTransforms) {
+    for (const char *invalid : {"Scale 1 0 1", "Rotate 45 0 0 0",
+                                "LookAt 0 0 0 1 2 3 2 4 6"}) {
+        // Only the last camera is used. A discarded camera's singular
+        // transform must not leak into a fresh coordinate system.
+        ParsedTestScene parsed(StringPrintf(R"(
+            Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+            Accelerator "bvh" "string splitmethod" "middle" "integer maxnodeprims" 3
+            %s
+            Camera "perspective"
+            Identity
+            LookAt 1 2 3 1 2 4 0 1 0
+            Camera "orthographic"
+            WorldBegin
+        )", invalid));
+        auto camera = parsed.scene.GetCamera();
+        ASSERT_TRUE(camera.Is<OrthographicCamera>());
+        for (Float t : {0, 1}) {
+            Transform view = camera.GetCameraTransform().CameraFromWorld(t);
+            EXPECT_EQ(Point3f(0, 0, 0), view(Point3f(1, 2, 3)));
+            EXPECT_EQ(Point3f(0, 0, 1), view(Point3f(1, 2, 4)));
+        }
+        const auto &params = parsed.scene.accelerator.parameters;
+        EXPECT_EQ("middle", params.GetOneString("splitmethod", ""));
+        EXPECT_EQ(3, params.GetOneInt("maxnodeprims", 0));
+    }
+}
+
 TEST(SceneBuilder, ScopedTransformsAndAttributes) {
     ParsedTestScene parsed(R"(
         Film "rgb" "integer xresolution" 2 "integer yresolution" 2
@@ -1065,6 +1177,12 @@ TEST(SceneBuilder, BuildTexturesAndMaterials) {
         for (int x = 0; x < 4; ++x)
             source.SetChannels({x, y}, {.25f, .5f, .75f});
     ASSERT_TRUE(source.Write(path));
+    const std::string mask = TestPath("mask.pfm");
+    ASSERT_FALSE(FileExists(mask));
+    Image grayscale(PixelFormat::Float, {2, 2}, {"R", "G", "B"});
+    for (Point2i p : Bounds2i({0, 0}, {2, 2}))
+        grayscale.SetChannels(p, {.25f, .25f, .25f});
+    ASSERT_TRUE(grayscale.Write(mask));
     struct ClearImages {
         ~ClearImages() { ImageTextureBase::ClearCache(); }
     } clearImages;
@@ -1074,6 +1192,8 @@ TEST(SceneBuilder, BuildTexturesAndMaterials) {
         Texture "checks" "float" "checkerboard" "float tex1" .25 "float tex2" .75
         Texture "img" "spectrum" "imagemap" "string filename" "%s"
         Texture "imgf" "float" "imagemap" "string filename" "%s"
+        Texture "mask" "float" "imagemap" "string filename" "%s"
+            "float scale" .5 "bool invert" true
         Texture "mixed" "spectrum" "mix" "texture tex1" "img" "rgb tex2" [1 0 0]
             "texture amount" "checks"
         MakeNamedMaterial "red" "string type" "diffuse" "rgb reflectance" [1 0 0]
@@ -1082,13 +1202,18 @@ TEST(SceneBuilder, BuildTexturesAndMaterials) {
         Material "diffuse" "texture reflectance" "mixed"
         Material "mix" "string materials" ["red" "glass"] "texture amount" "checks"
         Material "interface"
-    )", path, path));
+    )", path, path, mask));
     NamedTextures textures = parsed.scene.CreateTextures();
     EXPECT_TRUE(RemoveFile(path));
-    ASSERT_EQ(2u, textures.floatTextures.size());
+    EXPECT_TRUE(RemoveFile(mask));
+    ASSERT_EQ(3u, textures.floatTextures.size());
     ASSERT_TRUE(textures.floatTextures["checks"].Is<FloatCheckerboardTexture>());
     ASSERT_TRUE(textures.floatTextures["imgf"].Is<FloatImageTexture>());
     EXPECT_NEAR(textures.floatTextures["imgf"].Evaluate({}), .5f, 1e-6);
+    // The independent float image may load asynchronously. The same file
+    // used for both spectrum and float textures goes through the shared cache.
+    ASSERT_TRUE(textures.floatTextures["mask"].Is<FloatImageTexture>());
+    EXPECT_NEAR(textures.floatTextures["mask"].Evaluate({}), .875f, 1e-6);
     for (auto *table : {&textures.albedoSpectrumTextures,
                         &textures.unboundedSpectrumTextures,
                         &textures.illuminantSpectrumTextures}) {

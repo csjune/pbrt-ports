@@ -131,6 +131,18 @@ TEST(BSSRDF, UniformDiskProfileAndProbe) {
     }
     EXPECT_EQ(SampledSpectrum(0), disk.Sr(2));
     EXPECT_EQ(SampledSpectrum(0), disk.PDF_Sr(2));
+    // At this distance only the longer mean free path still contributes to
+    // Sp. Projection along x removes the large offset, so the x strategy
+    // contributes to every channel even where the z strategy has no support.
+    Point3f far = po + Vector3f(.625f, .125f, .125f);
+    auto value = disk.Sp(far);
+    Normal3f tilted(.6f, 0, -.8f);
+    auto projected = disk.PDF_Sp(far, tilted);
+    EXPECT_EQ(projected, disk.PDF_Sp(far, -tilted));
+    for (int i = 0; i < NSpectrumSamples; ++i) {
+        EXPECT_NEAR(i == 1 ? profile[i] : 0, value[i], 2e-6);
+        EXPECT_NEAR((i == 1 ? .55f : .15f) * density[i], projected[i], 2e-6);
+    }
     // Radius and segment endpoints are sampled from wavelength zero.
     Vector3f firstAxis;
     for (Float u : {.125f, .375f, .75f}) {
@@ -161,6 +173,9 @@ TEST(BSSRDF, UniformDiskProfileAndProbe) {
     ScratchBuffer scratch;
     auto sample = model.ProbeIntersectionToSample(si, scratch);
     EXPECT_EQ(Vector3f(n), sample.wo);
+    sample.Sw.Regularize();
+    EXPECT_FALSE(sample.Sw.Sample_f(sample.wo, .5f, {.5f, .5f}, TransportMode::Radiance,
+                                    BxDFReflTransFlags::Transmission));
     auto exit = sample.Sw.Sample_f(sample.wo, .5f, {.5f, .5f});
     ASSERT_TRUE(exit.has_value());
     EXPECT_EQ(sample.wo, exit->wi);
@@ -212,6 +227,25 @@ uint32_t ChannelCRC(const Image &image, const ImageChannelDesc &desc) {
 
 std::string PtexPath(const char *name) {
     return std::string("testdata/") + name;
+}
+
+TEST(Ptex, MissingFileReturnsBlackWithoutAffectingValidFaces) {
+    auto path = PtexPath("quad-filter.ptx");
+    auto missing = PtexPath("missing-filter.ptx");
+    ASSERT_TRUE(FileExists(path));
+    ASSERT_FALSE(FileExists(missing));
+    TextureEvalContext ctx;
+    ctx.faceIndex = 1;
+    ctx.uv = Point2f(1, .25f);
+    FloatPtexTexture good(path, ColorEncoding::Linear, 1);
+    Float value = good.Evaluate(ctx);
+    EXPECT_NEAR(.3548611403f, value, 3e-7);
+    FloatPtexTexture scalar(missing, ColorEncoding::Linear, 4);
+    SpectrumPtexTexture color(missing, ColorEncoding::sRGB, 4, SpectrumType::Albedo);
+    auto lambda = SampledWavelengths::SampleVisible(.375f);
+    EXPECT_EQ(0, scalar.Evaluate(ctx));
+    EXPECT_EQ(SampledSpectrum(0), color.Evaluate(ctx, lambda));
+    EXPECT_EQ(value, good.Evaluate(ctx));
 }
 
 TEST(Ptex, SharedEdgesAndAnisotropicFootprints) {

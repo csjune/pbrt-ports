@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check PLY input errors, mesh compaction and bilinear sampling maps in CI."""
+"""Check mesh input errors, deep traversal, compaction and bilinear sampling maps."""
 
 import math
 from pathlib import Path
@@ -39,8 +39,10 @@ LightSource "infinite" "rgb L" [1 1 1]
     (root / 'empty.ply').write_text(ptex_ply([]), encoding='ascii')
     (root / 'unsupported.ply').write_text(ptex_ply([PENTAGON], foreground=True), encoding='ascii')
 
-    def run(*args):
+    def run(*args, preserve=False):
         image.unlink(missing_ok=True)
+        if preserve:
+            image.write_bytes(b'previous render')
         before = set(root.iterdir())
         result = subprocess.run([*command, '--quiet', '--nthreads', '2', *args, scene],
                                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -48,6 +50,8 @@ LightSource "infinite" "rgb L" [1 1 1]
         written = set(root.iterdir()) - before
         if written:
             raise AssertionError(f'{args}: unexpected files {sorted(written)}')
+        if preserve and (not image.is_file() or image.read_bytes() != b'previous render'):
+            raise AssertionError(f'{args}: failed input changed the existing output')
         return result
 
     for label, diagnostic, body in [
@@ -61,7 +65,7 @@ LightSource "infinite" "rgb L" [1 1 1]
             ('included shape', 'missing.ply', 'Include "piece.pbrt"\n'),
             ('shared mesh', 'missing.ply', missing * 2)]:
         scene.write_text(base + body, encoding='ascii')
-        result = run('--outfile', image)
+        result = run('--outfile', image, preserve=label in ('included shape', 'area light'))
         if not 0 < result.returncode < 128 or diagnostic not in result.stderr.lower():
             raise AssertionError(f'{label}: expected a diagnostic containing {diagnostic} and no image, '
                                  f'got exit {result.returncode}\n{result.stderr[-512:]}')
@@ -73,6 +77,53 @@ LightSource "infinite" "rgb L" [1 1 1]
         if result.returncode or 'missing.ply' not in result.stdout:
             raise AssertionError(f'{flag}: expected the original mesh reference\n'
                                  f'{result.stderr[-512:]}')
+
+
+def check_deep_traversal(command, root):
+    """Only the deferred face emits. Dropping it turns a bright pixel black."""
+    scene = root / 'pending-hit.pbrt'
+    image = root / 'pending-hit.pfm'
+
+    def render(text):
+        scene.write_text(text, encoding='ascii')
+        image.unlink(missing_ok=True)
+        result = subprocess.run([*command, '--quiet', '--nthreads', '1', '--disable-pixel-jitter',
+                                 '--disable-wavelength-jitter', '--outfile', image, scene],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                encoding='utf-8', errors='replace', timeout=30)
+        if result.returncode or not image.is_file():
+            raise AssertionError(f'Expected a successful render, got exit {result.returncode}\n'
+                                 f'{result.stdout[-512:]}')
+        return decode_pfm(image.read_bytes(), 1, 1)
+
+    for kd in (False, True):
+        # Look down the long branch before testing its oldest pending sibling.
+        # Middle splits isolate the largest z. Tied kd costs pick the smallest.
+        camera = '81  .5 .5 0' if kd else '0  .5 .5 1'
+        accelerator = ('"kdtree" "integer intersectcost" 0 "integer traversalcost" 0 '
+                       '"integer maxdepth" 75' if kd else
+                       '"bvh" "string splitmethod" "middle" "integer maxnodeprims" 1')
+        base = f'''Option "rendercoordsys" "world"
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+PixelFilter "box"
+LookAt .5 .5 {camera}  0 1 0
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+Accelerator {accelerator}
+WorldBegin
+AttributeBegin
+    AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
+    Shape "trianglemesh" "point3 P" [1 1 1  1 -1 1  -1 1 1] "integer indices" [0 1 2]
+AttributeEnd
+'''
+        # Same x/y bounds, opposite half of the square. None of these is a hit.
+        layers = [i + 1 if kd else .4375 ** i for i in range(1, 80)]
+        points = ' '.join(f'-1 -1 {z}  1 -1 {z}  -1 1 {z}' for z in layers)
+        indices = ' '.join(map(str, range(3 * len(layers))))
+        mesh = f'Shape "trianglemesh" "point3 P" [{points}] "integer indices" [{indices}]\n'
+        if render(base) != render(base + mesh):
+            raise AssertionError(f'{accelerator}: deferred emitter changed behind missed triangles')
 
 
 def check_filtered_faces(command, root):
@@ -150,6 +201,7 @@ def check(command, *, inputs_only=False):
     # PFM contains float RGB without variable EXR metadata such as render time.
     with tempfile.TemporaryDirectory() as tmp:
         check_ply_inputs(command, Path(tmp))
+        check_deep_traversal(command, Path(tmp))
         check_filtered_faces(command, Path(tmp))
         check_patch_images(command, Path(tmp))
         if inputs_only:

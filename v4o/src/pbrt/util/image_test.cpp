@@ -1527,6 +1527,85 @@ TEST(Image, GaussianBlurSelectedChannels) {
     }
 }
 
+TEST(Image, OddRowsKeepEncodingAndReorderedAlpha) {
+    // More than 4096 pixels with an odd stride exercise row splitting and
+    // the tail of packed RGBA-to-RGB copies. Each channel spans all byte codes.
+    Point2i res(67, 63);
+    auto code = [&](Point2i p, int c) {
+        return uint8_t(p.x + res.x * p.y + 53 * c);
+    };
+    pstd::vector<uint8_t> bytes;
+    for (Point2i p : Bounds2i({0, 0}, res))
+        for (int c = 0; c < 4; ++c)
+            bytes.push_back(code(p, c));
+    Image source(std::move(bytes), res, {"R", "G", "B", "A"}, ColorEncoding::sRGB);
+    for (auto format : {PixelFormat::U256, PixelFormat::Half, PixelFormat::Float}) {
+        Image image = source.ConvertToFormat(format, ColorEncoding::sRGB);
+        Image rgb = image.SelectChannels(image.GetChannelDesc({"R", "G", "B"}));
+        Image alpha = image.SelectChannels(image.GetChannelDesc({"A", "G"}));
+        Image bgra = image.SelectChannels(image.GetChannelDesc({"B", "G", "R", "A"}));
+        Image red = image.SelectChannels(image.GetChannelDesc({"R"}));
+        ASSERT_EQ(size_t(res.x * res.y * TexelBytes(format)), red.BytesUsed());
+        ASSERT_EQ(3 * red.BytesUsed(), rgb.BytesUsed());
+        ASSERT_EQ(2 * red.BytesUsed(), alpha.BytesUsed());
+        ASSERT_EQ(4 * red.BytesUsed(), bgra.BytesUsed());
+        EXPECT_EQ(3, image.AlphaChannel());
+        EXPECT_EQ(0, alpha.AlphaChannel());
+        EXPECT_EQ(-1, rgb.AlphaChannel());
+        for (Point2i p : Bounds2i({0, 0}, res)) {
+            for (int c = 0; c < 4; ++c) {
+                Float value = c == 3 ? code(p, c) / Float(255) : SRGB8ToLinear(code(p, c));
+                if (format == PixelFormat::Half)
+                    value = Float(Half(value));
+                if (format == PixelFormat::Float)
+                    value = float(value);
+                if (c < 3)
+                    ASSERT_EQ(value, rgb.GetChannel(p, c));
+                ASSERT_EQ(value, bgra.GetChannel(p, c == 3 ? 3 : 2 - c));
+            }
+            ASSERT_EQ(image.GetChannel(p, 0), red.GetChannel(p, 0));
+            ASSERT_EQ(image.GetChannel(p, 3), alpha.GetChannel(p, 0));
+            ASSERT_EQ(image.GetChannel(p, 1), alpha.GetChannel(p, 1));
+        }
+    }
+}
+
+TEST(Image, HalfAndFloatEncodingSanitizeInvalidTexels) {
+    float nan = std::numeric_limits<float>::quiet_NaN();
+    pstd::vector<Half> half{Half(nan), Half(.5f), Half(.25f), Half(nan),
+                            Half(-1.f), Half(2.f), Half(2.f), Half(-1.f)};
+    pstd::vector<float> values{nan, .5f, .25f, nan, -1, 2, 2, -1};
+    Image h(std::move(half), {4, 1}, {"Y", "A"});
+    Image f(std::move(values), {4, 1}, {"Y", "A"});
+    for (const Image *src : {&h, &f}) {
+        auto format = src->Format() == PixelFormat::Half ? PixelFormat::Float
+                                                         : PixelFormat::Half;
+        Image linear = src->ConvertToFormat(format);
+        float expected[] = {0, .5f, .25f, 0, -1, 2, 2, -1};
+        for (int i = 0; i < 8; ++i)
+            EXPECT_EQ(expected[i], linear.GetChannel({i / 2, 0}, i % 2));
+        for (ColorEncoding encoding : {ColorEncoding::Linear, ColorEncoding::sRGB,
+                                       ColorEncoding::Get("gamma 2", {})}) {
+            Image encoded = src->ConvertToFormat(PixelFormat::U256, encoding);
+            auto raw = static_cast<const uint8_t *>(encoded.RawPointer({0, 0}));
+            EXPECT_EQ(0, raw[0]);
+            EXPECT_EQ(128, raw[1]);
+            EXPECT_EQ(0, raw[3]);
+            EXPECT_EQ(0, raw[4]);
+            EXPECT_EQ(255, raw[5]);
+            EXPECT_EQ(255, raw[6]);
+            EXPECT_EQ(0, raw[7]);
+            // Gamma encoding uses a quantized inverse table.
+            int y = encoding == ColorEncoding::Linear ? 64 :
+                    encoding == ColorEncoding::sRGB ? 137 : 127;
+            EXPECT_EQ(y, raw[2]);
+            auto restored = encoded.ConvertToFormat(format);
+            EXPECT_NEAR(.25f, restored.GetChannel({1, 0}, 0), .005f);
+            EXPECT_NEAR(128.f / 255, restored.GetChannel({0, 0}, 1), .00025f);
+        }
+    }
+}
+
 TEST(Image, RectangleCopiesAlphaAndCrop) {
     for (PixelFormat format : {PixelFormat::U256, PixelFormat::Half, PixelFormat::Float}) {
         ColorEncoding encoding = format == PixelFormat::U256 ? ColorEncoding::sRGB : nullptr;

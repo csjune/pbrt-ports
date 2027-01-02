@@ -15,6 +15,70 @@
 
 using namespace pbrt;
 
+// The positive quadrant only intersects face 17. All other triangles have
+// identical x/y bounds but cover the other half of the square.
+static void CheckDeepTraversal(bool kd) {
+    constexpr int count = 80;
+    std::vector<Point3f> points;
+    std::vector<int> indices, faces;
+    Float z = 1;
+    for (int i = 0; i < count; ++i) {
+        points.push_back(i == 0 ? Point3f(1, 1, z) : Point3f(-1, -1, z));
+        points.push_back({1, -1, z});
+        points.push_back({-1, 1, z});
+        for (int j = 0; j < 3; ++j)
+            indices.push_back(3 * i + j);
+        faces.push_back(17 + i);
+        // Middle splits isolate a single high-z triangle at each level.
+        z = kd ? Float(i + 2) : z * Float(0.4375);
+    }
+    TriangleMesh mesh(Transform(), false, indices, points, {}, {}, {}, faces, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    std::vector<SimplePrimitive> storage;
+    std::vector<Primitive> primitives;
+    storage.reserve(tris.size());
+    for (Shape s : tris) {
+        storage.emplace_back(s, nullptr);
+        primitives.push_back(&storage.back());
+    }
+    auto check = [&](const auto &tree) {
+        Ray ray({0.5f, 0.5f, kd ? Float(count + 1) : Float(0)},
+                {0, 0, kd ? Float(-1) : Float(1)});
+        Float t = kd ? count : 1;
+        // The root's deferred sibling is the only hit. A lost entry would
+        // turn both queries into misses when we unwind the deep branch.
+        EXPECT_FALSE(tree.IntersectP(ray, t * Float(0.875)));
+        EXPECT_FALSE(bool(tree.Intersect(ray, t * Float(0.875))));
+        EXPECT_TRUE(tree.IntersectP(ray, t + 1));
+        auto hit = tree.Intersect(ray, t + 1);
+        ASSERT_TRUE(bool(hit));
+        EXPECT_EQ(t, hit->tHit);
+        EXPECT_EQ(17, hit->intr.faceIndex);
+
+        // Reversing the quadrant admits every nearer triangle instead.
+        ray.o.x = ray.o.y = -0.5f;
+        auto nearHit = tree.Intersect(ray, t + 1);
+        ASSERT_TRUE(bool(nearHit));
+        EXPECT_EQ(17 + count - 1, nearHit->intr.faceIndex);
+        EXPECT_EQ(kd ? 1 : points.back().z, nearHit->tHit);
+    };
+    if (kd) {
+        // Equal split costs select the first interior z plane. Walking
+        // down from +z puts one more child on the stack at each split.
+        for (int depth : {64, 65, 75})
+            check(KdTreeAggregate(primitives, 0, 0, .5f, 1, depth));
+    } else
+        check(BVHAggregate(primitives, 1, BVHAggregate::SplitMethod::Middle));
+}
+
+TEST(BVHAggregate, DeepMiddlePendingHit) {
+    CheckDeepTraversal(false);
+}
+
+TEST(KdTreeAggregate, DeepPendingHit) {
+    CheckDeepTraversal(true);
+}
+
 TEST(BVHAggregate, PackedNodeLimits) {
     EXPECT_EQ(0x0ffffffeu, bvh::CheckedNodeIndex(0x0ffffffeu));
     EXPECT_EQ(0x0fffffffu, bvh::CheckedLeafCount(0x0fffffffu));

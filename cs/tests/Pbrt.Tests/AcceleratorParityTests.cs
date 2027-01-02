@@ -33,6 +33,93 @@ public class AcceleratorParityTests
         Assert.False(tree.TryIntersect(ray, limit, out _));
     }
 
+    // The bounds are deliberately conservative: the ray first descends the
+    // thin end of the tree, while the nearest plane stays on the stack.
+    private sealed class BoundedPlane(Float extent, Float x) : Primitive
+    {
+        public override Bounds3f Bounds() => new(new Point3f(1, -1, -1), new Point3f(extent, 1, 1));
+
+        public override ShapeIntersection? Intersect(in Ray r, Float tMax)
+        {
+            if (r.d.x == 0)
+                return null;
+            Float t = (x - r.o.x) / r.d.x;
+            Point3f p = r.At(t);
+            if (t <= 0 || t > tMax || FMath.Abs(p.y) > 1 || FMath.Abs(p.z) > 1)
+                return null;
+            return new ShapeIntersection(new SurfaceInteraction { pi = p, n = new Normal3f(1, 0, 0) }, t);
+        }
+
+        public override bool IntersectP(in Ray r, Float tMax) => Intersect(r, tMax).HasValue;
+    }
+
+    [Fact]
+    public void DeepMiddleSplitsRetainTheOldestPendingHit()
+    {
+        // A ratio greater than two isolates the widest remaining box on
+        // each split. The binary walk must keep more than 64 siblings.
+        Primitive[] planes = new Primitive[71];
+        Float extent = 4;
+        for (int i = 0; i < planes.Length; ++i, extent *= 2.25f)
+            planes[i] = new BoundedPlane(extent, i == planes.Length - 1 ? 1.5f : 3);
+        BVHAggregate tree = new(planes, 1, BVHAggregate.SplitMethod.Middle);
+#if !PBRT_FLOAT_AS_DOUBLE
+        if (tree.MBVH == null)
+#endif
+        {
+            Assert.Equal(2 * planes.Length - 1, tree.NodeCount);
+            for (int depth = 0; depth < planes.Length - 1; ++depth)
+            {
+                var node = tree.GetNode(depth);
+                Assert.Equal(0, node.nPrimitives);
+                Assert.Equal(0, node.axis);
+                Assert.Equal(1, tree.GetNode(node.offset).nPrimitives);
+            }
+            Assert.Same(planes[^1], tree.GetPrimitive(tree.GetNode(tree.GetNode(0).offset).offset));
+        }
+        foreach (Vector3f d in new Vector3f[] { new(1, 0, 0), new(1, .125f, -.125f) })
+        {
+            Ray ray = new(default, d);
+            Miss(tree, ray, NextFloatDown((Float)1.5));
+            // No early shadow hit on a nearer-in-traversal, more distant plane.
+            Hit(tree, ray, 1.5f, 2);
+            Assert.Equal(ray.At(1.5f), Hit(tree, ray, 1.5f).intr.p());
+        }
+    }
+
+    [Theory]
+    [InlineData(64)]
+    [InlineData(65)]
+    [InlineData(75)]
+    public void DeepKdTraversalPreservesDeferredIntervals(int depth)
+    {
+        const int count = 80;
+        List<Point3f> points = [];
+        for (int z = 1; z <= count; ++z)
+        {
+            points.Add(z == 1 ? new Point3f(1, 1, z) : new Point3f(-1, -1, z));
+            points.Add(new Point3f(1, -1, z));
+            points.Add(new Point3f(-1, 1, z));
+        }
+        // Equal costs pick the first interior z plane. From above, the
+        // root's deferred child is the only hit in the positive quadrant.
+        KdTreeAggregate tree = new(Triangles([.. points]), 0, 0, maxDepth: depth);
+        int index = 0;
+        for (int i = 0; i < depth; ++i)
+        {
+            var node = tree.GetNode(index);
+            Assert.False(node.isLeaf);
+            Assert.Equal(2, node.axis);
+            index = node.aboveChild;
+        }
+        Assert.True(tree.GetNode(index).isLeaf);
+        Ray ray = new(new Point3f(.5f, .5f, count + 1), new Vector3f(0, 0, -1));
+        Miss(tree, ray, count - 1);
+        Assert.Equal(1, Hit(tree, ray, count, count + 1).intr.faceIndex);
+        ray.o = new Point3f(-.5f, -.5f, count + 1);
+        Assert.Equal(count, Hit(tree, ray, 1, 2).intr.faceIndex);
+    }
+
     [Fact]
     public void InitialTriangleEndpoint()
     {

@@ -145,6 +145,98 @@ TEST(WavefrontMixFilter, NestedImageAmountUsesGeometricFootprint) {
     Options->disableTextureFiltering = saved;
 }
 
+TEST(Wavefront, PixelUpdatesPreserveNeighboringWavelengthsAndSamples) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    SOA<PixelSampleState> pixels(3, Allocator(&arena));
+    PixelSampleState state{};
+    state.lambda = SampledWavelengths::SampleUniform(.125f);
+    state.cameraRayWeight = SampledSpectrum({1, 2, 3, 4});
+    state.samples.direct = {Point2f(.25f, .5f), .75f};
+    state.samples.indirect = {.125f, .375f, Point2f(.625f, .875f)};
+    state.samples.haveSubsurface = true;
+    state.samples.subsurface = {.875f, Point2f(.375f, .625f)};
+    for (int i = 0; i < 3; ++i) {
+        state.pPixel = Point2i(i, 7);
+        state.L = SampledSpectrum(i + 1);
+        pixels[i] = state;
+    }
+
+    auto hero = SampledWavelengths::SampleVisible(.25f);
+    hero.TerminateSecondary();
+    SampledSpectrum radiance({.5f, 1, 2, 4});
+    pixels.lambda.Store(1, hero);
+    pixels.L.Store(1, radiance);
+    for (int i = 0; i < 3; ++i) {
+        PixelSampleState saved = pixels[i];
+        EXPECT_EQ(Point2i(i, 7), saved.pPixel);
+        EXPECT_EQ(i == 1 ? hero : state.lambda, saved.lambda);
+        EXPECT_EQ(i == 1 ? radiance : SampledSpectrum(i + 1), saved.L);
+        EXPECT_EQ(state.cameraRayWeight, saved.cameraRayWeight);
+        EXPECT_EQ(state.samples.direct.u, saved.samples.direct.u);
+        EXPECT_EQ(state.samples.direct.uc, saved.samples.direct.uc);
+        EXPECT_EQ(state.samples.indirect.u, saved.samples.indirect.u);
+        EXPECT_EQ(state.samples.indirect.rr, saved.samples.indirect.rr);
+        EXPECT_EQ(state.samples.indirect.uc, saved.samples.indirect.uc);
+        ASSERT_TRUE(saved.samples.haveSubsurface);
+        EXPECT_EQ(state.samples.subsurface.u, saved.samples.subsurface.u);
+        EXPECT_EQ(state.samples.subsurface.uc, saved.samples.subsurface.uc);
+    }
+    PixelSampleState updated = pixels[1];
+    // The discarded wavelengths must contribute nothing to film luminance.
+    EXPECT_EQ(SampledSpectrum(.5f).y(hero),
+              (updated.L * updated.cameraRayWeight).y(updated.lambda));
+}
+
+TEST(Wavefront, EscapedRayRetainsWeightsAcrossQueueReuse) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    RayQueue rays(1, Allocator(&arena));
+    EscapedRayQueue escaped(1, Allocator(&arena));
+    Ray indirect(Point3f(1, 2, 3), Vector3f(0, -1, 0), .25f);
+    LightSampleContext previous(Point3fi(Point3f(1, 3, 3)), Normal3f(0, -1, 0),
+                                Normal3f(0, 0, 1));
+    auto wavelengths = SampledWavelengths::SampleVisible(.375f);
+    SampledSpectrum beta({.5f, .125f, .25f, 1}), ru = 2 * beta, rl = 3 * beta;
+    ASSERT_EQ(0, rays.PushIndirectRay(indirect, 4, previous, beta, ru, rl, wavelengths,
+                                      2.25f, true, true, 17));
+    RayWorkItem bounce = rays[0];
+    EXPECT_EQ(2.25f, bounce.etaScale);
+    EXPECT_EQ(1, bounce.anyNonSpecularBounces);
+    EXPECT_EQ(indirect.time, bounce.ray.time);
+    ASSERT_EQ(0, escaped.Push(bounce));
+
+    rays.Reset();
+    Ray camera(Point3f(1, 0, 4), Vector3f(0, 0, -1), .75f);
+    auto fresh = SampledWavelengths::SampleUniform(.5f);
+    ASSERT_EQ(0, rays.PushCameraRay(camera, fresh, 9));
+    RayWorkItem primary = rays[0];
+    EXPECT_EQ(camera.o, primary.ray.o);
+    EXPECT_EQ(camera.d, primary.ray.d);
+    EXPECT_EQ(camera.time, primary.ray.time);
+    EXPECT_EQ(9, primary.pixelIndex);
+    EXPECT_EQ(fresh, primary.lambda);
+    EXPECT_EQ(0, primary.depth);
+    EXPECT_EQ(0, primary.specularBounce);
+    EXPECT_EQ(0, primary.anyNonSpecularBounces);
+    EXPECT_EQ(1, primary.etaScale);
+    EXPECT_EQ(SampledSpectrum(1), primary.beta);
+    EXPECT_EQ(SampledSpectrum(1), primary.r_u);
+    EXPECT_EQ(SampledSpectrum(1), primary.r_l);
+
+    EscapedRayWorkItem sky = escaped[0];
+    EXPECT_EQ(indirect.o, sky.rayo);
+    EXPECT_EQ(indirect.d, sky.rayd);
+    EXPECT_EQ(17, sky.pixelIndex);
+    EXPECT_EQ(wavelengths, sky.lambda);
+    EXPECT_EQ(4, sky.depth);
+    EXPECT_EQ(1, sky.specularBounce);
+    EXPECT_EQ(beta, sky.beta);
+    EXPECT_EQ(ru, sky.r_u);
+    EXPECT_EQ(rl, sky.r_l);
+    EXPECT_EQ(previous.p(), sky.prevIntrCtx.p());
+    EXPECT_EQ(previous.n, sky.prevIntrCtx.n);
+    EXPECT_EQ(previous.ns, sky.prevIntrCtx.ns);
+}
+
 TEST(MediumSampleQueue, PushRayWorkItemPreservesDepth) {
     Allocator alloc;
     MediumSampleQueue queue(4, alloc);

@@ -282,6 +282,25 @@ public class ParserTests
     }
 
     [Fact]
+    public void ToPlyReportsInvalidLargeMeshAtTheShapeBeforeWriting()
+    {
+        // 501 indices cross the threshold for externalizing the mesh.
+        FileLoc loc = new("large.pbrt") { line = 13, column = 4 };
+        var indices = Enumerable.Range(0, 501).Select(i => i % 3).ToList();
+        indices[^1] = 3;
+        using StringWriter output = new();
+        FormattingParserTarget target = new(true, false, output);
+        var error = Assert.Throws<FatalErrorException>(() => target.Shape("trianglemesh",
+            [
+                new(loc) { type = "integer", name = "indices", ints = indices },
+                new(loc) { type = "point3", name = "P", floats = [0, 0, 0, 1, 0, 0, 0, 1, 0] }
+            ], loc));
+        Assert.Contains("large.pbrt:13:4", error.Message);
+        Assert.Contains("trianglemesh", error.Message);
+        Assert.Empty(output.ToString());
+    }
+
+    [Fact]
     public void ToPly()
     {
         string dir = Directory.CreateTempSubdirectory("pbrt-toply").FullName;

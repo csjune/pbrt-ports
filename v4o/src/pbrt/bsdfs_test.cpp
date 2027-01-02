@@ -1457,6 +1457,33 @@ TEST(DiffuseTransmission, SpectralPeakWeights) {
         }
 }
 
+TEST(DiffuseTransmission, SamplingRespectsEnabledLobes) {
+    using Mask = BxDFReflTransFlags;
+    Vector3f n(0, 0, 1);
+    auto mode = TransportMode::Radiance;
+    for (Float r : {0.f, .25f})
+        for (Float t : {0.f, .5f}) {
+            DiffuseTransmissionBxDF sheet{SampledSpectrum(r), SampledSpectrum(t)};
+            sheet.Regularize();
+            for (bool reflect : {true, false}) {
+                Mask mask = Mask::Unset;
+                EXPECT_FALSE(sheet.Sample_f(n, .5f, {.5f, .5f}, mode, mask));
+                mask |= reflect ? Mask::Reflection : Mask::Transmission;
+                auto sample = sheet.Sample_f(n, .5f, {.5f, .5f}, mode, mask);
+                Float value = reflect ? r : t;
+                Vector3f wi = reflect ? n : -n;
+                ASSERT_EQ(value > 0, bool(sample));
+                EXPECT_EQ(0, sheet.PDF(n, -wi, mode, mask));
+                EXPECT_EQ(value ? InvPi : 0, sheet.PDF(n, wi, mode, mask));
+                if (sample) {
+                    EXPECT_EQ(wi, sample->wi);
+                    EXPECT_EQ(InvPi, sample->pdf);
+                    EXPECT_EQ(SampledSpectrum(value * InvPi), sample->f);
+                }
+            }
+        }
+}
+
 TEST(Material, InterfaceAndMixEndpoints) {
     for (int i : {0, 1}) {
         MaterialInputs in;
@@ -1502,6 +1529,162 @@ TEST(Material, HairPigmentsAndStrandPosition) {
         EXPECT_EQ(ref->f, sample->f);
         EXPECT_EQ(ref->pdf, sample->pdf);
     }
+}
+
+TEST(Material, TexturedRoughnessMatchesAnisotropicConstants) {
+    UVMapping uv;
+    FloatBilerpTexture u(&uv, 0, 0, 1, 1), v(&uv, 0, 1, 0, 1);
+    FloatConstantTexture fixedU(.25f), fixedV(.5625f);
+    ConstantSpectrum eta(1.5f), reflectance(.5f);
+    SpectrumConstantTexture r(&reflectance);
+    DielectricMaterial glass(&u, &v, &eta, nullptr, nullptr, true);
+    DielectricMaterial uniformGlass(&fixedU, &fixedV, &eta, nullptr, nullptr, true);
+    ConductorMaterial metal(nullptr, nullptr, &r, &u, &v, nullptr, nullptr, true);
+    ConductorMaterial uniformMetal(nullptr, nullptr, &r, &fixedU, &fixedV, nullptr,
+                                   nullptr, true);
+    BasicTextureEvaluator basic;
+    UniversalTextureEvaluator full;
+    MaterialEvalContext ctx;
+    ctx.uv = Point2f(.25f, .5625f);
+    auto lambda = SampledWavelengths::SampleVisible(.25f);
+    auto check = [&](const auto &varying, const auto &fixed, Float fresnel) {
+        EXPECT_FALSE(varying.CanEvaluateTextures(basic));
+        ASSERT_TRUE(varying.CanEvaluateTextures(full));
+        ASSERT_TRUE(fixed.CanEvaluateTextures(basic));
+        EXPECT_FALSE(varying.HasSubsurfaceScattering());
+        auto a = varying.GetBxDF(full, ctx, lambda);
+        auto b = fixed.GetBxDF(basic, ctx, lambda);
+        // At normal incidence, G = 1 and D = 1 / (pi * alphaU * alphaV).
+        Vector3f n(0, 0, 1);
+        auto mode = TransportMode::Radiance;
+        Float expected = fresnel / (4 * Pi * .5f * .75f);
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            EXPECT_NEAR(expected, a.f(n, n, mode)[i], 2e-6 * expected);
+        // Swapping the axes would preserve D(n), but change these two densities.
+        Vector3f x(.6f, 0, .8f), y(0, .6f, .8f);
+        auto mask = BxDFReflTransFlags::All;
+        EXPECT_LT(a.PDF(n, x, mode, mask), a.PDF(n, y, mode, mask));
+        for (Vector3f wi : {x, y}) {
+            EXPECT_EQ(b.f(n, wi, mode), a.f(n, wi, mode));
+            EXPECT_EQ(b.PDF(n, wi, mode, mask), a.PDF(n, wi, mode, mask));
+        }
+    };
+    check(glass, uniformGlass, Float(1) / 25);
+    check(metal, uniformMetal, .5f);
+    EXPECT_FALSE(lambda.SecondaryTerminated());
+}
+
+TEST(Material, OutOfBandGlassTransmitsAtUnitIndex) {
+    ConstantSpectrum eta(1.5f);
+    DenselySampledSpectrum narrow(&eta, 500, 600);
+    FloatConstantTexture smooth(0);
+    DielectricMaterial glass(&smooth, &smooth, &narrow, nullptr, nullptr, false);
+    ThinDielectricMaterial thin(&narrow, nullptr, nullptr);
+    auto check = [](const auto &material) {
+        auto lambda = SampledWavelengths::SampleUniform(0, 400, 800);
+        auto pdf = lambda.PDF();
+        ASSERT_TRUE(material.CanEvaluateTextures(BasicTextureEvaluator{}));
+        EXPECT_FALSE(material.HasSubsurfaceScattering());
+        auto bxdf = material.GetBxDF(UniversalTextureEvaluator{}, {}, lambda);
+        EXPECT_TRUE(lambda.SecondaryTerminated());
+        EXPECT_EQ(pdf[0] / NSpectrumSamples, lambda.PDF()[0]);
+        Vector3f n(0, 0, 1);
+        auto mode = TransportMode::Radiance;
+        auto reflect = BxDFReflTransFlags::Reflection;
+        EXPECT_FALSE(bxdf.Sample_f(n, 0, {}, mode, reflect));
+        auto s = bxdf.Sample_f(n, 0, {}, mode, reflect | BxDFReflTransFlags::Transmission);
+        ASSERT_TRUE(s.has_value());
+        EXPECT_TRUE(s->IsTransmission());
+        EXPECT_EQ(-n, s->wi);
+        EXPECT_EQ(1, s->eta);
+        EXPECT_EQ(1, s->pdf);
+        EXPECT_EQ(SampledSpectrum(1), s->f);
+    };
+    check(glass);
+    check(thin);
+}
+
+TEST(Material, ScaledMixAndVaryingHairColor) {
+    UVMapping uv;
+    FloatBilerpTexture ramp(&uv, 0, 0, 1, 1);
+    FloatConstantTexture half(.5f), twice(2), eta(1.55f), alpha(2);
+    FloatScaledTexture variable(&twice, &ramp), constant(&half, &twice);
+    ConstantSpectrum gray(.5f);
+    SpectrumConstantTexture color(&gray);
+    SpectrumScaledTexture tinted(&color, &ramp);
+    HairMaterial hair(nullptr, &tinted, nullptr, nullptr, &eta, &half, &half, &alpha);
+    DiffuseMaterial diffuse(&color, nullptr, nullptr);
+    Material pair[] = {&diffuse, &hair};
+    MixMaterial mix(pair, &variable, 1, 2), fixed(pair, &constant, 1, 2);
+    BasicTextureEvaluator basic;
+    UniversalTextureEvaluator full;
+    EXPECT_FALSE(hair.CanEvaluateTextures(basic));
+    ASSERT_TRUE(hair.CanEvaluateTextures(full));
+    EXPECT_FALSE(mix.CanEvaluateTextures(basic));
+    ASSERT_TRUE(fixed.CanEvaluateTextures(basic));
+    EXPECT_TRUE(mix.AmountNeedsDifferentials());
+    EXPECT_FALSE(mix.HasSubsurfaceScattering());
+    EXPECT_FALSE(hair.HasSubsurfaceScattering());
+    MaterialEvalContext ctx;
+    ctx.uv = Point2f(0, .75f);
+    EXPECT_EQ(pair[0], mix.ChooseMaterial(full, ctx));
+    EXPECT_EQ(pair[1], fixed.ChooseMaterial(basic, ctx));
+    ctx.uv.x = .5f;
+    EXPECT_EQ(pair[1], mix.ChooseMaterial(full, ctx));
+    // At u = 1/2 the scaled gray has reflectance 1/4. At v = 3/4, h = 1/2.
+    auto lambda = SampledWavelengths::SampleVisible(.375f);
+    auto bxdf = hair.GetBxDF(full, ctx, lambda);
+    auto sigma = HairBxDF::SigmaAFromReflectance(SampledSpectrum(.25f), .5f, lambda);
+    HairBxDF expected(.5f, 1.55f, sigma, .5f, .5f, 2);
+    bxdf.Regularize();
+    auto mode = TransportMode::Radiance;
+    Vector3f wo(.6f, 0, .8f);
+    for (Float u : {.25f, .875f}) {
+        auto flags = BxDFReflTransFlags::All;
+        auto s = bxdf.Sample_f(wo, u, {.375f, .625f}, mode, flags);
+        auto ref = expected.Sample_f(wo, u, {.375f, .625f}, mode, flags);
+        ASSERT_TRUE(s && ref);
+        EXPECT_GT(s->pdf, 0);
+        EXPECT_EQ(ref->wi, s->wi);
+        EXPECT_EQ(ref->pdf, s->pdf);
+        EXPECT_EQ(ref->f, s->f);
+    }
+}
+
+TEST(BxDF, CombinedEvaluationRespectsScatteringSupport) {
+    TrowbridgeReitzDistribution rough(.25f, .5f), smooth(0, 0);
+    SampledSpectrum eta(.25f), k(3);
+    eta[1] = 1.5f;
+    k[2] = .5f;
+    ConductorBxDF metal(rough, eta, k), mirror(smooth, eta, k);
+    CoatedDiffuseBxDF paint(DielectricBxDF(1.5f, rough), DiffuseBxDF(SampledSpectrum(.5f)),
+                             .25f, SampledSpectrum(.25f), .5f, 8, 4);
+    ThinDielectricBxDF sheet(1.5f);
+    NormalizedFresnelBxDF exit(1.5f);
+    auto check = [](BxDF bxdf, bool delta) {
+        Vector3f a(.36f, .48f, .8f), b(-.48f, .36f, .8f);
+        for (auto mode : {TransportMode::Radiance, TransportMode::Importance})
+            for (Vector3f wo : {a, -a})
+                for (Vector3f wi : {b, -b}) {
+                    Float pdf = -1;
+                    auto f = bxdf.f_and_PDF(wo, wi, &pdf, mode);
+                    if (delta || !SameHemisphere(wo, wi)) {
+                        EXPECT_EQ(SampledSpectrum(0), f);
+                        EXPECT_EQ(0, pdf);
+                        continue;
+                    }
+                    EXPECT_GT(pdf, 0);
+                    EXPECT_EQ(bxdf.f(wo, wi, mode), f);
+                    EXPECT_EQ(bxdf.PDF(wo, wi, mode), pdf);
+                    for (int i = 0; i < NSpectrumSamples; ++i)
+                        EXPECT_GT(f[i], 0);
+                }
+    };
+    check(&metal, false);
+    check(&paint, false);
+    check(&exit, false);
+    check(&sheet, true);
+    check(&mirror, true);
 }
 
 TEST(Material, LinearBumpDisplacement) {

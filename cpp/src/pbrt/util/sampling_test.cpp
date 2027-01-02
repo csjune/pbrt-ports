@@ -448,6 +448,73 @@ TEST(LowDiscrepancy, RadicalInverse) {
     }
 }
 
+TEST(LowDiscrepancy, ScrambledRadicalInverseAtLargeIndices) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    constexpr uint64_t highBit = uint64_t(1) << 63;
+    for (int baseIndex : {0, 1, 2, 6, 20, 127}) {
+        int base = Primes[baseIndex];
+        DigitPermutation permutation(base, 17, Allocator(&arena));
+        uint64_t indices[] = {0, 1, uint64_t(base), highBit - 1, highBit, highBit + 1,
+                              UINT64_MAX};
+        for (uint64_t index : indices) {
+            // Sum each digit's fractional contribution independently. Leading
+            // zeros in the index can become nonzero trailing digits.
+            double expected = 0, weight = 1;
+            uint64_t remaining = index;
+            for (int digit = 0; weight > MachineEpsilon; ++digit) {
+                weight /= base;
+                expected += weight * permutation.Permute(digit, remaining % base);
+                remaining /= base;
+            }
+            Float sample = ScrambledRadicalInverse(baseIndex, index, permutation);
+            EXPECT_GE(sample, 0);
+            EXPECT_LT(sample, 1);
+            EXPECT_NEAR(expected, sample, 32 * MachineEpsilon);
+        }
+    }
+}
+
+TEST(LowDiscrepancy, BlueNoiseTileStratification) {
+    for (int instance : {0, 1}) {
+        // Each aligned 4x4 block covers 16 strata. Over the complete tile
+        // every 16-bit fraction must occur exactly once.
+        std::array<bool, 65536> seen{};
+        for (int y = 0; y < 256; y += 4)
+            for (int x = 0; x < 256; x += 4) {
+                unsigned int strata = 0;
+                for (int j = 0; j < 4; ++j)
+                    for (int i = 0; i < 4; ++i) {
+                        Float u = BlueNoiseSample({x + i, y + j}, instance);
+                        ASSERT_GE(u, 0);
+                        ASSERT_LT(u, 1);
+                        int bin = int(65536 * u);
+                        ASSERT_EQ(bin, 65536 * u);
+                        ASSERT_FALSE(seen[bin]);
+                        seen[bin] = true;
+                        strata |= 1u << (bin >> 12);
+                    }
+                ASSERT_EQ(0xffffu, strata);
+            }
+        EXPECT_EQ(BlueNoiseSample({255, 0}, instance),
+                  BlueNoiseSample({-1, 256}, instance));
+    }
+    EXPECT_NE(BlueNoiseSample({17, 23}, 0), BlueNoiseSample({17, 23}, 1));
+}
+
+TEST(Sobol, GeneratorCoversAllIndexBits) {
+    for (int dimension : {0, 1, 17, NSobolDimensions - 1}) {
+        pstd::span<const uint32_t> columns(SobolMatrices32 + dimension * SobolMatrixSize,
+                                           32);
+        for (uint32_t index : {0u, 1u, 0x80000000u, 0x92492492u, 0xffffffffu}) {
+            uint32_t result = MultiplyGenerator(columns, index);
+            if (dimension == 0)
+                EXPECT_EQ(ReverseBits32(index), result);
+            EXPECT_EQ(std::min<Float>(result * Float(0x1p-32), OneMinusEpsilon),
+                      SobolSample(index, dimension, NoRandomizer()));
+        }
+    }
+}
+
 TEST(LowDiscrepancy, SobolFirstDimension) {
     // Make sure first dimension is the regular base 2 radical inverse
     for (int i = 0; i < 8192; ++i) {

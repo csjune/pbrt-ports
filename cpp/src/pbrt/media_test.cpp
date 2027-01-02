@@ -10,15 +10,20 @@
 #include <pbrt/lights.h>
 #include <pbrt/media.h>
 #include <pbrt/shapes.h>
+#include <pbrt/util/file.h>
 #include <pbrt/util/rng.h>
 #include <pbrt/util/sampling.h>
 
 #include <nanovdb/util/GridBuilder.h>
+#define NANOVDB_USE_ZIP 1
+#include <nanovdb/util/IO.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <unistd.h>
+#include <vector>
 
 using namespace pbrt;
 
@@ -179,6 +184,54 @@ TEST(Majorant, DiskEqualAreaAndNanoVDBParity) {
     EXPECT_EQ(FloatToBits(uls->pLight.p().x), 0x44992b70u);
 }
 #endif
+
+TEST(NanoVDBMedium, NamedGridsAndOptionalTemperature) {
+    std::string path = StringPrintf("medium-named-grids-%d.nvdb", getpid());
+    ASSERT_FALSE(FileExists(path));
+    auto grid = [](const char *name, float first, float second) {
+        nanovdb::GridBuilder<float> builder(0.f);
+        builder.setGridClass(nanovdb::GridClass::FogVolume);
+        auto edit = builder.getAccessor();
+        edit.setValue(nanovdb::Coord(0, 0, 0), first);
+        edit.setValue(nanovdb::Coord(1, 0, 0), second);
+        return builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+            1, nanovdb::Vec3d(0, 0, 0), name);
+    };
+    std::vector<nanovdb::GridHandle<NanoVDBBuffer>> grids;
+    grids.push_back(grid("heat", 50, 2050));
+    grids.push_back(grid("mist", 1, 3));
+    nanovdb::io::writeGrids(path, grids, nanovdb::io::Codec::ZIP);
+
+    auto check = [&](bool useHeat, Float emissionScale) {
+        pstd::pmr::monotonic_buffer_resource arena;
+        SceneParameters p;
+        p.Add("string", "filename").AddString(path);
+        p.Add("string", "gridname").AddString("mist");
+        if (useHeat)
+            p.Add("string", "temperaturename").AddString("heat");
+        p.Floats("float", "scale", {2});
+        p.Floats("float", "Lescale", {emissionScale});
+        p.Floats("float", "temperatureoffset", {50});
+        p.Floats("float", "temperaturescale", {2});
+        Medium medium = Medium::Create("nanovdb", p.Dict(), Translate({4, 0, 0}),
+                                       nullptr, Allocator(&arena));
+        EXPECT_EQ(useHeat && emissionScale > 0, medium.IsEmissive());
+        auto lambda = SampledWavelengths::SampleVisible(.5f);
+        MediumProperties start = medium.SamplePoint({4, 0, 0}, lambda);
+        EXPECT_EQ(SampledSpectrum(2), start.sigma_a);
+        EXPECT_EQ(SampledSpectrum(0), start.Le);
+        MediumProperties mid = medium.SamplePoint({4.5f, 0, 0}, lambda);
+        EXPECT_EQ(SampledSpectrum(4), mid.sigma_a);
+        EXPECT_EQ(SampledSpectrum(4), mid.sigma_s);
+        SampledSpectrum thermal = BlackbodySpectrum(2000).Sample(lambda);
+        EXPECT_EQ(useHeat ? emissionScale * thermal : SampledSpectrum(0), mid.Le);
+        Allocator(&arena).delete_object(medium.Cast<NanoVDBMedium>());
+    };
+    check(false, 1);
+    check(true, 0);
+    check(true, .5f);
+    EXPECT_TRUE(RemoveFile(path));
+}
 
 TEST(NanoVDBMedium, TranslatedDensityAndTemperature) {
     // In FP64 even the map translation is between consecutive floats.
@@ -1079,6 +1132,98 @@ TEST(Medium, PresetScatteringAndInterfaceSelection) {
     EXPECT_EQ(inside, ray.medium);
     EXPECT_EQ(.5f, ray.time);
     EXPECT_EQ(Point3f(1, 2, 3), ray.o);
+}
+
+TEST(RayDifferential, NaNDetectionOnlyUsesActiveRays) {
+    RayDifferential ray({1, 2, 3}, {0, 0, -1});
+    ray.rxOrigin = ray.ryOrigin = ray.o;
+    ray.rxDirection = ray.ryDirection = ray.d;
+    auto check = [&](Float &component, bool primary) {
+        Float saved = component;
+        component = std::numeric_limits<Float>::quiet_NaN();
+        ray.hasDifferentials = false;
+        EXPECT_EQ(primary, ray.HasNaN());
+        ray.hasDifferentials = true;
+        EXPECT_TRUE(ray.HasNaN());
+        component = saved;
+        EXPECT_FALSE(ray.HasNaN());
+    };
+    for (int axis = 0; axis < 3; ++axis) {
+        check(ray.o[axis], true);
+        check(ray.d[axis], true);
+        check(ray.rxOrigin[axis], false);
+        check(ray.ryOrigin[axis], false);
+        check(ray.rxDirection[axis], false);
+        check(ray.ryDirection[axis], false);
+    }
+}
+
+TEST(RayDifferential, InverseTransformAndFootprintScaling) {
+    ConstantSpectrum zero(0), one(1);
+    HomogeneousMedium fog(&zero, &one, 1, &zero, 0, 0, {});
+    RayDifferential ray({6, 2, 12}, {0, 0, 4}, .375f, &fog);
+    ray.hasDifferentials = true;
+    ray.rxOrigin = Point3f(10, 2, 12);
+    ray.ryOrigin = Point3f(6, 3, 12);
+    ray.rxDirection = Vector3f(-2, 0, 4);
+    ray.ryDirection = Vector3f(0, 1, 4);
+    ray.ScaleDifferentials(.5f);
+    Transform tr = Translate({4, 1, 8}) * Scale(-2, .5f, 4);
+    Float limit = 2;
+    auto local = tr.ApplyInverse(ray, &limit);
+    EXPECT_TRUE(local.hasDifferentials);
+    EXPECT_FALSE(local.HasNaN());
+    EXPECT_EQ(ray.medium, local.medium);
+    EXPECT_EQ(ray.time, local.time);
+    EXPECT_EQ(Vector3f(0, 0, 1), local.d);
+    EXPECT_EQ(Point3f(-2, 2, 1), local.rxOrigin);
+    EXPECT_EQ(Point3f(-1, 3, 1), local.ryOrigin);
+    EXPECT_EQ(Vector3f(.5f, 0, 1), local.rxDirection);
+    EXPECT_EQ(Vector3f(0, 1, 1), local.ryDirection);
+    // Only the primary ray advances to escape its origin error interval.
+    EXPECT_GT(local.o.z, 1);
+    EXPECT_LT(limit, 2);
+    EXPECT_NEAR(0, Distance(Point3f(-1, 2, 3), local(limit)), 8 * MachineEpsilon);
+    local.ScaleDifferentials(0);
+    EXPECT_EQ(local.o, local.rxOrigin);
+    EXPECT_EQ(local.o, local.ryOrigin);
+    EXPECT_EQ(local.d, local.rxDirection);
+    EXPECT_EQ(local.d, local.ryDirection);
+}
+
+TEST(Interaction, ShadowEndpointsClearBothErrorBounds) {
+    ConstantSpectrum zero(0), one(1);
+    HomogeneousMedium fog(&zero, &one, 1, &zero, 0, 0, {});
+    MediumInterface boundary(&fog, nullptr);
+    Normal3f normal(0, 0, 1);
+    Interaction from(Point3fi({1, 2, 0}, {.25f, .5f, .125f}), normal, .375f);
+    from.mediumInterface = &boundary;
+    for (Float sign : {-1.f, 1.f}) {
+        Interaction to(Point3fi({3, 4, sign * 2}, {.5f, .25f, .25f}), normal);
+        auto connection = from.SpawnRayTo(to);
+        Point3f start = from.OffsetRayOrigin(to.p());
+        Point3f end = to.OffsetRayOrigin(from.p());
+        EXPECT_EQ(start, connection.o);
+        EXPECT_EQ(end - start, connection.d);
+        EXPECT_EQ(from.time, connection.time);
+        EXPECT_EQ(sign < 0 ? Medium(&fog) : Medium(), connection.medium);
+        EXPECT_EQ(1, start.x);
+        EXPECT_EQ(2, start.y);
+        EXPECT_EQ(3, end.x);
+        EXPECT_EQ(4, end.y);
+        EXPECT_GT(sign * start.z, .125f);
+        EXPECT_LT(sign * end.z, 1.75f);
+        EXPECT_NEAR(.125f, sign * start.z, 4 * MachineEpsilon);
+        EXPECT_NEAR(1.75f, sign * end.z, 8 * MachineEpsilon);
+    }
+    // A collision inside the medium has no surface normal to offset.
+    MediumInteraction collision;
+    Interaction &intr = collision;
+    intr.AsMedium() = MediumInteraction({2, 3, 4}, {0, 0, 1}, .75f, &fog, nullptr);
+    Ray shadow = intr.SpawnRayTo(from);
+    EXPECT_EQ(Point3f(2, 3, 4), shadow.o);
+    EXPECT_EQ(Medium(&fog), shadow.medium);
+    EXPECT_EQ(.75f, shadow.time);
 }
 
 TEST(Medium, CloudAltitudeAndTransformedBounds) {

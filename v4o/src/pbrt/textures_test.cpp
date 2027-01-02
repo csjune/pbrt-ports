@@ -268,6 +268,38 @@ TEST(Texture, MixAndDirectionMix) {
     }
 }
 
+TEST(Texture, CheckerboardRejectsBadDimensionsAndFallsBackToUV) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    Allocator alloc(&arena);
+    NamedTextures named;
+    auto lambda = SampledWavelengths::SampleVisible(.375f);
+    for (int dimension : {1, 4, 2, 3}) {
+        SceneParameters input;
+        input.Add("integer", "dimension").AddInt(dimension);
+        input.Add("string", "mapping").AddString("unrecognized");
+        auto dict = input.Dict();
+        TextureParameterDictionary params(&dict, &named);
+        auto scalar = FloatCheckerboardTexture::Create(Transform(), params, nullptr, alloc);
+        auto spectrum = SpectrumCheckerboardTexture::Create(
+            Transform(), params, SpectrumType::Albedo, nullptr, alloc);
+        if (dimension != 2 && dimension != 3) {
+            EXPECT_EQ(nullptr, scalar);
+            EXPECT_EQ(nullptr, spectrum);
+            continue;
+        }
+        ASSERT_NE(nullptr, scalar);
+        ASSERT_NE(nullptr, spectrum);
+        for (Float u : {-.25f, .25f, 1.25f}) {
+            // The UV and position cells have opposite parity.
+            Interaction point(Point3f(u, .25f, 1.25f), Point2f(u, .25f));
+            TextureEvalContext ctx(point);
+            Float expected = (u == .25f) == (dimension == 2) ? 1 : 0;
+            EXPECT_EQ(expected, scalar->Evaluate(ctx));
+            EXPECT_EQ(SampledSpectrum(expected), spectrum->Evaluate(ctx, lambda));
+        }
+    }
+}
+
 TEST(Texture, FilteredCheckerboardsAndCustomDots) {
     TextureInputs checker, volume, dots;
     checker.Floats("float", "tex1", {2});

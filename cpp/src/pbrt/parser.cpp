@@ -2478,6 +2478,8 @@ void FormattingParserTarget::Shape(const std::string &name, ParsedParameterVecto
             class Transform identity;
             const TriangleMesh *mesh =
                 Triangle::CreateMesh(&identity, false, dict, &loc, Allocator());
+            if (!mesh)
+                ErrorExit(&loc, "%s: unable to create shape.", name);
             if (!mesh->WritePLY(fn))
                 ErrorExit(&loc, "%s: unable to write PLY file.", fn);
 

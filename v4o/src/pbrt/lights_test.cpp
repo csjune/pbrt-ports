@@ -63,6 +63,57 @@ TEST(DiffuseAreaLight, EmissionDensityMatchesSupportedHemisphere) {
     }
 }
 
+TEST(DiffuseAreaLight, AlphaRejectionKeepsUnconditionalEmissionDensity) {
+    Transform identity;
+    TriangleMesh mesh(identity, false, {0, 1, 2}, {{0, 0, 2}, {2, 0, 2}, {0, 2, 2}},
+                      {}, {}, {}, {}, {});
+    auto triangles = Triangle::CreateTriangles(&mesh, {});
+    ASSERT_EQ(1u, triangles.size());
+    ConstantSpectrum one(1);
+    FloatConstantTexture hidden(0), half(.5f), opaque(1);
+    UVMapping uv;
+    FloatBilerpTexture clear(&uv, 0, 0, 0, 0);
+    auto lambda = SampledWavelengths::SampleUniform(.25f);
+    auto check = [&](FloatTexture alpha, bool first, bool second, LightType type) {
+        DiffuseAreaLight light(identity, {}, &one, 3, triangles[0], alpha, {}, nullptr,
+                               false);
+        EXPECT_EQ(type, light.Type());
+        for (int i = 0; i < 2; ++i) {
+            Point2f u = i ? Point2f(.5f, .875f) : Point2f(.375f, .375f);
+            Point3f p = i ? Point3f(1.25f, .25f, 2) : Point3f(.375f, 1.25f, 2);
+            bool emitted = i ? second : first;
+            auto ss = triangles[0].Sample(u);
+            ASSERT_TRUE(ss.has_value());
+            EXPECT_EQ(p, ss->intr.p());
+            Vector3f w(0, 0, 1);
+            EXPECT_EQ(SampledSpectrum(emitted ? 3 : 0),
+                      light.L(p, ss->intr.n, ss->intr.uv, w, lambda));
+            auto sample = light.SampleLe(u, {.5f, .5f}, lambda, .25f);
+            ASSERT_EQ(emitted, bool(sample));
+            // The mask rejects draws without resampling or renormalizing
+            // the area density, including at points that fail the test.
+            Float pdfPos, pdfDir;
+            light.PDF_Le(ss->intr, w, &pdfPos, &pdfDir);
+            EXPECT_EQ(.5f, pdfPos);
+            EXPECT_EQ(InvPi, pdfDir);
+            if (!sample)
+                continue;
+            ASSERT_TRUE(sample->intr.has_value());
+            EXPECT_EQ(p, sample->intr->p());
+            EXPECT_EQ(.25f, sample->ray.time);
+            EXPECT_EQ(w, sample->ray.d);
+            EXPECT_EQ(pdfPos, sample->pdfPos);
+            EXPECT_EQ(pdfDir, sample->pdfDir);
+            EXPECT_EQ(SampledSpectrum(3), sample->L);
+        }
+    };
+    check(&half, true, false, LightType::Area);
+    check(&opaque, true, true, LightType::Area);
+    check(&clear, false, false, LightType::Area);
+    // A constant zero marks an invisible emitter that is still sampled.
+    check(&hidden, true, true, LightType::DeltaPosition);
+}
+
 TEST(DiffuseAreaLight, OffsetCannotExposeBackOfEmitter) {
     Transform identity;
     TriangleMesh mesh(identity, false, {0, 1, 2},

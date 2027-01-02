@@ -178,7 +178,6 @@ public abstract class Shape
         else if (name == "bilinearmesh")
         {
             BilinearPatchMesh? mesh = BilinearPatch.CreateMesh(renderFromObject, reverseOrientation, parameters, loc);
-            // (pbrt passes a null mesh on; CreatePatches() would then crash.)
             if (mesh != null)
                 shapes = BilinearPatch.CreatePatches(mesh);
         }

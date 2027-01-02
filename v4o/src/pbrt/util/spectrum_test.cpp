@@ -65,6 +65,51 @@ TEST(Spectrum, Blackbody) {
     }
 }
 
+TEST(Spectrum, DaylightWhitePointsAndLowTemperatureFallback) {
+    auto warm = Spectra::D(3200, {});
+    BlackbodySpectrum blackbody(Float(3200) * 1.4388f / 1.4380f);
+    for (Float wavelength : {400, 500, 650, 750})
+        EXPECT_NEAR(blackbody(wavelength), warm(wavelength), 1e-6);
+
+    auto daylight = Spectra::D(6500, {});
+    auto cool = Spectra::D(10000, {});
+    // Both daylight fits normalize the spectrum at 560 nm.
+    EXPECT_NEAR(1, daylight(560), 1e-6);
+    EXPECT_NEAR(1, cool(560), 1e-6);
+    EXPECT_GT(cool(450), daylight(450));
+    EXPECT_LT(cool(650), daylight(650));
+    Point2f d65 = SpectrumToXYZ(&daylight).xy(), d100 = SpectrumToXYZ(&cool).xy();
+    EXPECT_NEAR(.3127, d65.x, .001);
+    EXPECT_NEAR(.3290, d65.y, .001);
+    EXPECT_NEAR(.2788, d100.x, .001);
+    EXPECT_NEAR(.2920, d100.y, .001);
+}
+
+TEST(RGBColorSpace, ConversionPreservesUnclippedRadiance) {
+    const RGBColorSpace *spaces[] = {RGBColorSpace::sRGB, RGBColorSpace::DCI_P3,
+                                     RGBColorSpace::Rec2020, RGBColorSpace::ACES2065_1};
+    for (auto from : spaces)
+        for (auto to : spaces) {
+            auto forward = ConvertRGBColorSpace(*from, *to);
+            auto reverse = ConvertRGBColorSpace(*to, *from);
+            EXPECT_EQ(from == to, forward.IsIdentity());
+            for (RGB rgb : {RGB(1, 0, 0), RGB(-.25f, 2, .375f), RGB(.5f, 0, 1)}) {
+                RGB expected = to->ToRGB(from->ToXYZ(rgb));
+                RGB converted = Mul<RGB>(forward, rgb);
+                RGB restored = Mul<RGB>(reverse, converted);
+                for (int c = 0; c < 3; ++c) {
+                    EXPECT_NEAR(expected[c], converted[c], 64 * MachineEpsilon);
+                    EXPECT_NEAR(rgb[c], restored[c], 64 * MachineEpsilon);
+                }
+            }
+        }
+    auto toSRGB = ConvertRGBColorSpace(*RGBColorSpace::Rec2020, *RGBColorSpace::sRGB);
+    RGB red = Mul<RGB>(toSRGB, RGB(1, 0, 0));
+    EXPECT_GT(red.r, 1);
+    EXPECT_LT(red.g, 0);
+    EXPECT_LT(red.b, 0);
+}
+
 TEST(Spectrum, XYZ) {
     {
         // Make sure the integral of all matching function sample values is

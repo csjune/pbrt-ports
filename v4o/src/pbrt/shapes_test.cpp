@@ -156,6 +156,47 @@ TEST(TriQuadMesh, ParallelDisplacementKeepsFaceOrder) {
     }
 }
 
+TEST(TriQuadMesh, DeepRefinementSharesEveryDiagonalVertex) {
+    TriQuadMesh mesh;
+    mesh.p = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+    mesh.uv = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    mesh.triIndices = {0, 1, 2, 0, 2, 3};
+    mesh.triFaceIndices = {17, 29};
+    // Edges equal to the threshold split once more. Refining the second
+    // half must reuse the diagonal vertices even after the edge table grows.
+    auto refined = mesh.DisplaceInRenderSpace(
+        Transform(), Float(1) / 32, [](Point3f *p, const Normal3f *, const Point2f *uv,
+                                       int count) {
+            for (int i = 0; i < count; ++i)
+                p[i].z = uv[i].x + uv[i].y;
+        });
+    ASSERT_EQ(65u * 65, refined.p.size());
+    ASSERT_EQ(refined.p.size(), refined.uv.size());
+    ASSERT_EQ(2u * 64 * 64, refined.triFaceIndices.size());
+    ASSERT_EQ(3 * refined.triFaceIndices.size(), refined.triIndices.size());
+    int diagonal[65] = {};
+    for (size_t i = 0; i < refined.triIndices.size(); ++i) {
+        int index = refined.triIndices[i];
+        ASSERT_LT(size_t(index), refined.p.size());
+        Point2f uv = refined.uv[index];
+        ASSERT_EQ(Point3f(uv.x, uv.y, uv.x + uv.y), refined.p[index]);
+        int face = refined.triFaceIndices[i / 3];
+        ASSERT_EQ(i / 3 < 64 * 64 ? 17 : 29, face);
+        if (uv.x == uv.y) {
+            int k = int(64 * uv.x);
+            ASSERT_GE(k, 0);
+            ASSERT_LE(k, 64);
+            ASSERT_EQ(k, 64 * uv.x);
+            if (diagonal[k] == 0)
+                diagonal[k] = index + 1;
+            ASSERT_EQ(diagonal[k], index + 1);
+        } else
+            ASSERT_EQ(uv.x > uv.y ? 17 : 29, face);
+    }
+    for (int index : diagonal)
+        EXPECT_GT(index, 0);
+}
+
 TEST(TriQuadMesh, RenderSpaceDisplacement) {
     TriQuadMesh mesh;
     Float limit = Float(1) / 10;
@@ -1779,6 +1820,143 @@ TEST(Curve, SplitBvhKeepsParentFrameAndShadowThreshold) {
     }
 }
 
+TEST(Shape, ParallelMeshFactoriesKeepFaceIdentity) {
+    Transform id;
+    for (bool patch : {false, true}) {
+        // One element past the parallel threshold leaves a partial final chunk.
+        int count = patch ? 16385 : 65537;
+        SceneParameters p;
+        p.Floats("point3", "P", {0, 0, 2, 1, 0, 2, 0, 1, 2, 1, 1, 2});
+        auto &indices = p.Add("integer", "indices");
+        for (int i = 0; i < count; ++i)
+            for (int v = 0; v < (patch ? 4 : 3); ++v)
+                indices.AddInt(v);
+        auto &faces = p.Add("integer", "faceIndices");
+        for (int i = 0; i < count; ++i)
+            faces.AddInt(count - i);
+
+        auto shapes = Shape::Create(patch ? "bilinearmesh" : "trianglemesh", &id, &id,
+                                    false, p.Dict(), {}, nullptr, {});
+        ASSERT_EQ(size_t(count), shapes.size());
+        for (int i = 0; i < count; ++i) {
+            if (patch)
+                ASSERT_EQ(i, shapes[i].Cast<BilinearPatch>()->BlpIndex());
+            else {
+                auto tri = shapes[i].Cast<Triangle>();
+                ASSERT_EQ(i, tri->TriIndex());
+                ASSERT_EQ(tri->GetMesh(), Triangle::GetMeshByIndex(tri->MeshIndex()));
+            }
+        }
+        for (int i : {0, count / 2, count - 2, count - 1}) {
+            Ray ray({.125f, .25f, 0}, {0, 0, 1});
+            auto hit = shapes[i].Intersect(ray);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(count - i, hit->intr.faceIndex);
+            EXPECT_EQ(2, hit->tHit);
+            EXPECT_EQ(patch ? 1 : .5f, shapes[i].Area());
+        }
+    }
+}
+
+TEST(Shape, InvalidMeshInputsDoNotProduceFaces) {
+    Transform id;
+    for (bool patch : {false, true}) {
+        int count = patch ? 4 : 3;
+        for (int badIndex : {-1, count}) {
+            SceneParameters p;
+            if (patch)
+                p.Floats("point3", "P", {0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1});
+            else
+                p.Floats("point3", "P", {0, 0, 1, 1, 0, 1, 0, 1, 1});
+            auto &indices = p.Add("integer", "indices");
+            for (int i = 0; i < count - 1; ++i)
+                indices.AddInt(i);
+            indices.AddInt(badIndex);
+            if (patch) {
+                auto mesh = BilinearPatch::CreateMesh(&id, false, p.Dict(), nullptr, {});
+                ASSERT_EQ(nullptr, mesh);
+                EXPECT_TRUE(BilinearPatch::CreatePatches(mesh, {}).empty());
+            } else {
+                auto mesh = Triangle::CreateMesh(&id, false, p.Dict(), nullptr, {});
+                ASSERT_EQ(nullptr, mesh);
+                EXPECT_TRUE(Triangle::CreateTriangles(mesh, {}).empty());
+            }
+        }
+    }
+}
+
+TEST(Shape, IncompleteAttributesKeepTheValidFace) {
+    Transform id;
+    for (bool patch : {false, true}) {
+        SceneParameters p;
+        if (patch)
+            p.Floats("point3", "P", {0, 0, 2, 1, 0, 2, 0, 1, 2, 1, 1, 2});
+        else {
+            p.Floats("point3", "P", {0, 0, 2, 1, 0, 2, 0, 1, 2});
+            p.Floats("vector3", "S", {0, 0, 1});
+        }
+        p.Floats("normal", "N", {1, 0, 0});
+        p.Floats("point2", "uv", {8, 9});
+        auto &faces = p.Add("integer", "faceIndices");
+        faces.AddInt(12);
+        faces.AddInt(34);
+        auto &indices = p.Add("integer", "indices");
+        for (int i = 0; i < (patch ? 4 : 3); ++i)
+            indices.AddInt(i);
+        // A partial trailing face is discarded before checking vertex indices.
+        indices.AddInt(99);
+        auto shapes = Shape::Create(patch ? "bilinearmesh" : "trianglemesh", &id, &id,
+                                    false, p.Dict(), {}, nullptr, {});
+        ASSERT_EQ(1u, shapes.size());
+        EXPECT_EQ(patch ? 1 : .5f, shapes[0].Area());
+        Ray ray({.25f, .125f, 0}, {0, 0, 1});
+        auto hit = shapes[0].Intersect(ray);
+        ASSERT_TRUE(hit.has_value());
+        EXPECT_EQ(2, hit->tHit);
+        EXPECT_EQ(Normal3f(0, 0, 1), hit->intr.shading.n);
+        EXPECT_EQ(0, hit->intr.faceIndex);
+        // Default triangle UVs are (0,0), (1,0), (1,1). Patch UVs are (u,v).
+        EXPECT_EQ(Point2f(patch ? .25f : .375f, .125f), hit->intr.uv);
+    }
+}
+
+TEST(Curve, RejectsInconsistentControlPointsAndRibbonNormals) {
+    Transform id;
+    auto create = [&](int degree, const char *basis, int points, int normals) {
+        SceneParameters p;
+        p.Add("integer", "degree").AddInt(degree);
+        p.Add("integer", "splitdepth").AddInt(0);
+        p.Add("string", "basis").AddString(basis);
+        p.Add("string", "type").AddString("ribbon");
+        auto &cp = p.Add("point3", "P");
+        for (int i = 0; i < points; ++i)
+            for (int value : {i, 0, 0})
+                cp.AddFloat(value);
+        if (normals) {
+            auto &n = p.Add("normal", "N");
+            for (int i = 0; i < normals; ++i)
+                for (int value : {0, i, 1})
+                    n.AddFloat(value);
+        }
+        return Curve::Create(&id, &id, false, p.Dict(), nullptr, {});
+    };
+    EXPECT_TRUE(create(1, "bezier", 4, 2).empty());
+    EXPECT_TRUE(create(3, "unknown", 4, 2).empty());
+    EXPECT_TRUE(create(3, "bezier", 5, 2).empty());
+    EXPECT_TRUE(create(3, "bspline", 3, 2).empty());
+    EXPECT_TRUE(create(3, "bezier", 7, 0).empty());
+    EXPECT_TRUE(create(3, "bezier", 7, 2).empty());
+    auto curves = create(3, "bezier", 7, 3);
+    ASSERT_EQ(2u, curves.size());
+    for (int i = 0; i < 2; ++i) {
+        Float x = 1.5f + 3 * i;
+        auto hit = curves[i].Intersect(Ray({x, 0, -1}, {0, 0, 1}));
+        ASSERT_TRUE(hit.has_value());
+        EXPECT_NEAR(.5f, hit->intr.uv.x, 1e-6);
+        EXPECT_NEAR(1, hit->tHit, 1e-6);
+    }
+}
+
 TEST(Curve, FactorySplitsBezierAndBSplineBases) {
     Transform id;
     pstd::pmr::monotonic_buffer_resource arena;
@@ -1806,6 +1984,8 @@ TEST(Curve, FactorySplitsBezierAndBSplineBases) {
                 for (int i = 0; i < 4; ++i) {
                     Shape piece = curves[i];
                     ASSERT_TRUE(piece.Is<Curve>());
+                    EXPECT_EQ(i * .25f, piece.Cast<Curve>()->UMin());
+                    EXPECT_EQ((i + 1) * .25f, piece.Cast<Curve>()->UMax());
                     Float u = (i + .5f) * .25f, x = x0 + u * length;
                     EXPECT_NEAR(piece.Area(), length * (.25f + .5f * u) * .25f, 1e-6);
                     EXPECT_EQ(piece.NormalBounds().cosTheta, -1);

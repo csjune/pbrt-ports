@@ -282,6 +282,121 @@ public class IntegratorsTests
         Assert.Equal(1f, ImageAverage(image) / ImageAverage(reference), 0.05f);
     }
 
+    [Fact]
+    public void DebugStartReplaysOneSample()
+    {
+        string path = ImageTests.InTestDir($"replay-{Guid.NewGuid():N}.pfm");
+        BasicScene scene = new();
+        ParseString(new BasicSceneBuilder(scene), $$"""
+            Camera "perspective"
+            Sampler "independent" "integer pixelsamples" 8
+            Film "rgb" "integer xresolution" 16 "integer yresolution" 8
+                 "integer pixelbounds" [6 10 3 5] "string filename" "{{path}}"
+            PixelFilter "box"
+            WorldBegin
+            """);
+        Camera camera = scene.GetCamera();
+        UniformInfiniteLight sky = new(new Transform(), new ConstantSpectrum(1), 1);
+        RandomWalkIntegrator integrator = new(0, camera, scene.GetSampler(), null, [sky]);
+        Film film = camera.GetFilm();
+        Point2i pixel = new(8, 4);
+        Sampler reference = scene.GetSampler().Clone();
+        reference.StartPixelSample(pixel, 5);
+        SampledWavelengths lambda = film.SampleWavelengths(reference.Get1D());
+        RGB unit = film.ToOutputRGB(new SampledSpectrum(1), lambda);
+        Assert.NotEqual(default, unit);
+        // A black sample of equal weight distinguishes one replay from two.
+        film.AddSample(pixel, new SampledSpectrum(0), lambda, in VisibleSurface.Empty, 1);
+        string debug = Options.debugStart;
+        bool disable = Options.disableWavelengthJitter;
+        try
+        {
+            Options.debugStart = "8,4,5";
+            Options.disableWavelengthJitter = false;
+            integrator.Render();
+            Assert.False(File.Exists(path));
+            for (int y = 3; y < 5; ++y)
+                for (int x = 6; x < 10; ++x)
+                {
+                    Point2i p = new(x, y);
+                    Assert.Equal(p == pixel ? unit / 2 : default, film.GetPixelRGB(p));
+                }
+        }
+        finally
+        {
+            Options.debugStart = debug;
+            Options.disableWavelengthJitter = disable;
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void FunctionHaltonErrorCurves()
+    {
+        // The first six unscrambled Halton points are (0,0), (1/2,1/3),
+        // (1/4,2/3), (3/4,1/9), (1/8,4/9), (5/8,7/9).
+        const double d = 4 / Math.PI, r = 2 / 1.00006866455078125;
+        (string name, double[] values)[] cases =
+        [
+            ("step", [2, 0, 2, 0, 2, 0]),
+            ("diagonal", [2, 2, 2, 2, 2, 0]),
+            ("disk", [0, d, d, d, d, d]),
+            ("checkerboard", [0, 0, 0, 0, 2, 2]),
+            ("rotatedcheckerboard", [0, 0, r, 0, r, r]),
+            // Two independent normal densities with mean 1/2 and standard
+            // deviation 1/4, each normalized over the unit interval.
+            ("gaussian", [.051192997719288, 2.23809544893805, 1.35747350914424,
+                          .505590076865581, .88528657076984, 1.33051159983164])
+        ];
+        foreach (var (name, values) in cases)
+        {
+            string path = ImageTests.InTestDir($"curve-{Guid.NewGuid():N}.txt");
+            string preview = Path.ChangeExtension(path, ".exr");
+            string output = name == "step" ? $"\"string imagefilename\" \"{preview}\"" : "";
+            try
+            {
+                BasicScene scene = new();
+                ParseString(new BasicSceneBuilder(scene), $$"""
+                    Camera "perspective"
+                    Sampler "halton" "integer pixelsamples" 6 "string randomization" "none"
+                    Integrator "function" "string function" "{{name}}" "string filename" "{{path}}"
+                               "bool skipbad" false {{output}}
+                    Film "rgb" "integer xresolution" 16 "integer yresolution" 8
+                         "integer pixelbounds" [6 10 3 5]
+                    WorldBegin
+                    """);
+                RenderCPU(scene);
+                string[] lines = File.ReadAllLines(path);
+                Assert.Equal(values.Length, lines.Length);
+                double sum = 0;
+                for (int i = 0; i < values.Length; ++i)
+                {
+                    string[] fields = lines[i].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    Assert.Equal(2, fields.Length);
+                    Assert.Equal((i + 1).ToString(), fields[0]);
+                    sum += values[i];
+                    double error = sum / (i + 1) - 1;
+                    double actual = double.Parse(fields[1], System.Globalization.CultureInfo.InvariantCulture);
+                    Assert.InRange(Math.Abs(actual - error * error), 0, 2e-6);
+                }
+                if (name == "step")
+                {
+                    Image image = Image.Read(preview).image;
+                    Assert.Equal(new Point2i(4, 2), image.Resolution());
+                    Assert.Equal(1, image.NChannels());
+                    for (int y = 0; y < 2; ++y)
+                        for (int x = 0; x < 4; ++x)
+                            Assert.Equal(x < 2 ? 2f : 0f, image.GetChannel(new Point2i(x, y), 0));
+                }
+            }
+            finally
+            {
+                File.Delete(path);
+                File.Delete(preview);
+            }
+        }
+    }
+
     [Theory]
     [InlineData("step", "\"stratified\" \"integer xsamples\" 4 \"integer ysamples\" 4")]
     [InlineData("disk", "\"halton\" \"integer pixelsamples\" 16")]

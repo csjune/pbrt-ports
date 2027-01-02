@@ -33,6 +33,11 @@ std::string TestPath(const char *name) {
     return StringPrintf("pbrt-scene-%d-%s", getpid(), name);
 }
 
+struct RestoreOptions {
+    PBRTOptions saved = *Options;
+    ~RestoreOptions() { *Options = saved; }
+};
+
 struct CroppedFilm {
     BoxFilter filter{Vector2f(.5f, .5f)};
     PixelSensor sensor{RGBColorSpace::sRGB, nullptr, 1, {}};
@@ -95,6 +100,76 @@ TEST(RealisticCamera, LensFileAndSquareAperture) {
     Interaction ref(Point3f(0, 0, 2), cr->ray.time, Medium());
     EXPECT_TRUE(camera->SampleWi(ref, {.5f, .5f}, lambda).has_value());
     EXPECT_FALSE(camera->SampleWi(ref, {.9f, .5f}, lambda));
+}
+
+TEST(ImageTileIntegrator, DebugStartReplaysOneSample) {
+    CroppedFilm f;
+    const std::string path = TestPath("debug-start.exr");
+    ASSERT_FALSE(FileExists(path));
+    auto film = RGBFilm::CreateMatching(&f.film, path);
+    CameraBaseParameters base(f.transform, film.get(), nullptr, {}, nullptr);
+    PerspectiveCamera camera(base, 45, Bounds2f({-1, -1}, {1, 1}), 0, 10);
+    IndependentSampler sampler(8, 7), reference(8, 7);
+    ConstantSpectrum one(1);
+    UniformInfiniteLight sky(Transform(), &one, 3);
+    RandomWalkIntegrator integrator(0, &camera, &sampler, nullptr, {&sky});
+
+    // The first draw selects the wavelengths for this particular pixel and sample.
+    Point2i target(8, 4);
+    reference.StartPixelSample(target, 5, 0);
+    auto lambda = film->SampleWavelengths(reference.Get1D());
+    for (Point2i p : film->PixelBounds())
+        film->AddSample(p, SampledSpectrum(1), lambda, nullptr, 1);
+    RGB initial = film->GetPixelRGB(target);
+    ASSERT_GT(initial.Average(), 0);
+
+    RestoreOptions restore;
+    Options->disableWavelengthJitter = false;
+    Options->debugStart = "8,4,5";
+    integrator.Render();
+    bool wroteFile = FileExists(path);
+    EXPECT_FALSE(wroteFile);
+    if (wroteFile)
+        EXPECT_TRUE(RemoveFile(path));
+
+    // One unit-weight sample of the sky raises the mean from 1 to 2.
+    // Seeding the film makes a second replay of the same sample observable.
+    for (Point2i p : film->PixelBounds()) {
+        RGB rgb = film->GetPixelRGB(p);
+        if (p != target) {
+            EXPECT_EQ(initial, rgb);
+            continue;
+        }
+        for (int c = 0; c < 3; ++c)
+            EXPECT_NEAR(2 * initial[c], rgb[c],
+                        2e-5 * std::max<Float>(1, std::abs(initial[c])));
+    }
+}
+
+TEST(FunctionIntegrator, IndependentErrorCurve) {
+    CroppedFilm f;
+    CameraBaseParameters base(f.transform, &f.film, nullptr, {}, nullptr);
+    PerspectiveCamera camera(base, 45, Bounds2f({-1, -1}, {1, 1}), 0, 10);
+    IndependentSampler sampler(5, 7);
+    const std::string path = TestPath("independent-mse.txt");
+    ASSERT_FALSE(FileExists(path));
+    SceneParameters params;
+    params.Add("string", "filename").AddString(path);
+    FunctionIntegrator::Create(params.Dict(), &camera, &sampler, nullptr)->Render();
+    ASSERT_TRUE(FileExists(path));
+    auto curve = ReadFloatFile(path);
+    EXPECT_TRUE(RemoveFile(path));
+    ASSERT_EQ(10u, curve.size());
+
+    // For the step, the error at a pixel is (left - right) / n. With seed 7
+    // these are the sums of squared count differences over the eight pixels
+    // at absolute coordinates [6,10) x [3,5). Every prefix should be reported.
+    const int squaredDifferences[] = {8, 20, 40, 56, 72};
+    for (int i = 0; i < 5; ++i) {
+        int n = i + 1;
+        EXPECT_EQ(n, curve[2 * i]);
+        EXPECT_NEAR(squaredDifferences[i] / (8.0 * n * n), curve[2 * i + 1], 1e-6);
+    }
 }
 
 TEST(FunctionIntegrator, HaltonErrorCurves) {
@@ -887,10 +962,7 @@ struct ParsedTestScene {
 };
 
 TEST(SceneBuilder, DefaultsAndOptionDirectives) {
-    struct RestoreOptions {
-        PBRTOptions saved = *Options;
-        ~RestoreOptions() { *Options = saved; }
-    } restore;
+    RestoreOptions restore;
     ParsedTestScene parsed(R"(
         Option "seed" 7
         Option "disablepixeljitter" true

@@ -249,6 +249,7 @@ declare <4 x float> @pbrt_light_le(ptr, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_portal_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>, i1) memory(read)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
+declare <4 x float> @pbrt_light_area_hit(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_bdpt_sample_li_uv(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr, ptr)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f) memory(read)
 declare float @pbrt_light_infinite_origin_pdf(ptr, %struct.Vec3f, %struct.Vec3f) memory(read)
@@ -2228,7 +2229,7 @@ ret0:
   ret <4 x float> zeroinitializer
 }
 
-define internal <4 x float> @vertex_le(ptr %sc, ptr %v, ptr %prev, <4 x float> %lams) nounwind memory(read) {
+define internal <4 x float> @vertex_le(ptr %sc, ptr %v, ptr %prev, <4 x float> %lams) nounwind {
 entry:
   %isl = call i1 @vertex_is_light(ptr %v)
   br i1 %isl, label %go, label %ret0
@@ -2309,7 +2310,9 @@ eval_area:
   %ng_a = load %struct.Vec3f, ptr %ng_p, align 4
   %uv_pa = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 13
   %uv_a = load %struct.Vec2f, ptr %uv_pa, align 4
-  %le_a = call <4 x float> @pbrt_light_area_l(ptr %lt_a, %struct.Vec3f %ng_a, %struct.Vec2f %uv_a, %struct.Vec3f %w, <4 x float> %lams)
+  %hit_meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %hit_meshes = load ptr, ptr %hit_meshes_p, align 8
+  %le_a = call <4 x float> @pbrt_light_area_hit(ptr %lt_a, ptr %hit_meshes, %struct.Vec3f %vp, %struct.Vec3f %ng_a, %struct.Vec2f %uv_a, %struct.Vec3f %w, <4 x float> %lams)
   ret <4 x float> %le_a
 ret0:
   ret <4 x float> zeroinitializer

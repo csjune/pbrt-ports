@@ -134,6 +134,7 @@ declare %struct.BSDFSample @pbrt_bsdf_sample_full(ptr, i32, ptr, %struct.Vec3f, 
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
+declare <4 x float> @pbrt_light_area_hit(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_bdpt_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr)
 declare i32 @pbrt_bsdf_refl_trans(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_bsdf_f_diff(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
@@ -774,7 +775,7 @@ on_hit:
 eval_al:
   %al64 = sext i32 %al_id to i64
   %alt = getelementptr %struct.PbrtLight, ptr %lights, i64 %al64
-  %Le_a = call <4 x float> @pbrt_light_area_l(ptr %alt, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
+  %Le_a = call <4 x float> @pbrt_light_area_hit(ptr %alt, ptr %meshes, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
   %ca = fmul <4 x float> %beta, %Le_a
   %L_al = fadd <4 x float> %L, %ca
   br label %after_emit
@@ -1304,7 +1305,9 @@ on_hit:
 eval_al:
   %al64 = sext i32 %al_id to i64
   %alt = getelementptr %struct.PbrtLight, ptr %lights, i64 %al64
-  %Le_a = call <4 x float> @pbrt_light_area_l(ptr %alt, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
+  %hit_meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %hit_meshes = load ptr, ptr %hit_meshes_p, align 8
+  %Le_a = call <4 x float> @pbrt_light_area_hit(ptr %alt, ptr %hit_meshes, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
   br label %after_emit
 after_emit:
   %L_after_emit = phi <4 x float> [ zeroinitializer, %on_hit ], [ %Le_a, %eval_al ]

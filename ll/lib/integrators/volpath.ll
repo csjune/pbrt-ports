@@ -218,7 +218,7 @@ declare i1 @pbrt_specular_ray_diffs(ptr, ptr, <4 x float>, %struct.Vec3f, i32, f
 declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
-declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
+declare <4 x float> @pbrt_light_area_hit(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_volpath_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr captures(none), ptr captures(none))
 declare float @pbrt_path_area_pdf(ptr captures(none), ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
@@ -1257,7 +1257,10 @@ area:
   %n = load %struct.Vec3f, ptr %n_p, align 4
   %uv = load %struct.Vec2f, ptr %uv_p, align 4
   %wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %area_le = call <4 x float> @pbrt_light_area_l(ptr %area_light, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.Vec3f %wo, <4 x float> %lams)
+  %si_p = load %struct.Vec3f, ptr %si, align 4
+  %hit_meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %hit_meshes = load ptr, ptr %hit_meshes_p, align 8
+  %area_le = call <4 x float> @pbrt_light_area_hit(ptr %area_light, ptr %hit_meshes, %struct.Vec3f %si_p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.Vec3f %wo, <4 x float> %lams)
   %lit = fadd <4 x float> %L, %area_le
   br label %material
 material:
@@ -1795,7 +1798,9 @@ on_hit_go:
 eval_al:
   %al64 = sext i32 %al_id to i64
   %alt = getelementptr %struct.PbrtLight, ptr %lights, i64 %al64
-  %Le_al = call <4 x float> @pbrt_light_area_l(ptr %alt, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
+  %hit_meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %hit_meshes = load ptr, ptr %hit_meshes_p, align 8
+  %Le_al = call <4 x float> @pbrt_light_area_hit(ptr %alt, ptr %hit_meshes, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
   %ablk = call i32 @pbrt_spec_is_black(<4 x float> %Le_al)
   %is_ablk = icmp ne i32 %ablk, 0
   br i1 %is_ablk, label %after_al, label %al_w

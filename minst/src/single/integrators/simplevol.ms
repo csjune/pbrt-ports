@@ -216,7 +216,7 @@ pub fn li(sc: usize, ray: rec.Ray, wavelengths: usize, samp: usize, acc_d: usize
             let normal: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
             let st: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
             let wo: rec.Vec3f = linalg_shims.vec3_neg(rd)
-            radiance = vec.fadd_f32x4(radiance, lights.light_area_l(light, normal, st, wo, lams))
+            radiance = vec.fadd_f32x4(radiance, lights.light_area_hit(light, mem.load_usize(sc + layout.PBRT_SCENE_MESHES), codec.read_vec3f(si + layout.SURFACE_INTERACTION_P), normal, st, wo, lams))
         }
         var uv: rec.TextureDiffs = rec.zero_texture_diffs()
         // Only the unscattered camera path can project its neighboring rays.

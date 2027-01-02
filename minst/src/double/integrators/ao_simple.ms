@@ -344,7 +344,7 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
         let has_al2: bool = lights_2 != 0
         let has_al: bool = (has_al0 && has_al1) && has_al2
         if has_al && (not_sl || (spec_b != 0)) {
-            let Le_a: rec.F64x4 = lights.light_area_l(lights_2 + al_id as i64 as usize * layout.PBRT_LIGHT_SIZE, si_n, si_uv, si_wo, lams)
+            let Le_a: rec.F64x4 = lights.light_area_hit(lights_2 + al_id as i64 as usize * layout.PBRT_LIGHT_SIZE, meshes, si_p, si_n, si_uv, si_wo, lams)
             let L_al: rec.F64x4 = vec.fadd_f64x4(L, vec.fmul_f64x4(beta, Le_a))
             L_after_emit = L_al
         } else {
@@ -793,7 +793,7 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
         if al_id >= 0 && al_id < n_lights && lights_2 != 0 {
             let light = lights_2 + al_id as usize * layout.PBRT_LIGHT_SIZE
             let n = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
-            emitted = lights.light_area_l(light, n, uv, wo, lams)
+            emitted = lights.light_area_hit(light, mem.load_usize(sc + layout.PBRT_SCENE_MESHES), codec.read_vec3f(si + layout.SURFACE_INTERACTION_P), n, uv, wo, lams)
         }
         if depth >= max_depth {
             break

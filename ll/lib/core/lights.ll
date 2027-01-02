@@ -2492,6 +2492,74 @@ constant:
   ret <4 x float> %res
 }
 
+define internal i1 @area_alpha_masked(ptr %light, ptr captures(none) %flags, %struct.Vec3f %p, i32 %face, %struct.Vec2f %uv, %struct.Vec3f %n) nounwind {
+entry:
+  %packed = load i32, ptr %flags, align 4
+  %encoded = lshr i32 %packed, 1
+  %has_mask = icmp ne i32 %encoded, 0
+  br i1 %has_mask, label %texture, label %visible
+texture:
+  ; Constant zero denotes an invisible light that still illuminates the scene.
+  %opt_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
+  %opt = load i32, ptr %opt_p, align 4
+  %delta = and i32 %opt, 2
+  %area = icmp eq i32 %delta, 0
+  %tex_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
+  %tex = load ptr, ptr %tex_p, align 8
+  %has_tex = icmp ne ptr %tex, null
+  %check = and i1 %area, %has_tex
+  br i1 %check, label %evaluate, label %visible
+evaluate:
+  %id = sub i32 %encoded, 1
+  %alpha = call float @pbrt_eval_texture_float_full(ptr %tex, i32 %id, float 1.0, %struct.Vec3f %p, i32 %face, %struct.Vec2f %uv, %struct.Vec3f %n)
+  %opaque = fcmp oge float %alpha, 1.0
+  br i1 %opaque, label %visible, label %test
+test:
+  %transparent = fcmp ole float %alpha, 0.0
+  br i1 %transparent, label %hidden, label %hash
+hash:
+  %u = call float @light_hash_pt(%struct.Vec3f %p)
+  %reject = fcmp ogt float %u, %alpha
+  ret i1 %reject
+visible:
+  ret i1 false
+hidden:
+  ret i1 true
+}
+
+; A ray hit already passed the geometry's ray-based alpha test. Emission
+; has a separate position mask, evaluated with v4's Interaction(p, uv).
+define dso_local <4 x float> @pbrt_light_area_hit(ptr %light, ptr %meshes, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.Vec3f %w, <4 x float> %lams) nounwind {
+entry:
+  %shape_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %shape = load ptr, ptr %shape_p, align 8
+  %analytic = icmp ne ptr %shape, null
+  br i1 %analytic, label %shape_flags, label %mesh
+shape_flags:
+  %sf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
+  br label %mask
+mesh:
+  %mid_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 8
+  %mid = load i32, ptr %mid_p, align 4
+  %indexed = icmp sge i32 %mid, 0
+  %present = icmp ne ptr %meshes, null
+  %available = and i1 %indexed, %present
+  br i1 %available, label %mesh_flags, label %emit
+mesh_flags:
+  %mf = getelementptr %struct.PbrtTriMesh, ptr %meshes, i32 %mid, i32 8
+  br label %mask
+mask:
+  %flags = phi ptr [ %sf, %shape_flags ], [ %mf, %mesh_flags ]
+  %masked = call i1 @area_alpha_masked(ptr %light, ptr %flags, %struct.Vec3f %p, i32 0, %struct.Vec2f %uv, %struct.Vec3f zeroinitializer)
+  br i1 %masked, label %dark, label %emit
+dark:
+  ret <4 x float> zeroinitializer
+emit:
+  %L = tail call <4 x float> @pbrt_light_area_l(ptr %light, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.Vec3f %w, <4 x float> %lams)
+  ret <4 x float> %L
+}
+
+; SampleLe and SampleLi already filtered the sampled position.
 define dso_local <4 x float> @pbrt_light_area_l(ptr %light, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.Vec3f %w, <4 x float> %lams) nounwind memory(read) {
 entry:
   %f9 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
@@ -2558,12 +2626,9 @@ entry:
   %uv_a = alloca %struct.Vec2f, align 4
   %f6 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
   %f8 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 8
-  %f9 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
 
-  %f12 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
   %f13 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
   %mid = load i32, ptr %f8, align 4
-  %ts = load i32, ptr %f9, align 4
 
   %pdf_ptr = alloca float, align 4
   %tot_area = load float, ptr %f6, align 4
@@ -2647,37 +2712,16 @@ sa_point:
   %tidx = phi i32 [ %tex_face, %sa_interp ], [ %face, %sa_shading ]
   %flags = phi ptr [ %mf8p_a, %sa_interp ], [ %sflags, %sa_shading ]
   %direction_pdf = phi float [ %cond_pdf, %sa_interp ], [ %shape_pdf, %sa_shading ]
-  %mf8_a = load i32, ptr %flags, align 4
-  %ab_a = lshr i32 %mf8_a, 1
-  %inv_a = and i32 %ts, 2
-  %texs_a = load ptr, ptr %f12, align 8
-  %ha0_a = icmp ugt i32 %ab_a, 0
-  %ha1_a = icmp eq i32 %inv_a, 0
-  %ha2_a = icmp ne ptr %texs_a, null
-  %ha01_a = and i1 %ha0_a, %ha1_a
-  %do_alpha_a = and i1 %ha01_a, %ha2_a
   %pl_a = load %struct.Vec3f, ptr %pt_a, align 4
   %nl_a = load %struct.Vec3f, ptr %pn_a, align 4
-  br i1 %do_alpha_a, label %sa_alpha, label %sa_dist
-sa_alpha:
-  %atid_a = sub i32 %ab_a, 1
   %uva_v = load %struct.Vec2f, ptr %uv_a, align 4
-  %aval_a = call float @pbrt_eval_texture_float_full(ptr %texs_a, i32 %atid_a, float 1.0, %struct.Vec3f %pl_a, i32 %tidx, %struct.Vec2f %uva_v, %struct.Vec3f %nl_a)
-  %a_ge1 = fcmp oge float %aval_a, 1.0
-  br i1 %a_ge1, label %sa_dist, label %sa_alpha_lt1
-sa_alpha_lt1:
-  %a_le0 = fcmp ole float %aval_a, 0.0
-  br i1 %a_le0, label %fail, label %sa_alpha_hash
-sa_alpha_hash:
-  %hu_a = call float @light_hash_pt(%struct.Vec3f %pl_a)
-  %a_mask = fcmp ogt float %hu_a, %aval_a
-  br i1 %a_mask, label %fail, label %sa_dist
+  %masked = call i1 @area_alpha_masked(ptr %light, ptr %flags, %struct.Vec3f %pl_a, i32 %tidx, %struct.Vec2f %uva_v, %struct.Vec3f %nl_a)
+  br i1 %masked, label %fail, label %sa_dist
 sa_dist:
   %save_uv = icmp ne ptr %out_uv, null
   br i1 %save_uv, label %sa_store_uv, label %sa_ret
 sa_store_uv:
-  %uv_out = load %struct.Vec2f, ptr %uv_a, align 4
-  store %struct.Vec2f %uv_out, ptr %out_uv, align 4
+  store %struct.Vec2f %uva_v, ptr %out_uv, align 4
   br label %sa_ret
 sa_ret:
   %j = load float, ptr %pdf_ptr, align 4

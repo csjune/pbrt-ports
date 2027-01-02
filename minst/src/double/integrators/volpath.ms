@@ -1017,7 +1017,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
         let has_al2: bool = lights_2 != 0
         if (has_al0 && has_al1) && has_al2 {
             let alt: usize = lights_2 + al_id as i64 as usize * layout.PBRT_LIGHT_SIZE
-            let Le_al: rec.F64x4 = lights.light_area_l(alt, si_n, si_uv, si_wo, lams)
+            let Le_al: rec.F64x4 = lights.light_area_hit(alt, mem.load_usize(sc + layout.PBRT_SCENE_MESHES), si_p, si_n, si_uv, si_wo, lams)
             let ablk: i32 = spectrum.spec_is_black(Le_al)
             if ablk != 0 {
                 L_after_al = L_post

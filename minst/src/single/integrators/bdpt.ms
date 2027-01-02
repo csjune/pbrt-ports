@@ -1199,7 +1199,7 @@ fn vertex_le(sc: usize, v: usize, prev: usize, lams: rec.F32x4) -> rec.F32x4 {
         }
         let ng_a: rec.Vec3f = codec.read_vec3f(v + layout.BDPT_VERTEX_GEOMETRIC_NORMAL)
         let uv_a: rec.Vec2f = codec.read_vec2f(v + layout.BDPT_VERTEX_UV)
-        let le_a: rec.F32x4 = lights.light_area_l(lights_a + lid_a as i64 as usize * layout.PBRT_LIGHT_SIZE, ng_a, uv_a, w, lams)
+        let le_a: rec.F32x4 = lights.light_area_hit(lights_a + lid_a as i64 as usize * layout.PBRT_LIGHT_SIZE, mem.load_usize(sc + layout.PBRT_SCENE_MESHES), vp, ng_a, uv_a, w, lams)
         return le_a
     }
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)

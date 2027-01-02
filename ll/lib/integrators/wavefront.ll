@@ -235,7 +235,7 @@ declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float,
 declare float @pbrt_path_area_pdf(ptr captures(none), ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
-declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
+declare <4 x float> @pbrt_light_area_hit(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
 
 declare void @pbrt_medium_nvdb_accs_init(ptr, ptr, ptr)
 declare void @pbrt_medium_iter_init_cached(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr, i32)
@@ -1797,7 +1797,7 @@ step_go:
 eval_al:
   %al64 = sext i32 %al_id to i64
   %alt = getelementptr %struct.PbrtLight, ptr %lights, i64 %al64
-  %Le_al = call <4 x float> @pbrt_light_area_l(ptr %alt, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
+  %Le_al = call <4 x float> @pbrt_light_area_hit(ptr %alt, ptr %meshes, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
   %ablk = call i32 @pbrt_spec_is_black(<4 x float> %Le_al)
   %is_ab = icmp ne i32 %ablk, 0
   br i1 %is_ab, label %after_al, label %al_w

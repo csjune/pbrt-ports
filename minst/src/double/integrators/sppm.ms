@@ -499,7 +499,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let hal2: bool = lights_2 != 0
                     if (hal0 && hal1) && hal2 {
                         let alt: usize = lights_2 + al_id as i64 as usize * layout.PBRT_LIGHT_SIZE
-                        let Le_a: rec.F64x4 = lights.light_area_l(alt, si_n, si_uv, si_wo, lams)
+                        let Le_a: rec.F64x4 = lights.light_area_hit(alt, mem.load_usize(sc + layout.PBRT_SCENE_MESHES), si_p, si_n, si_uv, si_wo, lams)
                         let ablk: i32 = spectrum.spec_is_black(Le_a)
                         if ablk == 0 {
                             let d0_a: bool = depth == 0

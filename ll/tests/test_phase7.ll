@@ -2737,6 +2737,83 @@ declare i32 @pbrt_light_is_delta(ptr)
 @n_alpha_emitters = private unnamed_addr constant [27 x i8] c"phase7/alpha_emitter_class\00"
 @p_alpha_emitters = private unnamed_addr constant [30 x i8] c"tests/data/alpha-emitter.pbrt\00"
 
+@p7_masked_hit_name = private unnamed_addr constant [23 x i8] c"phase7/bdpt_masked_hit\00"
+@p7_masked_near = private unnamed_addr constant [250 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0ACamera \22orthographic\22\0AWorldBegin\0ATranslate 0.25 0.125 0\0AAreaLightSource \22diffuse\22 \22rgb L\22 [1 1 1] \22bool twosided\22 true\0AShape \22disk\22 \22float radius\22 0.5 \22float height\22 0.875 \22float alpha\22 0.5\0A\00"
+@p7_masked_far = private unnamed_addr constant [249 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0ACamera \22orthographic\22\0AWorldBegin\0ATranslate 0.25 0.125 0\0AAreaLightSource \22diffuse\22 \22rgb L\22 [1 1 1] \22bool twosided\22 true\0AShape \22disk\22 \22float radius\22 0.5 \22float height\22 2.25 \22float alpha\22 0.5\0A\00"
+@p7_masked_tri = private unnamed_addr constant [207 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0ACamera \22orthographic\22\0AWorldBegin\0AAreaLightSource \22diffuse\22 \22rgb L\22 [1 1 1]\0AShape \22trianglemesh\22 \22point3 P\22 [0 0 2  2 0 2  0 2 2] \22float alpha\22 0.5\0A\00"
+declare void @pbrt_camera_find_min_diffs(ptr, ptr)
+declare <4 x float> @pbrt_bdpt_connect_ex(ptr, ptr, <4 x float>, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, i32)
+
+; Test the camera-only (s=0,t=2) strategy. The ray hash admits each
+; intersection, but v4's position hash rejects half of these emitters.
+define internal void @check_masked_hit(ptr %text, %struct.Vec3f %origin, float %dz, float %z, i1 %emits) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %path = alloca [2 x %struct.BDPTVertex], align 32
+  %packet = alloca %struct.SampledWavelengths, align 32
+  %dims = alloca i32, align 4
+  %splat = alloca i32, align 4
+  %md = alloca [4 x %struct.Vec3f], align 8
+  %loaded = call i1 @p7_parse_scene(ptr %sc, ptr %text, i32 0)
+  call void @p7_chk(i1 %loaded)
+  br i1 %loaded, label %finish, label %done
+finish:
+  %status = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %status, 0
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %trace, label %done
+trace:
+  store [2 x %struct.BDPTVertex] zeroinitializer, ptr %path, align 32
+  store i32 0, ptr %dims, align 4
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  store %struct.SampledWavelengths %swl, ptr %packet, align 32
+  %r0 = insertvalue %struct.Ray zeroinitializer, %struct.Vec3f %origin, 0
+  %r1 = insertvalue %struct.Ray %r0, float %dz, 1, 2
+  %ray = insertvalue %struct.Ray %r1, i32 -1, 3
+  %camera = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
+  call void @pbrt_camera_find_min_diffs(ptr %camera, ptr %md)
+  %count = call i32 @pbrt_bdpt_gen_camera_subpath(ptr %sc, %struct.Ray %ray, ptr %packet, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr %md, float 1.0, ptr null, float 1.0)
+  %two = icmp eq i32 %count, 2
+  call void @p7_chk(i1 %two)
+  br i1 %two, label %hit, label %done
+hit:
+  %surface = getelementptr %struct.BDPTVertex, ptr %path, i64 1
+  %kind = load i32, ptr %surface, align 4
+  %kind_ok = icmp eq i32 %kind, 2
+  call void @p7_chk(i1 %kind_ok)
+  %id_p = getelementptr %struct.BDPTVertex, ptr %surface, i64 0, i32 15
+  %id = load i32, ptr %id_p, align 4
+  %light_ok = icmp eq i32 %id, 0
+  call void @p7_chk(i1 %light_ok)
+  %z_p = getelementptr %struct.BDPTVertex, ptr %surface, i64 0, i32 7, i32 2
+  %actual_z = load float, ptr %z_p, align 4
+  %z_ok = fcmp oeq float %actual_z, %z
+  call void @p7_chk(i1 %z_ok)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %ls = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 22
+  %L = call <4 x float> @pbrt_bdpt_connect_ex(ptr %sc, ptr %ls, <4 x float> %lams, ptr null, ptr %path, i32 0, i32 2, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, ptr null, ptr %splat, i32 0)
+  %avg = call float @pbrt_spec_avg(<4 x float> %L)
+  %lit = fcmp ogt float %avg, 0.0
+  %dark = fcmp oeq float %avg, 0.0
+  %correct = select i1 %emits, i1 %lit, i1 %dark
+  call void @p7_chk(i1 %correct)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+define internal void @test_p7_masked_hit() nounwind {
+entry:
+  call void @p7_begin(ptr @p7_masked_hit_name)
+  call void @check_masked_hit(ptr @p7_masked_near, %struct.Vec3f zeroinitializer, float 1.0, float 0.875, i1 true)
+  call void @check_masked_hit(ptr @p7_masked_far, %struct.Vec3f zeroinitializer, float 1.0, float 2.25, i1 false)
+  call void @check_masked_hit(ptr @p7_masked_tri, %struct.Vec3f { float 0.375, float 1.25, float 2.34375 }, float -1.0, float 2.0, i1 true)
+  call void @check_masked_hit(ptr @p7_masked_tri, %struct.Vec3f { float 1.25, float 0.25, float 2.34375 }, float -1.0, float 2.0, i1 false)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_alpha_emitters() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -5183,6 +5260,7 @@ entry:
   call void @test_p7_emitter()
   call void @test_p7_hidden()
   call void @test_p7_alpha_emitters()
+  call void @test_p7_masked_hit()
   call void @test_p7_gbuffer()
   call void @test_p7_albedo()
   call void @test_p7_strategies()

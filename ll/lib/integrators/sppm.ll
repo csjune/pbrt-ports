@@ -186,7 +186,7 @@ declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
 declare i1 @pbrt_specular_ray_diffs(ptr, ptr, <4 x float>, %struct.Vec3f, i32, float) memory(argmem: readwrite)
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
-declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
+declare <4 x float> @pbrt_light_area_hit(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_volpath_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr captures(none), ptr captures(none))
 declare float @pbrt_path_area_pdf(ptr captures(none), ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
@@ -1042,7 +1042,9 @@ check_emission:
 emit_al:
   %al64 = sext i32 %al_id to i64
   %alt = getelementptr %struct.PbrtLight, ptr %lights, i64 %al64
-  %Le_a = call <4 x float> @pbrt_light_area_l(ptr %alt, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
+  %hit_meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %hit_meshes = load ptr, ptr %hit_meshes_p, align 8
+  %Le_a = call <4 x float> @pbrt_light_area_hit(ptr %alt, ptr %hit_meshes, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
   %ablk = call i32 @pbrt_spec_is_black(<4 x float> %Le_a)
   %is_ablk = icmp ne i32 %ablk, 0
   br i1 %is_ablk, label %chk_term, label %al_w

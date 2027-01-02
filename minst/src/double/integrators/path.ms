@@ -157,7 +157,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
         let has_al_e: bool = (has_al0 && (al_id < n_lights)) && has_lights1
         if has_al_e {
             let alt: usize = lights_2 + al_id as u32 as i64 as usize * layout.PBRT_LIGHT_SIZE
-            let Le_al: rec.F64x4 = lights.light_area_l(alt, si_n, si_uv, si_wo, lams)
+            let Le_al: rec.F64x4 = lights.light_area_hit(alt, meshes, si_p, si_n, si_uv, si_wo, lams)
             let ablk: i32 = spectrum.spec_is_black(Le_al)
             if ablk != 0 {
                 L_after_emit = L

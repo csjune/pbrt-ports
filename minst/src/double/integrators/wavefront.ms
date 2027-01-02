@@ -1039,7 +1039,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
         let has_al2: bool = lights_2 != 0
         if (has_al0 && has_al1) && has_al2 {
             let alt: usize = lights_2 + al_id as i64 as usize * layout.PBRT_LIGHT_SIZE
-            let Le_al: rec.F64x4 = lights.light_area_l(alt, si_n, si_uv, si_wo, lams)
+            let Le_al: rec.F64x4 = lights.light_area_hit(alt, meshes, si_p, si_n, si_uv, si_wo, lams)
             let ablk: i32 = spectrum.spec_is_black(Le_al)
             if ablk == 0 {
                 let d0a: bool = depth == 0

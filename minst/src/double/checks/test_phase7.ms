@@ -1237,6 +1237,58 @@ fn test_p7_emitter() {
     p7_end()
 }
 
+// Test the camera-only (s=0,t=2) strategy. The ray hash admits each
+// intersection, but v4's position hash rejects half of these emitters.
+fn check_masked_hit(text: usize, origin: rec.Vec3f, dz: f64, z: f64, emits: bool) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let file = mem.literal("build/p7_masked_hit.pbrt")
+    scene.scene_init(sc)
+    let loaded = scene_files.write_text(file, text) != 0 && parser.parse_scene_file(file, sc) != 0
+    ffi.lml_fs_remove(file)
+    let ready = loaded && scene.scene_finalize(sc) != 0
+    p7_chk(ready)
+    if ready {
+        let path = mem.stack(832, 32) // 2 * BDPT_VERTEX_SIZE
+        mem.fill(path, 0, 2 * layout.BDPT_VERTEX_SIZE)
+        let packet = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
+        let swl = spectrum.swl_sample_visible(0.5)
+        codec.write_sampled_wavelengths(packet, swl)
+        let dims = mem.stack(4, 4)
+        let splat = mem.stack(4, 4)
+        mem.store_i32(dims, 0)
+        let get1 = mem.function(portal_center_1d)
+        let get2 = mem.function(portal_center_2d)
+        let ray = rec.Ray { origin, direction: rec.Vec3f { x: 0.0, y: 0.0, z: dz }, time: 0.0, medium: -1 }
+        let md = mem.stack(layout.PBRT_CAM_MIN_DIFF_SIZE, 8)
+        film_camera.camera_find_min_diffs(sc + layout.PBRT_SCENE_CAMERA, md)
+        let count = bdpt.bdpt_gen_camera_subpath_cached(sc, ray, packet, dims, get1, get2, 2, path, md, 1.0, 0, 1.0)
+        p7_chk(count == 2)
+        if count == 2 {
+            let surface = path + layout.BDPT_VERTEX_SIZE
+            p7_chk(mem.load_i32(surface + layout.BDPT_VERTEX_KIND) == 2)
+            p7_chk(mem.load_i32(surface + layout.BDPT_VERTEX_LIGHT_ID) == 0)
+            p7_chk(codec.read_vec3f(surface + layout.BDPT_VERTEX_POSITION).z == z)
+            let ls = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
+            let L = bdpt.bdpt_connect_ex(sc, ls, swl.lambda, 0, path, 0, 2, dims, get1, get2, 0, splat, 0)
+            let avg = spectrum.spec_avg(L)
+            p7_chk(if emits { avg > 0.0 } else { avg == 0.0 })
+        }
+    }
+    scene.scene_free(sc)
+}
+
+fn test_p7_masked_hit() {
+    p7_begin(mem.literal("phase7/bdpt_masked_hit"))
+    let near = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nCamera \"orthographic\"\nWorldBegin\nTranslate 0.25 0.125 0\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1] \"bool twosided\" true\nShape \"disk\" \"float radius\" 0.5 \"float height\" 0.875 \"float alpha\" 0.5\n")
+    let far = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nCamera \"orthographic\"\nWorldBegin\nTranslate 0.25 0.125 0\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1] \"bool twosided\" true\nShape \"disk\" \"float radius\" 0.5 \"float height\" 2.25 \"float alpha\" 0.5\n")
+    let tri = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nCamera \"orthographic\"\nWorldBegin\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"point3 P\" [0 0 2  2 0 2  0 2 2] \"float alpha\" 0.5\n")
+    check_masked_hit(near, rec.zero_vec3f(), 1.0, 0.875, true)
+    check_masked_hit(far, rec.zero_vec3f(), 1.0, 2.25, false)
+    check_masked_hit(tri, rec.Vec3f { x: 0.375, y: 1.25, z: 2.34375 }, -1.0, 2.0, true)
+    check_masked_hit(tri, rec.Vec3f { x: 1.25, y: 0.25, z: 2.34375 }, -1.0, 2.0, false)
+    p7_end()
+}
+
 fn test_p7_alpha_emitters() {
     p7_begin(mem.literal("phase7/alpha_emitter_class"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -2555,6 +2607,7 @@ pub fn test_phase7_all() {
     test_p7_emitter()
     test_p7_hidden()
     test_p7_alpha_emitters()
+    test_p7_masked_hit()
     test_p7_gbuffer()
     test_p7_albedo()
     test_p7_strategies()

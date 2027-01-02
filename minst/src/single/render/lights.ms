@@ -499,6 +499,38 @@ fn area_eval_emission(light: usize, uv: rec.Vec2f, lams: rec.F32x4) -> rec.F32x4
     return vec.fmul_f32x4(tspec, tvs)
 }
 
+fn area_alpha_masked(light: usize, flags: usize, p: rec.Vec3f, face: i32, uv: rec.Vec2f, n: rec.Vec3f) -> bool {
+    let encoded = (mem.load_i32(flags) as u32 >> 1 as u32) as i32
+    // Constant zero denotes an invisible light that still illuminates the scene.
+    if encoded == 0 || (mem.load_i32(light + layout.PBRT_LIGHT_FLAGS) & 2) != 0 { return false }
+    let textures = mem.load_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION)
+    if textures == 0 { return false }
+    let alpha = materials.eval_texture_float_full(textures, encoded - 1, 1.0, p, face, uv, n)
+    if alpha >= 1.0 { return false }
+    if alpha <= 0.0 { return true }
+    return light_hash_pt(p) > alpha
+}
+
+// A ray hit already passed the geometry's ray-based alpha test. Emission
+// has a separate position mask, evaluated with v4's Interaction(p, uv).
+pub fn light_area_hit(light: usize, meshes: usize, p: rec.Vec3f, n: rec.Vec3f, uv: rec.Vec2f, w: rec.Vec3f, lams: rec.F32x4) -> rec.F32x4 {
+    let shape = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
+    var flags: usize = 0
+    if shape != 0 {
+        flags = shape + layout.PBRT_SHAPE_REVERSE_ORIENT
+    } else {
+        let mid = mem.load_i32(light + layout.PBRT_LIGHT_MESH_ID)
+        if mid >= 0 && meshes != 0 {
+            flags = meshes + mid as usize * layout.PBRT_TRI_MESH_SIZE + layout.PBRT_TRI_MESH_REVERSE_ORIENT
+        }
+    }
+    if flags != 0 && area_alpha_masked(light, flags, p, 0, uv, rec.zero_vec3f()) {
+        return rec.zero_f32x4()
+    }
+    return light_area_l(light, n, uv, w, lams)
+}
+
+// SampleLe and SampleLi already filtered the sampled position.
 pub fn light_area_l(light: usize, n: rec.Vec3f, uv: rec.Vec2f, w: rec.Vec3f, lams: rec.F32x4) -> rec.F32x4 {
     let ts_raw: i32 = mem.load_i32(light + layout.PBRT_LIGHT_FLAGS)
     let ts: i32 = ts_raw & 1
@@ -533,9 +565,7 @@ pub fn sample_area_pdf(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f32, pt
 // Emitted rays and area-only estimators do not have a reference point.
 fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f32, pt_a: usize, pn_a: usize, err_value: usize, out_uv: usize, direct: bool, incident: bool, ref_p: rec.Vec3f, ref_n: rec.Vec3f) -> rec.F32F32Result {
     let uv_a: usize = mem.stack(layout.VEC2F_SIZE, 4)
-    let f12: usize = light + layout.PBRT_LIGHT_FULL_DISTRIBUTION
     let mid: i32 = mem.load_i32(light + layout.PBRT_LIGHT_MESH_ID)
-    let ts: i32 = mem.load_i32(light + layout.PBRT_LIGHT_FLAGS)
     let tot_area: f32 = mem.load_f32(light + layout.PBRT_LIGHT_P0)
     let shape: usize = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
     var tidx: i32 = 0
@@ -626,33 +656,14 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f32, pt_a: us
         flags = mf8p_a
         direction_pdf = cond_pdf
     }
-    let mf8_a: i32 = mem.load_i32(flags)
-    let ab_a: i32 = (mf8_a as u32 >> 1 as u32) as i32
-    let inv_a: i32 = ts & 2
-    let texs_a: usize = mem.load_usize(f12)
-    let ha0_a: bool = ab_a as u32 > 0 as u32
-    let ha1_a: bool = inv_a == 0
-    let ha2_a: bool = texs_a != 0
-    let do_alpha_a: bool = (ha0_a && ha1_a) && ha2_a
-    let pl_a: rec.Vec3f = codec.read_vec3f(pt_a)
-    let nl_a: rec.Vec3f = codec.read_vec3f(pn_a)
-    if do_alpha_a {
-        let atid_a: i32 = ab_a - 1
-        let uva_v: rec.Vec2f = codec.read_vec2f(uv_a)
-        let aval_a: f32 = materials.eval_texture_float_full(texs_a, atid_a, 1.0 as f32, pl_a, tidx, uva_v, nl_a)
-        if !(aval_a >= 1.0 as f32) {
-            if aval_a <= 0.0 as f32 {
-                return rec.zero_f32_f32_result()
-            }
-            let hu_a: f32 = light_hash_pt(pl_a)
-            if hu_a > aval_a {
-                return rec.zero_f32_f32_result()
-            }
-        }
+    let position = codec.read_vec3f(pt_a)
+    let normal = codec.read_vec3f(pn_a)
+    let uv = codec.read_vec2f(uv_a)
+    if area_alpha_masked(light, flags, position, tidx, uv, normal) {
+        return rec.zero_f32_f32_result()
     }
     if out_uv != 0 {
-        let uv_out: rec.Vec2f = codec.read_vec2f(uv_a)
-        codec.write_vec2f(out_uv, uv_out)
+        codec.write_vec2f(out_uv, uv)
     }
     let density = mem.load_f32(pos_pdf)
     let r0: rec.F32F32Result = rec.F32F32Result { a: density, b: 0.0 }

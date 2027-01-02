@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 
@@ -1523,6 +1524,41 @@ TEST(MIPMap, TrilinearBetweenLevelsZeroAndOne) {
                 Lerp(0.5f, bilerp(0), bilerp(1)), 1e-5f);
     EXPECT_EQ(mip.Filter<Float>(st, dAt(0.f), dAt(0.f)), bilerp(0));
     EXPECT_EQ(mip.Filter<Float>(st, dAt(-0.5f), dAt(-0.5f)), bilerp(0));
+}
+
+TEST(ImageIO, WriteFailureAndRetry) {
+    auto id = std::chrono::steady_clock::now().time_since_epoch().count();
+    Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+    image.SetChannels({0, 0}, {1, 0, 0});
+    for (const char *ext : {"pfm", "png", "qoi", "exr"}) {
+        std::string path = inTestDir(StringPrintf("image-retry-%d.%s", id, ext));
+        ASSERT_FALSE(FileExists(path));
+        struct Cleanup {
+            const std::string &path;
+            ~Cleanup() { RemoveFile(path); }
+        } cleanup{path};
+
+        // A regular file cannot be the parent directory of the output.
+        ASSERT_TRUE(WriteFileContents(path, "keep"));
+        EXPECT_FALSE(image.Write(path + "/child." + ext));
+        if (HasExtension(path, "qoi")) {
+            // The encoder rejects empty images before opening the output.
+            Image empty(PixelFormat::Float, {1, 0}, {"R", "G", "B"});
+            EXPECT_FALSE(empty.Write(path));
+        }
+        EXPECT_EQ("keep", ReadFileContents(path));
+        ASSERT_TRUE(RemoveFile(path));
+
+        ASSERT_TRUE(image.Write(path));
+        auto read = Image::Read(path);
+        ASSERT_EQ(Point2i(1, 1), read.image.Resolution());
+        auto desc = read.image.GetChannelDesc({"R", "G", "B"});
+        ASSERT_TRUE(bool(desc));
+        auto rgb = read.image.GetChannels({0, 0}, desc);
+        EXPECT_EQ(1, rgb[0]);
+        EXPECT_EQ(0, rgb[1]);
+        EXPECT_EQ(0, rgb[2]);
+    }
 }
 
 TEST(Image, WritePFMNonRGBFailsCleanly) {

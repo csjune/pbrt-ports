@@ -37,12 +37,14 @@
 #include <ImfIntAttribute.h>
 #include <ImfMatrixAttribute.h>
 #include <ImfOutputFile.h>
+#include <ImfStdIO.h>
 #include <ImfStringAttribute.h>
 #include <ImfStringVectorAttribute.h>
 #endif
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <numeric>
 
 // use lodepng and get 16-bit.
@@ -1664,9 +1666,42 @@ bool Image::WriteEXR(const std::string &name, const ImageMetadata &metadata) con
             header.insert("chromaticities", Imf::ChromaticitiesAttribute(chromaticities));
         }
 
-        Imf::OutputFile file(name.c_str(), header);
-        file.setFrameBuffer(fb);
-        file.writePixels(resolution.y);
+        // OutputFile rewrites the scanline offsets in its destructor, which
+        // cannot propagate exceptions. Keep the stream alive to check both
+        // that final write and the close.
+#ifdef PBRT_IS_WINDOWS
+        std::ofstream output(WStringFromUTF8(name).c_str(), std::ios::binary);
+#else
+        std::ofstream output(name, std::ios::binary);
+#endif
+        if (!output) {
+            Error("%s: error writing EXR: %s", name, ErrorString());
+            return false;
+        }
+        {
+            struct CheckedEXRStream final : Imf::StdOFStream {
+                CheckedEXRStream(std::ofstream &out, const char *path)
+                    : Imf::StdOFStream(out, path), out(out) {}
+                uint64_t tellp() override {
+                    // A failed position query can return -1 without setting
+                    // failbit, leaving an invalid scanline offset in the file.
+                    uint64_t pos = Imf::StdOFStream::tellp();
+                    if (pos == uint64_t(-1))
+                        out.setstate(std::ios::badbit);
+                    return pos;
+                }
+                std::ofstream &out;
+            } stream(output, name.c_str());
+            Imf::OutputFile file(stream, header);
+            file.setFrameBuffer(fb);
+            file.writePixels(resolution.y);
+        }
+        bool written = output.good();
+        output.close();
+        if (!written || !output.good()) {
+            Error("%s: error finalizing EXR file.", name);
+            return false;
+        }
     } catch (const std::exception &exc) {
         Error("%s: error writing EXR: %s", name.c_str(), exc.what());
         return false;
@@ -2221,7 +2256,7 @@ bool Image::WritePNG(const std::string &filename, const ImageMetadata &metadata)
     unsigned int error = 0;
     int nOutOfGamut = 0;
 
-    unsigned char *png;
+    unsigned char *png = nullptr;
     size_t pngSize;
 
     LodePNGColorType pngColor;
@@ -2253,20 +2288,17 @@ bool Image::WritePNG(const std::string &filename, const ImageMetadata &metadata)
         Warning("%s: %d out of gamut pixel channels clamped to [0,1].", filename,
                 nOutOfGamut);
 
-    if (error == 0) {
-        std::string encodedPNG(png, png + pngSize);
-        if (!WriteFileContents(filename, encodedPNG)) {
-            Error("%s: error writing PNG.", filename);
-            return false;
-        }
-    } else {
+    if (error != 0) {
+        free(png);
         Error("%s: %s", filename, lodepng_error_text(error));
         return false;
     }
 
+    bool success = WriteFileContents(filename, std::string(png, png + pngSize));
     free(png);
-
-    return true;
+    if (!success)
+        Error("%s: error writing PNG.", filename);
+    return success;
 }
 
 bool Image::WriteQOI(const std::string &filename, const ImageMetadata &metadata) const {
@@ -2314,6 +2346,10 @@ bool Image::WriteQOI(const std::string &filename, const ImageMetadata &metadata)
         qoiPixels = qoi_encode(rgba8.get(), &desc, &qoiSize);
     }
 
+    if (!qoiPixels) {
+        Error("%s: error encoding QOI file.", filename);
+        return false;
+    }
     bool success =
         WriteFileContents(filename, std::string((const char *)qoiPixels, qoiSize));
     if (!success)
@@ -2581,7 +2617,12 @@ bool Image::WritePFM(const std::string &filename, const ImageMetadata &metadata)
             goto fail;
     }
 
-    fclose(fp);
+    if (ferror(fp))
+        goto fail;
+    if (fclose(fp) != 0) {
+        Error("%s: error closing PFM file.", filename);
+        return false;
+    }
     return true;
 
 fail:

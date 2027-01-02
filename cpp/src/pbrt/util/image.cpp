@@ -22,6 +22,7 @@
 #ifndef PBRT_IS_GPU_CODE
 #include "codec/codec.h"
 #include "codec/cpp_exr.h"
+#include "sys/io_fmt.h"
 #if defined(__SSSE3__)
 #include <tmmintrin.h>
 #endif
@@ -2151,7 +2152,7 @@ bool Image::WritePNG(const std::string &filename, const ImageMetadata &metadata)
     unsigned int error = 0;
     int nOutOfGamut = 0;
 
-    unsigned char *png;
+    unsigned char *png = nullptr;
     size_t pngSize;
 
     LodePNGColorType pngColor;
@@ -2183,20 +2184,17 @@ bool Image::WritePNG(const std::string &filename, const ImageMetadata &metadata)
         Warning("%s: %d out of gamut pixel channels clamped to [0,1].", filename,
                 nOutOfGamut);
 
-    if (error == 0) {
-        std::string encodedPNG(png, png + pngSize);
-        if (!WriteFileContents(filename, encodedPNG)) {
-            Error("%s: error writing PNG.", filename);
-            return false;
-        }
-    } else {
+    if (error != 0) {
+        free(png);
         Error("%s: %s", filename, lodepng_error_text(error));
         return false;
     }
 
+    bool success = sys_write_entire_file(filename.c_str(), png, pngSize);
     free(png);
-
-    return true;
+    if (!success)
+        Error("%s: error writing PNG.", filename);
+    return success;
 }
 
 bool Image::WriteQOI(const std::string &filename, const ImageMetadata &metadata) const {
@@ -2244,8 +2242,11 @@ bool Image::WriteQOI(const std::string &filename, const ImageMetadata &metadata)
         qoiPixels = qoi_encode(rgba8.get(), &desc, &qoiSize);
     }
 
-    bool success =
-        WriteFileContents(filename, std::string((const char *)qoiPixels, qoiSize));
+    if (!qoiPixels) {
+        Error("%s: error encoding QOI file.", filename);
+        return false;
+    }
+    bool success = sys_write_entire_file(filename.c_str(), qoiPixels, qoiSize);
     if (!success)
         Error("%s: error writing QOI file.", filename);
 
@@ -2511,7 +2512,12 @@ bool Image::WritePFM(const std::string &filename, const ImageMetadata &metadata)
             goto fail;
     }
 
-    fclose(fp);
+    if (ferror(fp))
+        goto fail;
+    if (fclose(fp) != 0) {
+        Error("%s: error closing PFM file.", filename);
+        return false;
+    }
     return true;
 
 fail:

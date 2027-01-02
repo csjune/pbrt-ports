@@ -73,6 +73,54 @@ public class ScatteringPrecisionTests
     }
 
     [Fact]
+    public void SubsurfaceExitRejectsTheOppositeHemisphereAndTransmission()
+    {
+        NormalizedFresnelBxDF bxdf = new(1.33f);
+        Assert.Equal(BxDFFlags.DiffuseReflection, bxdf.Flags());
+        foreach (TransportMode mode in new[] { TransportMode.Radiance, TransportMode.Importance })
+        {
+            Vector3f wo = new(0, 0, -1);
+            Point2f u = new(.125f, .375f);
+            BSDFSample bs = bxdf.Sample_f(wo, .5f, u, mode)!.Value;
+            Assert.True(bs.wi.z < 0);
+            Assert.Equal(-bs.wi.z * InvPi, bs.pdf);
+            Assert.Equal(bs.f, bxdf.f_and_pdf(wo, bs.wi, mode, out Float pdf));
+            Assert.Equal(bs.pdf, pdf);
+            Assert.False(bxdf.f_and_pdf(wo, -bs.wi, mode, out pdf).IsNonZero());
+            Assert.Equal(0, pdf);
+            Assert.Equal(0, bxdf.PDF(wo, -bs.wi, mode));
+            Assert.False(bxdf.f(wo, -bs.wi, mode).IsNonZero());
+            const BxDFReflTransFlags transmission = BxDFReflTransFlags.Transmission;
+            Assert.Equal(0, bxdf.PDF(wo, bs.wi, mode, transmission));
+            Assert.Equal(bs.f, bxdf.f_and_pdf(wo, bs.wi, mode, out pdf, transmission));
+            Assert.Equal(0, pdf);
+            Assert.Equal(0, bxdf.Sample_f(wo, .5f, u, mode, transmission)!.Value.pdf);
+        }
+    }
+
+    [Fact]
+    public void DiffuseReflectanceIntegratesInTheShadingFrame()
+    {
+        SampledSpectrum r = new([.125f, .5f, .875f, 0]);
+        DiffuseBxDF diffuse = new(r);
+        BSDF bsdf = new(new Normal3f(0, 1, 0), new Vector3f(1, 0, 0), InlineBxDF.CreateDiffuse(r));
+        Float[] uc = [.25f, .75f];
+        // Paired elevations integrate the cosine term exactly.
+        Point2f[] incoming = [new(.25f, .125f), new(.75f, .375f)];
+        Point2f[] outgoing = [new(.625f, .375f), new(.25f, .875f)];
+        foreach (SampledSpectrum value in new[]
+        {
+            bsdf.rho(new Vector3f(0, 1, 0), uc, outgoing),
+            bsdf.rho(incoming, uc, outgoing),
+            diffuse.rho(new Vector3f(0, 0, 1), uc, outgoing),
+            diffuse.rho(incoming, uc, outgoing)
+        })
+            for (int c = 0; c < NSpectrumSamples; ++c)
+                Assert.Equal(r[c], value[c], 1e-6f);
+        Assert.False(bsdf.rho(new Vector3f(1, 0, 0), uc, outgoing).IsNonZero());
+    }
+
+    [Fact]
     public void CoatedConductorUsesTheRelativeComplexIndex()
     {
         static SpectrumTexture Spectrum(Float x) => new SpectrumConstantTexture(new ConstantSpectrum(x));

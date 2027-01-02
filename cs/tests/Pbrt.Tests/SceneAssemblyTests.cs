@@ -95,20 +95,24 @@ public class SceneAssemblyTests
         ], RGBColorSpace.sRGB);
         BilinearPatchMesh mesh = BilinearPatch.CreateMesh(new Transform(), true, args, null)!;
         Shape patch = Assert.Single(BilinearPatch.CreatePatches(mesh));
+        Assert.Equal(new Bounds3f(new(0, 0, 2), new(4, 2, 2)), patch.Bounds());
         DirectionCone cone = patch.NormalBounds();
         Assert.Equal(new Vector3f(0, 0, -1), cone.w);
         Assert.Equal(1, cone.cosTheta);
         Normal3f n = new(0, 0, 1);
         ShapeSampleContext ctx = new(new Point3f(2, 1, 0), n, n, .625f);
         Float area = 4 + topWidth;
+        Assert.Equal(area, patch.Area(), 1e-5f);
         Float omega = 4 * FMath.Atan((Float)1 / 3);
         const Float tolerance = 128 * MachineEpsilon;
         foreach (Point2f u in new Point2f[] { new(.125f, .75f), new(.75f, .375f) })
         {
             Assert.True(patch.TrySample(u, out var a));
+            Assert.Equal(a.pdf, patch.Sample(u)!.Value.pdf);
             Assert.InRange(FMath.Abs(a.pdf * area - 1), 0, tolerance);
             Assert.InRange(FMath.Abs(patch.PDF(a.intr) * area - 1), 0, tolerance);
             Assert.True(patch.TrySample(ctx, u, out var s));
+            Assert.Equal(s.intr.p(), patch.Sample(ctx, u)!.Value.intr.p());
             Assert.Equal(ctx.time, s.intr.time);
             Assert.Equal(-n, s.intr.n);
             Vector3f d = s.intr.p() - ctx.p(), wi = Normalize(d);
@@ -119,6 +123,28 @@ public class SceneAssemblyTests
             Assert.Equal(42, hit.intr.faceIndex);
             Assert.InRange(Distance(s.intr.uv, hit.intr.uv), 0, tolerance);
         }
+    }
+
+    [Fact]
+    public void IndexedPatchUsesVertexNormalsAndHonorsTheRayLimit()
+    {
+        Normal3f n = new(0, 0, -1);
+        BilinearPatchMesh mesh = new(new Transform(), false, [1, 3, 4, 2],
+            [new Point3f(9, 9, 9), new(0, 0, 2), new(1, 1, 2), new(1, 0, 2), new(0, 1, 2)],
+            [new Normal3f(0, 0, 1), n, n, n, n], null, [37], null);
+        Shape patch = Assert.Single(BilinearPatch.CreatePatches(mesh));
+        Assert.Equal(new Vector3f(n), patch.NormalBounds().w);
+        Assert.Equal(n, patch.Sample(new Point2f(.25f, .75f))!.Value.intr.n);
+        Ray ray = new(new Point3f(.25f, .75f, 0), new Vector3f(0, 0, 1), .375f);
+        Assert.False(patch.IntersectP(ray, 1));
+        Assert.Null(patch.Intersect(ray, 1));
+        Assert.True(patch.IntersectP(ray, 3));
+        var hit = patch.Intersect(ray, 3)!.Value;
+        Assert.Equal(2, hit.tHit);
+        Assert.Equal(37, hit.intr.faceIndex);
+        Assert.Equal(ray.time, hit.intr.time);
+        Assert.Equal(n, hit.intr.shading.n);
+        Assert.Equal(ray.At(2), hit.intr.p());
     }
 
     private static MixMaterial MakeMix(string first, string second, bool textured)

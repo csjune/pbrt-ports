@@ -154,6 +154,92 @@ public class FilmParityTests
             AssertClose(image.GetChannel(p, c), rgb[c], rgb[c]);
     }
 
+    [Theory]
+    [InlineData("gbuffer")]
+    [InlineData("spectral")]
+    public void ResetClearsOnePixelIncludingItsSplatsAndOutputChannels(string type)
+    {
+        string filename = ImageTests.InTestDir($"reset-{Guid.NewGuid():N}.exr");
+        string parameters = type == "gbuffer" ? "\"string coordinatesystem\" \"world\"" : "\"integer nbuckets\" 4";
+        var dict = ParamDictTests.Dict($"""
+            "integer xresolution" 2 "integer yresolution" 1 "string filename" "{filename}"
+            "bool savefp16" false {parameters}
+            """);
+        Film film = Film.Create(type, dict, 1, new CameraTransform(new AnimatedTransform(new Transform())),
+                                new BoxFilter(new Vector2f(.5f, .5f)), null);
+        Assert.Equal(type == "gbuffer", film.UsesVisibleSurface());
+        SampledWavelengths lambda = film.SampleWavelengths(.375f);
+        VisibleSurface hit = new()
+        {
+            set = true, p = new(2, 4, 8), n = new(0, 1, 0), ns = new(0, 1, 0),
+            albedo = new SampledSpectrum(.25f), uv = new(.25f, .75f)
+        };
+        Point2i left = new(0, 0), right = new(1, 0);
+        foreach (Point2i p in new[] { left, right })
+        {
+            film.AddSample(p, new SampledSpectrum(1), lambda, hit, 3);
+            film.AddSplat(new Point2f(p.x + .5f, .5f), new SampledSpectrum(2), lambda);
+        }
+        const Float scale = .25f;
+        RGB expected = film.GetPixelRGB(right, scale);
+        Assert.True(expected.g > 0);
+        AssertClose(expected.g, 1.5f * film.GetPixelRGB(left, 0).g, expected.g);
+        Image before = film.GetImage(new ImageMetadata(), scale);
+        film.ResetPixel(left);
+        Assert.Equal(default, film.GetPixelRGB(left, scale));
+        Assert.Equal(expected, film.GetPixelRGB(right, scale));
+        Image decoded;
+        try
+        {
+            film.WriteImage(new ImageMetadata(), scale);
+            decoded = Image.Read(filename).image;
+        }
+        finally
+        {
+            File.Delete(filename);
+        }
+        string[] names = [.. before.ChannelNames()];
+        ImageChannelDesc channels = decoded.GetChannelDesc(names);
+        Assert.True((bool)channels);
+        var empty = decoded.GetChannels(left, channels);
+        var retained = decoded.GetChannels(right, channels);
+        Assert.True(names.Length > 3);
+        Assert.Contains(Enumerable.Range(3, names.Length - 3), c => retained[c] > 0);
+        for (int c = 0; c < names.Length; ++c)
+        {
+            Assert.Equal(0, empty[c]);
+            Assert.Equal(before.GetChannel(right, c), retained[c]);
+            if (c < 3)
+                AssertClose(retained[c], expected[c], expected[c]);
+        }
+    }
+
+    [Theory]
+    [InlineData("gbuffer", "pfm", "", "EXR")]
+    [InlineData("spectral", "png", "", "EXR")]
+    [InlineData("gbuffer", "exr", "\"string coordinatesystem\" \"invalid\"", "invalid")]
+    public void InvalidFilmSettingsPreserveTheExistingFile(string type, string extension, string option, string reason)
+    {
+        string filename = ImageTests.InTestDir($"invalid-{Guid.NewGuid():N}.{extension}");
+        FileLoc loc = new("output.pbrt") { line = 27, column = 4 };
+        var dict = ParamDictTests.Dict($"""
+            "integer xresolution" 1 "integer yresolution" 1 "string filename" "{filename}" {option}
+            """);
+        try
+        {
+            File.WriteAllText(filename, "keep");
+            var error = Assert.Throws<FatalErrorException>(() =>
+                Film.Create(type, dict, 1, new CameraTransform(), new BoxFilter(), loc));
+            Assert.Contains("output.pbrt:27:4", error.Message);
+            Assert.Contains(reason, error.Message);
+            Assert.Equal("keep", File.ReadAllText(filename));
+        }
+        finally
+        {
+            File.Delete(filename);
+        }
+    }
+
     private static void AssertClose(Float actual, Float expected, Float scale) =>
         Assert.True(FMath.Abs(actual - expected) <= 1e-5f * FMath.Max(1, FMath.Abs(scale)),
                     $"Expected {expected:R}, got {actual:R}");

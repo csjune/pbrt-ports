@@ -14,6 +14,31 @@ namespace Pbrt.Tests;
 public class SamplersTests
 {
     [Fact]
+    public void DimensionSeekAfterClonePreservesPixelAndSample()
+    {
+        Point2i resolution = new(63, 31);
+        Sampler[] samplers = [new PaddedSobolSampler(16, RandomizeStrategy.FastOwen, 7),
+                              new ZSobolSampler(16, resolution, RandomizeStrategy.Owen, 7),
+                              new PMJ02BNSampler(16, 7)];
+        foreach (Sampler sampler in samplers)
+        {
+            Sampler restarted = sampler.Clone();
+            foreach (Point2i pixel in new Point2i[] { new(0, 0), new(62, 30), new(1, 17) })
+                foreach (int index in new[] { 0, 15, 7 })
+                {
+                    sampler.StartPixelSample(pixel, index);
+                    foreach (int dim in new[] { 2, 17, 4, 63, 1, 0 })
+                    {
+                        restarted.StartPixelSample(pixel, index, dim);
+                        sampler.SetDimension(dim);
+                        Assert.Equal(restarted.Get2D(), sampler.Get2D());
+                        Assert.Equal(restarted.Get1D(), sampler.Get1D());
+                    }
+                }
+        }
+    }
+
+    [Fact]
     public void RngDimensionRestart()
     {
         Point2i pixel = new(13, 9);

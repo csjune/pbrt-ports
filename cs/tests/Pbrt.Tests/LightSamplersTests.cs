@@ -144,6 +144,36 @@ public class LightSamplersTests
     }
 
     [Fact]
+    public void ContextFreeLightSelectionMatchesItsReportedProbability()
+    {
+        ConstantSpectrum white = new(1);
+        Light[] lights = [new PointLight(new Transform(), default, white, 1),
+                          new PointLight(Translate(new Vector3f(2, 0, 0)), default, white, 3)];
+        foreach (string name in new[] { "uniform", "bvh", "exhaustive", "power" })
+        {
+            LightSampler empty = LightSampler.Create(name, []);
+            Assert.False(empty.TrySample(.5f, out _));
+            Assert.Null(empty.Sample(.5f));
+            Assert.Equal(0, empty.PMF(lights[0]));
+            LightSampler sampler = LightSampler.Create(name, lights);
+            int first = 0;
+            for (int i = 0; i < 64; ++i)
+            {
+                Float u = (i + .5f) / 64;
+                Assert.True(sampler.TrySample(u, out var s));
+                if (s.light == lights[0])
+                    ++first;
+                else
+                    Assert.Same(lights[1], s.light);
+                Assert.Equal(s.p, sampler.PMF(s.light));
+                Assert.Same(s.light, sampler.Sample(u)!.Value.light);
+            }
+            Assert.Equal(name == "power" ? 16 : 32, first);
+            Assert.Equal((Float)first / 64, sampler.PMF(lights[0]), 1e-6f);
+        }
+    }
+
+    [Fact]
     public void InfiniteGroupPMFMatchesSample()
     {
         // Five distant lights and one finite group expose both FP32 rounding

@@ -324,8 +324,16 @@ public class CameraTransportTests
         {
             Float t = (Float)i / 511;
             var probe = Sample(new Point2f(t * width, t * height), new Point2f(.5f, .5f), .5f);
-            if (camera.GenerateRayDifferential(probe, ref lambda) is not { } ray)
+            var expected = camera.GenerateRayDifferential(probe, ref lambda);
+            Assert.Equal(expected.HasValue, camera.TryGenerateRayDifferential(probe, ref lambda, out var ray));
+            if (!expected.HasValue)
+            {
+                Assert.False(ray.weight.IsNonZero());
                 continue;
+            }
+            Assert.Equal(expected.Value.ray.d, ray.ray.d);
+            Assert.Equal(expected.Value.ray.hasDifferentials, ray.ray.hasDifferentials);
+            Assert.False(ray.ray.HasNaN());
             if (ray.ray.hasDifferentials)
                 ++complete;
             else

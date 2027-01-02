@@ -71,6 +71,62 @@ public class MediumTransportTests
     }
 
     [Fact]
+    public void ShadowSegmentOffsetsBothEndpointsAndChoosesTheDepartureMedium()
+    {
+        Medium inside = Fog(1), outside = Fog(2);
+        Point3fi origin = new(new Interval(1), new Interval(2), new Interval(-.125f, .125f));
+        SurfaceInteraction surface = new(origin, new Point2f(.25f, .75f), new Vector3f(0, 0, 1),
+            new Vector3f(1, 0, 0), new Vector3f(0, 1, 0), default, default, .625f, false, 17)
+        {
+            mediumInterface = new MediumInterface(inside, outside)
+        };
+        Interaction start = surface;
+        Assert.True(surface.IsSurfaceInteraction());
+        Assert.True(start.IsSurfaceInteraction());
+        Assert.Equal(17, surface.faceIndex);
+        foreach (int sign in new[] { -1, 1 })
+        {
+            Float z = 4 * sign;
+            Point3fi target = new(new Interval(1), new Interval(2), new Interval(z - .25f, z + .25f));
+            Interaction end = new(target, new Normal3f(0, 0, -sign), .125f);
+            Point3f expected = new(1, 2, sign * NextFloatUp((Float).125f));
+            Assert.Equal(expected, start.OffsetRayOrigin(end.p()));
+            Assert.Equal(expected, surface.OffsetRayOrigin(end.p()));
+            foreach (Ray ray in new[] { start.SpawnRayTo(end), surface.SpawnRayTo(end) })
+            {
+                Assert.Equal(expected, ray.o);
+                Assert.Equal(end.OffsetRayOrigin(expected) - expected, ray.d);
+                Assert.InRange(sign * ray.At(1).z, 3.74f, 3.75f);
+                Assert.Equal(.625f, ray.time);
+                Assert.Same(sign < 0 ? inside : outside, ray.medium);
+            }
+        }
+    }
+
+    [Fact]
+    public void ScatteringInOneMediumDoesNotOffsetOrChangeIt()
+    {
+        Medium fog = Fog(1);
+        Vector3f wo = new(0, 0, 1);
+        Point3f p = new(1, -2, 3);
+        MediumInteraction mi = new(p, wo, .5f, fog, null);
+        Assert.Equal(p, mi.p());
+        foreach (Interaction scattering in new Interaction[] { mi, new(p, wo, .5f, fog) })
+        {
+            Assert.True(scattering.IsMediumInteraction());
+            Assert.Same(fog, scattering.GetMedium());
+            Ray ray = scattering.SpawnRayTo(new Point3f(1, -2, -1));
+            Assert.Equal(p, ray.o);
+            Assert.Equal(new Vector3f(0, 0, -4), ray.d);
+            Assert.Same(fog, ray.medium);
+            Assert.Equal(.5f, ray.time);
+        }
+        SurfaceInteraction boundary = new() { n = new(0, 0, 1), mediumInterface = new MediumInterface(fog, fog) };
+        Assert.Same(fog, boundary.GetMedium());
+        Assert.Same(fog, ((Interaction)boundary).GetMedium());
+    }
+
+    [Fact]
     public void MediumInterfacePreservesTimeAndSelectsTheOutgoingMedium()
     {
         Medium inside = Fog(1), outside = Fog(2);

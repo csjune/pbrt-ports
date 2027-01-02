@@ -215,6 +215,55 @@ public class ImageTests
     }
 
     [Fact]
+    public void LookupAndFilteringPreserveSelectedChannelOrder()
+    {
+        foreach (PixelFormat format in AllFormats)
+        {
+            Image image = new(format, new Point2i(2, 1), ["B", "A", "R"], ColorEncoding.Linear);
+            image.SetChannels(new Point2i(0, 0), [1, 1, 0]);
+            image.SetChannels(new Point2i(1, 0), [0, 1, 1]);
+            ImageChannelDesc rb = image.GetChannelDesc(["R", "B"]);
+            Point2f p = new(.375f, .5f);
+            Assert.Equal(1, image.LookupNearest(p)[0]);
+            Assert.Equal(0, image.LookupNearest(p, rb)[0]);
+            Assert.Equal(.75f, image.BilerpChannel(p, 0));
+            Assert.Equal(.75f, image.Bilerp(p)[0]);
+            Assert.Equal(.25f, image.Bilerp(p, rb)[0]);
+            Assert.Equal(.75f, image.Bilerp(p, rb)[1]);
+            Point2f edge = new(0, .5f);
+            Assert.Equal(1, image.Bilerp(edge, rb)[1]);
+            Assert.Equal(.5f, image.Bilerp(edge, rb, WrapMode.Black)[1]);
+            Assert.Equal(0, image.Bilerp(edge, rb, WrapMode.Black)[0]);
+            Assert.Equal(.5f, image.Bilerp(edge, rb, WrapMode.Repeat)[0]);
+            Assert.Equal(1, image.LookupNearest(new Point2f(-.5f, .5f), rb, WrapMode.Repeat)[0]);
+        }
+    }
+
+    [Fact]
+    public void ImageErrorsMatchChannelNamesAcrossDifferentLayouts()
+    {
+        Image image = new(PixelFormat.Float, new Point2i(2, 1), ["R", "G", "B"]);
+        Image reference = new(PixelFormat.Float, new Point2i(2, 1), ["B", "R"]);
+        image.SetChannels(new Point2i(0, 0), [3, 99, 2]);
+        image.SetChannels(new Point2i(1, 0), [1, 99, 2]);
+        reference.SetChannels(new Point2i(0, 0), [2, 1]);
+        reference.SetChannels(new Point2i(1, 0), [1, 4]);
+        ImageChannelDesc rb = image.GetChannelDesc(["R", "B"]);
+        var mae = image.MAE(rb, reference);
+        var mse = image.MSE(rb, reference);
+        var mrse = image.MRSE(rb, reference);
+        Assert.Equal(2.5f, mae[0]);
+        Assert.Equal(.5f, mae[1]);
+        Assert.Equal(6.5f, mse[0]);
+        Assert.Equal(.5f, mse[1]);
+        Assert.Equal((4 / (1.01 * 1.01) + 9 / (4.01 * 4.01)) / 2, mrse[0], 1e-6);
+        Assert.Equal(.5 / (1.01 * 1.01), mrse[1], 1e-6);
+        var error = Assert.Throws<FatalErrorException>(() => image.MSE(image.GetChannelDesc(["G"]), reference));
+        Assert.Contains("Channels not found", error.Message);
+        Assert.Contains("G", error.Message);
+    }
+
+    [Fact]
     public void CopyRectOut()
     {
         Point2i res = new(29, 14);

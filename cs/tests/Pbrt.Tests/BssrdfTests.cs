@@ -60,6 +60,46 @@ public class BssrdfTests
     }
 
     [Fact]
+    public void ExitProbeUsesGeometricProjectionAndShadingFrame()
+    {
+        SampledSpectrum a = new([.2f, .25f, .5f, 0]), s = new([.8f, 1.75f, .25f, 0]);
+        TabulatedBSSRDF b = new(default, new Normal3f(0, 0, 1), new Vector3f(0, 0, 1),
+                                1.33f, a, s, table);
+        Point3f p = new(.125f, .25f, .5f);
+        // The squared projected distances in units of 1/64 are 20, 17 and 5.
+        foreach (var (n, radius2, weight) in new[]
+        {
+            (new Normal3f(-1, 0, 0), 20, .25f),
+            (new Normal3f(0, 1, 0), 17, .25f),
+            (new Normal3f(0, 0, 1), 5, .5f),
+        })
+        {
+            SubsurfaceInteraction si = new()
+            {
+                pi = p, n = n, ns = new(0, 1, 0), dpdus = new(1, 0, 0)
+            };
+            BSSRDFSample sample = b.ProbeIntersectionToSample(si);
+            Assert.Equal(b.Sr(FMath.Sqrt((Float)21) / 8), b.Sp(p));
+            Assert.Equal(b.Sp(p), sample.Sp);
+            Assert.Equal(b.PDF_Sr(FMath.Sqrt((Float)radius2) / 8) * weight, b.PDF_Sp(p, n));
+            Assert.Equal(b.PDF_Sp(p, n), sample.pdf);
+            for (int i = 0; i < 3; ++i)
+            {
+                Assert.True(sample.Sp[i] > 0 && Float.IsFinite(sample.Sp[i]));
+                Assert.True(sample.pdf[i] > 0 && Float.IsFinite(sample.pdf[i]));
+            }
+            Assert.Equal(0, sample.Sp[3]);
+            Assert.Equal(0, sample.pdf[3]);
+            Assert.Equal(new Vector3f(0, 1, 0), sample.wo);
+            Assert.Equal(BxDFFlags.DiffuseReflection, sample.Sw.Flags());
+            Assert.Equal(InvPi, sample.Sw.PDF(sample.wo, sample.wo));
+            Assert.Equal(0, sample.Sw.PDF(sample.wo, -sample.wo));
+        }
+        Assert.False(b.Sp(new Point3f(1e6f, 0, 0)).IsNonZero());
+        Assert.False(b.PDF_Sp(new Point3f(1e6f, 0, 0), new Normal3f(0, 0, 1)).IsNonZero());
+    }
+
+    [Fact]
     public void DirectRadiusAndReflectance()
     {
         Float rho = 4870f / 65536;

@@ -187,6 +187,11 @@ public class CamerasTests
             CameraRayDifferential rd = camera.GenerateRayDifferential(s, ref lambda)!.Value;
             Assert.Equal(cr.ray.d, rd.ray.d);
             Assert.True(rd.ray.hasDifferentials);
+            Assert.True(camera.TryGenerateRayDifferential(s, ref lambda, out var fast));
+            Assert.Equal(rd.ray.rxDirection, fast.ray.rxDirection);
+            Assert.Equal(rd.ray.ryDirection, fast.ray.ryDirection);
+            Assert.Equal(rd.weight, fast.weight);
+            Assert.False(fast.ray.HasNaN());
         }
         if (mapping == "equalarea")
             // Uniform over the sphere

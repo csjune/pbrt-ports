@@ -18,6 +18,58 @@ public class LightParityTests
     }
 
     [Fact]
+    public void AlphaRejectionKeepsUnconditionalEmissionDensity()
+    {
+        Transform id = new();
+        TriangleMesh mesh = new(id, false, [0, 1, 2], [new(0, 0, 2), new(2, 0, 2), new(0, 2, 2)],
+                                null, null, null, null);
+        Shape triangle = Assert.Single(Triangle.CreateTriangles(mesh));
+        Vector3f w = new(0, 0, 1);
+        var lambda = SampledWavelengths.SampleUniform(.25f);
+        void Check(FloatTexture alpha, LightType type, bool first, bool second)
+        {
+            DiffuseAreaLight light = new(id, default, new ConstantSpectrum(1), 3, triangle, alpha,
+                                         new Image(), null, false);
+            Assert.Equal(type, light.Type());
+            for (int i = 0; i < 2; ++i)
+            {
+                Point2f u = i == 0 ? new(.375f, .375f) : new(.5f, .875f);
+                Point3f p = i == 0 ? new(.375f, 1.25f, 2) : new(1.25f, .25f, 2);
+                bool accepted = i == 0 ? first : second;
+                var candidate = triangle.Sample(u);
+                Assert.True(candidate.HasValue);
+                Interaction intr = candidate.Value.intr;
+                Assert.Equal(p, intr.p());
+                // Only area lights can be evaluated at a surface hit.
+                if (type == LightType.Area)
+                    Assert.Equal(new SampledSpectrum(accepted ? 3 : 0), light.L(p, intr.n, intr.uv, w, lambda));
+                var emitted = light.SampleLe(u, new Point2f(.5f, .5f), ref lambda, .25f);
+                Assert.Equal(accepted, emitted.HasValue);
+                light.PDF_Le(intr, w, out Float pdfPos, out Float pdfDir);
+                Assert.Equal(.5f, pdfPos);
+                Assert.Equal(InvPi, pdfDir);
+                if (emitted is LightLeSample sample)
+                {
+                    Assert.True(sample.intr.HasValue);
+                    Assert.Equal(p, sample.intr.Value.p());
+                    Assert.Equal(.25f, sample.ray.time);
+                    Assert.Equal(w, sample.ray.d);
+                    Assert.Equal(pdfPos, sample.pdfPos);
+                    Assert.Equal(pdfDir, sample.pdfDir);
+                    Assert.Equal(new SampledSpectrum(3), sample.L);
+                }
+            }
+        }
+
+        Check(new FloatConstantTexture(.5f), LightType.Area, true, false);
+        Check(new FloatConstantTexture(1), LightType.Area, true, true);
+        // A constant zero denotes an invisible emitter. A varying mask
+        // that evaluates to zero instead suppresses emission.
+        Check(new FloatConstantTexture(0), LightType.DeltaPosition, true, true);
+        Check(new FloatBilerpTexture(new UVMapping(), 0, 0, 0, 0), LightType.Area, false, false);
+    }
+
+    [Fact]
     public void InfiniteImageIlluminanceAccumulatesChannelsInOrder()
     {
         // The upper hemisphere of this map distinguishes double per-channel
@@ -190,6 +242,61 @@ public class LightParityTests
         var le = gonio.SampleLe(new Point2f(.23f, .35f), default, ref lambda, 0);
         Assert.True(le.HasValue);
         Assert.Equal(measured, le.Value.L[0]);
+    }
+
+    [Fact]
+    public void EmittedRaysKeepDeltaMassSeparateFromDirectionalDensity()
+    {
+        Transform t = Translate(new Vector3f(2, -1, 3)) * RotateY(90);
+        ConstantSpectrum white = new(1);
+        Image map = new(PixelFormat.Float, new Point2i(1, 1), ["Y"]);
+        map.SetChannel(default, 0, 1);
+        var lambda = SampledWavelengths.SampleUniform(.25f);
+        Bounds3f bounds = new(new Point3f(-1, -2, -3), new Point3f(1, 2, 3));
+        Light[] lights = [
+            new SpotLight(t, default, white, 1, 60, 30),
+            new GoniometricLight(t, default, white, 1, map),
+            new ProjectionLight(t, default, White(), RGBColorSpace.sRGB, 1, 45),
+            new DistantLight(t, white, 3),
+            new ImageInfiniteLight(t, White(), RGBColorSpace.sRGB, 1, "unit")
+        ];
+        foreach (Light light in lights)
+        {
+            light.Preprocess(bounds);
+            // Exercise both the spotlight core and its smooth falloff.
+            foreach (Float u in new Float[] { .125f, .875f })
+            {
+                var s = light.SampleLe(new Point2f(.375f, .625f), new Point2f(u, .5f), ref lambda, .375f);
+                Assert.True(s.HasValue);
+                var sample = s.Value;
+                Assert.Equal(.375f, sample.ray.time);
+                Assert.True(sample.L.IsNonZero());
+                light.PDF_Le(sample.ray, out Float pos, out Float dir);
+                if (light.Type() == LightType.DeltaPosition)
+                {
+                    Assert.Equal(1, sample.pdfPos);
+                    Assert.Equal(0, pos);
+                    // Transforming the ray advances its origin past the rounding error.
+                    Assert.InRange(Distance(new Point3f(2, -1, 3), sample.ray.o), 0, 64 * MachineEpsilon);
+                }
+                else
+                {
+                    Assert.Equal(sample.pdfPos, pos);
+                    Assert.Equal(1, pos * Pi * 14, 1e-5f);
+                }
+                if (light.Type() == LightType.DeltaDirection)
+                {
+                    Assert.Equal(1, sample.pdfDir);
+                    Assert.Equal(0, dir);
+                    Assert.Equal(1, light.Phi(lambda)[0] * pos / 3, 1e-5f);
+                }
+                else
+                {
+                    Assert.True(dir > 0);
+                    Assert.Equal(1, dir / sample.pdfDir, 1e-5f);
+                }
+            }
+        }
     }
 
     [Fact]

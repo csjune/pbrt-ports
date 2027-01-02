@@ -67,6 +67,18 @@ public class LightParityTests
         // that evaluates to zero instead suppresses emission.
         Check(new FloatConstantTexture(0), LightType.DeltaPosition, true, true);
         Check(new FloatBilerpTexture(new UVMapping(), 0, 0, 0, 0), LightType.Area, false, false);
+
+        // v4 hashes the position bits, including the sign of zero. A sample
+        // exactly on the threshold belongs to the emitting side.
+        SampledSpectrum Emission(Float x, Float alpha)
+        {
+            DiffuseAreaLight light = new(id, default, new ConstantSpectrum(1), 3, triangle,
+                                         new FloatConstantTexture(alpha), new Image(), null, false);
+            return light.L(new Point3f(x, 0, 2), new Normal3f(0, 0, 1), default, w, lambda);
+        }
+        Assert.Equal(new SampledSpectrum(0), Emission(0f, .5f));
+        Assert.Equal(new SampledSpectrum(3), Emission(-0f, .5f));
+        Assert.Equal(new SampledSpectrum(3), Emission(0f, HashFloat(new Point3f(0, 0, 2))));
     }
 
     [Fact]

@@ -1790,11 +1790,19 @@ public class ImageIOTests
             image.SetChannels(new Point2i(0, 0), [1, 0, 0]);
             image.SetChannels(new Point2i(1, 0), [0, 1, 1]);
 
+            // A path rejected by File.Create must follow the same error contract.
+            string invalidPath = Path.Combine(dir, $"bad\0name.{format}");
+            Assert.False(image.Write(invalidPath));
+            var invalidName = Assert.Throws<FatalErrorException>(() => image.Write(invalidPath, new(), final: true));
+            Assert.Contains($"bad\\0name.{format}", invalidName.Message);
+
             // Opening a directory as a file must fail even for privileged test runs.
             Directory.CreateDirectory(path);
             string marker = Path.Combine(path, "marker");
             File.WriteAllText(marker, "keep");
             Assert.False(image.Write(path));
+            var error = Assert.Throws<FatalErrorException>(() => image.Write(path, new(), final: true));
+            Assert.Contains(path, error.Message);
             Assert.Equal("keep", File.ReadAllText(marker));
             File.Delete(marker);
             Directory.Delete(path);
@@ -1805,6 +1813,9 @@ public class ImageIOTests
             {
                 File.CreateSymbolicLink(path, "/dev/full");
                 Assert.False(image.Write(path));
+                var full = Assert.Throws<FatalErrorException>(() => image.Write(path, new(), final: true));
+                Assert.Contains(path, full.Message);
+                Assert.NotEqual(error.Message, full.Message);
                 File.Delete(path);
             }
 
@@ -1814,6 +1825,9 @@ public class ImageIOTests
                 // An encoding failure must leave the completed image intact.
                 Image empty = new(PixelFormat.Float, new Point2i(1, 0), ["R", "G", "B"]);
                 Assert.False(empty.Write(path));
+                var invalid = Assert.Throws<FatalErrorException>(() => empty.Write(path, new(), final: true));
+                Assert.Contains(path, invalid.Message);
+                Assert.Contains("QOI encoding failed", invalid.Message);
             }
             Image stored = Image.Read(path).image;
             Assert.Equal(image.Resolution(), stored.Resolution());

@@ -337,7 +337,10 @@ public abstract class ImageTileIntegrator(Camera camera, Sampler sampler, Primit
                 if (waveStart == spp || Options.writePartialImages)
                 {
                     camera.InitMetadata(metadata);
-                    camera.GetFilm().WriteImage(metadata, 1.0f / waveStart);
+                    if (waveStart == spp)
+                        camera.GetFilm().WriteImage(metadata, 1.0f / waveStart);
+                    else
+                        camera.GetFilm().WritePreview(metadata, 1.0f / waveStart);
                 }
             }
         }

@@ -755,7 +755,7 @@ public sealed class SPPMIntegrator : Integrator
                         colorSpace = colorSpace
                     };
                     camera.InitMetadata(metadata);
-                    rgbImage.Write(camera.GetFilm().GetFilename(), metadata);
+                    rgbImage.Write(camera.GetFilm().GetFilename(), metadata, final: iter + 1 == nIterations);
                 }
                 if (display)
                     Volatile.Write(ref preview, rgbImage);
@@ -784,7 +784,7 @@ public sealed class SPPMIntegrator : Integrator
                         pixelBounds = pixelBounds,
                         fullResolution = camera.GetFilm().FullResolution()
                     };
-                    rimg.Write("sppm_radius.png", rmetadata);
+                    rimg.Write("sppm_radius.png", rmetadata, final: iter + 1 == nIterations);
                 }
             }
         }

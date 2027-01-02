@@ -135,13 +135,34 @@ public sealed partial class Image
 
     public bool Write(string name) => Write(name, new ImageMetadata());
 
-    public bool Write(string name, ImageMetadata metadata)
+    public bool Write(string name, ImageMetadata metadata) => Write(name, metadata, final: false);
+
+    // Keep previews and the public bool-returning writer recoverable. A final
+    // image must propagate the encoder or file error even in quiet mode.
+    private readonly record struct ImageOutput(string Name, bool Final)
     {
+        public bool Fail(string reason)
+        {
+            string path = Name.Replace("\0", "\\0");
+            string message = $"Failed to write image \"{path}\": {reason}";
+            if (Final)
+                ErrorExit(message);
+            Error(message);
+            return false;
+        }
+
+        public bool Save(ReadOnlySpan<byte> bytes) =>
+            TryWriteFileContents(Name, bytes, out string error) || Fail(error);
+    }
+
+    internal bool Write(string name, ImageMetadata metadata, bool final)
+    {
+        ImageOutput output = new(name, final);
         if (metadata.pixelBounds.HasValue)
             CHECK_EQ(metadata.pixelBounds.Value.Area(), resolution.x * resolution.y);
 
         if (HasExtension(name, "exr"))
-            return WriteEXR(name, metadata);
+            return WriteEXR(output, metadata);
 
         // This copy will sometimes be wasteful but simplifies logic below...
         Image outImage = Clone();
@@ -152,8 +173,7 @@ public sealed partial class Image
                 // all good; onward
                 break;
             case 2:
-                Error($"{name}: unable to write a 2 channel image in this format.");
-                return false;
+                return output.Fail("unable to write a 2 channel image in this format.");
             case 3:
             {
                 ImageChannelDesc desc = outImage.GetChannelDesc(["R", "G", "B"]);
@@ -180,18 +200,12 @@ public sealed partial class Image
             {
                 ImageChannelDesc desc = outImage.GetChannelDesc(["R", "G", "B"]);
                 if (!desc)
-                {
-                    Error($"{name}: multi-channel image does not have R, G, and B. Unable to write to this format.");
-                    return false;
-                }
-                else
-                {
-                    string err = $"{name}: ignoring additional channels for this image format: ";
-                    foreach (string ch in outImage.ChannelNames())
-                        if (ch != "R" && ch != "G" && ch != "B")
-                            err += $"\"{ch}\" ";
-                    Error(err);
-                }
+                    return output.Fail("multi-channel image does not have R, G, and B.");
+                string err = $"{name}: ignoring additional channels for this image format: ";
+                foreach (string ch in outImage.ChannelNames())
+                    if (ch != "R" && ch != "G" && ch != "B")
+                        err += $"\"{ch}\" ";
+                Error(err);
 
                 outImage = outImage.SelectChannels(desc);
                 break;
@@ -200,7 +214,6 @@ public sealed partial class Image
         CHECK(outImage.NChannels() == 1 || outImage.NChannels() == 3 ||
               outImage.NChannels() == 4);
 
-        ImageMetadata outMetadata = metadata.Clone();
         if (outImage.NChannels() != 1 && metadata.GetColorSpace() != RGBColorSpace.sRGB)
         {
             Warning($"{name}: converting pixel colors to sRGB to match output image format.");
@@ -216,21 +229,16 @@ public sealed partial class Image
                         RGB rgb = m * new RGB(channels[0], channels[1], channels[2]);
                         outImage.SetChannels(new Point2i(x, y), rgbDesc, [rgb.r, rgb.g, rgb.b]);
                     }
-                outMetadata.colorSpace = RGBColorSpace.sRGB;
             }
         }
 
         if (HasExtension(name, "pfm"))
-            return outImage.WritePFM(name, outMetadata);
+            return outImage.WritePFM(output);
         else if (HasExtension(name, "png"))
-            return outImage.WritePNG(name, outMetadata);
+            return outImage.WritePNG(output);
         else if (HasExtension(name, "qoi"))
-            return outImage.WriteQOI(name, outMetadata);
-        else
-        {
-            Error($"{name}: no support for writing images with this extension");
-            return false;
-        }
+            return outImage.WriteQOI(output);
+        return output.Fail("no support for writing images with this extension");
     }
 
     ///////////////////////////////////////////////////////////////////////////
@@ -340,10 +348,10 @@ public sealed partial class Image
         return null!;
     }
 
-    private bool WriteEXR(string name, ImageMetadata metadata)
+    private bool WriteEXR(ImageOutput output, ImageMetadata metadata)
     {
         if (Is8Bit(format))
-            return ConvertToFormat(PixelFormat.Half).WriteEXR(name, metadata);
+            return ConvertToFormat(PixelFormat.Half).WriteEXR(output, metadata);
         CHECK(Is16Bit(format) || Is32Bit(format));
 
         try
@@ -393,16 +401,12 @@ public sealed partial class Image
             byte[] contents = Is16Bit(format)
                 ? header.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(p16.AsSpan()))
                 : header.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(p32.AsSpan()));
-            if (!WriteFileContents(name, contents))
-                return false;
+            return output.Save(contents);
         }
         catch (Exr.ExrException exc)
         {
-            Error($"{name}: error writing EXR: {exc.Message}");
-            return false;
+            return output.Fail($"error writing EXR: {exc.Message}");
         }
-
-        return true;
     }
 
     ///////////////////////////////////////////////////////////////////////////
@@ -550,7 +554,7 @@ public sealed partial class Image
         return u256;
     }
 
-    private bool WritePNG(string filename, ImageMetadata metadata)
+    private bool WritePNG(ImageOutput output)
     {
         int nOutOfGamut = 0;
 
@@ -582,26 +586,19 @@ public sealed partial class Image
         }
 
         if (nOutOfGamut > 0)
-            Warning($"{filename}: {nOutOfGamut} out of gamut pixel channels clamped to [0,1].");
+            Warning($"{output.Name}: {nOutOfGamut} out of gamut pixel channels clamped to [0,1].");
 
-        if (!WriteFileContents(filename, png))
-        {
-            Error($"{filename}: error writing PNG.");
-            return false;
-        }
-
-        return true;
+        return output.Save(png);
     }
 
-    private bool WriteQOI(string filename, ImageMetadata metadata)
+    private bool WriteQOI(ImageOutput output)
     {
         Image image = this;
 
         if (Encoding() != null && Encoding() is not LinearColorEncoding &&
             Encoding() is not sRGBColorEncoding)
         {
-            Error($"{Encoding()}: only linear and sRGB encodings are supported by QOI.");  // filename);
-            return false;
+            return output.Fail($"{Encoding()}: only linear and sRGB encodings are supported by QOI.");
         }
         Qoi.Desc desc = new(resolution.x, resolution.y, NChannels(),
                             Encoding() is LinearColorEncoding ? Qoi.QOI_LINEAR : Qoi.QOI_SRGB);
@@ -623,8 +620,7 @@ public sealed partial class Image
         }
         else
         {
-            Error($"{filename}: only 3 and 4 channel images are supported for QOI");
-            return false;
+            return output.Fail("only 3 and 4 channel images are supported for QOI");
         }
 
         byte[]? qoiPixels;
@@ -635,16 +631,12 @@ public sealed partial class Image
             int nOutOfGamut = 0;
             byte[] rgba8 = image.QuantizePixelsToU256(ref nOutOfGamut);
             if (nOutOfGamut > 0)
-                Warning($"{filename}: {nOutOfGamut} out of gamut pixel channels clamped to [0,1].");
+                Warning($"{output.Name}: {nOutOfGamut} out of gamut pixel channels clamped to [0,1].");
 
             qoiPixels = Qoi.Encode(rgba8, desc);
         }
 
-        bool success = qoiPixels != null && WriteFileContents(filename, qoiPixels);
-        if (!success)
-            Error($"{filename}: error writing QOI file.");
-
-        return success;
+        return qoiPixels != null ? output.Save(qoiPixels) : output.Fail("QOI encoding failed.");
     }
 
     ///////////////////////////////////////////////////////////////////////////
@@ -841,12 +833,11 @@ public sealed partial class Image
         return new ImageAndMetadata(image, metadata);
     }
 
-    private bool WritePFM(string filename, ImageMetadata metadata)
+    private bool WritePFM(ImageOutput output)
     {
         if (NChannels() != 3)
         {
-            Error($"{filename}: only 3-channel images are supported for PFM.");
-            return false;
+            return output.Fail("only 3-channel images are supported for PFM.");
         }
 
         using MemoryStream fp = new();
@@ -887,11 +878,6 @@ public sealed partial class Image
             fp.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(scanline.AsSpan()));
         }
 
-        if (!WriteFileContents(filename, fp.GetBuffer().AsSpan(0, (int)fp.Length)))
-        {
-            Error($"Error writing PFM file \"{filename}\"");
-            return false;
-        }
-        return true;
+        return output.Save(fp.GetBuffer().AsSpan(0, (int)fp.Length));
     }
 }

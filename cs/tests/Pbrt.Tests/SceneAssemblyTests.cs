@@ -8,6 +8,25 @@ namespace Pbrt.Tests;
 public class SceneAssemblyTests
 {
     [Theory]
+    [InlineData("trianglemesh", "0 1 2", "0 1", -1)]
+    [InlineData("trianglemesh", "0 1 2", "0 1", 4)]
+    [InlineData("bilinearmesh", "0 1 2 3", "0 1 2", -1)]
+    [InlineData("bilinearmesh", "0 1 2 3", "0 1 2", 4)]
+    public void InvalidSecondFaceReportsIndexAtShape(string shape, string first, string prefix, int invalid)
+    {
+        FileLoc loc = new("piece.pbrt") { line = 11, column = 2 };
+        List<Shape> Build(string indices) =>
+            Shape.Create(shape, new Transform(), new Transform(), false, ParamDictTests.Dict($"""
+                "point3 P" [0 0 2 1 0 2 0 1 2 1 1 2] "integer indices" [{indices}]
+                """), new Dictionary<string, FloatTexture>(), loc);
+        var error = Assert.Throws<FatalErrorException>(() => Build($"{first} {prefix} {invalid}"));
+        Assert.Contains(loc.ToString(), error.Message);
+        Assert.Contains($"{shape}: vertex index {invalid} out of bounds", error.Message);
+        // An incomplete trailing face is discarded before its vertices are used.
+        Assert.Single(Build($"{first} {invalid}"));
+    }
+
+    [Theory]
     [InlineData("bezier", 2, "flat")]
     [InlineData("bezier", 3, "ribbon")]
     [InlineData("bspline", 2, "ribbon")]

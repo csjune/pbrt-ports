@@ -213,15 +213,28 @@ public static partial class Util
 
     public static bool WriteFileContents(string filename, ReadOnlySpan<byte> contents)
     {
+        if (TryWriteFileContents(filename, contents, out string error))
+            return true;
+        Error($"{filename}: {error}");
+        return false;
+    }
+
+    internal static bool TryWriteFileContents(string filename, ReadOnlySpan<byte> contents, out string error)
+    {
         try
         {
             using FileStream f = File.Create(filename);
             f.Write(contents);
+            error = "";
             return true;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException
+                                  or ArgumentException or NotSupportedException)
         {
-            Error($"{filename}: {e.Message}");
+            // File.Create maps opening a directory to UnauthorizedAccessException
+            // on several platforms. Keep the path error distinct from permissions.
+            error = e is UnauthorizedAccessException && Directory.Exists(filename)
+                ? "Is a directory" : e.Message;
             return false;
         }
     }

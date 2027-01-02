@@ -154,6 +154,23 @@ public abstract class Shape
         return false;
     }
 
+    // Low-level mesh factories can return null. Scene creation must retain
+    // the bad index and source location even when diagnostics are suppressed.
+    protected static bool CheckVertexIndices(string shape, List<int> indices, int nVertices,
+                                             FileLoc? loc, bool required)
+    {
+        foreach (int index in indices)
+            if ((uint)index >= (uint)nVertices)
+            {
+                string message = $"{shape}: vertex index {index} out of bounds for {nVertices} vertices.";
+                if (required)
+                    ErrorExit(loc, message);
+                Error(loc, message);
+                return false;
+            }
+        return true;
+    }
+
     public static List<Shape> Create(string name, Transform renderFromObject, Transform objectFromRender,
                                      bool reverseOrientation, ParameterDictionary parameters,
                                      IReadOnlyDictionary<string, FloatTexture> floatTextures, FileLoc? loc)
@@ -177,7 +194,8 @@ public abstract class Shape
         }
         else if (name == "bilinearmesh")
         {
-            BilinearPatchMesh? mesh = BilinearPatch.CreateMesh(renderFromObject, reverseOrientation, parameters, loc);
+            BilinearPatchMesh? mesh = BilinearPatch.CreateMesh(renderFromObject, reverseOrientation, parameters, loc,
+                                                               requireValidIndices: true);
             if (mesh != null)
                 shapes = BilinearPatch.CreatePatches(mesh);
         }
@@ -186,7 +204,8 @@ public abstract class Shape
             shapes = Curve.Create(renderFromObject, objectFromRender, reverseOrientation, parameters, loc);
         else if (name == "trianglemesh")
         {
-            TriangleMesh? mesh = Triangle.CreateMesh(renderFromObject, reverseOrientation, parameters, loc);
+            TriangleMesh? mesh = Triangle.CreateMesh(renderFromObject, reverseOrientation, parameters, loc,
+                                                     requireValidIndices: true);
             if (mesh != null)
                 shapes = Triangle.CreateTriangles(mesh);
         }
@@ -307,7 +326,8 @@ public abstract class Shape
     {
         if (name == "trianglemesh")
         {
-            TriangleMesh? mesh = Triangle.CreateMesh(renderFromObject, reverseOrientation, parameters, loc);
+            TriangleMesh? mesh = Triangle.CreateMesh(renderFromObject, reverseOrientation, parameters, loc,
+                                                     requireValidIndices: true);
             if (mesh == null || mesh.nTriangles == 0)
                 ErrorExit(loc, $"{name}: unable to create shape.");
             Triangle.RecordBatchStats(mesh!.nTriangles);
@@ -432,7 +452,8 @@ public abstract class Shape
         }
         if (name == "bilinearmesh")
         {
-            BilinearPatchMesh? mesh = BilinearPatch.CreateMesh(renderFromObject, reverseOrientation, parameters, loc);
+            BilinearPatchMesh? mesh = BilinearPatch.CreateMesh(renderFromObject, reverseOrientation, parameters, loc,
+                                                               requireValidIndices: true);
             if (mesh == null || mesh.nPatches == 0)
                 ErrorExit(loc, $"{name}: unable to create shape.");
             Light?[]? quadLights = areaLights != null ? CopyLights(areaLights) : null;
@@ -2826,7 +2847,11 @@ public sealed class BilinearPatch : Shape
     }
 
     public static BilinearPatchMesh? CreateMesh(Transform renderFromObject, bool reverseOrientation,
-                                                ParameterDictionary parameters, FileLoc? loc)
+                                                ParameterDictionary parameters, FileLoc? loc) =>
+        CreateMesh(renderFromObject, reverseOrientation, parameters, loc, requireValidIndices: false);
+
+    internal static BilinearPatchMesh? CreateMesh(Transform renderFromObject, bool reverseOrientation,
+                                                ParameterDictionary parameters, FileLoc? loc, bool requireValidIndices)
     {
         List<int> vertexIndices = parameters.GetIntArray("indices");
         List<Point3f> P = parameters.GetPoint3fArray("P");
@@ -2870,15 +2895,8 @@ public sealed class BilinearPatch : Shape
             N = [];
         }
 
-        // (Negative indices are out of bounds too, as with pbrt's size_t
-        // comparison.)
-        for (int i = 0; i < vertexIndices.Count; ++i)
-            if ((uint)vertexIndices[i] >= (uint)P.Count)
-            {
-                Error(loc, $"Bilinear patch mesh has out of-bounds vertex index {vertexIndices[i]} ({P.Count} " +
-                           "\"P\" " + "values were given. Discarding this mesh.");
-                return null;
-            }
+        if (!CheckVertexIndices("bilinearmesh", vertexIndices, P.Count, loc, requireValidIndices))
+            return null;
 
         List<int> faceIndices = parameters.GetIntArray("faceIndices");
         if (faceIndices.Count > 0 && faceIndices.Count != vertexIndices.Count / 4)
@@ -3564,7 +3582,11 @@ public sealed class BilinearPatch : Shape
 public sealed partial class Triangle
 {
     public static TriangleMesh? CreateMesh(Transform renderFromObject, bool reverseOrientation,
-                                           ParameterDictionary parameters, FileLoc? loc)
+                                           ParameterDictionary parameters, FileLoc? loc) =>
+        CreateMesh(renderFromObject, reverseOrientation, parameters, loc, requireValidIndices: false);
+
+    internal static TriangleMesh? CreateMesh(Transform renderFromObject, bool reverseOrientation,
+                                           ParameterDictionary parameters, FileLoc? loc, bool requireValidIndices)
     {
         List<int> vi = parameters.GetIntArray("indices");
         List<Point3f> P = parameters.GetPoint3fArray("P");
@@ -3613,15 +3635,8 @@ public sealed partial class Triangle
             N = [];
         }
 
-        // (pbrt compares the signed index with the unsigned size, so negative
-        // indices are out of bounds too.)
-        for (int i = 0; i < vi.Count; ++i)
-            if ((uint)vi[i] >= (uint)P.Count)
-            {
-                Error(loc, $"trianglemesh has out of-bounds vertex index {vi[i]} ({P.Count} \"P\" " +
-                           "values were given. Discarding this mesh.");
-                return null;
-            }
+        if (!CheckVertexIndices("trianglemesh", vi, P.Count, loc, requireValidIndices))
+            return null;
 
         List<int> faceIndices = parameters.GetIntArray("faceIndices");
         if (faceIndices.Count > 0 && faceIndices.Count != vi.Count / 3)

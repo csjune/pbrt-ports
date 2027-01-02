@@ -7,6 +7,40 @@ namespace Pbrt.Tests;
 [Collection("Options")]
 public class FilmParityTests
 {
+    [Theory]
+    [InlineData("rgb")]
+    [InlineData("gbuffer")]
+    [InlineData("spectral")]
+    public void OnlyFinalOutputFailureIsFatal(string type)
+    {
+        string path = ImageTests.InTestDir($"film-{Guid.NewGuid():N}.exr");
+        var parameters = ParamDictTests.Dict($"""
+            "integer xresolution" 1 "integer yresolution" 1 "string filename" "{path}"
+            """);
+        Film film = Film.Create(type, parameters, 1, new CameraTransform(new AnimatedTransform(new Transform())),
+                                new BoxFilter(new Vector2f(.5f, .5f)), null);
+        ImageMetadata metadata = new();
+        Directory.CreateDirectory(path);
+        try
+        {
+            film.WritePreview(metadata, 1);
+            var error = Assert.Throws<FatalErrorException>(() => film.WriteImage(metadata));
+            Assert.Contains(path, error.Message);
+            Assert.Contains("Failed to write image", error.Message);
+            Assert.True(Directory.Exists(path));
+            Directory.Delete(path);
+            film.WriteImage(metadata);
+            Assert.Equal(new Point2i(1, 1), Image.Read(path).image.Resolution());
+        }
+        finally
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path);
+            else
+                File.Delete(path);
+        }
+    }
+
     [Fact]
     public void DefaultSensorExactResponse()
     {

@@ -2624,7 +2624,7 @@ public sealed class FormattingParserTarget(bool toPly, bool upgrade, TextWriter?
             else
             {
                 Transform identity = new();
-                TriangleMesh? mesh = Triangle.CreateMesh(identity, false, dict, loc);
+                TriangleMesh? mesh = Triangle.CreateMesh(identity, false, dict, loc, requireValidIndices: true);
                 if (mesh == null)
                     ErrorExit(loc, $"{name}: unable to create shape.");
                 string plyPrefix = Environment.GetEnvironmentVariable("PLY_PREFIX") ?? "mesh";

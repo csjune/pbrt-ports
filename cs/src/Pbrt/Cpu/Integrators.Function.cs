@@ -115,7 +115,7 @@ public sealed class FunctionIntegrator(Func<Point2f, double> func, string output
                     }
                     image.SetChannel(new Point2i(x, y), 0, sum / nImageSamples);
                 }
-            image.Write(imageFilename);
+            image.Write(imageFilename, new ImageMetadata(), final: true);
         }
 
         ProgressReporter prog = new(nSamples, "Sampling", Options.quiet);

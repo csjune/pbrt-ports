@@ -29,7 +29,20 @@ public abstract partial class Film
     public abstract Bounds2i PixelBounds();
     public abstract Float Diagonal();
 
-    public abstract void WriteImage(ImageMetadata metadata, Float splatScale = 1);
+    public virtual void WriteImage(ImageMetadata metadata, Float splatScale = 1) =>
+        WriteImage(metadata, splatScale, final: true);
+
+    internal void WritePreview(ImageMetadata metadata, Float splatScale) =>
+        WriteImage(metadata, splatScale, final: false);
+
+    private void WriteImage(ImageMetadata metadata, Float splatScale, bool final)
+    {
+        metadata = metadata.Clone();
+        Image image = GetImage(metadata, splatScale);
+        string filename = GetFilename();
+        LOG_VERBOSE($"Writing image {filename} with bounds {PixelBounds()}");
+        image.Write(filename, metadata, final);
+    }
 
     public abstract RGB ToOutputRGB(SampledSpectrum L, in SampledWavelengths lambda);
 

@@ -625,14 +625,6 @@ public sealed class RGBFilm : FilmBase
         }
     }
 
-    public override void WriteImage(ImageMetadata metadata, Float splatScale = 1)
-    {
-        metadata = metadata.Clone();
-        Image image = GetImage(metadata, splatScale);
-        LOG_VERBOSE($"Writing image {filename} with bounds {pixelBounds}");
-        image.Write(filename, metadata);
-    }
-
     public override Image GetImage(ImageMetadata metadata, Float splatScale = 1)
     {
         // Convert image to RGB and compute final pixel values
@@ -834,14 +826,6 @@ public sealed class GBufferFilm : FilmBase
         rgb = outputRGBFromSensorRGB * rgb;
 
         return rgb;
-    }
-
-    public override void WriteImage(ImageMetadata metadata, Float splatScale = 1)
-    {
-        metadata = metadata.Clone();
-        Image image = GetImage(metadata, splatScale);
-        LOG_VERBOSE($"Writing image {filename} with bounds {pixelBounds}");
-        image.Write(filename, metadata);
     }
 
     public override Image GetImage(ImageMetadata metadata, Float splatScale = 1)
@@ -1162,14 +1146,6 @@ public sealed class SpectralFilm : FilmBase
                 }
             }
         }
-    }
-
-    public override void WriteImage(ImageMetadata metadata, Float splatScale = 1)
-    {
-        metadata = metadata.Clone();
-        Image image = GetImage(metadata, splatScale);
-        LOG_VERBOSE($"Writing image {filename} with bounds {pixelBounds}");
-        image.Write(filename, metadata);
     }
 
     // Returns an image with both RGB and spectral components, following

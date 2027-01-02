@@ -51,6 +51,8 @@ declare void @lml_parallel_cleanup()
 declare void @pbrt_colorspace_init_builtins()
 declare i32 @test_write_scene(ptr, ptr)
 declare i32 @lml_fs_remove(ptr)
+declare i32 @lml_fs_exists(ptr)
+declare i32 @lml_fs_mkdir_p(ptr, i32)
 declare void @pbrt_scene_init(ptr)
 declare i32 @pbrt_parse_scene_file(ptr, ptr)
 declare i32 @pbrt_scene_finalize(ptr)
@@ -196,6 +198,112 @@ done:
   %pass = phi i1 [ false, %entry ], [ false, %run ], [ %valid, %verify ]
   call void @finish_transport(ptr %sc)
   call i32 @lml_fs_remove(ptr @file)
+  %status = zext i1 %pass to i32
+  call void @lml_test_record(ptr %name, i32 %status)
+  ret void
+}
+
+@retry_file = private unnamed_addr constant [33 x i8] c"tests/data/integrator-retry.pbrt\00"
+@retry_default = private unnamed_addr constant [33 x i8] c"build/test_tmp/retry-default.pfm\00"
+@case_path_retry = private unnamed_addr constant [30 x i8] c"integrators/path_output_retry\00"
+@case_volpath_retry = private unnamed_addr constant [33 x i8] c"integrators/volpath_output_retry\00"
+@case_wavefront_retry = private unnamed_addr constant [35 x i8] c"integrators/wavefront_output_retry\00"
+
+; The orthographic rays see the emitter on the left and empty space on the right.
+define internal i1 @retry_pixels(ptr captures(none) %img) nounwind memory(read) {
+entry:
+  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
+  %cp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 2
+  %w = load i32, ptr %img, align 4
+  %h = load i32, ptr %hp, align 4
+  %c = load i32, ptr %cp, align 4
+  %width = icmp eq i32 %w, 2
+  %height = icmp eq i32 %h, 1
+  %rgb = icmp eq i32 %c, 3
+  %size = and i1 %width, %height
+  %shape = and i1 %size, %rgb
+  br i1 %shape, label %loop, label %failed
+loop:
+  %channel = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %sum = phi float [ 0.0, %entry ], [ %total, %advance ]
+  %lit = call float @lml_img_get_channel(ptr %img, i32 0, i32 0, i32 %channel, i32 3)
+  %dark = call float @lml_img_get_channel(ptr %img, i32 1, i32 0, i32 %channel, i32 3)
+  %black = fcmp oeq float %dark, 0.0
+  br i1 %black, label %advance, label %failed
+advance:
+  %total = fadd float %sum, %lit
+  %next = add nuw nsw i32 %channel, 1
+  %more = icmp ult i32 %next, 3
+  br i1 %more, label %loop, label %done
+done:
+  %lit_ok = fcmp ogt float %total, 0.0
+  %finite = call i1 @llvm.is.fpclass.f32(float %total, i32 504)
+  %ok = and i1 %lit_ok, %finite
+  ret i1 %ok
+failed:
+  ret i1 false
+}
+
+define internal void @check_output_retry(ptr %name, ptr %render, i32 %kind, i1 %wavefront) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %img = alloca %struct.PbrtImage, align 8
+  call void @pbrt_scene_init(ptr %sc)
+  call i32 @lml_fs_remove(ptr @retry_default)
+  ; A directory at the PFM path blocks writes even for privileged users.
+  call i32 @lml_fs_remove(ptr @output)
+  %dir = call i32 @lml_fs_mkdir_p(ptr @output, i32 493)
+  %read = call i32 @pbrt_parse_scene_file(ptr @retry_file, ptr %sc)
+  %created = icmp eq i32 %dir, 1
+  %parsed = icmp ne i32 %read, 0
+  %setup = and i1 %created, %parsed
+  br i1 %setup, label %finalize, label %done
+finalize:
+  %kp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %wp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  %wf = zext i1 %wavefront to i32
+  store i32 %kind, ptr %kp, align 4
+  store i32 %wf, ptr %wp, align 4
+  %fin = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %fin, 0
+  br i1 %ready, label %blocked, label %done
+blocked:
+  %first = call i32 %render(ptr %sc, ptr @output)
+  %removed = call i32 @lml_fs_remove(ptr @output)
+  %failed = icmp eq i32 %first, 0
+  %cleared = icmp eq i32 %removed, 1
+  %rejected = and i1 %failed, %cleared
+  %pp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 9
+  %pixels = load ptr, ptr %pp, align 8
+  %allocated = icmp ne ptr %pixels, null
+  %check = and i1 %rejected, %allocated
+  br i1 %check, label %sampled, label %done
+sampled:
+  %weightp = getelementptr double, ptr %pixels, i64 3
+  %weight = load double, ptr %weightp, align 8
+  %ran = fcmp ogt double %weight, 0.0
+  br i1 %ran, label %retry, label %done
+retry:
+  ; Clear the lit pixel so a stale film cannot pass the retry.
+  store <4 x double> zeroinitializer, ptr %pixels, align 8
+  %second = call i32 %render(ptr %sc, ptr @output)
+  %saved = icmp eq i32 %second, 1
+  %fallback = call i32 @lml_fs_exists(ptr @retry_default)
+  %override = icmp eq i32 %fallback, 0
+  %success = and i1 %saved, %override
+  br i1 %success, label %load, label %done
+load:
+  %result = call i32 @pbrt_image_read(ptr @output, ptr %img)
+  %loaded = icmp ne i32 %result, 0
+  br i1 %loaded, label %verify, label %done
+verify:
+  %valid = call i1 @retry_pixels(ptr %img)
+  call void @lml_img_free(ptr %img)
+  br label %done
+done:
+  %pass = phi i1 [ false, %entry ], [ false, %finalize ], [ false, %blocked ], [ false, %sampled ], [ false, %retry ], [ false, %load ], [ %valid, %verify ]
+  call void @finish_transport(ptr %sc)
+  call i32 @lml_fs_remove(ptr @retry_default)
   %status = zext i1 %pass to i32
   call void @lml_test_record(ptr %name, i32 %status)
   ret void
@@ -416,6 +524,9 @@ define dso_local void @test_transport() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
   call void @lml_parallel_init(i32 1)
+  call void @check_output_retry(ptr @case_path_retry, ptr @pbrt_render_path, i32 0, i1 false)
+  call void @check_output_retry(ptr @case_volpath_retry, ptr @pbrt_render_volpath, i32 1, i1 false)
+  call void @check_output_retry(ptr @case_wavefront_retry, ptr @pbrt_render_wavefront, i32 0, i1 true)
   call void @check(ptr @case_bdpt_diffuse, ptr @scene_bdpt_diffuse, i32 7, i1 false, ptr @pbrt_render_bdpt, double 0.6743102264299523, double 0.696284461611261, i1 false)
   call void @check(ptr @case_bdpt_diffusetransmission, ptr @scene_bdpt_diffusetransmission, i32 7, i1 false, ptr @pbrt_render_bdpt, double 0.6743102264299523, double 0.696284461611261, i1 false)
   call void @check(ptr @case_force_diffuse_path, ptr @scene_force_diffuse_path, i32 0, i1 true, ptr @pbrt_render_path, double 0.6901201162901189, double 0.6987237313555347, i1 false)

@@ -3,6 +3,9 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use integrators.path
+use integrators.volpath
+use integrators.wavefront
 use numeric.linalg_shims as lin
 use numeric.spectrum
 use render.bvh
@@ -235,6 +238,68 @@ fn aux_output(gb: bool, parallel: bool) -> bool {
     return valid
 }
 
+// The orthographic rays see the emitter on the left and empty space on the right.
+fn retry_pixels(output: usize) -> bool {
+    let size = mem.stack(8, 8)
+    let data = ffi.lml_fs_read_file_alloc(output, size)
+    if data == 0 { return false }
+    let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let decoded = ffi.lml_img_decode_with_flags(data, mem.load_i64(size), img, 0)
+    ffi.lml_free(data)
+    if decoded == 0 { return false }
+    let header = codec.read_pbrt_image(img)
+    var valid = header.width == 2 && header.height == 1 && header.channels == 3
+    var sum: f32 = 0.0
+    var channel: i32 = 0
+    while valid && channel < 3 {
+        sum = sum + ffi.lml_img_get_channel(img, 0, 0, channel, 3)
+        valid = ffi.lml_img_get_channel(img, 1, 0, channel, 3) == 0.0
+        channel = channel + 1
+    }
+    ffi.lml_img_free(img)
+    return valid && sum > 0.0 && (mem.f32_bits(sum) & 0x7f800000) != 0x7f800000
+}
+
+fn render_to(sc: usize, output: usize) -> i32 {
+    if mem.load_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT) != 0 {
+        return wavefront.render_wavefront(sc, output)
+    }
+    if mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 1 {
+        return volpath.render_volpath(sc, output)
+    }
+    return path.render_path(sc, output)
+}
+
+fn output_retry(kind: i32, use_wavefront: bool) -> bool {
+    let output = mem.literal("build/test_tmp/minst-retry.pfm")
+    let fallback = mem.literal("build/test_tmp/retry-default.pfm")
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    ffi.lml_fs_remove(fallback)
+    // A directory at the PFM path blocks writes even for privileged users.
+    ffi.lml_fs_remove(output)
+    var valid = ffi.lml_fs_mkdir_p(output, 493) == 1 &&
+    parser.parse_scene_file(mem.literal("tests/data/integrator-retry.pbrt"), sc) != 0
+    if valid {
+        mem.store_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND, kind)
+        mem.store_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT, use_wavefront as i32)
+        valid = scene.scene_finalize(sc) != 0 && render_to(sc, output) == 0 && ffi.lml_fs_remove(output) == 1
+    }
+    if valid {
+        let pixels = mem.load_usize(sc + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_PIXELS)
+        valid = pixels != 0 && codec.read_f64x4(pixels).w > 0.0
+        if valid {
+            // Clear the lit pixel so a stale film cannot pass the retry.
+            codec.write_f64x4(pixels, rec.zero_f64x4())
+            valid = render_to(sc, output) == 1 && ffi.lml_fs_exists(fallback) == 0 && retry_pixels(output)
+        }
+    }
+    scene.scene_free(sc)
+    ffi.lml_fs_remove(output)
+    ffi.lml_fs_remove(fallback)
+    return valid
+}
+
 // At 555 nm CIE Y is 1. Two zero densities remove half the unit
 // spectrum even when the discarded samples have nonzero radiance.
 fn sensor_xyz() -> bool {
@@ -287,6 +352,11 @@ pub fn run() {
     ffi.lml_test_record(mem.literal("film/aux_spectral"), aux_output(false, false) as i32)
     ffi.lml_test_record(mem.literal("film/aux_gbuffer_parallel"), aux_output(true, true) as i32)
     ffi.lml_test_record(mem.literal("film/aux_spectral_parallel"), aux_output(false, true) as i32)
+    ffi.lml_parallel_init(1)
+    ffi.lml_test_record(mem.literal("integrators/path_output_retry"), output_retry(0, false) as i32)
+    ffi.lml_test_record(mem.literal("integrators/volpath_output_retry"), output_retry(1, false) as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_output_retry"), output_retry(0, true) as i32)
+    ffi.lml_parallel_cleanup()
     ffi.lml_test_record(mem.literal("media/rgb_grid"), rgb_grid() as i32)
     ffi.lml_test_record(mem.literal("core/binary_bvh"), binary_bvh() as i32)
 }

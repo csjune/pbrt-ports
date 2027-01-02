@@ -92,11 +92,14 @@ char *strerror(int errnum) {
     case 11: return (char *)"Resource temporarily unavailable";
     case 12: return (char *)"Out of memory";
     case 13: return (char *)"Permission denied";
+    case 16: return (char *)"Device or resource busy";
     case 17: return (char *)"File exists";
     case 20: return (char *)"Not a directory";
     case 21: return (char *)"Is a directory";
     case 22: return (char *)"Invalid argument";
+    case 24: return (char *)"Too many open files";
     case 28: return (char *)"No space left on device";
+    case 30: return (char *)"Read-only file system";
     case 34: return (char *)"Numerical result out of range";
     default: return (char *)"Unknown error";
     }
@@ -218,7 +221,10 @@ CppFile *fopen(const char *path, const char *mode) {
     for (const char *p = mode; *p; ++p)
         if (*p == '+') mf |= 3;
     i32 fd = sys_open_mode(path, mode);
-    if (fd < 0) return nullptr;
+    if (fd < 0) {
+        *cpp_errno_ptr() = -fd;
+        return nullptr;
+    }
 #endif
     CppFile *f = (CppFile *)sys_alloc_zero(sizeof(CppFile));
     if (!f) { (void)sys_close(fd); return nullptr; }
@@ -240,6 +246,8 @@ int fclose(CppFile *f) {
     i32 rc = 0;
     if (f->flags & 16)
         rc = sys_close(f->fd);
+    if (rc != 0 && ok)
+        *cpp_errno_ptr() = -rc;
     sys_mutex_unlock(&f->lock);
     if (f->buf) sys_free(f->buf);
     if (!(f->flags & 128)) sys_free(f);

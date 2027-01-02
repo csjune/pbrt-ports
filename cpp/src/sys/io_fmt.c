@@ -1,4 +1,6 @@
 // cpp/src/sys/io_fmt.c — Zero-libc file I/O, printf/snprintf, strtoll/strtod, timers, Peak RSS.
+#include <errno.h>
+
 #include "io_fmt.h"
 #include "math.h"
 #include "mem.h"
@@ -10,8 +12,9 @@ bool sys_write_all(i32 fd, const void *buf, usize len) {
     usize left = len;
     while (left > 0) {
         isize w = sys_write(fd, p, left);
-        if (w < 0) {
+        if (w <= 0) {
             if (w == -EINTR) continue;
+            *cpp_errno_ptr() = w == 0 ? EIO : (i32)-w;
             return false;
         }
         p += (usize)w;
@@ -166,11 +169,16 @@ void sys_munmap_file(u8 *ptr, usize size, bool is_mmap) {
 
 bool sys_write_entire_file(const char *path, const void *data, usize size) {
     i32 fd = sys_open_wo_trunc(path);
-    if (fd < 0)
+    if (fd < 0) {
+        *cpp_errno_ptr() = -fd;
         return false;
+    }
     bool ok = sys_write_all(fd, data, size);
-    if (sys_close(fd) != 0)
+    i32 rc = sys_close(fd);
+    if (rc != 0 && ok) {
+        *cpp_errno_ptr() = -rc;
         ok = false;
+    }
     return ok;
 }
 

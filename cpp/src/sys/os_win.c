@@ -1,6 +1,8 @@
 // c/src/sys/os_win.c — Zero-CRT Windows x64/arm64 OS backend (kernel32.dll + optional ws2_32.dll).
 #ifdef _WIN32
 
+#include <errno.h>
+
 #include "io_fmt.h"
 #include "mem.h"
 #include "syscall.h"
@@ -224,7 +226,7 @@ static HANDLE fd_to_handle(i32 fd) {
 
 static i32 fd_alloc(HANDLE h) {
     if (!h || h == INVALID_HANDLE_VALUE)
-        return -1;
+        return -EBADF;
     fd_lock();
     for (i32 i = 3; i < WIN_MAX_FDS; ++i) {
         if (!g_fd_table[i]) {
@@ -235,7 +237,7 @@ static i32 fd_alloc(HANDLE h) {
     }
     fd_unlock();
     (void)CloseHandle(h);
-    return -1;
+    return -EMFILE;
 }
 
 // ============================================================================
@@ -366,18 +368,39 @@ i32 sys_open_ro(const char *path) {
     return fd_alloc(h);
 }
 
+// Return negative errno like the POSIX backends. In particular, Win32 error
+// 4 is a descriptor limit, not EINTR. Capture it before cleanup changes it.
+static i32 win_file_error(void) {
+    switch (GetLastError()) {
+    case 2: case 3: return -ENOENT;     // File or path not found
+    case 4: return -EMFILE;
+    case 5: return -EACCES;
+    case 6: return -EBADF;
+    case 8: case 14: return -ENOMEM;
+    case 19: return -EROFS;
+    case 32: case 33: return -EBUSY;    // Sharing or lock violation
+    case 39: case 112: return -ENOSPC;  // Handle or disk full
+    case 80: case 183: return -EEXIST;
+    case 87: case 123: return -EINVAL;  // Invalid parameter or name
+    case 267: return -ENOTDIR;
+    default: return -EIO;
+    }
+}
+
 i32 sys_open_wo_trunc(const char *path) {
+    if (!path) return -EINVAL;
     WCHAR *w = win_utf8_to_utf16(path);
-    if (!w) return -1;
+    if (!w) return -ENOMEM;
     HANDLE h = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_ALL, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    i32 error = h == INVALID_HANDLE_VALUE ? win_file_error() : 0;
     sys_free(w);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (error) return error;
     return fd_alloc(h);
 }
 
 i32 sys_open_mode(const char *path, const char *mode) {
-    if (!path || !mode) return -1;
+    if (!path || !mode) return -EINVAL;
     bool plus = false;
     for (const char *p = mode; *p; ++p)
         if (*p == '+') plus = true;
@@ -392,14 +415,15 @@ i32 sys_open_mode(const char *path, const char *mode) {
         access = plus ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_WRITE;
         disp = 4u; // OPEN_ALWAYS
     } else {
-        return -1;
+        return -EINVAL;
     }
     WCHAR *w = win_utf8_to_utf16(path);
-    if (!w) return -1;
+    if (!w) return -ENOMEM;
     HANDLE h = CreateFileW(w, access, FILE_SHARE_ALL, nullptr,
                            disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+    i32 error = h == INVALID_HANDLE_VALUE ? win_file_error() : 0;
     sys_free(w);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (error) return error;
     if (mode[0] == 'a') {
         i64 np = 0;
         (void)SetFilePointerEx(h, 0, &np, 2u /* FILE_END */);
@@ -458,24 +482,24 @@ isize sys_read(i32 fd, void *buf, usize len) {
 
 isize sys_write(i32 fd, const void *buf, usize len) {
     HANDLE h = fd_to_handle(fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) return -EBADF;
     DWORD chunk = len > 0x10000000u ? 0x10000000u : (DWORD)len;
     DWORD wrote = 0;
     if (!WriteFile(h, buf, chunk, &wrote, nullptr))
-        return -1;
+        return win_file_error();
     return (isize)wrote;
 }
 
 i32 sys_close(i32 fd) {
     if (fd < 3 || fd >= WIN_MAX_FDS)
-        return -1;
+        return -EBADF;
     fd_lock();
     HANDLE h = g_fd_table[fd];
     g_fd_table[fd] = nullptr;
     fd_unlock();
     if (!h)
-        return -1;
-    return CloseHandle(h) ? 0 : -1;
+        return -EBADF;
+    return CloseHandle(h) ? 0 : win_file_error();
 }
 
 i64 sys_fd_size(i32 fd) {

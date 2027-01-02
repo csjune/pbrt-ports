@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -1540,7 +1541,8 @@ TEST(ImageIO, WriteFailureAndRetry) {
 
         // A regular file cannot be the parent directory of the output.
         ASSERT_TRUE(WriteFileContents(path, "keep"));
-        EXPECT_FALSE(image.Write(path + "/child." + ext));
+        std::string child = path + "/child." + ext;
+        EXPECT_FALSE(image.Write(child));
         if (HasExtension(path, "qoi")) {
             // The encoder rejects empty images before opening the output.
             Image empty(PixelFormat::Float, {1, 0}, {"R", "G", "B"});
@@ -1549,7 +1551,18 @@ TEST(ImageIO, WriteFailureAndRetry) {
         EXPECT_EQ("keep", ReadFileContents(path));
         ASSERT_TRUE(RemoveFile(path));
 
+        // Every encoder must preserve the cause of a missing parent directory.
+        errno = 0;
+        bool saved = image.Write(child);
+        int error = errno;
+        EXPECT_FALSE(saved);
+        EXPECT_EQ(ENOENT, error);
+
+        // A failed preview must not poison later previews or the final output.
         ASSERT_TRUE(image.Write(path));
+        ASSERT_TRUE(RemoveFile(path));
+        image.WriteOrExit(path);
+        ASSERT_TRUE(FileExists(path));
         auto read = Image::Read(path);
         ASSERT_EQ(Point2i(1, 1), read.image.Resolution());
         auto desc = read.image.GetChannelDesc({"R", "G", "B"});

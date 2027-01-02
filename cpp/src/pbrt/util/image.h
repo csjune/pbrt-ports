@@ -537,6 +537,7 @@ class Image {
                                         ColorEncoding encoding);
 
     bool Write(std::string name, const ImageMetadata &metadata = {}) const;
+    void WriteOrExit(const std::string &name, const ImageMetadata &metadata = {}) const;
 
     Image ConvertToFormat(PixelFormat format, ColorEncoding encoding = nullptr) const;
 
@@ -598,10 +599,13 @@ class Image {
   private:
     // Image Private Methods
     static std::vector<ResampleWeight> ResampleWeights(int oldRes, int newRes);
-    bool WriteEXR(const std::string &name, const ImageMetadata &metadata) const;
-    bool WritePFM(const std::string &name, const ImageMetadata &metadata) const;
-    bool WritePNG(const std::string &name, const ImageMetadata &metadata) const;
-    bool WriteQOI(const std::string &name, const ImageMetadata &metadata) const;
+    // Return an empty string on success, otherwise the reason for failure.
+    // Let the caller decide whether a failed write is fatal.
+    std::string WriteFile(const std::string &name, const ImageMetadata &metadata) const;
+    std::string WriteEXR(const std::string &name, const ImageMetadata &metadata) const;
+    std::string WritePFM(const std::string &name, const ImageMetadata &metadata) const;
+    std::string WritePNG(const std::string &name, const ImageMetadata &metadata) const;
+    std::string WriteQOI(const std::string &name, const ImageMetadata &metadata) const;
 
     std::unique_ptr<uint8_t[]> QuantizePixelsToU256(int *nOutOfGamut) const;
     void initAlphaChannel() {

@@ -11,6 +11,7 @@
 #include <pbrt/interaction.h>
 #include <pbrt/ray.h>
 #include <pbrt/util/buffercache.h>
+#include <pbrt/util/error.h>
 #include <pbrt/util/mesh.h>
 #include <pbrt/util/pstd.h>
 #include <pbrt/util/sampling.h>
@@ -960,6 +961,10 @@ pstd::optional<TriangleIntersection> IntersectTriangle(const Ray &ray, Float tMa
                                                        Point3f p0, Point3f p1,
                                                        Point3f p2);
 
+// Scene loading and PLY conversion require a mesh. Other callers may
+// handle a null result after a diagnostic.
+using MeshErrorHandler = void (*)(const FileLoc *, const char *);
+
 // Triangle Definition
 class Triangle {
   public:
@@ -1001,7 +1006,8 @@ class Triangle {
     static TriangleMesh *CreateMesh(const Transform *renderFromObject,
                                     bool reverseOrientation,
                                     const ParameterDictionary &parameters,
-                                    const FileLoc *loc, Allocator alloc);
+                                    const FileLoc *loc, Allocator alloc,
+                                    MeshErrorHandler onError = Error);
 
     PBRT_CPU_GPU
     Float SolidAngle(Point3f p) const {
@@ -1566,7 +1572,8 @@ class BilinearPatch {
     static BilinearPatchMesh *CreateMesh(const Transform *renderFromObject,
                                          bool reverseOrientation,
                                          const ParameterDictionary &parameters,
-                                         const FileLoc *loc, Allocator alloc);
+                                         const FileLoc *loc, Allocator alloc,
+                                         MeshErrorHandler onError = Error);
 
     static pstd::vector<Shape> CreatePatches(const BilinearPatchMesh *mesh,
                                              Allocator alloc);

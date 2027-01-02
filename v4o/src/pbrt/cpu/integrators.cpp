@@ -486,7 +486,13 @@ void ImageTileIntegrator::Render() {
             }
             if (waveStart == spp || Options->writePartialImages) {
                 camera.InitMetadata(&metadata);
-                camera.GetFilm().WriteImage(metadata, 1.0f / waveStart);
+                if (waveStart == spp)
+                    film.WriteImage(metadata, 1.0f / waveStart);
+                else {
+                    // A failed preview must not prevent a later final write.
+                    Image preview = film.GetImage(&metadata, 1.0f / waveStart);
+                    preview.Write(film.GetFilename(), metadata);
+                }
             }
         }
     }
@@ -4206,6 +4212,13 @@ void SPPMIntegrator::Render() {
                           (iter + 1 <= 64 && IsPowerOf2(iter + 1)) ||
                           (iter + 1) % 64 == 0;
         if (writeImage || display) {
+            auto writePass = [&](const Image &image, const std::string &filename,
+                                 const ImageMetadata &metadata) {
+                if (iter + 1 == nIterations)
+                    image.WriteOrExit(filename, metadata);
+                else
+                    image.Write(filename, metadata);
+            };
             uint64_t np = (uint64_t)(iter + 1) * (uint64_t)photonsPerIteration;
             Image rgbImage(PixelFormat::Float, Point2i(pixelBounds.Diagonal()),
                            {"R", "G", "B"});
@@ -4227,7 +4240,7 @@ void SPPMIntegrator::Render() {
                 metadata.fullResolution = camera.GetFilm().FullResolution();
                 metadata.colorSpace = colorSpace;
                 camera.InitMetadata(&metadata);
-                rgbImage.Write(camera.GetFilm().GetFilename(), metadata);
+                writePass(rgbImage, camera.GetFilm().GetFilename(), metadata);
             }
             if (display) {
                 std::lock_guard<std::mutex> lock(previewMutex);
@@ -4256,7 +4269,7 @@ void SPPMIntegrator::Render() {
                 ImageMetadata metadata;
                 metadata.pixelBounds = pixelBounds;
                 metadata.fullResolution = camera.GetFilm().FullResolution();
-                rimg.Write("sppm_radius.png", metadata);
+                writePass(rimg, "sppm_radius.png", metadata);
             }
         }
     }
@@ -4458,7 +4471,7 @@ void FunctionIntegrator::Render() {
                 }
                 image.SetChannel({x, y}, 0, sum / nSamples);
             }
-        image.Write(imageFilename);
+        image.WriteOrExit(imageFilename);
     }
 
     ProgressReporter prog(nSamples, "Sampling", Options->quiet);

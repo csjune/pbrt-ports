@@ -1872,6 +1872,17 @@ TEST(Shape, InvalidMeshInputsDoNotProduceFaces) {
             for (int i = 0; i < count - 1; ++i)
                 indices.AddInt(i);
             indices.AddInt(badIndex);
+#if GTEST_HAS_DEATH_TEST && !defined(PBRT_IS_WINDOWS)
+            // Scene loading requires a mesh, even when diagnostics are suppressed.
+            FileLoc loc("invalid.pbrt");
+            loc.line = 7;
+            loc.column = 4;
+            const char *name = patch ? "bilinearmesh" : "trianglemesh";
+            EXPECT_EXIT(Shape::Create(name, &id, &id, false, p.Dict(), {}, &loc, {}),
+                        ::testing::ExitedWithCode(1),
+                        StringPrintf("invalid[.]pbrt:7:4: %s: vertex index %d out of "
+                                     "bounds for %d vertices", name, badIndex, count));
+#endif
             if (patch) {
                 auto mesh = BilinearPatch::CreateMesh(&id, false, p.Dict(), nullptr, {});
                 ASSERT_EQ(nullptr, mesh);

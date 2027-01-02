@@ -1335,6 +1335,20 @@ ImageAndMetadata Image::ReadTexture(const std::string &filename, Allocator alloc
 }
 
 bool Image::Write(std::string name, const ImageMetadata &metadata) const {
+    std::string reason = WriteFile(name, metadata);
+    if (!reason.empty())
+        Error("%s: unable to write image: %s", name, reason);
+    return reason.empty();
+}
+
+void Image::WriteOrExit(const std::string &name, const ImageMetadata &metadata) const {
+    std::string reason = WriteFile(name, metadata);
+    if (!reason.empty())
+        ErrorExit("%s: unable to write image: %s", name, reason);
+}
+
+std::string Image::WriteFile(const std::string &name,
+                             const ImageMetadata &metadata) const {
     if (metadata.pixelBounds)
         CHECK_EQ(metadata.pixelBounds->Area(), size_t(resolution.x) * size_t(resolution.y));
 
@@ -1349,8 +1363,7 @@ bool Image::Write(std::string name, const ImageMetadata &metadata) const {
         // all good; onward
         break;
     case 2:
-        Error("%s: unable to write a 2 channel image in this format.", name);
-        return false;
+        return "this format does not support two-channel images.";
     case 3: {
         ImageChannelDesc desc = outImage.GetChannelDesc({"R", "G", "B"});
         if (!desc)
@@ -1379,10 +1392,7 @@ bool Image::Write(std::string name, const ImageMetadata &metadata) const {
     default: {
         ImageChannelDesc desc = outImage.GetChannelDesc({"R", "G", "B"});
         if (!desc) {
-            Error("%s: multi-channel image does not have R, G, and B. Unable to write to "
-                  "this format.",
-                  name);
-            return false;
+            return "this format requires R, G, and B channels.";
         } else {
             std::string err = StringPrintf("%s: ignoring additional channels for this "
                                            "image format: ",
@@ -1425,10 +1435,13 @@ bool Image::Write(std::string name, const ImageMetadata &metadata) const {
         return outImage.WritePNG(name, outMetadata);
     else if (HasExtension(name, "qoi"))
         return outImage.WriteQOI(name, outMetadata);
-    else {
-        Error("%s: no support for writing images with this extension", name);
-        return false;
-    }
+    return "unsupported image file extension.";
+}
+
+static std::string ImageFileError(const char *operation) {
+    int code = LastError();
+    return code ? StringPrintf("%s: %s", operation, ErrorString(code))
+                : std::string(operation);
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -1593,7 +1606,8 @@ static ImageAndMetadata ReadEXR(const std::string &name, Allocator alloc) {
     return {};
 }
 
-bool Image::WriteEXR(const std::string &name, const ImageMetadata &metadata) const {
+std::string Image::WriteEXR(const std::string &name,
+                            const ImageMetadata &metadata) const {
     if (Is8Bit(format))
         return ConvertToFormat(PixelFormat::Half).WriteEXR(name, metadata);
     CHECK(Is16Bit(format) || Is32Bit(format));
@@ -1674,10 +1688,8 @@ bool Image::WriteEXR(const std::string &name, const ImageMetadata &metadata) con
 #else
         std::ofstream output(name, std::ios::binary);
 #endif
-        if (!output) {
-            Error("%s: error writing EXR: %s", name, ErrorString());
-            return false;
-        }
+        if (!output)
+            return ImageFileError("cannot open EXR file");
         {
             struct CheckedEXRStream final : Imf::StdOFStream {
                 CheckedEXRStream(std::ofstream &out, const char *path)
@@ -1696,18 +1708,15 @@ bool Image::WriteEXR(const std::string &name, const ImageMetadata &metadata) con
             file.setFrameBuffer(fb);
             file.writePixels(resolution.y);
         }
-        bool written = output.good();
+        if (!output.good())
+            return ImageFileError("error finalizing EXR file");
         output.close();
-        if (!written || !output.good()) {
-            Error("%s: error finalizing EXR file.", name);
-            return false;
-        }
+        if (!output.good())
+            return ImageFileError("error closing EXR file");
     } catch (const std::exception &exc) {
-        Error("%s: error writing EXR: %s", name.c_str(), exc.what());
-        return false;
+        return StringPrintf("error writing EXR: %s", exc.what());
     }
-
-    return true;
+    return {};
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -2252,7 +2261,23 @@ std::unique_ptr<uint8_t[]> Image::QuantizePixelsToU256(int *nOutOfGamut) const {
     return u256;
 }
 
-bool Image::WritePNG(const std::string &filename, const ImageMetadata &metadata) const {
+// Report a single failure after closing the file, even when the first
+// error occurs while flushing a small image in fclose().
+static std::string WriteImageBytes(const std::string &filename, const void *data,
+                                   size_t size) {
+    FILE *fp = FOpenWrite(filename);
+    if (!fp)
+        return ImageFileError("cannot open output file");
+    std::string reason;
+    if (fwrite(data, 1, size, fp) != size || ferror(fp))
+        reason = ImageFileError("error writing output file");
+    if (fclose(fp) != 0 && reason.empty())
+        reason = ImageFileError("error closing output file");
+    return reason;
+}
+
+std::string Image::WritePNG(const std::string &filename,
+                            const ImageMetadata &metadata) const {
     unsigned int error = 0;
     int nOutOfGamut = 0;
 
@@ -2290,18 +2315,16 @@ bool Image::WritePNG(const std::string &filename, const ImageMetadata &metadata)
 
     if (error != 0) {
         free(png);
-        Error("%s: %s", filename, lodepng_error_text(error));
-        return false;
+        return StringPrintf("error encoding PNG: %s", lodepng_error_text(error));
     }
 
-    bool success = WriteFileContents(filename, std::string(png, png + pngSize));
+    std::string reason = WriteImageBytes(filename, png, pngSize);
     free(png);
-    if (!success)
-        Error("%s: error writing PNG.", filename);
-    return success;
+    return reason;
 }
 
-bool Image::WriteQOI(const std::string &filename, const ImageMetadata &metadata) const {
+std::string Image::WriteQOI(const std::string &filename,
+                            const ImageMetadata &metadata) const {
     Image image = *this;
     void *qoiPixels = nullptr;
     int qoiSize = 0;
@@ -2312,9 +2335,7 @@ bool Image::WriteQOI(const std::string &filename, const ImageMetadata &metadata)
     desc.channels = NChannels();
     if (Encoding() && !Encoding().Is<LinearColorEncoding>() &&
         !Encoding().Is<sRGBColorEncoding>()) {
-        Error("%s: only linear and sRGB encodings are supported by QOI.",
-              Encoding().ToString());  // filename);
-        return false;
+        return "only linear and sRGB encodings are supported by QOI.";
     }
     desc.colorspace = Encoding().Is<LinearColorEncoding>() ? QOI_LINEAR : QOI_SRGB;
 
@@ -2330,8 +2351,7 @@ bool Image::WriteQOI(const std::string &filename, const ImageMetadata &metadata)
         if (desc)
             image = SelectChannels(desc);
     } else {
-        Error("%s: only 3 and 4 channel images are supported for QOI", filename);
-        return false;
+        return "only 3 and 4 channel images are supported for QOI.";
     }
 
     if (format == PixelFormat::U256)
@@ -2346,17 +2366,11 @@ bool Image::WriteQOI(const std::string &filename, const ImageMetadata &metadata)
         qoiPixels = qoi_encode(rgba8.get(), &desc, &qoiSize);
     }
 
-    if (!qoiPixels) {
-        Error("%s: error encoding QOI file.", filename);
-        return false;
-    }
-    bool success =
-        WriteFileContents(filename, std::string((const char *)qoiPixels, qoiSize));
-    if (!success)
-        Error("%s: error writing QOI file.", filename);
-
+    if (!qoiPixels)
+        return "error encoding QOI file.";
+    std::string reason = WriteImageBytes(filename, qoiPixels, qoiSize);
     free(qoiPixels);
-    return success;
+    return reason;
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -2566,17 +2580,14 @@ static ImageAndMetadata ReadQOI(const std::string &filename, Allocator alloc) {
     return ImageAndMetadata{image, metadata};
 }
 
-bool Image::WritePFM(const std::string &filename, const ImageMetadata &metadata) const {
-    if (NChannels() != 3) {
-        Error("%s: only 3-channel images are supported for PFM.", filename);
-        return false;
-    }
+std::string Image::WritePFM(const std::string &filename,
+                            const ImageMetadata &metadata) const {
+    if (NChannels() != 3)
+        return "only 3-channel images are supported for PFM.";
 
     FILE *fp = FOpenWrite(filename);
-    if (!fp) {
-        Error("%s: unable to open output PFM file.", filename);
-        return false;
-    }
+    if (!fp)
+        return ImageFileError("cannot open PFM file");
 
     std::unique_ptr<float[]> scanline = std::make_unique<float[]>(3 * resolution.x);
     float scale;
@@ -2619,16 +2630,14 @@ bool Image::WritePFM(const std::string &filename, const ImageMetadata &metadata)
 
     if (ferror(fp))
         goto fail;
-    if (fclose(fp) != 0) {
-        Error("%s: error closing PFM file.", filename);
-        return false;
-    }
-    return true;
+    if (fclose(fp) != 0)
+        return ImageFileError("error closing PFM file");
+    return {};
 
 fail:
-    Error("Error writing PFM file \"%s\"", filename);
+    std::string reason = ImageFileError("error writing PFM file");
     fclose(fp);
-    return false;
+    return reason;
 }
 #endif
 

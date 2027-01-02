@@ -436,7 +436,8 @@ std::string Triangle::ToString() const {
 TriangleMesh *Triangle::CreateMesh(const Transform *renderFromObject,
                                    bool reverseOrientation,
                                    const ParameterDictionary &parameters,
-                                   const FileLoc *loc, Allocator alloc) {
+                                   const FileLoc *loc, Allocator alloc,
+                                   MeshErrorHandler onError) {
     std::vector<int> vi = parameters.GetIntArray("indices");
     std::vector<Point3f> P = parameters.GetPoint3fArray("P");
     std::vector<Point2f> uvs = parameters.GetPoint2fArray("uv");
@@ -445,8 +446,7 @@ TriangleMesh *Triangle::CreateMesh(const Transform *renderFromObject,
         if (P.size() == 3)
             vi = {0, 1, 2};
         else {
-            Error(loc, "Vertex indices \"indices\" must be provided with "
-                       "triangle mesh.");
+            onError(loc, "trianglemesh: missing vertex indices.");
             return {};
         }
     } else if ((vi.size() % 3) != 0u) {
@@ -459,7 +459,7 @@ TriangleMesh *Triangle::CreateMesh(const Transform *renderFromObject,
     }
 
     if (P.empty()) {
-        Error(loc, "Vertex positions \"P\" must be provided with triangle mesh.");
+        onError(loc, "trianglemesh: missing vertex positions.");
         return {};
     }
 
@@ -482,12 +482,10 @@ TriangleMesh *Triangle::CreateMesh(const Transform *renderFromObject,
         N = {};
     }
 
-    for (size_t i = 0; i < vi.size(); ++i)
-        if (vi[i] >= P.size()) {
-            Error(loc,
-                  "trianglemesh has out of-bounds vertex index %d (%d \"P\" "
-                  "values were given. Discarding this mesh.",
-                  vi[i], (int)P.size());
+    for (int index : vi)
+        if (index < 0 || size_t(index) >= P.size()) {
+            onError(loc, StringPrintf("trianglemesh: vertex index %d out of bounds "
+                                      "for %d vertices.", index, P.size()).c_str());
             return {};
         }
 
@@ -1046,7 +1044,8 @@ std::string BilinearIntersection::ToString() const {
 BilinearPatchMesh *BilinearPatch::CreateMesh(const Transform *renderFromObject,
                                              bool reverseOrientation,
                                              const ParameterDictionary &parameters,
-                                             const FileLoc *loc, Allocator alloc) {
+                                             const FileLoc *loc, Allocator alloc,
+                                             MeshErrorHandler onError) {
     std::vector<int> vertexIndices = parameters.GetIntArray("indices");
     std::vector<Point3f> P = parameters.GetPoint3fArray("P");
     std::vector<Point2f> uv = parameters.GetPoint2fArray("uv");
@@ -1056,8 +1055,7 @@ BilinearPatchMesh *BilinearPatch::CreateMesh(const Transform *renderFromObject,
             // single patch
             vertexIndices = {0, 1, 2, 3};
         else {
-            Error(loc, "Vertex indices \"indices\" must be provided with "
-                       "bilinear patch mesh shape.");
+            onError(loc, "bilinearmesh: missing vertex indices.");
             return {};
         }
     } else if ((vertexIndices.size() % 4) != 0u) {
@@ -1070,8 +1068,7 @@ BilinearPatchMesh *BilinearPatch::CreateMesh(const Transform *renderFromObject,
     }
 
     if (P.empty()) {
-        Error(loc, "Vertex positions \"P\" must be provided with bilinear "
-                   "patch mesh shape.");
+        onError(loc, "bilinearmesh: missing vertex positions.");
         return {};
     }
 
@@ -1088,13 +1085,10 @@ BilinearPatchMesh *BilinearPatch::CreateMesh(const Transform *renderFromObject,
         N = {};
     }
 
-    for (size_t i = 0; i < vertexIndices.size(); ++i)
-        if (vertexIndices[i] >= P.size()) {
-            Error(loc,
-                  "Bilinear patch mesh has out of-bounds vertex index %d (%d "
-                  "\"P\" "
-                  "values were given. Discarding this mesh.",
-                  vertexIndices[i], (int)P.size());
+    for (int index : vertexIndices)
+        if (index < 0 || size_t(index) >= P.size()) {
+            onError(loc, StringPrintf("bilinearmesh: vertex index %d out of bounds "
+                                      "for %d vertices.", index, P.size()).c_str());
             return {};
         }
 
@@ -1551,7 +1545,7 @@ pstd::vector<Shape> Shape::Create(
         ++nDisks;
     } else if (name == "bilinearmesh") {
         BilinearPatchMesh *mesh = BilinearPatch::CreateMesh(
-            renderFromObject, reverseOrientation, parameters, loc, alloc);
+            renderFromObject, reverseOrientation, parameters, loc, alloc, ErrorExit);
         shapes = BilinearPatch::CreatePatches(mesh, alloc);
     }
     // Create multiple-_Shape_ types
@@ -1560,7 +1554,7 @@ pstd::vector<Shape> Shape::Create(
                                parameters, loc, alloc);
     else if (name == "trianglemesh") {
         TriangleMesh *mesh = Triangle::CreateMesh(renderFromObject, reverseOrientation,
-                                                  parameters, loc, alloc);
+                                                  parameters, loc, alloc, ErrorExit);
         shapes = Triangle::CreateTriangles(mesh, alloc);
     } else if (name == "plymesh") {
         std::string filename = ResolveFilename(parameters.GetOneString("filename", ""));

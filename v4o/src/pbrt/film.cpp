@@ -537,7 +537,7 @@ PBRT_CPU_GPU void RGBFilm::AddSplat(Point2f p, SampledSpectrum L, const SampledW
 void RGBFilm::WriteImage(ImageMetadata metadata, Float splatScale) {
     Image image = GetImage(&metadata, splatScale);
     LOG_VERBOSE("Writing image %s with bounds %s", filename, pixelBounds);
-    image.Write(filename, metadata);
+    image.WriteOrExit(filename, metadata);
 }
 
 Image RGBFilm::GetImage(ImageMetadata *metadata, Float splatScale) {
@@ -695,7 +695,7 @@ PBRT_CPU_GPU void GBufferFilm::AddSplat(Point2f p, SampledSpectrum v,
 void GBufferFilm::WriteImage(ImageMetadata metadata, Float splatScale) {
     Image image = GetImage(&metadata, splatScale);
     LOG_VERBOSE("Writing image %s with bounds %s", filename, pixelBounds);
-    image.Write(filename, metadata);
+    image.WriteOrExit(filename, metadata);
 }
 
 Image GBufferFilm::GetImage(ImageMetadata *metadata, Float splatScale) {
@@ -969,7 +969,7 @@ PBRT_CPU_GPU void SpectralFilm::AddSplat(Point2f p, SampledSpectrum L,
 void SpectralFilm::WriteImage(ImageMetadata metadata, Float splatScale) {
     Image image = GetImage(&metadata, splatScale);
     LOG_VERBOSE("Writing image %s with bounds %s", filename, pixelBounds);
-    image.Write(filename, metadata);
+    image.WriteOrExit(filename, metadata);
 }
 
 Image SpectralFilm::GetImage(ImageMetadata *metadata, Float splatScale) {

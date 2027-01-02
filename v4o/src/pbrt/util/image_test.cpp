@@ -1328,7 +1328,13 @@ TEST(ImageIO, WriteFailureAndRetry) {
 
         // A regular file cannot be the parent directory of the output.
         ASSERT_TRUE(WriteFileContents(path, "keep"));
-        EXPECT_FALSE(image.Write(path + "/child." + ext));
+        std::string child = path + "/child." + ext;
+        EXPECT_FALSE(image.Write(child));
+#if GTEST_HAS_DEATH_TEST && !defined(PBRT_IS_WINDOWS)
+        // The test runner is quiet. A required image still reports the cause.
+        EXPECT_EXIT(image.WriteOrExit(child), ::testing::ExitedWithCode(1),
+                    StringPrintf("child[.]%s: unable to write image: .+", ext));
+#endif
         if (HasExtension(path, "qoi")) {
             // The encoder rejects empty images before opening the output.
             Image empty(PixelFormat::Float, {1, 0}, {"R", "G", "B"});
@@ -1346,7 +1352,11 @@ TEST(ImageIO, WriteFailureAndRetry) {
             ASSERT_TRUE(RemoveFile(path));
         }
 #endif
+        // A failed preview must not poison later previews or the final output.
         ASSERT_TRUE(image.Write(path));
+        ASSERT_TRUE(RemoveFile(path));
+        image.WriteOrExit(path);
+        ASSERT_TRUE(FileExists(path));
         auto read = Image::Read(path);
         ASSERT_EQ(Point2i(1, 1), read.image.Resolution());
         auto desc = read.image.GetChannelDesc({"R", "G", "B"});

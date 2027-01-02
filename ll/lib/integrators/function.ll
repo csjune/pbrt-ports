@@ -82,7 +82,9 @@ declare float @pbrt_rng_uniform_f32(ptr)
 declare float @pbrt_bluenoise_unorm_f32(i32, i32, i32)
 declare float @pbrt_encode_srgb(float)
 declare void @pbrt_image_set_channel(ptr, i32, i32, i32, float)
-declare i32 @pbrt_image_write(ptr, ptr)
+declare ptr @pbrt_image_write_error(ptr, ptr, ptr, ptr, ptr)
+declare void @pbrt_report_image_error(ptr, ptr)
+@fn_image_alloc = private unnamed_addr constant [31 x i8] c"cannot allocate function image\00", align 1
 declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
 declare ptr @lml_alloc(i64)
 declare ptr @lml_alloc_zero(i64)
@@ -739,11 +741,15 @@ row:
   %more_y = icmp ult i32 %ynext, %height
   br i1 %more_y, label %yloop, label %write
 write:
-  %res = call i32 @pbrt_image_write(ptr %path, ptr %img)
+  %res = call ptr @pbrt_image_write_error(ptr %path, ptr %img, ptr null, ptr null, ptr null)
   call void @lml_img_free(ptr %img)
-  %written = icmp ne i32 %res, 0
-  ret i1 %written
+  %written = icmp eq ptr %res, null
+  br i1 %written, label %success, label %fail
+success:
+  ret i1 true
 fail:
+  %reason = phi ptr [ %res, %write ], [ @fn_image_alloc, %init ]
+  call void @pbrt_report_image_error(ptr %path, ptr %reason)
   ret i1 false
 }
 
@@ -818,7 +824,9 @@ image:
   %image_p = getelementptr ptr, ptr %strings, i64 2
   %path = load ptr, ptr %image_p, align 8
   %image_ok = call i1 @preview(ptr %fn, ptr %path, i32 %width, i32 %height)
-  br i1 %image_ok, label %allocate, label %fail
+  br i1 %image_ok, label %allocate, label %image_failed
+image_failed:
+  ret i32 0
 allocate:
   %bytes = shl i64 %count, 3
   %sums = call ptr @lml_alloc_zero(i64 %bytes)

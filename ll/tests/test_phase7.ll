@@ -97,6 +97,7 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
 
 declare void @lml_test_record(ptr, i32)
 declare i32 @lml_fs_remove(ptr)
+declare i32 @lml_fs_mkdir_p(ptr, i32)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 declare float @llvm.fabs.f32(float)
 
@@ -2958,12 +2959,13 @@ entry:
 }
 
 @n_p7_strategies = private unnamed_addr constant [33 x i8] c"phase7/strategy_film_and_density\00"
-declare ptr @pbrt_bdpt_strategy_films(ptr)
-declare void @pbrt_bdpt_finish_strategies(ptr, ptr, float, i1)
+declare i1 @pbrt_bdpt_strategy_films(ptr, ptr)
+declare i1 @pbrt_bdpt_finish_strategies(ptr, ptr, float, i1)
 declare float @pbrt_bdpt_vertex_convert_density(ptr, float, ptr)
 
 define internal void @test_p7_strategies() nounwind {
 entry:
+  %slot = alloca ptr, align 8
   %sc = alloca %struct.PbrtScene, align 32
   %camera = alloca %struct.BDPTVertex, align 32
   %hit = alloca %struct.BDPTVertex, align 32
@@ -3008,11 +3010,33 @@ entry:
   store i32 27, ptr %options, align 4
   store float 4200.0, ptr %wb, align 4
   store i32 2, ptr %depth, align 4
-  %none = call ptr @pbrt_bdpt_strategy_films(ptr %sc)
+  store ptr %film, ptr %slot, align 8
+  %off = call i1 @pbrt_bdpt_strategy_films(ptr %sc, ptr %slot)
+  call void @p7_chk(i1 %off)
+  %none = load ptr, ptr %slot, align 8
   %disabled = icmp eq ptr %none, null
   call void @p7_chk(i1 %disabled)
+  ; Try an empty film before retrying with the original size. A failed
+  ; setup must not publish a partial array or invalidate the original film.
+  store i32 1, ptr %flags, align 4
+  store ptr %film, ptr %slot, align 8
+  %pixels_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
+  %before = load ptr, ptr %pixels_p, align 8
+  store i32 0, ptr %film, align 4
+  %invalid_size = call i1 @pbrt_bdpt_strategy_films(ptr %sc, ptr %slot)
+  %failed_init = xor i1 %invalid_size, true
+  call void @p7_chk(i1 %failed_init)
+  %partial = load ptr, ptr %slot, align 8
+  %empty = icmp eq ptr %partial, null
+  call void @p7_chk(i1 %empty)
+  %after = load ptr, ptr %pixels_p, align 8
+  %preserved = icmp eq ptr %before, %after
+  call void @p7_chk(i1 %preserved)
+  store i32 8, ptr %film, align 4
   store i32 2, ptr %flags, align 4
-  %films = call ptr @pbrt_bdpt_strategy_films(ptr %sc)
+  %ready = call i1 @pbrt_bdpt_strategy_films(ptr %sc, ptr %slot)
+  call void @p7_chk(i1 %ready)
+  %films = load ptr, ptr %slot, align 8
   %enabled = icmp ne ptr %films, null
   call void @p7_chk(i1 %enabled)
   br i1 %enabled, label %verify, label %done
@@ -3055,7 +3079,8 @@ verify:
   call void @p7_chk(i1 %own)
   call void @p7_chk(i1 %a_ok)
   call void @p7_chk(i1 %b_ok)
-  call void @pbrt_bdpt_finish_strategies(ptr %sc, ptr %films, float 1.0, i1 false)
+  %discarded = call i1 @pbrt_bdpt_finish_strategies(ptr %sc, ptr %films, float 1.0, i1 false)
+  call void @p7_chk(i1 %discarded)
   br label %done
 done:
   call void @pbrt_film_free(ptr %film)
@@ -5027,6 +5052,16 @@ save:
   call i32 @lml_fs_remove(ptr @aux_wrong_format)
   %workers = select i1 %parallel, i32 2, i32 1
   call void @lml_parallel_init(i32 %workers)
+  ; Also exercise the streaming EXR writer with an actual open failure.
+  %created = call i32 @lml_fs_mkdir_p(ptr @aux_output, i32 493)
+  %directory = icmp eq i32 %created, 1
+  call void @p7_chk(i1 %directory)
+  %blocked = call i32 @pbrt_scene_write_film(ptr %sc, ptr @aux_output, float 0.5)
+  %failed = icmp eq i32 %blocked, 0
+  call void @p7_chk(i1 %failed)
+  %removed = call i32 @lml_fs_remove(ptr @aux_output)
+  %gone = icmp eq i32 %removed, 1
+  call void @p7_chk(i1 %gone)
   %n = call i32 @pbrt_scene_write_film(ptr %sc, ptr @aux_output, float 0.5)
   call void @lml_parallel_cleanup()
   %saved = icmp ne i32 %n, 0

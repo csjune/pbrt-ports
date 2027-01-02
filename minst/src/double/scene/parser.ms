@@ -4009,6 +4009,46 @@ fn register_instance(ctx: usize, parent: usize, proto: usize, shape: bool) -> bo
     return true
 }
 
+// Check complete faces before adding any geometry, including animated instances.
+// As in v4, a trailing incomplete face is discarded.
+fn validate_mesh_indices(kind: usize, pl: usize, path: usize, lex: usize, length: i64) -> bool {
+    let first = mem.load_u8(kind)
+    let triangle = first == 116 && ffi.lml_str_eq(kind, mem.literal("trianglemesh")) != 0
+    let patch = first == 98 && (ffi.lml_str_eq(kind, mem.literal("bilinearmesh")) != 0 || ffi.lml_str_eq(kind, mem.literal("bilinear")) != 0)
+    if !triangle && !patch { return true }
+    let arity: i32 = if triangle { 3 } else { 4 }
+    let count = mem.stack(4, 4)
+    let values = lexer.pl_get_ints(pl, mem.literal("indices"), count)
+    let end = mem.load_i32(count) / arity * arity
+    if end == 0 || lexer.pl_get_floats(pl, mem.literal("P"), count) == 0 { return true }
+    let nv = mem.load_i32(count) / 3
+    var i: i32 = 0
+    while i < end {
+        let index = mem.load_i32(values + i as usize * 4)
+        if index as u32 >= nv as u32 {
+            let location = mem.stack(8, 8)
+            mem.store_usize(location, 0)
+            keep_directive_location(location, path, lex, length)
+            directive_error(location, kind)
+            ffi.lml_free(mem.load_usize(location))
+            let buf = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
+            ffi.lml_buf_init(buf)
+            let prefix = ffi.lml_buf_push_cstr(buf, mem.literal(": vertex index "))
+            ffi.lml_fmt_i64(buf, index as i64)
+            let middle = ffi.lml_buf_push_cstr(buf, mem.literal(" out of range for "))
+            ffi.lml_fmt_i64(buf, nv as i64)
+            let suffix = ffi.lml_buf_push_cstr(buf, mem.literal(" vertices\n"))
+            let nul = ffi.lml_buf_push_u8(buf, 0)
+            let text = mem.load_usize(buf + layout.LML_BYTE_BUF_DATA)
+            args_log.err_value(if (prefix & middle & suffix & nul) != 0 { text } else { mem.literal(": vertex index out of range\n") })
+            ffi.lml_buf_free(buf)
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
 fn handle_shape(ctx: usize, shape_type: usize, pl: usize, bad_resource: usize) {
     let ctm = mem.stack(layout.TRANSFORM_SIZE, 32)
     let st = cur_state(ctx)
@@ -4526,55 +4566,44 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize, bad_res
                 ffi.lml_free(dstUV)
                 return
             }
-            var ci: i32 = 0
-            var exit_idx_val_loop: i32 = 0
-            loop {
-                if ci >= nt3 {
-                    exit_idx_val_loop = 0
-                    break
-                }
-                let ci64: i64 = ci as i64
-                let iv: i32 = if implicit { ci } else { mem.load_i32(Ii + ci64 as usize * 4) }
-                if !(iv as u32 < n_verts as u32) {
-                    exit_idx_val_loop = 1
-                    break
-                }
-                mem.store_i32(dstI + ci64 as usize * 4, iv)
-                let ci1: i32 = ci + 1
-                ci = ci1
+            // validate_mesh_indices checked the complete faces before allocation.
+            if implicit {
+                mem.store_i32(dstI, 0)
+                mem.store_i32(dstI + 4, 1)
+                mem.store_i32(dstI + 8, 2)
+            } else {
+                mem.copy(dstI, Ii, nt3 as usize * 4)
             }
-            if exit_idx_val_loop == 0 {
-                mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS, n_verts)
-                mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS, n_tris)
-                mem.store_usize(mesh + layout.PBRT_TRI_MESH_POSITIONS, dstP)
-                mem.store_usize(mesh + layout.PBRT_TRI_MESH_NORMALS, dstN)
-                mem.store_usize(mesh + layout.PBRT_TRI_MESH_UV, dstUV)
-                mem.store_usize(mesh + layout.PBRT_TRI_MESH_INDICES, dstI)
-                mem.store_i32(mesh + layout.PBRT_TRI_MESH_MAT_ID, mat_id)
-                mem.store_i32(mesh + layout.PBRT_TRI_MESH_AREA_LIGHT_BASE, -1)
-                let tm_swh: i32 = shapes.mat4_swaps_handedness(ctm_m)
-                let tm_f8: i32 = pack_mesh_flags(ctx, pl, rev ^ tm_swh)
-                mem.store_i32(mesh + layout.PBRT_TRI_MESH_REVERSE_ORIENT, tm_f8)
-                mem.store_i32(mesh + layout.PBRT_TRI_MESH_INSIDE_MED_ID, imed)
-                mem.store_i32(mesh + layout.PBRT_TRI_MESH_OUTSIDE_MED_ID, omed)
-                let mid_tm: i32 = add_mesh_target(ctx, mesh)
-                if mid_tm >= 0 {
-                    if mapped {
-                        mem.copy(dstI + nt3 as usize * 4, ids, extra as usize * 4)
-                        set_face_map_flag(mesh_at(sc, cp_sh, mid_tm), true)
-                    }
-                    maybe_attach_area_light(ctx, mid_tm)
-                    if dstUV == 0 {
-                        return
-                    }
-                    let tm_dtid: i32 = lookup_shape_disp(ctx, pl, disp_el)
-                    if !(tm_dtid >= 0) {
-                        return
-                    }
-                    let tm_el: f64 = mem.load_f64(disp_el)
-                    disp_queue_push(ctx, cp_sh, mid_tm, tm_dtid, tm_el, 0, 0)
+            mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS, n_verts)
+            mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS, n_tris)
+            mem.store_usize(mesh + layout.PBRT_TRI_MESH_POSITIONS, dstP)
+            mem.store_usize(mesh + layout.PBRT_TRI_MESH_NORMALS, dstN)
+            mem.store_usize(mesh + layout.PBRT_TRI_MESH_UV, dstUV)
+            mem.store_usize(mesh + layout.PBRT_TRI_MESH_INDICES, dstI)
+            mem.store_i32(mesh + layout.PBRT_TRI_MESH_MAT_ID, mat_id)
+            mem.store_i32(mesh + layout.PBRT_TRI_MESH_AREA_LIGHT_BASE, -1)
+            let tm_swh: i32 = shapes.mat4_swaps_handedness(ctm_m)
+            let tm_f8: i32 = pack_mesh_flags(ctx, pl, rev ^ tm_swh)
+            mem.store_i32(mesh + layout.PBRT_TRI_MESH_REVERSE_ORIENT, tm_f8)
+            mem.store_i32(mesh + layout.PBRT_TRI_MESH_INSIDE_MED_ID, imed)
+            mem.store_i32(mesh + layout.PBRT_TRI_MESH_OUTSIDE_MED_ID, omed)
+            let mid_tm: i32 = add_mesh_target(ctx, mesh)
+            if mid_tm >= 0 {
+                if mapped {
+                    mem.copy(dstI + nt3 as usize * 4, ids, extra as usize * 4)
+                    set_face_map_flag(mesh_at(sc, cp_sh, mid_tm), true)
+                }
+                maybe_attach_area_light(ctx, mid_tm)
+                if dstUV == 0 {
                     return
                 }
+                let tm_dtid: i32 = lookup_shape_disp(ctx, pl, disp_el)
+                if !(tm_dtid >= 0) {
+                    return
+                }
+                let tm_el: f64 = mem.load_f64(disp_el)
+                disp_queue_push(ctx, cp_sh, mid_tm, tm_dtid, tm_el, 0, 0)
+                return
             }
             ffi.lml_free(dstP)
             ffi.lml_free(dstN)
@@ -6859,10 +6888,14 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 let sh_s: usize = consume_string_arena(lex, arena)
                                 parse_params(ctx, lex, pl, arena)
                                 if sh_s != 0 {
+                                    let length = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - shape_start
+                                    if !validate_mesh_indices(sh_s, pl, path, lex, length) {
+                                        exit_tok_loop = 1
+                                        break
+                                    }
                                     mem.store_usize(bad_resource, 0)
                                     let before = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_PLY)
                                     handle_shape(ctx, sh_s, pl, bad_resource)
-                                    let length = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - shape_start
                                     let failed_name = mem.load_usize(bad_resource)
                                     if failed_name != 0 {
                                         mem.store_usize(shape_location, 0)

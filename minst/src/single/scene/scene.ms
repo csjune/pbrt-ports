@@ -1,4 +1,5 @@
 use abi.calls as ffi
+use common.image_output
 use abi.codec
 use abi.layout
 use abi.records as rec
@@ -247,29 +248,34 @@ fn pack_film_half(img: usize) {
 
 // Resolve --outfile before selecting EXR precision, for every integrator.
 pub fn scene_write_film(sc: usize, override: usize, splat_scale: f32) -> i32 {
-    let saved: i32 = scene_write_image(sc, override, splat_scale, false)
-    return saved
+    return scene_write_image(sc, override, splat_scale, false)
 }
 
 // SPPM reconstructs RGB directly instead of sampling a film. As in v4's
 // SPPMIntegrator::Render, it writes a FLOAT RGB image, not empty aux planes.
 pub fn scene_write_sppm(sc: usize, override: usize) -> i32 {
-    let saved: i32 = scene_write_image(sc, override, 1.0 as f32, true)
-    return saved
+    return scene_write_image(sc, override, 1.0, true)
 }
 
 fn scene_write_image(sc: usize, override: usize, splat_scale: f32, sppm: bool) -> i32 {
+    let path = if override != 0 { override } else { mem.load_usize(sc + layout.PBRT_SCENE_OUTPUT_FILENAME) }
+    let reason = film_write_error(sc, path, splat_scale, sppm)
+    if reason != 0 {
+        image_output.report(path, reason)
+    }
+    return (reason == 0) as i32
+}
+
+fn film_write_error(sc: usize, path: usize, splat_scale: f32, sppm: bool) -> usize {
     let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     let md: usize = mem.stack(layout.LML_EXR_METADATA_SIZE, 8)
-    let default: usize = mem.load_usize(sc + layout.PBRT_SCENE_OUTPUT_FILENAME)
-    let path: usize = if override != 0 { override } else { default }
     if path == 0 {
-        return 0
+        return mem.literal("missing output filename")
     }
     let film: usize = sc + layout.PBRT_SCENE_FILM
     let rc: i32 = film_camera.film_to_image(film, splat_scale, img)
     if rc == 0 {
-        return 0
+        return mem.literal("film conversion failed")
     }
     let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
     let exr = image_io.image_is_exr(path)
@@ -284,9 +290,9 @@ fn scene_write_image(sc: usize, override: usize, splat_scale: f32, sppm: bool) -
         if !((flags & 7) == 0) {
             if !exr {
                 ffi.lml_img_free(img)
-                return 0
+                return mem.literal("G-buffer and spectral films require EXR output")
             }
-            let written: i32 = film_exr.film_write_aux(path, film, img, splat_scale, savefp16, spp, camera, ndc)
+            let written = film_exr.film_write_aux_error(path, film, img, splat_scale, savefp16, spp, camera, ndc)
             ffi.lml_img_free(img)
             return written
         }
@@ -323,7 +329,7 @@ fn scene_write_image(sc: usize, override: usize, splat_scale: f32, sppm: bool) -
         bits = 27
     }
     mem.store_i32(md, bits)
-    let result: i32 = image_io.image_write_transforms(path, img, md, camera, ndc)
+    let result = image_io.image_write_error(path, img, md, camera, ndc)
     ffi.lml_img_free(img)
     return result
 }

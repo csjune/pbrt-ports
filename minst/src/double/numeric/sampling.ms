@@ -26,7 +26,7 @@ fn wavefront_path_hash(x: i32, y: i32, sample_index: i32, depth: i32, seed: i32)
     return ffi.lml_murmur_hash64a(path, 20, 0)
 }
 
-fn hash_point(p: rec.Vec3f) -> i64 {
+pub fn hash_point(p: rec.Vec3f) -> i64 {
     let key = mem.stack(layout.VEC3F_SIZE, 8)
     codec.write_vec3f(key, p)
     return ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0)

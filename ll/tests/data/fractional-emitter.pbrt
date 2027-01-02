@@ -1,0 +1,8 @@
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+WorldBegin
+Texture "mask" "float" "bilerp"
+    "float v00" 0 "float v01" 0 "float v10" 0 "float v11" 0
+AreaLightSource "diffuse" "rgb L" [1 1 1]
+Shape "trianglemesh" "point3 P" [0 0 2  2 0 2  0 2 2] "float alpha" 0.5
+Shape "trianglemesh" "point3 P" [0 0 3  2 0 3  0 2 3] "float alpha" 0
+Shape "trianglemesh" "point3 P" [0 0 4  2 0 4  0 2 4] "texture alpha" "mask"

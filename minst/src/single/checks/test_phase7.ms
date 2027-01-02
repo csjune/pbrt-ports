@@ -1384,9 +1384,21 @@ fn test_p7_strategies() {
     mem.store_i32(film + layout.PBRT_FILM_FLAGS, 27)
     mem.store_f32(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_WHITE_BALANCE, 4200.0)
     mem.store_i32(sc + layout.PBRT_SCENE_MAX_DEPTH, 2)
-    p7_chk(bdpt.strategy_films(sc) == 0)
+    let slot = mem.stack(8, 8)
+    mem.store_usize(slot, film)
+    p7_chk(bdpt.strategy_films(sc, slot) && mem.load_usize(slot) == 0)
+    // Try an empty film before retrying with the original size. A failed
+    // setup must not publish a partial array or invalidate the original film.
+    mem.store_i32(sc + layout.PBRT_SCENE_EXTRA_INT, 1)
+    mem.store_usize(slot, film)
+    let before = mem.load_usize(film + layout.PBRT_FILM_PIXELS)
+    mem.store_i32(film + layout.PBRT_FILM_WIDTH, 0)
+    p7_chk(!bdpt.strategy_films(sc, slot) && mem.load_usize(slot) == 0)
+    p7_chk(mem.load_usize(film + layout.PBRT_FILM_PIXELS) == before)
+    mem.store_i32(film + layout.PBRT_FILM_WIDTH, 8)
     mem.store_i32(sc + layout.PBRT_SCENE_EXTRA_INT, 2)
-    let strategies = bdpt.strategy_films(sc)
+    p7_chk(bdpt.strategy_films(sc, slot))
+    let strategies = mem.load_usize(slot)
     p7_chk(strategies != 0)
     if strategies != 0 {
         let a = strategies + bdpt.strategy_index(1, 2) * layout.PBRT_FILM_SIZE
@@ -1398,7 +1410,7 @@ fn test_p7_strategies() {
         p7_chk(mem.load_f32(a + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_WHITE_BALANCE) == 4200.0)
         p7_chk(mem.load_usize(a + layout.PBRT_FILM_PIXELS) != mem.load_usize(film + layout.PBRT_FILM_PIXELS))
         p7_chk(mem.load_usize(a + layout.PBRT_FILM_SPLATS) == 0 && mem.load_usize(b + layout.PBRT_FILM_SPLATS) != 0)
-        bdpt.finish_strategies(sc, strategies, 1.0, false)
+        p7_chk(bdpt.finish_strategies(sc, strategies, 1.0, false))
     }
     film_camera.film_free(film)
     p7_end()

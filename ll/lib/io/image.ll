@@ -1064,6 +1064,69 @@ entry:
 
 define dso_local i32 @pbrt_image_write_transforms(ptr %path, ptr %img, ptr %metadata, ptr %camera, ptr %ndc) nounwind {
 entry:
+  %reason = call ptr @pbrt_image_write_error(ptr %path, ptr %img, ptr %metadata, ptr %camera, ptr %ndc)
+  %ok = icmp eq ptr %reason, null
+  %status = zext i1 %ok to i32
+  ret i32 %status
+}
+
+@write_invalid = private unnamed_addr constant [22 x i8] c"missing path or image\00", align 1
+@write_format = private unnamed_addr constant [25 x i8] c"unsupported image format\00", align 1
+@write_encode = private unnamed_addr constant [22 x i8] c"image encoding failed\00", align 1
+@write_dir = private unnamed_addr constant [27 x i8] c"output path is a directory\00", align 1
+@write_missing = private unnamed_addr constant [26 x i8] c"no such file or directory\00", align 1
+@write_component = private unnamed_addr constant [36 x i8] c"a path component is not a directory\00", align 1
+@write_permission = private unnamed_addr constant [18 x i8] c"permission denied\00", align 1
+@write_full = private unnamed_addr constant [24 x i8] c"no space left on device\00", align 1
+@write_ro = private unnamed_addr constant [22 x i8] c"read-only file system\00", align 1
+@write_size = private unnamed_addr constant [15 x i8] c"file too large\00", align 1
+@write_io = private unnamed_addr constant [33 x i8] c"file open, write or close failed\00", align 1
+
+declare i32 @lml_fs_is_dir(ptr)
+
+; Preserve the original filesystem status through buffer and descriptor cleanup.
+define hidden ptr @pbrt_file_write_error(ptr %path, i64 %status) nounwind {
+entry:
+  %ok = icmp eq i64 %status, 0
+  br i1 %ok, label %saved, label %classify
+saved:
+  ret ptr null
+classify:
+  ; Windows can report permission denied when a directory blocks the file.
+  %directory = call i32 @lml_fs_is_dir(ptr %path)
+  %is_dir = icmp ne i32 %directory, 0
+  br i1 %is_dir, label %dir, label %code
+code:
+  switch i64 %status, label %other [
+    i64 -21, label %dir
+    i64 -2, label %missing
+    i64 -20, label %component
+    i64 -13, label %permission
+    i64 -28, label %full
+    i64 -30, label %ro
+    i64 -27, label %size
+  ]
+dir:
+  ret ptr @write_dir
+missing:
+  ret ptr @write_missing
+component:
+  ret ptr @write_component
+permission:
+  ret ptr @write_permission
+full:
+  ret ptr @write_full
+ro:
+  ret ptr @write_ro
+size:
+  ret ptr @write_size
+other:
+  ret ptr @write_io
+}
+
+; A null result means success. Otherwise the caller gets a static reason.
+define hidden ptr @pbrt_image_write_error(ptr %path, ptr %img, ptr %metadata, ptr %camera, ptr %ndc) nounwind {
+entry:
   %out_buf = alloca ptr, align 8
   %out_len = alloca i64, align 8
   %p_null = icmp eq ptr %path, null
@@ -1076,7 +1139,7 @@ go:
   store i64 0, ptr %out_len, align 8
   %ext = call ptr @image_extension(ptr %path)
   %valid_ext = icmp ne ptr %ext, null
-  br i1 %valid_ext, label %chk_ext, label %fail
+  br i1 %valid_ext, label %chk_ext, label %unsupported
 chk_ext:
   %is_exr = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_exr)
   %b_exr = icmp ne i32 %is_exr, 0
@@ -1122,7 +1185,7 @@ do_pfm:
 c_hdr:
   %is_hdr = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_hdr)
   %b_hdr = icmp ne i32 %is_hdr, 0
-  br i1 %b_hdr, label %do_hdr, label %fail
+  br i1 %b_hdr, label %do_hdr, label %unsupported
 do_hdr:
   %ok_hdr = call i32 @lml_img_encode(ptr %img, i32 3, ptr %out_buf, ptr %out_len)
   br label %flush
@@ -1130,15 +1193,21 @@ do_hdr:
 flush:
   %enc_ok = phi i32 [ %ok_exr, %plain_exr ], [ %ok_film, %film_exr ], [ %ok_png, %do_png ], [ %ok_qoi, %do_qoi ], [ %ok_pfm, %do_pfm ], [ %ok_hdr, %do_hdr ]
   %eok = icmp ne i32 %enc_ok, 0
-  br i1 %eok, label %write_disk, label %fail
+  br i1 %eok, label %write_disk, label %encode_error
 write_disk:
   %buf = load ptr, ptr %out_buf, align 8
   %len = load i64, ptr %out_len, align 8
-  %wok = call i32 @pbrt_write_entire_file(ptr %path, ptr %buf, i64 %len)
+  %rc = call i32 @lml_fs_write_file_direct_status(ptr %path, ptr %buf, i64 %len)
   call void @lml_free(ptr %buf)
-  ret i32 %wok
+  %status = sext i32 %rc to i64
+  %reason = call ptr @pbrt_file_write_error(ptr %path, i64 %status)
+  ret ptr %reason
+encode_error:
+  ret ptr @write_encode
+unsupported:
+  ret ptr @write_format
 fail:
-  ret i32 0
+  ret ptr @write_invalid
 }
 
 ; ============================================================================

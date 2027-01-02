@@ -1,4 +1,5 @@
 use abi.calls as ffi
+use common.image_output
 use abi.codec
 use abi.layout
 use abi.records as rec
@@ -160,18 +161,23 @@ pub fn image_write_meta(path: usize, img: usize, metadata: usize) -> i32 {
 }
 
 pub fn image_write_transforms(path: usize, img: usize, metadata: usize, camera: usize, ndc: usize) -> i32 {
+    return (image_write_error(path, img, metadata, camera, ndc) == 0) as i32
+}
+
+// Return a static failure reason or zero on success.
+pub fn image_write_error(path: usize, img: usize, metadata: usize, camera: usize, ndc: usize) -> usize {
     let out_buf: usize = mem.stack(8, 8)
     let out_len: usize = mem.stack(8, 8)
     let p_null: bool = path == 0
     if p_null || (img == 0) {
-        return 0
+        return mem.literal("missing path or image")
     }
     ensure_io_hooks()
     mem.store_usize(out_buf, 0)
     mem.store_i64(out_len, 0)
     let ext: usize = image_extension(path)
     if ext == 0 {
-        return 0
+        return mem.literal("unsupported image format")
     }
     let is_exr: i32 = ffi.lml_str_eq_ascii_icase(ext, mem.literal(".exr"))
     var enc_ok: i32 = 0
@@ -201,7 +207,7 @@ pub fn image_write_transforms(path: usize, img: usize, metadata: usize, camera: 
                 } else {
                     let is_hdr: i32 = ffi.lml_str_eq_ascii_icase(ext, mem.literal(".hdr"))
                     if is_hdr == 0 {
-                        return 0
+                        return mem.literal("unsupported image format")
                     }
                     let ok_hdr: i32 = ffi.lml_img_encode(img, 3, out_buf, out_len)
                     enc_ok = ok_hdr
@@ -210,13 +216,13 @@ pub fn image_write_transforms(path: usize, img: usize, metadata: usize, camera: 
         }
     }
     if enc_ok == 0 {
-        return 0
+        return mem.literal("image encoding failed")
     }
     let buf: usize = mem.load_usize(out_buf)
     let len_value: i64 = mem.load_i64(out_len)
-    let wok: i32 = write_entire_file(path, buf, len_value)
+    let status = ffi.lml_fs_write_file_direct_status(path, buf, len_value)
     ffi.lml_free(buf)
-    return wok
+    return image_output.file_error(path, status as i64)
 }
 
 // v4 repeats the integer texels, not the UVs. Reducing UVs before

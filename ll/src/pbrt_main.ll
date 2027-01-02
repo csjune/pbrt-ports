@@ -144,7 +144,6 @@ declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 @s_err_sppm = private unnamed_addr constant [43 x i8] c"pbrt: SPPM does not support spectral film\0A\00", align 1
 @err_empty_bounds = private unnamed_addr constant [21 x i8] c"Empty pixel bounds.\0A\00"
 @s_err_film = private unnamed_addr constant [37 x i8] c"pbrt: failed to initialize film/bvh\0A\00", align 1
-@s_err_write = private unnamed_addr constant [36 x i8] c"pbrt: failed to write output image\0A\00", align 1
 @s_threads_pfx = private unnamed_addr constant [19 x i8] c"  worker threads: \00", align 1
 @s_nl = private unnamed_addr constant [2 x i8] c"\0A\00", align 1
 @s_stat_meshes = private unnamed_addr constant [13 x i8] c"Scene/Meshes\00", align 1
@@ -1252,7 +1251,6 @@ cleanup_render:
   br i1 %ok_w, label %ret_ok, label %err_write
 
 err_write:
-  call void @pbrt_err(ptr @s_err_write)
   ret i32 1
 
 ret_ok:

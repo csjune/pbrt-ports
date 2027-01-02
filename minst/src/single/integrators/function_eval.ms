@@ -1,6 +1,7 @@
 // CPU sampler accuracy experiments. Each pixel is an independent estimate
 // of a function with integral one. All error reductions use binary64.
 use abi.calls as ffi
+use common.image_output
 use abi.layout
 use abi.records as rec
 use formats.image_io
@@ -328,6 +329,7 @@ fn preview(ctx: usize, path: usize, width: i32, height: i32) -> bool {
     let png = length >= 4 && ffi.lml_str_eq_ascii_icase(path + (length - 4) as usize, mem.literal(".png")) != 0
     let format = if png { 0 } else { 2 }
     if ffi.lml_img_init(img, width, height, 1, format, png as i32) == 0 {
+        image_output.report(path, mem.literal("cannot allocate function image"))
         return false
     }
     let data = mem.load_usize(img + layout.PBRT_IMAGE_PIXELS)
@@ -354,9 +356,10 @@ fn preview(ctx: usize, path: usize, width: i32, height: i32) -> bool {
         }
         y = y + 1
     }
-    let written = image_io.image_write(path, img) != 0
+    let reason = image_io.image_write_error(path, img, 0, 0, 0)
     ffi.lml_img_free(img)
-    return written
+    if reason != 0 { image_output.report(path, reason) }
+    return reason == 0
 }
 
 fn write_report(sc: usize, out_override: usize, buf: usize) -> bool {
@@ -410,7 +413,6 @@ pub fn render(sc: usize, out_override: usize) -> i32 {
     if path != 0 {
         if mem.load_u8(path) != 0 {
             if !preview(ctx, path, width, height) {
-                args_log.err_value(mem.literal("pbrt: failed to write function image\n"))
                 return -1
             }
         }

@@ -1,4 +1,5 @@
 use abi.calls as ffi
+use common.image_output
 use abi.codec
 use abi.layout
 use abi.records as rec
@@ -342,7 +343,7 @@ fn append_matrix(dst: usize, name: usize, name_size: i64, matrix: usize) -> usiz
     return append(size + 4, matrix, 64)
 }
 
-pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f32, fp16: bool, spp: i32, camera: usize, ndc: usize) -> i32 {
+pub fn film_write_aux_error(path: usize, film: usize, img: usize, splat_scale: f32, fp16: bool, spp: i32, camera: usize, ndc: usize) -> usize {
     let zlen: usize = mem.stack(8, 8)
     let ctx: usize = mem.stack(layout.EXR_AUX_CTX_SIZE, 8)
     let fw: i32 = mem.load_i32(film)
@@ -379,7 +380,7 @@ pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f32, fp
     let nonzero: bool = capacity != 0
     let fits: bool = nonzero && (capacity as u64 <= 2147483647 as u64)
     if !((aux != 0) && fits) {
-        return 0
+        return mem.literal("invalid auxiliary EXR layout")
     }
     let list_cap: i64 = ch64 * 40
     let count: i64 = ((h64 + 15) as u64 >> 4 as u64) as i64
@@ -388,13 +389,13 @@ pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f32, fp
     let head_cap: i64 = (list_cap + 1024 + 171) + table_bytes
     let data_value: usize = ffi.lml_alloc(head_cap + ((capacity * 3) + 16))
     if data_value == 0 {
-        return 0
+        return mem.literal("cannot allocate EXR buffers")
     }
     let start: usize = append(data_value, data.magic(), 24)
     let after: usize = channel_list(start, gb, channels, format, lo, hi)
-    var result: bool = false
+    var result: usize = 0
     if after == 0 {
-        result = false
+        result = mem.literal("invalid EXR channel list")
     } else {
         let std_value: usize = append(after, data.standard(), 152)
         let dw: usize = append(std_value, data.data_window(), 21)
@@ -426,7 +427,7 @@ pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f32, fp
         mem.fill(offsets, 0, table_bytes as usize)
         let fd: i64 = ffi.lml_fs_open(path, 1, 420)
         if fd < 0 {
-            result = false
+            result = image_output.file_error(path, fd)
         } else {
             let nw: i64 = ffi.lml_fs_write(fd, data_value, first)
             var success: bool = false
@@ -497,6 +498,7 @@ pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f32, fp
                                 let w_tot: i64 = mem.load_i64(p_len + wi as usize * 8)
                                 let w_nr: i64 = ffi.lml_fs_write(fd, p_out + (wi * stride) as usize, w_tot)
                                 if w_nr != w_tot {
+                                    result = image_output.short_write(path, w_nr)
                                     exit_par_write = 0
                                     break
                                 }
@@ -554,6 +556,7 @@ pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f32, fp
                         mem.store_i64(offsets + blk as usize * 8, offset)
                         let nr: i64 = ffi.lml_fs_write(fd, packed, total)
                         if nr != total {
+                            result = image_output.short_write(path, nr)
                             success = false
                             exit_serial_block = 0
                             break
@@ -575,20 +578,23 @@ pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f32, fp
                     let at: i64 = ffi.lml_fs_seek(fd, header_len, 0)
                     if at == header_len {
                         let updated: i64 = ffi.lml_fs_write(fd, offsets, table_bytes)
-                        let patched: bool = updated == table_bytes
-                        success = patched
+                        success = updated == table_bytes
+                        if !success { result = image_output.short_write(path, updated) }
                     } else {
-                        success = false
+                        result = mem.literal("cannot seek to the EXR offset table")
                     }
                 }
             } else {
-                success = false
+                result = image_output.short_write(path, nw)
             }
-            let rc: i32 = ffi.lml_fs_close(fd)
-            let saved: bool = success && (rc == 0)
-            result = saved
+            let rc = ffi.lml_fs_close(fd)
+            if success {
+                result = image_output.file_error(path, rc as i64)
+            } else if result == 0 {
+                result = mem.literal("incomplete EXR data")
+            }
         }
     }
     ffi.lml_free(data_value)
-    return result as i32
+    return result
 }

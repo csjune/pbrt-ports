@@ -6412,6 +6412,83 @@ done:
   ret i1 true
 }
 
+@err_mesh_index = private unnamed_addr constant [16 x i8] c": vertex index \00", align 1
+@err_mesh_range = private unnamed_addr constant [19 x i8] c" out of range for \00", align 1
+@err_mesh_vertices = private unnamed_addr constant [11 x i8] c" vertices\0A\00", align 1
+@err_mesh_bad = private unnamed_addr constant [29 x i8] c": vertex index out of range\0A\00", align 1
+
+; Check complete faces before adding any geometry, including animated instances.
+; As in v4, a trailing incomplete face is discarded.
+define internal i1 @validate_mesh_indices(ptr %kind, ptr %pl, ptr %path, ptr %lex, i64 %length) nounwind {
+entry:
+  %count = alloca i32, align 4
+  %location = alloca ptr, align 8
+  %buf = alloca %struct.LmlByteBuf, align 8
+  %first = load i8, ptr %kind, align 1
+  switch i8 %first, label %valid [ i8 116, label %triangle
+                                  i8 98, label %patch ]
+triangle:
+  %tm = call i32 @lml_str_eq(ptr %kind, ptr @k_trianglemesh)
+  %triangles = icmp ne i32 %tm, 0
+  br i1 %triangles, label %indices, label %valid
+patch:
+  %bm = call i32 @lml_str_eq(ptr %kind, ptr @k_bilinearmesh)
+  %bl = call i32 @lml_str_eq(ptr %kind, ptr @k_bilinear)
+  %either = or i32 %bm, %bl
+  %patches = icmp ne i32 %either, 0
+  br i1 %patches, label %indices, label %valid
+indices:
+  %arity = phi i32 [ 3, %triangle ], [ 4, %patch ]
+  %values = call ptr @pbrt_pl_get_ints(ptr %pl, ptr @k_indices, ptr %count)
+  %n = load i32, ptr %count, align 4
+  %tail = urem i32 %n, %arity
+  %end = sub nuw i32 %n, %tail
+  %complete = icmp ne i32 %end, 0
+  br i1 %complete, label %vertices, label %valid
+vertices:
+  %points = call ptr @pbrt_pl_get_floats(ptr %pl, ptr @k_P, ptr %count)
+  %size = load i32, ptr %count, align 4
+  %nv = udiv i32 %size, 3
+  %has_points = icmp ne ptr %points, null
+  br i1 %has_points, label %check, label %valid
+check:
+  %i = phi i32 [ 0, %vertices ], [ %next, %advance ]
+  %ip = getelementptr i32, ptr %values, i32 %i
+  %index = load i32, ptr %ip, align 4
+  %in_range = icmp ult i32 %index, %nv
+  br i1 %in_range, label %advance, label %error
+advance:
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, %end
+  br i1 %more, label %check, label %valid
+error:
+  store ptr null, ptr %location, align 8
+  %saved = call i1 @keep_directive_location(ptr %location, ptr %path, ptr %lex, i64 %length)
+  %prefix = call i32 @directive_error(ptr %location, ptr %kind)
+  %owned = load ptr, ptr %location, align 8
+  call void @lml_free(ptr %owned)
+  call void @lml_buf_init(ptr %buf)
+  %pushed = call i32 @lml_buf_push_cstr(ptr %buf, ptr @err_mesh_index)
+  %number = sext i32 %index to i64
+  call void @lml_fmt_i64(ptr %buf, i64 %number)
+  %middle = call i32 @lml_buf_push_cstr(ptr %buf, ptr @err_mesh_range)
+  %total = zext i32 %nv to i64
+  call void @lml_fmt_i64(ptr %buf, i64 %total)
+  %suffix = call i32 @lml_buf_push_cstr(ptr %buf, ptr @err_mesh_vertices)
+  %nul = call i32 @lml_buf_push_u8(ptr %buf, i8 0)
+  %a = and i32 %pushed, %middle
+  %b = and i32 %suffix, %nul
+  %both = and i32 %a, %b
+  %ok = icmp ne i32 %both, 0
+  %text = load ptr, ptr %buf, align 8
+  %message = select i1 %ok, ptr %text, ptr @err_mesh_bad
+  call void @pbrt_err(ptr %message)
+  call void @lml_buf_free(ptr %buf)
+  ret i1 false
+valid:
+  ret i1 true
+}
+
 define internal void @handle_shape(ptr %ctx, ptr %shape_type, ptr %pl, ptr %bad_resource) nounwind {
 entry:
   %ctm = alloca %struct.Transform, align 32
@@ -6673,26 +6750,12 @@ copy_idx:
   %ibytes = shl i64 %n_entries, 2
   %dstI = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %ibytes)
   %oom_I = icmp eq ptr %dstI, null
-  br i1 %oom_I, label %tm_fail_pnu, label %idx_val_loop
-
-idx_val_loop:
-  %ci = phi i32 [ 0, %copy_idx ], [ %ci1, %idx_val_store ]
-  %ci_done = icmp sge i32 %ci, %nt3
-  br i1 %ci_done, label %tm_commit, label %idx_val_chk
-idx_val_chk:
-  %ci64 = sext i32 %ci to i64
-  %src_ip = getelementptr i32, ptr %Ii, i64 %ci64
-  %iv = load i32, ptr %src_ip, align 4
-  ; Unsigned < n_verts checks both 0 <= iv and iv < n_verts (n_verts > 0)
-  %iv_ok = icmp ult i32 %iv, %n_verts
-  br i1 %iv_ok, label %idx_val_store, label %tm_fail_all
-idx_val_store:
-  %dst_ip = getelementptr i32, ptr %dstI, i64 %ci64
-  store i32 %iv, ptr %dst_ip, align 4
-  %ci1 = add i32 %ci, 1
-  br label %idx_val_loop
+  br i1 %oom_I, label %tm_fail_pnu, label %tm_commit
 
 tm_commit:
+  ; validate_mesh_indices checked the complete faces before allocation.
+  %index_bytes = shl i64 %nt3_64, 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %dstI, ptr %Ii, i64 %index_bytes, i1 false)
   %mf0 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 0
   %mf1 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
   %mf2 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
@@ -11582,14 +11645,17 @@ do_sh:
   %sh_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %ok_sh = icmp ne ptr %sh_s, null
-  br i1 %ok_sh, label %call_sh, label %reset_arena
+  br i1 %ok_sh, label %validate_sh, label %reset_arena
+validate_sh:
+  %sh_end = load i64, ptr %sh_posp, align 8
+  %sh_length = sub i64 %sh_end, %shape_start
+  %sh_valid = call i1 @validate_mesh_indices(ptr %sh_s, ptr %pl, ptr %path, ptr %lex, i64 %sh_length)
+  br i1 %sh_valid, label %call_sh, label %cleanup_fail
 call_sh:
   store ptr null, ptr %bad_resource, align 8
   %queued_count = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 53
   %before = load i32, ptr %queued_count, align 4
   call void @handle_shape(ptr %ctx, ptr %sh_s, ptr %pl, ptr %bad_resource)
-  %sh_end = load i64, ptr %sh_posp, align 8
-  %sh_length = sub i64 %sh_end, %shape_start
   %failed_name = load ptr, ptr %bad_resource, align 8
   %failed_resource = icmp ne ptr %failed_name, null
   br i1 %failed_resource, label %report_resource, label %check_queued

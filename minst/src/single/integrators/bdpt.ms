@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use common.image_output
 use integrators.diffuse
 use integrators.path as path_integrator
 use formats.image
@@ -2774,20 +2775,44 @@ pub fn strategy_index(s: i32, t: i32) -> usize {
     return (s + depth * (5 + depth) / 2) as usize
 }
 
-pub fn strategy_films(sc: usize) -> usize {
+// Diagnostic depth is capped at five, so every index fits a digit.
+fn strategy_name(name: usize, depth: i32, s: i32, t: i32) {
+    mem.copy(name, mem.literal("bdpt_d00_s00_t00.exr"), 21)
+    mem.store_u8(name + 7, (48 + depth) as u8)
+    mem.store_u8(name + 11, (48 + s) as u8)
+    mem.store_u8(name + 15, (48 + t) as u8)
+}
+
+fn strategy_failed(sc: usize, films: usize, depth: i32, s: i32, t: i32, reason: usize) -> bool {
+    let name = mem.stack(32, 8)
+    strategy_name(name, depth, s, t)
+    image_output.report(name, reason)
+    finish_strategies(sc, films, 1.0, false)
+    return false
+}
+
+// A null output is valid only when visualization is disabled. Publish the
+// array after all requested films have their own accumulation buffers.
+pub fn strategy_films(sc: usize, out: usize) -> bool {
+    mem.store_usize(out, 0)
     let flags = mem.load_i32(sc + layout.PBRT_SCENE_EXTRA_INT)
     let max_depth = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     if (flags & 3) == 0 || max_depth < 0 || max_depth > 5 {
-        return 0
+        return true
     }
     let slots = (1 + max_depth) * (6 + max_depth) / 2
     let films = ffi.lml_alloc_zero(slots as i64 * layout.PBRT_FILM_SIZE as i64)
     if films == 0 {
-        return 0
+        return strategy_failed(sc, films, 0, 0, 2, mem.literal("could not allocate BDPT strategy films"))
     }
     let source = sc + layout.PBRT_SCENE_FILM
     let width = mem.load_i32(source + layout.PBRT_FILM_WIDTH)
     let height = mem.load_i32(source + layout.PBRT_FILM_HEIGHT)
+    // Use the same pixel limit as film_init before scaling to byte counts.
+    let count = width as i64 * height as i64
+    if width <= 0 || height <= 0 || count > 268435456 {
+        return strategy_failed(sc, films, 0, 0, 2, mem.literal("invalid BDPT strategy film size"))
+    }
     let output_flags = mem.load_i32(source + layout.PBRT_FILM_FLAGS) & - 2056
     var depth: i32 = 0
     while depth <= max_depth {
@@ -2796,15 +2821,19 @@ pub fn strategy_films(sc: usize) -> usize {
             let t = depth + 2 - s
             if s != 1 || t != 1 {
                 let film = films + strategy_index(s, t) * layout.PBRT_FILM_SIZE
-                let pixels = ffi.lml_alloc_zero_with_hugepage_hint((width as i64 * height as i64) << 5)
-                if pixels != 0 {
-                    mem.copy(film, source, layout.PBRT_FILM_SIZE)
-                    mem.store_i32(film + layout.PBRT_FILM_FLAGS, output_flags)
-                    mem.store_usize(film + layout.PBRT_FILM_PIXELS, pixels)
-                    mem.store_usize(film + layout.PBRT_FILM_SPLATS, 0)
-                    mem.store_usize(film + layout.PBRT_FILM_AUX, 0)
-                    if t == 1 {
-                        film_camera.film_alloc_splats(film)
+                let pixels = ffi.lml_alloc_zero_with_hugepage_hint(count << 5)
+                if pixels == 0 {
+                    return strategy_failed(sc, films, depth, s, t, mem.literal("could not allocate BDPT strategy pixels"))
+                }
+                mem.copy(film, source, layout.PBRT_FILM_SIZE)
+                mem.store_i32(film + layout.PBRT_FILM_FLAGS, output_flags)
+                mem.store_usize(film + layout.PBRT_FILM_PIXELS, pixels)
+                mem.store_usize(film + layout.PBRT_FILM_SPLATS, 0)
+                mem.store_usize(film + layout.PBRT_FILM_AUX, 0)
+                if t == 1 {
+                    film_camera.film_alloc_splats(film)
+                    if mem.load_usize(film + layout.PBRT_FILM_SPLATS) == 0 {
+                        return strategy_failed(sc, films, depth, s, t, mem.literal("could not allocate BDPT strategy splats"))
                     }
                 }
             }
@@ -2812,16 +2841,17 @@ pub fn strategy_films(sc: usize) -> usize {
         }
         depth = depth + 1
     }
-    return films
+    mem.store_usize(out, films)
+    return true
 }
 
-pub fn finish_strategies(sc: usize, films: usize, scale: f32, write: bool) {
+pub fn finish_strategies(sc: usize, films: usize, scale: f32, write: bool) -> bool {
     if films == 0 {
-        return
+        return true
     }
+    var saved = true
     let temp = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let name = mem.stack(32, 8)
-    mem.copy(name, mem.literal("bdpt_d00_s00_t00.exr"), 21)
     mem.copy(temp, sc, layout.PBRT_SCENE_SIZE)
     let max_depth = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     var depth: i32 = 0
@@ -2831,14 +2861,11 @@ pub fn finish_strategies(sc: usize, films: usize, scale: f32, write: bool) {
             let t = depth + 2 - s
             let film = films + strategy_index(s, t) * layout.PBRT_FILM_SIZE
             if mem.load_usize(film + layout.PBRT_FILM_PIXELS) != 0 {
-                if write {
-                    // Diagnostic depth is capped at five, so every index fits a digit.
-                    mem.store_u8(name + 7, (48 + depth) as u8)
-                    mem.store_u8(name + 11, (48 + s) as u8)
-                    mem.store_u8(name + 15, (48 + t) as u8)
+                if write && saved {
+                    strategy_name(name, depth, s, t)
                     mem.copy(temp + layout.PBRT_SCENE_FILM, film, layout.PBRT_FILM_SIZE)
                     if scene.scene_write_film(temp, name, scale) == 0 {
-                        args_log.warn(mem.literal("Could not write BDPT strategy image."))
+                        saved = false
                     }
                 }
                 film_camera.film_free(film)
@@ -2848,6 +2875,7 @@ pub fn finish_strategies(sc: usize, films: usize, scale: f32, write: bool) {
         depth = depth + 1
     }
     ffi.lml_free(films)
+    return saved
 }
 
 fn finite_spectrum(v: rec.F32x4) -> bool {
@@ -3057,9 +3085,18 @@ pub fn film_scale_splats(film: usize, scale: f32) {
     }
 }
 
-pub fn render_bdpt_film(sc: usize) -> f32 {
+type RenderResult {
+    seconds: f32
+    strategies_saved: bool
+}
+
+fn render_images(sc: usize) -> RenderResult {
     let power_ls: usize = mem.stack(layout.PBRT_LIGHT_SAMPLER_SIZE, 8)
     let ctx: usize = mem.stack(layout.BDPT_RENDER_CTX_SIZE, 8)
+    if !strategy_films(sc, ctx + layout.BDPT_RENDER_CTX_STRATEGIES) {
+        return RenderResult { seconds: 0.0, strategies_saved: false }
+    }
+    let strategies = mem.load_usize(ctx + layout.BDPT_RENDER_CTX_STRATEGIES)
     let film: usize = sc + layout.PBRT_SCENE_FILM
     film_camera.film_alloc_splats(film)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
@@ -3069,8 +3106,6 @@ pub fn render_bdpt_film(sc: usize) -> f32 {
     light_setup.light_sampler_init(power_ls, 1, lights_2, n_lights, meshes)
     let has_iface: i32 = scene_has_interface(sc)
     let splat_scale = bdpt_compute_splat_scale(sc, false)
-    let strategies = strategy_films(sc)
-    mem.store_usize(ctx + layout.BDPT_RENDER_CTX_STRATEGIES, strategies)
     mem.store_usize(ctx + layout.BDPT_RENDER_CTX_SCENE, sc)
     mem.store_usize(ctx + layout.BDPT_RENDER_CTX_POWER_SAMPLER, power_ls)
     mem.store_i32(ctx + layout.BDPT_RENDER_CTX_HAS_INTERFACE, has_iface)
@@ -3092,14 +3127,18 @@ pub fn render_bdpt_film(sc: usize) -> f32 {
     let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
     let scale = 1.0 as f32 / (if spp > 0 { spp } else { 1 }) as f32
     film_scale_splats(film, scale)
-    finish_strategies(sc, strategies, scale, true)
+    let saved = finish_strategies(sc, strategies, scale, true)
     let sec: f32 = ((t1 - t0) as f64 / 1000000000.0) as f32
     image.exr_set_default_render_time_sec(sec)
-    return sec
+    return RenderResult { seconds: sec, strategies_saved: saved }
+}
+
+pub fn render_bdpt_film(sc: usize) -> f32 {
+    return render_images(sc).seconds
 }
 
 pub fn render_bdpt(sc: usize, out_override: usize) -> i32 {
-    render_bdpt_film(sc)
-    let wok: i32 = scene.scene_write_film(sc, out_override, 1.0 as f32)
-    return wok
+    let result = render_images(sc)
+    if !result.strategies_saved { return 0 }
+    return scene.scene_write_film(sc, out_override, 1.0)
 }

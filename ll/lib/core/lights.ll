@@ -180,37 +180,21 @@ declare %struct.Vec3f @pbrt_sample_uniform_triangle_barycentric(%struct.Vec2f) n
 declare float @pbrt_eval_texture_float_full(ptr, i32, float, %struct.Vec3f, i32, %struct.Vec2f, %struct.Vec3f)
 declare ptr @pbrt_rgb_source_space(ptr captures(none)) nounwind memory(argmem: read)
 
-define internal float @light_hash_pt(%struct.Vec3f %p) nounwind memory(none) alwaysinline {
+declare i64 @lml_murmur_hash64a(ptr captures(none), i64, i64) nounwind memory(read)
+
+; v4 HashFloat(intr.p()) hashes all three native coordinates, including
+; signed zeros. Both precisions use the low 32 bits of the same hash.
+define internal float @light_hash_pt(%struct.Vec3f %p) nounwind memory(read) alwaysinline {
 entry:
-  %x0 = extractvalue %struct.Vec3f %p, 0
-  %y0 = extractvalue %struct.Vec3f %p, 1
-  %z0 = extractvalue %struct.Vec3f %p, 2
-  %x = fadd float %x0, 0.0
-  %y = fadd float %y0, 0.0
-  %z = fadd float %z0, 0.0
-  %b0 = bitcast float %x to i32
-  %b1 = bitcast float %y to i32
-  %b2 = bitcast float %z to i32
-  %z0_64 = zext i32 %b0 to i64
-  %z1_64 = zext i32 %b1 to i64
-  %z2_64 = zext i32 %b2 to i64
-  %s1 = shl i64 %z1_64, 32
-  %w0 = or i64 %z0_64, %s1
-  %h0 = add i64 %w0, -7046029254386353131
-  %h0a = lshr i64 %h0, 30
-  %h0b = xor i64 %h0, %h0a
-  %h0c = mul i64 %h0b, -4658895280553007687
-  %h1 = xor i64 %h0c, %z2_64
-  %h1a = lshr i64 %h1, 27
-  %h1b = xor i64 %h1, %h1a
-  %h1c = mul i64 %h1b, -7723592293110705685
-  %h2a = lshr i64 %h1c, 31
-  %h2 = xor i64 %h1c, %h2a
-  %top24 = lshr i64 %h2, 40
-  %u_f = uitofp i64 %top24 to float
-  %u = fmul float %u_f, f0x33800000
+  %key = alloca %struct.Vec3f, align 8
+  store %struct.Vec3f %p, ptr %key, align 8
+  %h = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
+  %low = trunc i64 %h to i32
+  %uf = uitofp i32 %low to float
+  %u = fmul float %uf, f0x2F800000
   ret float %u
 }
+
 declare <4 x float> @pbrt_rgb_unbounded_bake_in_space(ptr, %struct.Vec3f) nounwind memory(read)
 declare <4 x float> @pbrt_rgb_poly4_illum_eval_in_space(ptr, <4 x float>, <4 x float>) nounwind memory(read)
 
@@ -2682,7 +2666,7 @@ sa_alpha:
   %a_ge1 = fcmp oge float %aval_a, 1.0
   br i1 %a_ge1, label %sa_dist, label %sa_alpha_lt1
 sa_alpha_lt1:
-  %a_le0 = fcmp ule float %aval_a, 0.0
+  %a_le0 = fcmp ole float %aval_a, 0.0
   br i1 %a_le0, label %fail, label %sa_alpha_hash
 sa_alpha_hash:
   %hu_a = call float @light_hash_pt(%struct.Vec3f %pl_a)

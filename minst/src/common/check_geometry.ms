@@ -4,7 +4,10 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use checks.scene_files
+use integrators.bdpt
+use numeric.spectrum
 use render.bssrdf
+use render.lights
 use render.order
 use render.shapes
 use scene.parser
@@ -147,7 +150,130 @@ fn parallel_prototypes() -> bool {
     return valid
 }
 
+// Each included mesh starts with a valid face. Reject the entire directive
+// on a bad complete face, but ignore a trailing partial face as v4 does.
+fn check_mesh_indices(source: usize, triangles: bool, expected: bool) -> bool {
+    let path = mem.literal("build/test_tmp/index-parent.pbrt")
+    let child = mem.literal("build/test_tmp/index-child.pbrt")
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let written = scene_files.write_text(path, mem.literal("WorldBegin\nInclude \"index-child.pbrt\"\n")) != 0 && scene_files.write_text(child, source) != 0
+    let parsed = written && parser.parse_scene_file(path, sc) != 0
+    let slot = if triangles { layout.PBRT_SCENE_N_MESHES } else { layout.PBRT_SCENE_N_SHAPES }
+    let count = mem.load_i32(sc + slot)
+    scene.scene_free(sc)
+    ffi.lml_fs_remove(path)
+    ffi.lml_fs_remove(child)
+    return written && parsed == expected && count == expected as i32
+}
+
+fn trianglemesh_indices() -> bool {
+    let tail = check_mesh_indices(mem.literal("# Included geometry\n  Shape \"trianglemesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2]\n    \"integer indices\" [0 1 2 -1]\n"), true, true)
+    let negative = check_mesh_indices(mem.literal("# Included geometry\n  Shape \"trianglemesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2]\n    \"integer indices\" [0 1 2 0 1 -1]\n"), true, false)
+    let past = check_mesh_indices(mem.literal("# Included geometry\n  Shape \"trianglemesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2]\n    \"integer indices\" [0 1 2 0 1 3]\n"), true, false)
+    return tail && negative && past
+}
+
+fn bilinearmesh_indices() -> bool {
+    let tail = check_mesh_indices(mem.literal("# Included geometry\n  Shape \"bilinearmesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2 2 2 2]\n    \"integer indices\" [0 1 2 3 -1]\n"), false, true)
+    let negative = check_mesh_indices(mem.literal("# Included geometry\n  Shape \"bilinearmesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2 2 2 2]\n    \"integer indices\" [0 1 2 3 0 1 2 -1]\n"), false, false)
+    let past = check_mesh_indices(mem.literal("# Included geometry\n  Shape \"bilinearmesh\" \"point3 P\" [0 0 2 2 0 2 0 2 2 2 2 2]\n    \"integer indices\" [0 1 2 3 0 1 2 4]\n"), false, false)
+    return tail && negative && past
+}
+
+// With area two and the receiver one unit along +Z, the position and
+// incident PDFs are both 1/2. Masking does not renormalize either PDF.
+fn emitter_sample(light: usize, meshes: usize, u: rec.Vec2f, point: rec.Vec3f, accept: bool) -> bool {
+    let le = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let pp = mem.stack(layout.VEC2F_SIZE, 8)
+    let pd = mem.stack(layout.VEC2F_SIZE, 8)
+    let n = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    let wi = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
+    let ref = rec.Vec3f { x: point.x, y: point.y, z: point.z + 1.0 }
+    let center = rec.Vec2f { x: 0.5, y: 0.5 }
+    let lams = spectrum.swl_sample_visible(0.25).lambda
+    let li = lights.light_sample_li(light, meshes, ref, rec.zero_vec3f(), u, 0.5, lams, 0)
+    let emitted = bdpt.light_sample_le(light, meshes, u, center, 0.5, lams, le) != 0
+    if (li.valid != 0) != accept || emitted != accept { return false }
+    if accept {
+        let s = codec.read_light_le_sample(le)
+        if !(s.radiance.x > 0.0) || s.point.x != point.x || s.point.y != point.y || s.point.z != point.z ||
+        s.position_pdf != 0.5 || !close(s.direction_pdf as f64, 0.3183098861837907) || li.pdf != 0.5 {
+            return false
+        }
+    }
+    codec.write_vec2f(pp, rec.zero_vec2f())
+    codec.write_vec2f(pd, rec.zero_vec2f())
+    bdpt.light_pdf_le(light, point, n, n, 1, pp, pd, u)
+    if codec.read_vec2f(pp).x != 0.5 || !close(codec.read_vec2f(pd).x as f64, 0.3183098861837907) ||
+    lights.light_pdf_li(light, ref, point, n, wi, 0, u) != 0.5 { return false }
+    // The back hemisphere still has zero density on a one-sided light.
+    bdpt.light_pdf_le(light, point, n, wi, 1, pp, pd, u)
+    return codec.read_vec2f(pp).x == 0.5 && codec.read_vec2f(pd).x == 0.0
+}
+
+// Put the triangle on z = +/-0. Ask for the unrounded position so that
+// interval midpoint arithmetic cannot erase the sign of zero.
+fn signed_zero_mask(sc: rec.PbrtScene, negative: bool) -> bool {
+    let mesh = codec.read_pbrt_tri_mesh(sc.meshes)
+    let index = (mesh.reverse_orient >> 1) - 1
+    if index < 0 || index >= sc.n_textures || mesh.n_verts != 3 { return false }
+    let value = sc.textures + index as usize * layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_VALUE
+    let width = layout.VEC3F_SIZE / 3
+    // v4 HashFloat at (3/8, 5/4, +/-0), before rounding to Float.
+    let low32: u32 = if negative { 0x90d33a62 } else { 0x9071ffca }
+    let low64: u32 = if negative { 0x079498b0 } else { 0x0f67237d }
+    let threshold32 = low32 as f32 * 2.3283064365386963e-10 as f32
+    let threshold64 = low64 as f64 * 2.3283064365386963e-10
+    let p = mem.stack(layout.VEC3F_SIZE, 8)
+    let n = mem.stack(layout.VEC3F_SIZE, 8)
+    for step in 0..2 {
+        for i in 0..3 {
+            let z = mesh.positions + i as usize * layout.VEC3F_SIZE + 2 * width
+            let channel = value + i as usize * width
+            if width == 4 {
+                mem.store_f32(z, if negative { -0.0 } else { 0.0 })
+                mem.store_i32(channel, mem.f32_bits(threshold32) as i32 - step)
+            } else {
+                mem.store_f64(z, if negative { -0.0 } else { 0.0 })
+                mem.store_i64(channel, mem.f64_bits(threshold64) as i64 - step as i64)
+            }
+        }
+        let pdf = lights.sample_area_pdf(sc.lights, sc.meshes, rec.Vec2f { x: 0.375, y: 0.375 }, 0.5, p, n, 0, 0)
+        // Equality is accepted. One ULP below is rejected.
+        if pdf != (if step == 0 { 0.5 } else { 0.0 }) { return false }
+    }
+    return true
+}
+
+fn fractional_emitter() -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    var valid = parser.parse_scene_file(mem.literal("tests/data/fractional-emitter.pbrt"), sc) != 0 && scene.scene_finalize(sc) != 0
+    let s = codec.read_pbrt_scene(sc)
+    valid = valid && s.n_meshes == 3 && s.n_lights == 3
+    if valid {
+        for i in 0..3 {
+            let light = s.lights + i as usize * layout.PBRT_LIGHT_SIZE
+            var point = rec.Vec3f { x: 0.375, y: 1.25, z: 2.0 }
+            if i == 1 { point.z = 3.0 }
+            if i == 2 { point.z = 4.0 }
+            // v4 accepts only the first point at alpha 1/2. Literal zero
+            // emits as a delta light, while a zero bilerp masks both points.
+            valid = valid && lights.light_is_delta(light) == (i == 1) as i32 &&
+            emitter_sample(light, s.meshes, rec.Vec2f { x: 0.375, y: 0.375 }, point, i != 2) &&
+            emitter_sample(light, s.meshes, rec.Vec2f { x: 0.5, y: 0.875 }, rec.Vec3f { x: 1.25, y: 0.25, z: point.z }, i == 1)
+        }
+        valid = valid && signed_zero_mask(s, false) && signed_zero_mask(s, true)
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
 pub fn run() {
+    ffi.lml_test_record(mem.literal("lights/fractional_emitter"), fractional_emitter() as i32)
+    ffi.lml_test_record(mem.literal("parser/trianglemesh_indices"), trianglemesh_indices() as i32)
+    ffi.lml_test_record(mem.literal("parser/bilinearmesh_indices"), bilinearmesh_indices() as i32)
     ffi.lml_test_record(mem.literal("bvh/parallel_prototypes"), parallel_prototypes() as i32)
     ffi.lml_test_record(mem.literal("bvh/parallel_curves"), scene.check_parallel_curves() as i32)
     ffi.lml_test_record(mem.literal("lights/emissive_curve"), emissive_curve() as i32)

@@ -157,7 +157,7 @@ declare i1 @pbrt_film_init_aux(ptr)
 declare i32 @pbrt_film_to_image(ptr, float, ptr)
 declare i1 @pbrt_image_is_exr(ptr)
 %struct.LmlExrMetadata = type { i32, i32, [4 x i32], [4 x i32], [8 x float], float, i32, float }
-declare i32 @pbrt_image_write_transforms(ptr, ptr, ptr, ptr, ptr)
+declare ptr @pbrt_image_write_error(ptr, ptr, ptr, ptr, ptr)
 declare i1 @pbrt_camera_metadata(ptr, ptr, ptr)
 declare float @pbrt_film_render_time() memory(read)
 declare ptr @pbrt_colorspace_srgb() memory(none)
@@ -560,7 +560,7 @@ return:
   ret void
 }
 
-declare i32 @pbrt_film_write_aux(ptr, ptr, ptr, float, i1, i32, ptr, ptr)
+declare ptr @pbrt_film_write_aux_error(ptr, ptr, ptr, float, i1, i32, ptr, ptr)
 
 ; Resolve --outfile before selecting EXR precision, for every integrator.
 define dso_local i32 @pbrt_scene_write_film(ptr %sc, ptr %override, float %splat_scale) nounwind {
@@ -577,18 +577,56 @@ entry:
   ret i32 %saved
 }
 
+@write_prefix = private unnamed_addr constant [37 x i8] c"pbrt: failed to write output image \22\00", align 1
+@write_separator = private unnamed_addr constant [4 x i8] c"\22: \00", align 1
+@write_newline = private unnamed_addr constant [2 x i8] c"\0A\00", align 1
+@film_missing = private unnamed_addr constant [24 x i8] c"missing output filename\00", align 1
+@film_convert = private unnamed_addr constant [23 x i8] c"film conversion failed\00", align 1
+@film_exr_only = private unnamed_addr constant [47 x i8] c"G-buffer and spectral films require EXR output\00", align 1
+
+declare void @pbrt_err(ptr)
+
+define hidden void @pbrt_report_image_error(ptr %path, ptr %reason) nounwind {
+entry:
+  call void @pbrt_err(ptr @write_prefix)
+  %known = icmp ne ptr %path, null
+  br i1 %known, label %name, label %error
+name:
+  call void @pbrt_err(ptr %path)
+  br label %error
+error:
+  call void @pbrt_err(ptr @write_separator)
+  call void @pbrt_err(ptr %reason)
+  call void @pbrt_err(ptr @write_newline)
+  ret void
+}
+
 define internal i32 @scene_write_image(ptr %sc, ptr %override, float %splat_scale, i1 %sppm) nounwind {
+entry:
+  %filename = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 7
+  %default = load ptr, ptr %filename, align 8
+  %has_override = icmp ne ptr %override, null
+  %path = select i1 %has_override, ptr %override, ptr %default
+  %reason = call ptr @film_write_error(ptr %sc, ptr %path, float %splat_scale, i1 %sppm)
+  %ok = icmp eq ptr %reason, null
+  br i1 %ok, label %success, label %error
+error:
+  call void @pbrt_report_image_error(ptr %path, ptr %reason)
+  ret i32 0
+success:
+  ret i32 1
+}
+
+define internal ptr @film_write_error(ptr %sc, ptr %path, float %splat_scale, i1 %sppm) nounwind {
 entry:
   %img = alloca %struct.PbrtImage, align 8
   %md = alloca %struct.LmlExrMetadata, align 8
   %view = alloca [64 x i8], align 16
   %projection = alloca [64 x i8], align 16
-  %filename = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 7
-  %default = load ptr, ptr %filename, align 8
-  %has_override = icmp ne ptr %override, null
-  %path = select i1 %has_override, ptr %override, ptr %default
   %missing = icmp eq ptr %path, null
-  br i1 %missing, label %fail, label %convert
+  br i1 %missing, label %no_path, label %convert
+no_path:
+  ret ptr @film_missing
 convert:
   %film = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %rc = call i32 @pbrt_film_to_image(ptr %film, float %splat_scale, ptr %img)
@@ -620,11 +658,11 @@ aux_format:
   br i1 %exr, label %aux_write, label %invalid
 invalid:
   call void @lml_img_free(ptr %img)
-  br label %fail
+  ret ptr @film_exr_only
 aux_write:
-  %written = call i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %savefp16, i32 %spp, ptr %camera, ptr %ndc)
+  %written = call ptr @pbrt_film_write_aux_error(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %savefp16, i32 %spp, ptr %camera, ptr %ndc)
   call void @lml_img_free(ptr %img)
-  ret i32 %written
+  ret ptr %written
 rgb_format:
   %half_exr = and i1 %savefp16, %exr
   br i1 %half_exr, label %pack, label %write
@@ -676,11 +714,11 @@ encode:
   ; chromaticities for non-sRGB films.
   %bits = phi i32 [ 27, %write ], [ 27, %to_srgb ], [ 31, %primaries ]
   store i32 %bits, ptr %md, align 4
-  %result = call i32 @pbrt_image_write_transforms(ptr %path, ptr %img, ptr %md, ptr %camera, ptr %ndc)
+  %result = call ptr @pbrt_image_write_error(ptr %path, ptr %img, ptr %md, ptr %camera, ptr %ndc)
   call void @lml_img_free(ptr %img)
-  ret i32 %result
+  ret ptr %result
 fail:
-  ret i32 0
+  ret ptr @film_convert
 }
 
 define dso_local i32 @pbrt_scene_add_mesh(ptr %sc, ptr %mesh) nounwind {

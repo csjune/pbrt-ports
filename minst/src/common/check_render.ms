@@ -215,7 +215,10 @@ fn aux_output(gb: bool, parallel: bool) -> bool {
         scene.scene_write_film(sc, wrong_format, 0.5) == 0
         ffi.lml_fs_remove(wrong_format)
         ffi.lml_parallel_init(if parallel { 2 } else { 1 })
-        valid = valid && scene.scene_write_film(sc, output, 0.5) != 0
+        // Also exercise the streaming EXR writer with an actual open failure.
+        valid = valid && ffi.lml_fs_mkdir_p(output, 493) == 1 &&
+        scene.scene_write_film(sc, output, 0.5) == 0 && ffi.lml_fs_remove(output) == 1 &&
+        scene.scene_write_film(sc, output, 0.5) == 1
         ffi.lml_parallel_cleanup()
     }
     scene.scene_free(sc)

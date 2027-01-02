@@ -4584,7 +4584,11 @@ paths:
 ; Depth is capped at five for strategy images. Each RGB film borrows the
 ; main film's calibration, crop, pixel filter, colour space and save precision.
 @.bdpt_strategy_name = private unnamed_addr constant [21 x i8] c"bdpt_d00_s00_t00.exr\00"
-@.bdpt_strategy_error = private unnamed_addr constant [37 x i8] c"Could not write BDPT strategy image.\00"
+@.bdpt_slots = private unnamed_addr constant [39 x i8] c"could not allocate BDPT strategy films\00"
+@.bdpt_pixels = private unnamed_addr constant [40 x i8] c"could not allocate BDPT strategy pixels\00"
+@.bdpt_splats = private unnamed_addr constant [40 x i8] c"could not allocate BDPT strategy splats\00"
+@.bdpt_size = private unnamed_addr constant [32 x i8] c"invalid BDPT strategy film size\00"
+declare void @pbrt_report_image_error(ptr, ptr)
 declare ptr @lml_alloc_zero(i64)
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
@@ -4602,8 +4606,30 @@ entry:
   ret ptr %film
 }
 
-define dso_local ptr @pbrt_bdpt_strategy_films(ptr %sc) nounwind {
+define internal void @strategy_name(ptr captures(none) %name, i32 %depth, i32 %s, i32 %t) nounwind {
 entry:
+  call void @llvm.memcpy.p0.p0.i64(ptr %name, ptr @.bdpt_strategy_name, i64 21, i1 false)
+  %digit_d = getelementptr i8, ptr %name, i64 7
+  %digit_s = getelementptr i8, ptr %name, i64 11
+  %digit_t = getelementptr i8, ptr %name, i64 15
+  %d8 = trunc i32 %depth to i8
+  %s8 = trunc i32 %s to i8
+  %t8 = trunc i32 %t to i8
+  %cd = add i8 %d8, 48
+  %cs = add i8 %s8, 48
+  %ct = add i8 %t8, 48
+  store i8 %cd, ptr %digit_d, align 1
+  store i8 %cs, ptr %digit_s, align 1
+  store i8 %ct, ptr %digit_t, align 1
+  ret void
+}
+
+; A null output is valid only when visualization is disabled. Publish the
+; array after all requested films have their own accumulation buffers.
+define dso_local i1 @pbrt_bdpt_strategy_films(ptr %sc, ptr captures(none) %out) nounwind {
+entry:
+  %name = alloca [21 x i8], align 8
+  store ptr null, ptr %out, align 8
   %flags_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
   %depth_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
   %flags = load i32, ptr %flags_p, align 4
@@ -4614,14 +4640,14 @@ entry:
   %visualize = and i1 %enabled, %bounded
   br i1 %visualize, label %allocate, label %disabled
 disabled:
-  ret ptr null
+  ret i1 true
 allocate:
   %levels = add i32 %max_depth, 1
   %end = call ptr @strategy_film(ptr null, i32 0, i32 %levels)
   %bytes = ptrtoint ptr %end to i64
   %films = call ptr @lml_alloc_zero(i64 %bytes)
   %allocated = icmp ne ptr %films, null
-  br i1 %allocated, label %init, label %disabled
+  br i1 %allocated, label %init, label %fail
 init:
   %source = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %h_p = getelementptr %struct.PbrtFilm, ptr %source, i64 0, i32 1
@@ -4636,7 +4662,11 @@ init:
   %size = shl i64 %count, 5
   %one = getelementptr %struct.PbrtFilm, ptr null, i64 1
   %film_size = ptrtoint ptr %one to i64
-  br label %level
+  ; Use the same pixel limit as film_init before scaling to byte counts.
+  %positive = icmp ne i64 %count, 0
+  %fits = icmp ule i64 %count, 268435456
+  %valid_size = and i1 %positive, %fits
+  br i1 %valid_size, label %level, label %fail
 level:
   %depth = phi i32 [ 0, %init ], [ %d1, %next_level ]
   %total = add i32 %depth, 2
@@ -4651,7 +4681,7 @@ strategy:
 buffer:
   %pixels = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %size)
   %ok = icmp ne ptr %pixels, null
-  br i1 %ok, label %copy, label %next
+  br i1 %ok, label %copy, label %fail
 copy:
   %film = call ptr @strategy_film(ptr %films, i32 %s, i32 %depth)
   call void @llvm.memcpy.p0.p0.i64(ptr %film, ptr %source, i64 %film_size, i1 false)
@@ -4666,7 +4696,9 @@ copy:
   br i1 %t1p, label %splats, label %next
 splats:
   call void @pbrt_film_alloc_splats(ptr %film)
-  br label %next
+  %splat_buf = load ptr, ptr %dst_splats, align 8
+  %splat_ok = icmp ne ptr %splat_buf, null
+  br i1 %splat_ok, label %next, label %fail
 next:
   %s1 = add i32 %s, 1
   %more = icmp slt i32 %s1, %total
@@ -4676,13 +4708,25 @@ next_level:
   %deeper = icmp slt i32 %d1, %levels
   br i1 %deeper, label %level, label %done
 done:
-  ret ptr %films
+  store ptr %films, ptr %out, align 8
+  ret i1 true
+fail:
+  %d_fail = phi i32 [ 0, %allocate ], [ 0, %init ], [ %depth, %buffer ], [ %depth, %splats ]
+  %s_fail = phi i32 [ 0, %allocate ], [ 0, %init ], [ %s, %buffer ], [ %s, %splats ]
+  %t_fail = phi i32 [ 2, %allocate ], [ 2, %init ], [ %t, %buffer ], [ %t, %splats ]
+  %reason = phi ptr [ @.bdpt_slots, %allocate ], [ @.bdpt_size, %init ], [ @.bdpt_pixels, %buffer ], [ @.bdpt_splats, %splats ]
+  call void @strategy_name(ptr %name, i32 %d_fail, i32 %s_fail, i32 %t_fail)
+  call void @pbrt_report_image_error(ptr %name, ptr %reason)
+  call i1 @pbrt_bdpt_finish_strategies(ptr %sc, ptr %films, float 1.0, i1 false)
+  ret i1 false
 }
 
-define dso_local void @pbrt_bdpt_finish_strategies(ptr %sc, ptr %films, float %scale, i1 %write) nounwind {
+define dso_local i1 @pbrt_bdpt_finish_strategies(ptr %sc, ptr %films, float %scale, i1 %write) nounwind {
 entry:
   %temp = alloca %struct.PbrtScene, align 32
   %name = alloca [21 x i8], align 8
+  %saved = alloca i1, align 1
+  store i1 true, ptr %saved, align 1
   %allocated = icmp ne ptr %films, null
   br i1 %allocated, label %init, label %done
 init:
@@ -4694,10 +4738,6 @@ init:
   %scene_size = ptrtoint ptr %scene_end to i64
   call void @llvm.memcpy.p0.p0.i64(ptr %temp, ptr %sc, i64 %scene_size, i1 false)
   %dst = getelementptr %struct.PbrtScene, ptr %temp, i64 0, i32 1
-  call void @llvm.memcpy.p0.p0.i64(ptr %name, ptr @.bdpt_strategy_name, i64 21, i1 false)
-  %digit_d = getelementptr i8, ptr %name, i64 7
-  %digit_s = getelementptr i8, ptr %name, i64 11
-  %digit_t = getelementptr i8, ptr %name, i64 15
   br label %level
 level:
   %depth = phi i32 [ 0, %init ], [ %d1, %next_level ]
@@ -4711,24 +4751,17 @@ strategy:
   %present = icmp ne ptr %pixels, null
   br i1 %present, label %check, label %next
 check:
-  br i1 %write, label %output, label %release
+  ; Once a write fails, release all remaining films without overwriting files.
+  %valid = load i1, ptr %saved, align 1
+  %attempt = and i1 %write, %valid
+  br i1 %attempt, label %output, label %release
 output:
   %t = sub i32 %total, %s
-  %d8 = trunc i32 %depth to i8
-  %s8 = trunc i32 %s to i8
-  %t8 = trunc i32 %t to i8
-  %cd = add i8 %d8, 48
-  %cs = add i8 %s8, 48
-  %ct = add i8 %t8, 48
-  store i8 %cd, ptr %digit_d, align 1
-  store i8 %cs, ptr %digit_s, align 1
-  store i8 %ct, ptr %digit_t, align 1
+  call void @strategy_name(ptr %name, i32 %depth, i32 %s, i32 %t)
   call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %film, i64 %film_size, i1 false)
   %result = call i32 @pbrt_scene_write_film(ptr %temp, ptr %name, float %scale)
   %ok = icmp ne i32 %result, 0
-  br i1 %ok, label %release, label %warn
-warn:
-  call void @pbrt_warn(ptr @.bdpt_strategy_error)
+  store i1 %ok, ptr %saved, align 1
   br label %release
 release:
   call void @pbrt_film_free(ptr %film)
@@ -4745,7 +4778,8 @@ cleanup:
   call void @lml_free(ptr %films)
   br label %done
 done:
-  ret void
+  %status = load i1, ptr %saved, align 1
+  ret i1 %status
 }
 
 ; Reject NaN and infinite spectra before they reach the film.
@@ -5109,11 +5143,17 @@ done:
   ret void
 }
 
-define dso_local float @pbrt_render_bdpt_film(ptr %sc) nounwind {
+define internal { float, i1 } @render_bdpt_images(ptr %sc) nounwind {
 entry:
   %power_ls = alloca %struct.PbrtLightSampler, align 8
   %ctx = alloca %struct.BDPTRenderCtx, align 8
-
+  %c4 = getelementptr inbounds %struct.BDPTRenderCtx, ptr %ctx, i64 0, i32 4
+  %ready = call i1 @pbrt_bdpt_strategy_films(ptr %sc, ptr %c4)
+  br i1 %ready, label %render, label %failed
+failed:
+  ret { float, i1 } zeroinitializer
+render:
+  %strategies = load ptr, ptr %c4, align 8
   %film = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 1
   call void @pbrt_film_alloc_splats(ptr %film)
 
@@ -5134,15 +5174,12 @@ entry:
   %c1 = getelementptr inbounds %struct.BDPTRenderCtx, ptr %ctx, i64 0, i32 1
   %c2 = getelementptr inbounds %struct.BDPTRenderCtx, ptr %ctx, i64 0, i32 2
   %c3 = getelementptr inbounds %struct.BDPTRenderCtx, ptr %ctx, i64 0, i32 3
-  %c4 = getelementptr inbounds %struct.BDPTRenderCtx, ptr %ctx, i64 0, i32 4
   %c5 = getelementptr inbounds %struct.BDPTRenderCtx, ptr %ctx, i64 0, i32 5
   %c6 = getelementptr inbounds %struct.BDPTRenderCtx, ptr %ctx, i64 0, i32 6
   store ptr %sc, ptr %c0, align 8
   store ptr %power_ls, ptr %c1, align 8
   store i32 %has_iface, ptr %c2, align 4
   store float %splat_sc, ptr %c3, align 4
-  %strategies = call ptr @pbrt_bdpt_strategy_films(ptr %sc)
-  store ptr %strategies, ptr %c4, align 8
   %spp_d_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 3
   %spp_d = load i32, ptr %spp_d_p, align 4
   %ds_sampled = call float @pbrt_camera_diff_scale(i32 %spp_d)
@@ -5174,20 +5211,33 @@ entry:
   %sppf = sitofp i32 %spp_eff to float
   %inv_spp = fdiv float 1.0, %sppf
   call void @pbrt_film_scale_splats(ptr %film, float %inv_spp)
-  call void @pbrt_bdpt_finish_strategies(ptr %sc, ptr %strategies, float %inv_spp, i1 true)
+  %saved = call i1 @pbrt_bdpt_finish_strategies(ptr %sc, ptr %strategies, float %inv_spp, i1 true)
 
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
   call void @pbrt_exr_set_default_render_time_sec(float %sec)
-  ret float %sec
+  %elapsed = insertvalue { float, i1 } poison, float %sec, 0
+  %result = insertvalue { float, i1 } %elapsed, i1 %saved, 1
+  ret { float, i1 } %result
+}
+
+define dso_local float @pbrt_render_bdpt_film(ptr %sc) nounwind {
+entry:
+  %result = call { float, i1 } @render_bdpt_images(ptr %sc)
+  %seconds = extractvalue { float, i1 } %result, 0
+  ret float %seconds
 }
 
 define dso_local i32 @pbrt_render_bdpt(ptr %sc, ptr %out_override) nounwind {
 entry:
-  %sec = call float @pbrt_render_bdpt_film(ptr %sc)
-  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %result = call { float, i1 } @render_bdpt_images(ptr %sc)
+  %saved = extractvalue { float, i1 } %result, 1
+  br i1 %saved, label %write, label %fail
+fail:
+  ret i32 0
+write:
   %wok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %wok
 }

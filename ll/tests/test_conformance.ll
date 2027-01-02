@@ -42,6 +42,8 @@
   i32, float,
   i32, i32, i32, i32, i32, i32
 }
+%struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
+%struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32, %struct.Vec3f, %struct.Vec2f }
 %struct.PbrtLight = type {
   i32, %struct.Transform, %struct.Vec3f, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
@@ -121,6 +123,13 @@ declare void @lml_free(ptr)
 declare float @llvm.fabs.f32(float)
 declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
 declare void @pbrt_light_preprocess(ptr, ptr, %struct.Bounds3f)
+declare float @lml_next_float_down(float) nounwind memory(none)
+declare i32 @pbrt_light_is_delta(ptr) nounwind memory(read)
+declare float @pbrt_sample_area_pdf(ptr, ptr, %struct.Vec2f, float, ptr, ptr, ptr, ptr)
+declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
+declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
+declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
+declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr, %struct.Vec2f)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
 declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
@@ -3508,6 +3517,258 @@ free:
 
 @name_strip_serial = private unnamed_addr constant [28 x i8] c"shape/displace_strip_serial\00"
 @name_strip_parallel = private unnamed_addr constant [30 x i8] c"shape/displace_strip_parallel\00"
+@index_parent = private unnamed_addr constant [39 x i8] c"WorldBegin\0AInclude \22index-child.pbrt\22\0A\00"
+@index_child = private unnamed_addr constant [32 x i8] c"build/test_tmp/index-child.pbrt\00"
+
+; Each included mesh starts with a valid face. Reject the entire directive
+; on a bad complete face, but ignore a trailing partial face as v4 does.
+define internal i1 @check_mesh_indices(ptr %source, i1 %triangles, i1 %expected) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %a = call i32 @test_write_scene(ptr @scene_path, ptr @index_parent)
+  %b = call i32 @test_write_scene(ptr @index_child, ptr %source)
+  %both = and i32 %a, %b
+  %wrote = icmp ne i32 %both, 0
+  br i1 %wrote, label %parse, label %done
+parse:
+  %rc = call i32 @pbrt_parse_scene_file(ptr @scene_path, ptr %sc)
+  %parsed = icmp ne i32 %rc, 0
+  %status = icmp eq i1 %parsed, %expected
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 10
+  %sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 30
+  %cp = select i1 %triangles, ptr %mp, ptr %sp
+  %count = load i32, ptr %cp, align 4
+  %want = zext i1 %expected to i32
+  %complete = icmp eq i32 %count, %want
+  %ok = and i1 %status, %complete
+  br label %done
+done:
+  %pass = phi i1 [ false, %entry ], [ %ok, %parse ]
+  call void @pbrt_scene_free(ptr %sc)
+  call i32 @lml_fs_remove(ptr @scene_path)
+  call i32 @lml_fs_remove(ptr @index_child)
+  ret i1 %pass
+}
+
+@trianglemesh_indices_tail = private unnamed_addr constant [108 x i8] c"# Included geometry\0A  Shape \22trianglemesh\22 \22point3 P\22 [0 0 2 2 0 2 0 2 2]\0A    \22integer indices\22 [0 1 2 -1]\0A\00"
+@trianglemesh_indices_negative = private unnamed_addr constant [112 x i8] c"# Included geometry\0A  Shape \22trianglemesh\22 \22point3 P\22 [0 0 2 2 0 2 0 2 2]\0A    \22integer indices\22 [0 1 2 0 1 -1]\0A\00"
+@trianglemesh_indices_past = private unnamed_addr constant [111 x i8] c"# Included geometry\0A  Shape \22trianglemesh\22 \22point3 P\22 [0 0 2 2 0 2 0 2 2]\0A    \22integer indices\22 [0 1 2 0 1 3]\0A\00"
+@name_trianglemesh_indices = private unnamed_addr constant [28 x i8] c"parser/trianglemesh_indices\00"
+
+define internal i1 @trianglemesh_indices() nounwind {
+entry:
+  %tail = call i1 @check_mesh_indices(ptr @trianglemesh_indices_tail, i1 true, i1 true)
+  %negative = call i1 @check_mesh_indices(ptr @trianglemesh_indices_negative, i1 true, i1 false)
+  %past = call i1 @check_mesh_indices(ptr @trianglemesh_indices_past, i1 true, i1 false)
+  %bad = and i1 %negative, %past
+  %all = and i1 %tail, %bad
+  ret i1 %all
+}
+
+@bilinearmesh_indices_tail = private unnamed_addr constant [116 x i8] c"# Included geometry\0A  Shape \22bilinearmesh\22 \22point3 P\22 [0 0 2 2 0 2 0 2 2 2 2 2]\0A    \22integer indices\22 [0 1 2 3 -1]\0A\00"
+@bilinearmesh_indices_negative = private unnamed_addr constant [122 x i8] c"# Included geometry\0A  Shape \22bilinearmesh\22 \22point3 P\22 [0 0 2 2 0 2 0 2 2 2 2 2]\0A    \22integer indices\22 [0 1 2 3 0 1 2 -1]\0A\00"
+@bilinearmesh_indices_past = private unnamed_addr constant [121 x i8] c"# Included geometry\0A  Shape \22bilinearmesh\22 \22point3 P\22 [0 0 2 2 0 2 0 2 2 2 2 2]\0A    \22integer indices\22 [0 1 2 3 0 1 2 4]\0A\00"
+@name_bilinearmesh_indices = private unnamed_addr constant [28 x i8] c"parser/bilinearmesh_indices\00"
+
+define internal i1 @bilinearmesh_indices() nounwind {
+entry:
+  %tail = call i1 @check_mesh_indices(ptr @bilinearmesh_indices_tail, i1 false, i1 true)
+  %negative = call i1 @check_mesh_indices(ptr @bilinearmesh_indices_negative, i1 false, i1 false)
+  %past = call i1 @check_mesh_indices(ptr @bilinearmesh_indices_past, i1 false, i1 false)
+  %bad = and i1 %negative, %past
+  %all = and i1 %tail, %bad
+  ret i1 %all
+}
+
+@name_fractional_emitter = private unnamed_addr constant [26 x i8] c"lights/fractional_emitter\00"
+@fractional_source = private unnamed_addr constant [35 x i8] c"tests/data/fractional-emitter.pbrt\00"
+
+; With area two and the receiver one unit along +Z, the position and
+; incident PDFs are both 1/2. Masking does not renormalize either PDF.
+define internal i1 @emitter_sample(ptr %light, ptr %meshes, %struct.Vec2f %u, %struct.Vec3f %point, i1 %accept) nounwind {
+entry:
+  %le = alloca %struct.LightLeSample, align 32
+  %pp = alloca float, align 8
+  %pd = alloca float, align 8
+  %n = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %wi = insertvalue %struct.Vec3f zeroinitializer, float -1.0, 2
+  %z = extractvalue %struct.Vec3f %point, 2
+  %eye_z = fadd float %z, 1.0
+  %eye = insertvalue %struct.Vec3f %point, float %eye_z, 2
+  %li = call %struct.LightLiSample @pbrt_light_sample_li(ptr %light, ptr %meshes, %struct.Vec3f %eye, %struct.Vec3f zeroinitializer, %struct.Vec2f %u, float 0.5, <4 x float> splat (float 550.0), i32 0)
+  %emitted = call i32 @pbrt_light_sample_le(ptr %light, ptr %meshes, %struct.Vec2f %u, %struct.Vec2f { float 0.5, float 0.5 }, float 0.5, <4 x float> splat (float 550.0), ptr %le)
+  %incident = extractvalue %struct.LightLiSample %li, 5
+  %want = zext i1 %accept to i32
+  %ok_li = icmp eq i32 %incident, %want
+  %ok_le = icmp eq i32 %emitted, %want
+  %both = and i1 %ok_li, %ok_le
+  br i1 %both, label %sampled, label %fail
+sampled:
+  br i1 %accept, label %check, label %pdf
+check:
+  %L = load float, ptr %le, align 8
+  %bright = fcmp ogt float %L, 0.0
+  %hitp = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 1
+  %hit = load %struct.Vec3f, ptr %hitp, align 8
+  %position = call i1 @near3(%struct.Vec3f %hit, %struct.Vec3f %point)
+  %ppp = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 4
+  %pdp = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 5
+  %sample_pos = load float, ptr %ppp, align 4
+  %sample_dir = load float, ptr %pdp, align 4
+  %sample_li = extractvalue %struct.LightLiSample %li, 2
+  %li_half = fcmp oeq float %sample_li, 0.5
+  %pos_half = fcmp oeq float %sample_pos, 0.5
+  %dir_err = fsub float %sample_dir, f0x3EA2F983
+  %dir_abs = call float @llvm.fabs.f32(float %dir_err)
+  %dir_ok = fcmp olt float %dir_abs, f0x358637BD
+  %a = and i1 %bright, %position
+  %b = and i1 %li_half, %pos_half
+  %c = and i1 %a, %b
+  %d = and i1 %c, %dir_ok
+  br i1 %d, label %pdf, label %fail
+pdf:
+  call void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %point, %struct.Vec3f %n, %struct.Vec3f %n, i32 1, ptr %pp, ptr %pd, %struct.Vec2f %u)
+  %pos = load float, ptr %pp, align 8
+  %dir = load float, ptr %pd, align 8
+  %reverse = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %eye, %struct.Vec3f %point, %struct.Vec3f %n, %struct.Vec3f %wi, i32 0, %struct.Vec2f %u)
+  %half = fcmp oeq float %pos, 0.5
+  %same = fcmp oeq float %reverse, 0.5
+  %delta = fsub float %dir, f0x3EA2F983
+  %abs = call float @llvm.fabs.f32(float %delta)
+  %cosine = fcmp olt float %abs, f0x358637BD
+  ; The back hemisphere still has zero density on a one-sided light.
+  call void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %point, %struct.Vec3f %n, %struct.Vec3f %wi, i32 1, ptr %pp, ptr %pd, %struct.Vec2f %u)
+  %back_p = load float, ptr %pp, align 8
+  %back_d = load float, ptr %pd, align 8
+  %area = fcmp oeq float %back_p, 0.5
+  %zero = fcmp oeq float %back_d, 0.0
+  %back = and i1 %area, %zero
+  %match = and i1 %half, %same
+  %front = and i1 %match, %cosine
+  %pass = and i1 %front, %back
+  ret i1 %pass
+fail:
+  ret i1 false
+}
+
+; Put the triangle on z = +/-0. Ask for the unrounded position so that
+; interval midpoint arithmetic cannot erase the sign of zero.
+define internal i1 @signed_zero_mask(ptr %sc, ptr %light, ptr %meshes, i1 %negative) nounwind {
+entry:
+  %p = alloca %struct.Vec3f, align 8
+  %n = alloca %struct.Vec3f, align 8
+  %nv = load i32, ptr %meshes, align 4
+  %three = icmp eq i32 %nv, 3
+  %fp = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 0, i32 8
+  %flags = load i32, ptr %fp, align 4
+  %tag = lshr i32 %flags, 1
+  %index = sub i32 %tag, 1
+  %cp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %count = load i32, ptr %cp, align 4
+  %valid = icmp ult i32 %index, %count
+  %ok = and i1 %valid, %three
+  br i1 %ok, label %setup, label %fail
+setup:
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %textures = load ptr, ptr %tp, align 8
+  %value = getelementptr %struct.PbrtTexture, ptr %textures, i32 %index, i32 2
+  %vp = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 0, i32 2
+  %vertices = load ptr, ptr %vp, align 8
+  %z = select i1 %negative, float -0.0, float 0.0
+  %z0 = getelementptr %struct.Vec3f, ptr %vertices, i64 0, i32 2
+  %z1 = getelementptr %struct.Vec3f, ptr %vertices, i64 1, i32 2
+  %z2 = getelementptr %struct.Vec3f, ptr %vertices, i64 2, i32 2
+  store float %z, ptr %z0, align 4
+  store float %z, ptr %z1, align 4
+  store float %z, ptr %z2, align 4
+  ; v4 HashFloat at (3/8, 5/4, +/-0), before rounding to Float.
+  %size = ptrtoint ptr getelementptr (float, ptr null, i64 1) to i64
+  %wide = icmp eq i64 %size, 8
+  %low32 = select i1 %negative, i32 2429762146, i32 2423390154
+  %low64 = select i1 %negative, i32 127178928, i32 258417533
+  %low = select i1 %wide, i32 %low64, i32 %low32
+  %raw = uitofp i32 %low to float
+  %threshold = fmul float %raw, f0x2F800000
+  %below = call float @lml_next_float_down(float %threshold)
+  br label %sample
+sample:
+  %equal = phi i1 [ true, %setup ], [ false, %advance ]
+  %a = select i1 %equal, float %threshold, float %below
+  %red = insertvalue %struct.Vec3f poison, float %a, 0
+  %green = insertvalue %struct.Vec3f %red, float %a, 1
+  %rgb = insertvalue %struct.Vec3f %green, float %a, 2
+  store %struct.Vec3f %rgb, ptr %value, align 4
+  %density = call float @pbrt_sample_area_pdf(ptr %light, ptr %meshes, %struct.Vec2f { float 0.375, float 0.375 }, float 0.5, ptr %p, ptr %n, ptr null, ptr null)
+  ; Equality is accepted. One ULP below is rejected.
+  %expected = select i1 %equal, float 0.5, float 0.0
+  %matched = fcmp oeq float %density, %expected
+  br i1 %matched, label %advance, label %fail
+advance:
+  br i1 %equal, label %sample, label %pass
+pass:
+  ret i1 true
+fail:
+  ret i1 false
+}
+
+define internal i1 @fractional_emitter() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %rc = call i32 @pbrt_parse_scene_file(ptr @fractional_source, ptr %sc)
+  %parsed = icmp ne i32 %rc, 0
+  br i1 %parsed, label %build, label %done
+build:
+  %built = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ok = icmp ne i32 %built, 0
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %mc = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 10
+  %lc = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %meshes = load ptr, ptr %mp, align 8
+  %lights = load ptr, ptr %lp, align 8
+  %nm = load i32, ptr %mc, align 4
+  %nl = load i32, ptr %lc, align 4
+  %m = icmp eq i32 %nm, 3
+  %l = icmp eq i32 %nl, 3
+  %both = and i1 %m, %l
+  %ready = and i1 %ok, %both
+  br i1 %ready, label %sample, label %done
+sample:
+  %i = phi i32 [ 0, %build ], [ %next, %advance ]
+  %light = getelementptr %struct.PbrtLight, ptr %lights, i32 %i
+  %height = add i32 %i, 2
+  %z = sitofp i32 %height to float
+  %a = insertvalue %struct.Vec3f { float 0.375, float 1.25, float 0.0 }, float %z, 2
+  %b = insertvalue %struct.Vec3f { float 1.25, float 0.25, float 0.0 }, float %z, 2
+  ; v4 accepts only the first point at alpha 1/2. Literal zero
+  ; emits as a delta light, while a zero bilerp masks both points.
+  %constant = icmp eq i32 %i, 1
+  %first = icmp ne i32 %i, 2
+  %delta = call i32 @pbrt_light_is_delta(ptr %light)
+  %expected = zext i1 %constant to i32
+  %type = icmp eq i32 %delta, %expected
+  %one = call i1 @emitter_sample(ptr %light, ptr %meshes, %struct.Vec2f { float 0.375, float 0.375 }, %struct.Vec3f %a, i1 %first)
+  %two = call i1 @emitter_sample(ptr %light, ptr %meshes, %struct.Vec2f { float 0.5, float 0.875 }, %struct.Vec3f %b, i1 %constant)
+  %samples = and i1 %one, %two
+  %all = and i1 %type, %samples
+  br i1 %all, label %advance, label %done
+advance:
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 3
+  br i1 %more, label %sample, label %signed
+signed:
+  %positive = call i1 @signed_zero_mask(ptr %sc, ptr %lights, ptr %meshes, i1 false)
+  %negative = call i1 @signed_zero_mask(ptr %sc, ptr %lights, ptr %meshes, i1 true)
+  %valid = and i1 %positive, %negative
+  br label %done
+done:
+  %pass = phi i1 [ false, %entry ], [ false, %build ], [ false, %sample ], [ %valid, %signed ]
+  call void @pbrt_scene_free(ptr %sc)
+  ret i1 %pass
+}
+
 @name_deep_bit_trail = private unnamed_addr constant [22 x i8] c"lights/deep_bit_trail\00"
 @name_delta_lights = private unnamed_addr constant [25 x i8] c"integrators/delta_lights\00"
 @name_delta_intervals = private unnamed_addr constant [28 x i8] c"integrators/delta_intervals\00"
@@ -3705,6 +3966,15 @@ entry:
   %coincident_edges = call i1 @ordered_edges(i1 true)
   %coincident_edges.ok = zext i1 %coincident_edges to i32
   call void @lml_test_record(ptr @name_coincident_edges, i32 %coincident_edges.ok)
+  %trianglemesh_indices = call i1 @trianglemesh_indices()
+  %trianglemesh_indices.ok = zext i1 %trianglemesh_indices to i32
+  call void @lml_test_record(ptr @name_trianglemesh_indices, i32 %trianglemesh_indices.ok)
+  %bilinearmesh_indices = call i1 @bilinearmesh_indices()
+  %bilinearmesh_indices.ok = zext i1 %bilinearmesh_indices to i32
+  call void @lml_test_record(ptr @name_bilinearmesh_indices, i32 %bilinearmesh_indices.ok)
+  %fractional_emitter = call i1 @fractional_emitter()
+  %fractional_emitter.ok = zext i1 %fractional_emitter to i32
+  call void @lml_test_record(ptr @name_fractional_emitter, i32 %fractional_emitter.ok)
   %emissive_curve = call i1 @emissive_curve()
   %emissive_curve.ok = zext i1 %emissive_curve to i32
   call void @lml_test_record(ptr @name_emissive_curve, i32 %emissive_curve.ok)

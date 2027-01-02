@@ -546,7 +546,15 @@ done:
   ret void
 }
 
-define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {
+@aux_channels = private unnamed_addr constant [25 x i8] c"invalid EXR channel list\00", align 1
+@aux_layout = private unnamed_addr constant [29 x i8] c"invalid auxiliary EXR layout\00", align 1
+@aux_allocation = private unnamed_addr constant [28 x i8] c"cannot allocate EXR buffers\00", align 1
+@aux_seek = private unnamed_addr constant [36 x i8] c"cannot seek to the EXR offset table\00", align 1
+@aux_short = private unnamed_addr constant [22 x i8] c"incomplete file write\00", align 1
+
+declare ptr @pbrt_file_write_error(ptr, i64)
+
+define hidden ptr @pbrt_film_write_aux_error(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {
 entry:
   %zlen = alloca i64, align 8
   %ctx = alloca %struct.ExrAuxCtx, align 8
@@ -615,7 +623,7 @@ alloc:
   %size = add i64 %head_cap, %space
   %data = call ptr @lml_alloc(i64 %size)
   %oom = icmp eq ptr %data, null
-  br i1 %oom, label %fail, label %header
+  br i1 %oom, label %oom_return, label %header
 header:
   %start = call ptr @append(ptr %data, ptr @magic, i64 24)
   %after = call ptr @channel_list(ptr %start, i1 %gb, i32 %channels, i32 %format, float %lo, float %hi)
@@ -660,7 +668,10 @@ table:
 open:
   %fd = call i64 @lml_fs_open(ptr %path, i32 1, i32 420)
   %error = icmp slt i64 %fd, 0
-  br i1 %error, label %cleanup, label %write_header
+  br i1 %error, label %open_error, label %write_header
+open_error:
+  %why = call ptr @pbrt_file_write_error(ptr %path, i64 %fd)
+  br label %cleanup
 write_header:
   %nw = call i64 @lml_fs_write(i64 %fd, ptr %data, i64 %first)
   %written = icmp eq i64 %nw, %first
@@ -832,15 +843,29 @@ patch:
   br label %close
 close:
   %success = phi i1 [ false, %write_header ], [ false, %par_fail ], [ false, %serial_block ], [ false, %seek ], [ %patched, %patch ]
+  %amount = phi i64 [ %nw, %write_header ], [ %w_nr, %par_fail ], [ %nr, %serial_block ], [ %at, %seek ], [ %updated, %patch ]
+  %seek_error = phi i1 [ false, %write_header ], [ false, %par_fail ], [ false, %serial_block ], [ true, %seek ], [ false, %patch ]
   %rc = call i32 @lml_fs_close(i64 %fd)
-  %closed = icmp eq i32 %rc, 0
-  %saved = and i1 %success, %closed
+  br i1 %success, label %closed, label %incomplete
+closed:
+  %status = sext i32 %rc to i64
+  %reason = call ptr @pbrt_file_write_error(ptr %path, i64 %status)
+  br label %cleanup
+incomplete:
+  ; A short write can report a byte count instead of an error code.
+  %short = icmp sge i64 %amount, 0
+  %known = or i1 %short, %seek_error
+  %message = select i1 %seek_error, ptr @aux_seek, ptr @aux_short
+  br i1 %known, label %cleanup, label %write_error
+write_error:
+  %failure = call ptr @pbrt_file_write_error(ptr %path, i64 %amount)
   br label %cleanup
 cleanup:
-  %result = phi i1 [ false, %header ], [ false, %open ], [ %saved, %close ]
+  %result = phi ptr [ @aux_channels, %header ], [ %why, %open_error ], [ %reason, %closed ], [ %message, %incomplete ], [ %failure, %write_error ]
   call void @lml_free(ptr %data)
-  %ret = zext i1 %result to i32
-  ret i32 %ret
+  ret ptr %result
+oom_return:
+  ret ptr @aux_allocation
 fail:
-  ret i32 0
+  ret ptr @aux_layout
 }

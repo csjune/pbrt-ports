@@ -4199,40 +4199,7 @@ def patch_lights_ll(text: str) -> str:
   %phi0 = call double @llvm.fma.f64(double %b, double %p2, double f0x3ED10F896EE726D9)""",
         "lights.ll Clarberg EqualAreaSphereToSquare FP64 coeffs",
     )
-    # 1. hash_seed_vec3 (lines 184-201): hash 3x 64-bit doubles directly
-    s = must_replace(
-        s,
-        """  %b0 = bitcast double %x to i32
-  %b1 = bitcast double %y to i32
-  %b2 = bitcast double %z to i32
-  %z0_64 = zext i32 %b0 to i64
-  %z1_64 = zext i32 %b1 to i64
-  %z2_64 = zext i32 %b2 to i64
-  %s1 = shl i64 %z1_64, 32
-  %w0 = or i64 %z0_64, %s1
-  %h0 = add i64 %w0, -7046029254386353131""",
-        """  %b0 = bitcast double %x to i64
-  %b1 = bitcast double %y to i64
-  %z2_64 = bitcast double %z to i64
-  %h0_p0 = add i64 %b0, -7046029254386353131
-  %h0_p1 = lshr i64 %h0_p0, 30
-  %h0_p2 = xor i64 %h0_p0, %h0_p1
-  %h0_p3 = mul i64 %h0_p2, -4658895280553007687
-  %h0 = xor i64 %h0_p3, %b1""",
-        "lights.ll hash_seed_vec3",
-    )
-    # 1b. light_hash_pt: upgrade 24-bit uniform float to full 53-bit double precision
-    s = must_replace(
-        s,
-        """  %top24 = lshr i64 %h2, 40
-  %u_f = uitofp i64 %top24 to double
-  %u = fmul double %u_f, f0x3E70000000000000""",
-        """  %top53 = lshr i64 %h2, 11
-  %u_f = uitofp i64 %top53 to double
-  %u = fmul double %u_f, f0x3CA0000000000000""",
-        "lights.ll light_hash_pt 53-bit",
-    )
-    # 2. ex_sample RNG seed (line 4908)
+    # ex_sample RNG seed
     s = must_replace(
         s,
         "  %ub = bitcast double %u_t to i32\n  %ub64 = zext i32 %ub to i64",
@@ -4519,8 +4486,8 @@ def patch_film_exr_ll(text: str) -> str:
     # Keep EXR wire format 32-bit float / 16-bit half while reading FP64 structs
     s = must_replace(
         s,
-        "define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, double %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {\nentry:\n  %zlen = alloca i64, align 8",
-        "define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, double %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {\nentry:\n  %zlen = alloca i64, align 8\n  %cs_f32 = alloca [8 x float], align 4",
+        "define hidden ptr @pbrt_film_write_aux_error(ptr %path, ptr %film, ptr %img, double %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {\nentry:\n  %zlen = alloca i64, align 8",
+        "define hidden ptr @pbrt_film_write_aux_error(ptr %path, ptr %film, ptr %img, double %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {\nentry:\n  %zlen = alloca i64, align 8\n  %cs_f32 = alloca [8 x float], align 4",
         "film_exr.ll entry alloca",
     )
     s = must_replace(

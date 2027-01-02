@@ -947,7 +947,6 @@ pub fn entry() -> i32 {
                     if ok_w {
                         return 0
                     }
-                    args_log.err_value(mem.literal("pbrt: failed to write output image\n"))
                     return 1
                 }
             }

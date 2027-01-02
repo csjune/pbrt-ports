@@ -29,20 +29,11 @@ pub fn bounding_radius(diagonal: rec.Vec3f) -> f64 {
     return linalg_shims.vec3_len(scaled) * scale
 }
 
+// v4 HashFloat(intr.p()) preserves signed zeros and uses the low 32 bits
+// of a hash of all three coordinates at the active precision.
 fn light_hash_pt(p: rec.Vec3f) -> f64 {
-    let x: f64 = p.x + 0.0
-    let y: f64 = p.y + 0.0
-    let z: f64 = p.z + 0.0
-    let b0: i64 = mem.f64_bits(x) as i64
-    let b1: i64 = mem.f64_bits(y) as i64
-    let z2_64: i64 = mem.f64_bits(z) as i64
-    let h0_p0: i64 = b0 + -7046029254386353131
-    let h0_p3: i64 = (h0_p0 ^ (h0_p0 as u64 >> 30 as u64) as i64) * -4658895280553007687
-    let h0: i64 = h0_p3 ^ b1
-    let h1: i64 = ((h0 ^ (h0 as u64 >> 30 as u64) as i64) * -4658895280553007687) ^ z2_64
-    let h1c: i64 = (h1 ^ (h1 as u64 >> 27 as u64) as i64) * -7723592293110705685
-    let top53: i64 = ((h1c ^ (h1c as u64 >> 31 as u64) as i64) as u64 >> 11 as u64) as i64
-    return top53 as u64 as f64 * 1.1102230246251565e-16
+    let low = sampling.hash_point(p) as u32
+    return low as f64 * 2.3283064365386963e-10 as f64
 }
 
 pub fn light_eval_illum4(light: usize, rgb: rec.Vec3f, lams: rec.F64x4) -> rec.F64x4 {
@@ -652,7 +643,7 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: us
         let uva_v: rec.Vec2f = codec.read_vec2f(uv_a)
         let aval_a: f64 = materials.eval_texture_float_full(texs_a, atid_a, 1.0, pl_a, tidx, uva_v, nl_a)
         if !(aval_a >= 1.0) {
-            if !(aval_a > 0.0) {
+            if aval_a <= 0.0 {
                 return rec.zero_f64_f64_result()
             }
             let hu_a: f64 = light_hash_pt(pl_a)

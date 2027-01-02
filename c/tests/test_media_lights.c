@@ -4184,12 +4184,63 @@ static void test_clipped_area_light_sampling(void) {
     }
 }
 
+static Float area_test_alpha(void *ctx, i32 tex_id, Vec2f uv, i32 face) {
+    (void)uv;
+    EXPECT_TRUE(tex_id == 5 && face == 17);
+    return *(const Float *)ctx;
+}
+
+static void test_area_alpha_samples_and_pdfs(void) {
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
+    PbrtLightShape tri = pbrt_lshape_triangle(vec3(0, 0, 2), vec3(2, 0, 2), vec3(0, 2, 2),
+                                              nullptr, nullptr, 17, false);
+    PbrtLight light;
+    pbrt_light_init_diffuse_area(&light, xf_identity(), tri, pbrt_spec_param_const(2),
+                                 nullptr, false, nullptr, 1, false, 5, false, -1);
+    const Vec2f u[] = {vec2(0.375, 0.375), vec2(0.5, 0.875)};
+    const Vec3f p[] = {vec3(0.375, 1.25, 2), vec3(1.25, 0.25, 2)};
+    const Vec3f n = vec3(0, 0, 1);
+    for (i32 i = 0; i < 2; ++i) {
+        // The distant receiver forces area sampling, with a vertical
+        // connection of length 128 and solid-angle density 128^2 / 2.
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(v3_add(p[i], vec3(0, 0, 128)), 0);
+        EXPECT_TRUE(pbrt_light_pdf_li(&light, ctx, v3_neg(n), false) == 8192);
+        Float values[] = {0, 1};
+        const bool accepted[] = {false, true};
+        for (usize j = 0; j < ARRAY_LEN(values); ++j) {
+            PbrtLightLeSample le = pbrt_light_sample_le(&light, u[i], vec2(0.5, 0.5), &swl, 0,
+                                                         area_test_alpha, &values[j]);
+            EXPECT_TRUE(le.valid == accepted[j]);
+            if (le.valid) {
+                EXPECT_TRUE(le.p_light.x == p[i].x && le.p_light.y == p[i].y && le.p_light.z == 2);
+                EXPECT_TRUE(le.pdf_pos == 0.5 && le.pdf_dir == PBRT_INV_PI);
+                EXPECT_TRUE(le.L[0] == 2);
+            }
+            PbrtLightLiSample li = pbrt_light_sample_li(&light, ctx, u[i], &swl, false,
+                                                         area_test_alpha, &values[j]);
+            EXPECT_TRUE(li.valid == accepted[j]);
+            if (li.valid) {
+                EXPECT_TRUE(v3_dist_sq(li.p_light, p[i]) == 0 && li.wi.z == -1);
+                EXPECT_TRUE(li.pdf == 8192 && li.L[0] == 2);
+            }
+            SampledSpectrum L = pbrt_light_l_area(&light, p[i], n, vec2(0, 0), n, &swl,
+                                                  area_test_alpha, &values[j]);
+            EXPECT_TRUE(accepted[j] ? L[0] == 2 : spec_is_zero(L));
+        }
+        Float pos, dir;
+        pbrt_light_pdf_le_pos(&light, p[i], n, vec2(0, 0), n, &pos, &dir);
+        EXPECT_TRUE(pos == 0.5 && dir == PBRT_INV_PI);
+    }
+    pbrt_light_destroy(&light);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc;
     (void)argv;
     c_printf("=== Media & Lights Test Suite ===\n");
 
+    TEST_RUN(area_alpha_samples_and_pdfs);
     TEST_RUN(clipped_area_light_sampling);
     TEST_RUN(nvdb_single_absorption_emission);
     TEST_RUN(medium_spectral_absorption_and_emission);

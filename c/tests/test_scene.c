@@ -2774,6 +2774,92 @@ static void test_film_white_balance_and_shutter_exposure(void) {
     }
 }
 
+static void test_padded_sobol_scene_samples(void) {
+    // CPU v4, pixel (4, 9), sample 7, dimensions 3, 4-5 and 6. The
+    // scrambled uint32 values are exactly representable before rounding.
+    const struct { const char *mode; Float sample[4]; } cases[] = {
+        {"none", {0x1.8p-3, 0x1p-4, 0x1.ep-1, 0x1.ep-1}},
+        {"permutedigits", {PBRT_F(0x1.e7ddc714p-2), PBRT_F(0x1.7b319c58p-1),
+                           PBRT_F(0x1.c8bd3062p-1), PBRT_F(0x1.ec121392p-1)}},
+        {"fastowen", {PBRT_F(0x1.0e6918f6p-1), PBRT_F(0x1.85726a38p-3),
+                      PBRT_F(0x1.753d85d8p-2), PBRT_F(0x1.91a695a8p-2)}},
+        {"owen", {PBRT_F(0x1.4b60127ep-1), PBRT_F(0x1.77bbcd5p-2),
+                  PBRT_F(0x1.14df2cdp-2), PBRT_F(0x1.80cc764p-6)}},
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        char src[256];
+        c_snprintf(src, sizeof(src),
+                   "Film \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\n"
+                   "Sampler \"paddedsobol\" \"integer pixelsamples\" 16 \"integer seed\" 71 "
+                   "\"string randomization\" \"%s\"\nWorldBegin\n", cases[i].mode);
+        PbrtScene scene = {};
+        PbrtParseError err = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        bool ok = pbrt_scene_build_string(src, strlen(src), "sobol.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        u32 strata = 0, cells = 0;
+        for (i32 k = 0; k < 16; ++k) {
+            pbrt_sampler_start_pixel(&scene.sampler, pt2i(4, 9), k, 3);
+            Float a = pbrt_sampler_get_1d(&scene.sampler);
+            Vec2f b = pbrt_sampler_get_2d(&scene.sampler);
+            Float c = pbrt_sampler_get_1d(&scene.sampler);
+            if (k == 7) {
+                const Float *v = cases[i].sample;
+                EXPECT_TRUE(a == v[0] && b.x == v[1] && b.y == v[2] && c == v[3]);
+            }
+            bool inside = a >= 0 && a < 1 && b.x >= 0 && b.x < 1 && b.y >= 0 && b.y < 1;
+            EXPECT_TRUE(inside);
+            if (!inside) continue;
+            strata |= 1u << (u32)(16 * a);
+            cells |= 1u << (4 * (u32)(4 * b.y) + (u32)(4 * b.x));
+        }
+        EXPECT_TRUE(strata == 0xffff && cells == 0xffff);
+        pbrt_scene_destroy(&scene);
+    }
+}
+
+static void test_textured_mix_surface_response(void) {
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\n"
+        "Texture \"ramp\" \"float\" \"bilerp\" \"float v00\" -1 \"float v01\" -1 \"float v10\" 2 \"float v11\" 2\n"
+        "MakeNamedMaterial \"dark\" \"string type\" \"diffuse\" \"spectrum reflectance\" [360 .25 830 .25]\n"
+        "MakeNamedMaterial \"light\" \"string type\" \"diffuse\" \"spectrum reflectance\" [360 .75 830 .75]\n"
+        "Material \"mix\" \"string materials\" [\"dark\" \"light\"] \"texture amount\" \"ramp\"\n"
+        "Shape \"trianglemesh\" \"point3 P\" [0 0 0  1 0 0  0 1 0] \"integer indices\" [0 1 2] "
+        "\"point2 uv\" [0 0  1 0  0 1]\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    bool ok = pbrt_scene_build_string(src, strlen(src), "ramp.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    // Amount is 3u - 1. At u = 1/2 an exact tie selects the second material.
+    const struct { Float x, draw, rho; } cases[] = {
+        {.25, 0, .25}, {.5, .5, .75}, {.5, pbrt_next_float_up(.5), .25}, {.75, 1, .75}
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        Ray ray = ray_make(vec3(cases[i].x, .125, 1), vec3(0, 0, -1), 0, -1);
+        SurfaceInteraction si = {};
+        bool hit = pbrt_scene_intersect(&scene, ray, 2, 0, &si, nullptr);
+        EXPECT_TRUE(hit && si.uv.x == cases[i].x);
+        if (!hit) continue;
+        SampledWavelengths swl = pbrt_swl_sample_visible(.375);
+        PbrtBSDF bsdf;
+        if (cases[i].x != .5) {
+            SampledSpectrum aov = pbrt_material_eval_albedo(&scene.materials, &scene.textures,
+                                                           si.material_id, &si, &swl);
+            for (int j = 0; j < 4; ++j) EXPECT_NEAR_F64(aov[j], cases[i].rho, pbrt_gamma(32));
+        }
+        bool valid = pbrt_scene_eval_bsdf(&scene, &si, &swl, true, cases[i].draw, &bsdf, nullptr, nullptr);
+        EXPECT_TRUE(valid);
+        if (!valid) continue;
+        SampledSpectrum f = pbrt_bsdf_f(&bsdf, si.wo, si.n, PBRT_TRANSPORT_RADIANCE);
+        for (int j = 0; j < 4; ++j) EXPECT_NEAR_F64(PBRT_PI * f[j], cases[i].rho, pbrt_gamma(8));
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
@@ -2781,6 +2867,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== P4-B C23 Scene Builder, Asset Loader & Real-Scene Test Suite ===\n");
 
     if (!filter || c_streq(filter, "synth")) {
+        TEST_RUN(textured_mix_surface_response);
+        TEST_RUN(padded_sobol_scene_samples);
         TEST_RUN(film_white_balance_and_shutter_exposure);
         TEST_RUN(infinite_emission_parameters);
         TEST_RUN(curve_prototype_and_translated_instances);

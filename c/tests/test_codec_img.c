@@ -1562,6 +1562,76 @@ static void test_gzip_member_boundaries(void) {
     expect_gzip_failure(joined, sizeof(joined));
 }
 
+// The same off-origin 3x9 crop, as nine scanlines or ten 2x2 tiles.
+// The bottom-right tile has only one pixel; all other chunks can succeed
+// before the decoder notices a malformed final entry.
+static void test_exr_chunk_errors_and_recovery(void) {
+    for (int tiled = 0; tiled < 2; ++tiled) {
+        u8 data[1024] = {};
+        const u32 prefix[] = {0x01312f76, tiled ? 0x202u : 2u};
+        const u8 y_channel[19] = {'Y', 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0};
+        const i32 crop[] = {-2, -3, 0, 5}, display[] = {-4, -4, 7, 7};
+        const u8 tile_desc[9] = {2, 0, 0, 0, 2};
+        memcpy(data, prefix, sizeof(prefix));
+        usize pos = sizeof(prefix);
+        exr_test_attr(data, &pos, "channels", "chlist", y_channel, sizeof(y_channel));
+        exr_test_attr(data, &pos, "compression", "compression", "", 1);
+        exr_test_attr(data, &pos, "dataWindow", "box2i", crop, sizeof(crop));
+        exr_test_attr(data, &pos, "displayWindow", "box2i", display, sizeof(display));
+        if (tiled) exr_test_attr(data, &pos, "tiles", "tiledesc", tile_desc, sizeof(tile_desc));
+        data[pos++] = 0;
+        const usize table = pos;
+        const i32 chunks = tiled ? 10 : 9;
+        pos += 8 * chunks;
+        u64 offset = 0;
+        for (i32 i = 0; i < chunks; ++i) {
+            offset = pos;
+            memcpy(data + table + i * 8, &offset, 8);
+            i32 x = tiled ? 2 * (i % 2) : 0, y = tiled ? 2 * (i / 2) : i;
+            i32 w = tiled ? i32_min(2, 3 - x) : 3, h = tiled ? i32_min(2, 9 - y) : 1;
+            const i32 tile[] = {x / 2, y / 2, 0, 0, 4 * w * h};
+            const i32 line[] = {y - 3, 4 * w * h};
+            usize header_size = tiled ? sizeof(tile) : sizeof(line);
+            memcpy(data + pos, tiled ? tile : line, header_size);
+            pos += header_size;
+            for (i32 dy = 0; dy < h; ++dy) {
+                for (i32 dx = 0; dx < w; ++dx) {
+                    f32 v = (f32)(3 * (y + dy) + x + dx - 4);
+                    memcpy(data + pos, &v, sizeof(v));
+                    pos += sizeof(v);
+                }
+            }
+        }
+        const usize size_field = offset + (tiled ? 16 : 4);
+        const usize last_entry = table + (chunks - 1) * 8;
+        const struct { usize at; u32 value; } damaged[] = {
+            {last_entry, (u32)pos}, {last_entry, (u32)pos - 1},
+            {offset, tiled ? 2u : 6u}, {offset, tiled ? (u32)-1 : (u32)-4},
+            {size_field, (u32)-1}, {size_field, 1}, {size_field, 13}
+        };
+        CImage img = {};
+        for (usize i = 0; i < ARRAY_LEN(damaged); ++i) {
+            u8 *field = data + damaged[i].at;
+            u32 saved;
+            memcpy(&saved, field, 4);
+            memcpy(field, &damaged[i].value, 4);
+            EXPECT_TRUE(!c_exr_read_mem(data, pos, &img));
+            EXPECT_TRUE(!img.pixels_f32 && !img.pixels_u8 && !img.width && !img.height);
+            c_image_free(&img);
+            memcpy(field, &saved, 4);
+        }
+        EXPECT_TRUE(c_exr_read_mem(data, pos, &img));
+        EXPECT_TRUE(img.data_x0 == -2 && img.data_x1 == 1 && img.data_y0 == -3 && img.data_y1 == 6);
+        EXPECT_TRUE(img.full_w == 12 && img.full_h == 12);
+        bool valid = img.width == 3 && img.height == 9 && img.n_channels == 1 && img.pixels_f32;
+        EXPECT_TRUE(valid);
+        if (valid) {
+            for (i32 i = 0; i < 27; ++i) EXPECT_TRUE(img.pixels_f32[i] == (f32)(i - 4));
+        }
+        c_image_free(&img);
+    }
+}
+
 int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     for (int i = 1; i < argc; ++i) {
@@ -1572,6 +1642,7 @@ int c_main(int argc, char **argv) {
     sys_parallel_init(4);
 
     c_printf("=== C23 Zero-CRT Codec & Image Test Suite ===\n");
+    TEST_RUN(exr_chunk_errors_and_recovery);
     TEST_RUN(gzip_member_boundaries);
     TEST_RUN(png_gray_paeth_ties);
     TEST_RUN(ptex_constant_face_channels);

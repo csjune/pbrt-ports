@@ -857,12 +857,54 @@ static void test_bdpt_single_scatter(void) {
     }
 }
 
+static void test_point_medium_mis(void) {
+    PbrtLight point;
+    pbrt_light_init_point(&point, xf_translate(vec3(0, 0, 2)), pbrt_spec_param_const(1), 1, -1);
+    PbrtScene scene = {.lights = &point, .n_lights = 1};
+    PbrtLightSampler sampler;
+    pbrt_light_sampler_init(&sampler, PBRT_LSAMPLER_UNIFORM, &point, 1);
+
+    // A camera cannot hit a point emitter. Only the two strategies that
+    // connect through the medium compete, with no surface cosine factors.
+    const Float pe = PBRT_INV_PI / 16;
+    for (i32 parallel = 0; parallel < 2; ++parallel) {
+        const Float pc = parallel ? PBRT_F(.25) : PBRT_F(.125);
+        PbrtBDPTVertex light[] = {
+            {.kind = BDPT_VERTEX_LIGHT, .light_idx = 0, .p = vec3(0, 0, 2), .pdf_fwd = 1, .pdf_rev = 3},
+            {.kind = BDPT_VERTEX_MEDIUM, .delta = true, .pdf_fwd = pe, .pdf_rev = 5},
+        };
+        PbrtBDPTVertex cam[] = {
+            {.kind = BDPT_VERTEX_CAMERA, .p = vec3(0, 0, -4), .ortho_area = parallel ? 8 : 0, .pdf_rev = 7},
+            {.kind = BDPT_VERTEX_MEDIUM, .delta = true, .pdf_fwd = pc, .pdf_rev = 9},
+        };
+        for (Float crop = PBRT_F(.25); crop <= 1; crop *= 4) {
+            Float total = crop * pc + pe, sum = 0;
+            for (i32 s = 1; s <= 2; ++s) {
+                PbrtBDPTVertex sampled = s == 1 ? light[0] : cam[0];
+                sampled.delta = true;
+                Float w = pbrt_bdpt_mis_weight(&scene, &sampler, light, cam, &sampled, nullptr,
+                                               2, s, 3 - s, crop);
+                Float expected = (s == 1 ? crop * pc : pe) / total;
+                EXPECT_NEAR_F64(w, expected, pbrt_gamma(8) * expected);
+                sum += w;
+                EXPECT_TRUE(sampled.delta && sampled.pdf_rev == (s == 1 ? 3 : 7));
+                EXPECT_TRUE(light[1].delta && light[0].pdf_rev == 3 && light[1].pdf_rev == 5);
+                EXPECT_TRUE(cam[1].delta && cam[0].pdf_rev == 7 && cam[1].pdf_rev == 9);
+            }
+            EXPECT_NEAR_F64(sum, 1, pbrt_gamma(8));
+        }
+    }
+    pbrt_light_sampler_destroy(&sampler);
+    pbrt_light_destroy(&point);
+}
+
 /* ============================================================================
  * Main Entry Point (Zero-CRT c_main)
  * ============================================================================ */
 
 int c_main(int argc, char **argv) {
     c_printf("=== P5-B C23 BDPT, LightPath & MLT Integrator Parity Test Suite ===\n");
+    TEST_RUN(point_medium_mis);
     TEST_RUN(portal_mis);
     TEST_RUN(direct_area_support);
     TEST_RUN(portal_first_scatter);

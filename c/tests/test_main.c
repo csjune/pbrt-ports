@@ -907,10 +907,54 @@ static void test_interpolation_extreme_endpoints(void) {
     EXPECT_TRUE(f64_sqr(-0x1p-511) == 0x1p-1022);
 }
 
+// Exercise both widths in each build. A rounded dot product may be just
+// outside the unit interval at the poles of a spherical distribution.
+static void test_fixed_width_sampling_limits(void) {
+    const f64 z[] = {-0x1.0000000000001p0, -0.5, 0, 0.5, 0x1.0000000000001p0};
+    const f32 zf[] = {-0x1.000002p0f, -0.5f, 0, 0.5f, 0x1.000002p0f};
+    const f64 expected[] = {-1, -0.5, 0, 0.5, 1};
+    for (usize i = 0; i < ARRAY_LEN(z); ++i) {
+        f64 theta = c_safe_acos(z[i]), latitude = c_safe_asin(z[i]);
+        f32 theta_f = c_safe_acosf(zf[i]), latitude_f = c_safe_asinf(zf[i]);
+        f64 s, c;
+        c_fast_sincos(theta, &s, &c);
+        EXPECT_NEAR_F64(c, expected[i], 4e-16);
+        EXPECT_NEAR_F64(s, c_fast_cos(latitude), 4e-16);
+        EXPECT_NEAR_F64(c_fast_sin(latitude), expected[i], 4e-16);
+        EXPECT_NEAR_F64(c_fast_cosf(theta_f), expected[i], 2e-7);
+        EXPECT_NEAR_F64(c_fast_sinf(latitude_f), expected[i], 2e-7);
+        EXPECT_NEAR_F64((f64)theta_f + latitude_f, PBRT_PI_D / 2, 2e-7);
+    }
+    // Wrap a signed phase either toward zero or to the nearest period.
+    // Half-period ties must not change the direction.
+    const f32 turns[] = {-2.5f, -1.5f, -0.75f, 0.75f, 1.5f, 2.5f};
+    for (usize i = 0; i < ARRAY_LEN(turns); ++i) {
+        f32 x = turns[i];
+        f64 a = 2 * PBRT_PI_D * (x - c_trunc(x));
+        f64 b = 2 * PBRT_PI_D * (x - c_rintf(x));
+        EXPECT_TRUE(x - c_truncf(x) == x - c_trunc(x));
+        EXPECT_NEAR_F64(c_fast_sin(a), c_fast_sin(b), 3e-16);
+        EXPECT_NEAR_F64(c_fast_cos(a), c_fast_cos(b), 3e-16);
+    }
+
+    // Inverse CDFs for a uniform ball and a standard normal variate.
+    EXPECT_TRUE(c_cbrtf(0x1p-147f) == 0x1p-49f);
+    EXPECT_TRUE(c_cbrtf(0.125f) == 0.5f);
+    EXPECT_NEAR_F64(c_sqrt(2) * c_erfinvf(0.95f), 1.959963984540054, 3e-7);
+    EXPECT_NEAR_F64(c_sqrt(2) * c_erfinvf(-0.95f), -1.959963984540054, 3e-7);
+
+    // Beer attenuation in four spectral lanes, from vacuum to opaque.
+    const f64 ln2 = 0x1.62e42fefa39efp-1;
+    f64x4 tr = c_exp4((f64x4){-0.0, -ln2, -4 * ln2, -PBRT_INF_D});
+    EXPECT_TRUE(tr[0] == 1 && tr[1] == 0.5 && tr[3] == 0);
+    EXPECT_NEAR_F64(tr[2], 0.0625, 2e-17);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT pbrt unit tests (Phase 0) ===\n");
+    TEST_RUN(fixed_width_sampling_limits);
     TEST_RUN(cpu_math_rounding_midpoints);
     TEST_RUN(interpolation_extreme_endpoints);
     TEST_RUN(logarithm_lanes_and_domain_limits);

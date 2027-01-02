@@ -3192,9 +3192,104 @@ static void test_clipped_sphere_surface_and_displaced_origins(void) {
     EXPECT_TRUE(accepted > 0 && accepted < 256);
 }
 
+// Equal SAH costs select the first interior z edge at every split. From
+// above, only the oldest deferred child can hit (the bottom triangle faces
+// the other half of the square). Exercise both sides of the 64-visit limit.
+static void test_kdtree_deep_pending_hit(void) {
+    constexpr i32 n = 96;
+    Vec3f points[3 * n];
+    i32 indices[3 * n], faces[n];
+    for (i32 i = 0; i < n; ++i) {
+        Float z = (Float)(i + 1);
+        points[3 * i] = i == 0 ? vec3(1, 1, z) : vec3(-1, -1, z);
+        points[3 * i + 1] = vec3(1, -1, z);
+        points[3 * i + 2] = vec3(-1, 1, z);
+        for (i32 j = 0; j < 3; ++j) indices[3 * i + j] = 3 * i + j;
+        faces[i] = 17 + i;
+    }
+    PbrtTriangleMesh mesh = {
+        .p = points, .indices = indices, .face_indices = faces, .n_verts = 3 * n, .n_tris = n,
+    };
+    for (i32 depth = 64; depth <= 65; ++depth) {
+        PbrtBVHBuilder builder;
+        pbrt_bvh_builder_init(&builder);
+        builder.options = accel_options(PBRT_ACCEL_KDTREE);
+        builder.options.isect_cost = builder.options.traversal_cost = 0;
+        builder.options.max_depth = depth;
+        pbrt_bvh_builder_add_trimesh(&builder, &mesh, 7, -1, -1, -1, -1);
+        PbrtBVH tree = {};
+        EXPECT_TRUE(pbrt_bvh_build(&builder, &tree));
+        EXPECT_EQ_I64(tree.kd_depth, depth);
+        Ray ray = ray_make(vec3(0.5, 0.5, n + 1), vec3(0, 0, -1), 0, -1);
+        SurfaceInteraction si = {};
+        Float distance = 0;
+        EXPECT_TRUE(pbrt_bvh_intersect(&tree, ray, n + 1, nullptr, nullptr, 0, &si, &distance));
+        EXPECT_TRUE(distance == n && si.material_id == 7 && si.face_index == 17);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&tree, ray, n + 1, nullptr, nullptr, 0));
+        EXPECT_TRUE(!pbrt_bvh_intersect(&tree, ray, n - 1, nullptr, nullptr, 0, &si, &distance));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&tree, ray, n - 1, nullptr, nullptr, 0));
+        ray.o.x = ray.o.y = -0.5;
+        EXPECT_TRUE(pbrt_bvh_intersect(&tree, ray, n + 1, nullptr, nullptr, 0, &si, &distance));
+        EXPECT_TRUE(distance == 1 && si.face_index == 17 + n - 1);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&tree, ray, 2, nullptr, nullptr, 0));
+        pbrt_bvh_destroy(&tree);
+        pbrt_bvh_builder_destroy(&builder);
+    }
+}
+
+static void test_reflected_quadrics_skip_clipped_root(void) {
+    const PbrtAccelMethod methods[] = {PBRT_ACCEL_SAH, PBRT_ACCEL_KDTREE};
+    const Float root3 = cf_sqrt(3), tol = pbrt_gamma(96);
+    // In object space the ray starts at (-3, 1/2, 0). The near root is
+    // outside the first quadrant. The far root is at azimuth pi/6.
+    for (usize i = 0; i < ARRAY_LEN(methods); ++i) {
+        PbrtBVHBuilder builder;
+        pbrt_bvh_builder_init(&builder);
+        builder.options = accel_options(methods[i]);
+        Transform scale = xf_scale(-2, 4, PBRT_F(.5));
+        Transform a = xf_compose(xf_translate(vec3(4, -1, 3)), scale);
+        Transform b = xf_compose(xf_translate(vec3(4, -1, 5)), scale);
+        PbrtCylinder cyl = pbrt_cylinder_make(a, true, 1, -1, 1, 90);
+        PbrtSphere sph = pbrt_sphere_make(b, false, 1, -1, 1, 90);
+        pbrt_bvh_builder_add_cylinder(&builder, &cyl, 7, -1, 1, 2, -1);
+        pbrt_bvh_builder_add_sphere(&builder, &sph, 8, -1, 1, 2, -1);
+        PbrtBVH tree = {};
+        EXPECT_TRUE(pbrt_bvh_build(&builder, &tree));
+        for (int k = 0; k < 2; ++k) {
+            Float z = (Float)(3 + 2 * k);
+            Ray ray = ray_make(vec3(10, 1, z), vec3(-2, 0, 0), PBRT_F(.375), -1);
+            SurfaceInteraction si = {};
+            Float t = 0;
+            EXPECT_TRUE(!pbrt_bvh_intersect(&tree, ray, PBRT_F(3.5), nullptr, nullptr, 0, &si, &t));
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&tree, ray, PBRT_F(3.5), nullptr, nullptr, 0));
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&tree, ray, 4, nullptr, nullptr, 0));
+            bool hit = pbrt_bvh_intersect(&tree, ray, 4, nullptr, nullptr, 0, &si, &t);
+            EXPECT_TRUE(hit && si.material_id == 7 + k && si.time == ray.time);
+            if (!hit) continue;
+            EXPECT_NEAR_F64(t, 3 + root3 / 2, tol);
+            EXPECT_NEAR_F64(v3_dist(si.p, vec3(4 - root3, 1, z)), 0, tol);
+            EXPECT_NEAR_F64(si.uv.x, PBRT_F(1.0) / 3, tol);
+            EXPECT_NEAR_F64(si.uv.y, PBRT_F(.5), tol);
+            // The cylinder reverses orientation, cancelling the reflection.
+            Vec3f n = v3_norm(vec3(-2 * root3, 1, 0));
+            EXPECT_NEAR_F64(v3_dist(si.n, k == 0 ? n : v3_neg(n)), 0, tol);
+            EXPECT_NEAR_F64(v3_dist(si.dpdu, vec3(PBRT_PI / 2, PBRT_PI * root3, 0)), 0, tol);
+            EXPECT_NEAR_F64(v3_dot(si.n, si.dpdv), 0, tol);
+            EXPECT_EQ_I64(pbrt_boundary_medium(si.n, ray.d, si.medium_inside, si.medium_outside), k ? 1 : 2);
+            ray.o.y = -3;
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&tree, ray, 5, nullptr, nullptr, 0));
+            EXPECT_TRUE(!pbrt_bvh_intersect(&tree, ray, 5, nullptr, nullptr, 0, &si, &t));
+        }
+        pbrt_bvh_destroy(&tree);
+        pbrt_bvh_builder_destroy(&builder);
+    }
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     c_printf("=== P3-A: C23 Geo Shapes & CWBVH8/Tri8/HotCurve Tests ===\n");
+    TEST_RUN(reflected_quadrics_skip_clipped_root);
+    TEST_RUN(kdtree_deep_pending_hit);
     TEST_RUN(clipped_sphere_surface_and_displaced_origins);
     TEST_RUN(clipped_quadric_samples_and_pdf);
     TEST_RUN(bvh_pending_hit_survives_stack_growth);

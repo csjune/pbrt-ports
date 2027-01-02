@@ -14,6 +14,15 @@ EXPECTED = {
 }
 
 PROBE = '''
+define i32 @probe_tensor(ptr %data, i64 %size) {
+entry:
+  %rgl = call ptr @rgl_parse_tensor(ptr %data, i64 %size)
+  %valid = icmp ne ptr %rgl, null
+  %result = zext i1 %valid to i32
+  call void @rgl_free(ptr %rgl)
+  ret i32 %result
+}
+
 define i32 @probe(ptr %data, ptr %out) {
 entry:
   %p = alloca %struct.PL2D, align 16
@@ -46,13 +55,40 @@ double lml_safe_sqrt_f64(double x) { return sqrt(fmax(0,x)); }
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-void *lml_alloc_zero(uint64_t n) { return calloc(1, n); }
-void lml_free(void *p) { free(p); }
+static int calls, fail_at, live;
+void *lml_alloc_zero(uint64_t n) {
+    if (++calls == fail_at) return NULL;
+    void *p = calloc(1, n);
+    if (p) ++live;
+    return p;
+}
+void lml_free(void *p) {
+    if (p) --live;
+    free(p);
+}
+extern int probe_tensor(const void *, uint64_t);
 extern int probe(float *, T *);
+static const unsigned char tensor[] = {TENSOR_BYTES};
 int main(void) {
+    // Count allocations on the success path, then fail each allocation in
+    // isolation. Every partially initialized table must release its fields.
+    if (probe_tensor(tensor, sizeof(tensor) / 2) || live) return 2;
+    calls = 0;
+    if (!probe_tensor(tensor, sizeof(tensor)) || live || !calls) return 3;
+    int total = calls;
+    for (int i = 1; i <= total; ++i) {
+        calls = 0;
+        fail_at = i;
+        if (probe_tensor(tensor, sizeof(tensor)) || calls < i || live) {
+            fprintf(stderr, "failed allocation %d of %d, %d outstanding\n", i, total, live);
+            return 4;
+        }
+        fail_at = 0;
+        if (!probe_tensor(tensor, sizeof(tensor)) || live) return 5;
+    }
     float data[24]; T out[5];
     for (int i=0; i<24; ++i) data[i]=(i%7+1)*.17f;
-    if (!probe(data,out)) return 1;
+    if (!probe(data,out) || live) return 1;
     for (int i=0; i<5; ++i) {
         uint64_t u = 0;
         memcpy(&u, &out[i], sizeof(T));
@@ -74,8 +110,11 @@ def check(project, scalar):
         path = Path(tmp)
         ir = (project / 'lib/core/bssrdf.ll').read_text()
         (path / 'probe.ll').write_text(ir + wrapper)
-        (path / 'test.c').write_text(re.sub(r'\bT\b', scalar, DRIVER))
-        subprocess.run(['llvm-extract', '--recursive', '--func=probe', 'probe.ll', '-o', 'probe.bc'], cwd=path, check=True)
+        tensor = (Path(__file__).parent / 'data/measured.bsdf').read_bytes()
+        driver = DRIVER.replace('TENSOR_BYTES', ','.join(map(str, tensor)))
+        (path / 'test.c').write_text(re.sub(r'\bT\b', scalar, driver))
+        subprocess.run(['llvm-extract', '--recursive', '--func=probe', '--func=probe_tensor',
+                        '--rglob=^s_mf_', 'probe.ll', '-o', 'probe.bc'], cwd=path, check=True)
         subprocess.run(['clang', '-Wno-override-module', '-O2', 'probe.bc', 'test.c', '-lm', '-o', 'check'], cwd=path, check=True)
         results = subprocess.check_output([path / 'check']).splitlines()
         actual = tuple(int(x, 16) for x in results)

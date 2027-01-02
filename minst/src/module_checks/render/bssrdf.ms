@@ -1,4 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
+// Parse directly so a cached material cannot hide a truncated input or a
+// failed retry. The parser owns its tables after the source buffer is freed.
+pub fn check_measured_tensor_retry() -> bool {
+    let size = mem.stack(8, 8)
+    let buf: usize = ffi.lml_fs_read_file_alloc(mem.literal("tests/data/measured.bsdf"), size)
+    if buf == 0 { return false }
+    let len = mem.load_i64(size)
+    // Even the truncated view must contain the 18-byte tensor header.
+    if len < 2 * 18 {
+        ffi.lml_free(buf)
+        return false
+    }
+    let truncated = rgl_parse_tensor(buf, len / 2)
+    let rejected = truncated == 0
+    rgl_free(truncated)
+    let table = rgl_parse_tensor(buf, len)
+    ffi.lml_free(buf)
+    if table == 0 { return false }
+    let n = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    var wl = rec.zero_sampled_wavelengths().lambda
+    wl.x = 362.70001220703125
+    wl.y = 828.125
+    wl.z = wl.x
+    wl.w = wl.y
+    let f = rgl_bsdf_f(table, n, n, wl)
+    rgl_free(table)
+    return rejected && f.x * 9.0 == 0.75 && f.y * 9.0 == 0.78125 && f.z == f.x && f.w == f.y
+}
+
 // At normal incidence the RGL table gives NDF=1/2, sigma=9/16, and
 // spectral values 3/8 and 25/64 at the two stored binary32 knots.
 pub fn check_measured_normal() -> bool {

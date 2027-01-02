@@ -268,6 +268,7 @@ pub fn run() {
     ffi.lml_test_record(mem.literal("lights/deep_bit_trail"), deep_light_tree() as i32)
     ffi.lml_test_record(mem.literal("intersection/instance_frame_round_trip"), check_instance_frame.round_trip() as i32)
     ffi.lml_test_record(mem.literal("intersection/curve_instances"), scene.check_curve_instances() as i32)
+    ffi.lml_test_record(mem.literal("material/measured_tensor_retry"), bssrdf.check_measured_tensor_retry() as i32)
     ffi.lml_test_record(mem.literal("material/measured_normal"), bssrdf.check_measured_normal() as i32)
     ffi.lml_test_record(mem.literal("material/bump_maps"), materials.check_bump_maps() as i32)
     ffi.lml_test_record(mem.literal("material/hair_absorption"), bxdf.check_hair_absorption() as i32)

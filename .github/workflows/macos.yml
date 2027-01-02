@@ -62,7 +62,7 @@ jobs:
           dotnet restore Pbrt.sln
           dotnet build Pbrt.sln -c Release --no-restore
           dotnet test Pbrt.sln -c Release --no-build --logger trx --results-directory TestResults
-          python ../tools/check_mesh_cli.py dotnet src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd.dll
+          python ../tools/check_mesh_cli.py --check-toply dotnet src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd.dll
 
       # Shared Homebrew LLVM 23+ for c, ll, and cpp (kept out of GITHUB_PATH so v4o stays on Apple Clang)
       - name: Install Homebrew LLVM 23+ (shared by c, ll, and cpp)
@@ -180,7 +180,7 @@ jobs:
             -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
           ninja -C v4o/build pbrt_exe imgtool plytool pspec nanovdb2pbrt cyhair2pbrt rgb2spec_opt pbrt_test
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
-          python tools/check_mesh_cli.py v4o/build/pbrt
+          python tools/check_mesh_cli.py --check-toply v4o/build/pbrt
           PBRT_V4O_RGB2SPEC_OPT=v4o/build/rgb2spec_opt \
             python -m unittest discover -s tools -p test_parity.py -k test_cpu_fitter_rounding
 
@@ -194,7 +194,7 @@ jobs:
           set -euo pipefail
           export PATH="${{ steps.mac-llvm.outputs.bin }}:$PATH"
           python tools/build.py --mode all --lto full --test --check-zero-crt
-          python ../tools/check_mesh_cli.py build/pbrt
+          python ../tools/check_mesh_cli.py --check-toply build/pbrt
           python ../tools/check_cli_flags.py --port cpp build/pbrt
           python ../tools/check_parity_cli.py build/pbrt
 

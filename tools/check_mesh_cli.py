@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Check mesh input errors, deep traversal, compaction and bilinear sampling maps."""
 
+import argparse
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
 
 from check_sppm import decode_pfm
@@ -17,12 +18,46 @@ ON, OFF = '--compact-meshes', '--no-compact-meshes'
 PENTAGON = '5 7 8 9 10 11 0'
 
 
-def check_ply_inputs(command, root):
-    """An absent shape must never yield a successful, incomplete render."""
+def absolute_command(command):
     # Isolate default outputs and --toply side effects. CI may pass a relative
     # renderer path or a dotnet command with a relative DLL argument.
+    return [Path(arg).absolute() if Path(arg).is_file() else arg for arg in command]
+
+
+def check_toply(command, root):
+    """An invalid last face must not create or overwrite a PLY file."""
+    command = absolute_command(command)
+    scene = root / 'convert.pbrt'
+    mesh = root / 'probe_00001.ply'
+
+    def convert(last):
+        # With more than 500 indices the formatter exports a separate PLY.
+        faces = '0 1 2 ' * 166 + f'0 1 {last}'
+        scene.write_text('WorldBegin\nShape "trianglemesh" "point3 P" [0 0 0 1 0 0 0 1 0] '
+                         f'"integer indices" [{faces}]\n', encoding='ascii')
+        return subprocess.run([*command, '--toply', scene], env={**os.environ, 'PLY_PREFIX': 'probe'},
+                              cwd=root, capture_output=True, timeout=30)
+
+    for last in (-1, 3):
+        if last == 3:
+            mesh.write_bytes(b'previous mesh')
+        before = set(root.glob('*.ply'))
+        result = convert(last)
+        if (not 0 < result.returncode < 128 or b'convert.pbrt:2:' not in result.stderr or
+                b'index' not in result.stderr.lower() or b'probe_00001.ply' in result.stdout or
+                set(root.glob('*.ply')) != before or (last == 3 and mesh.read_bytes() != b'previous mesh')):
+            raise AssertionError(f'--toply index {last}: exit {result.returncode}, {result.stderr[-512:]!r}')
+    mesh.unlink()
+    result = convert(2)
+    if (result.returncode or b'probe_00001.ply' not in result.stdout or not mesh.is_file() or
+            b'element face 167' not in mesh.read_bytes()):
+        raise AssertionError(f'--toply valid mesh: exit {result.returncode}, {result.stderr[-512:]!r}')
+
+
+def check_ply_inputs(command, root):
+    """An absent shape must never yield a successful, incomplete render."""
     root = root.resolve()
-    command = [Path(arg).absolute() if Path(arg).is_file() else arg for arg in command]
+    command = absolute_command(command)
     base = '''Film "rgb" "integer xresolution" 2 "integer yresolution" 2
 Camera "perspective"
 Sampler "independent" "integer pixelsamples" 1
@@ -241,9 +276,11 @@ Shape "bilinearmesh" "point3 P" [-5 -5 2  5 -5 2  -5 5 2  5 5 2]
         reference = frame
 
 
-def check(command, *, inputs_only=False):
+def check(command, *, inputs_only=False, toply=False):
     # PFM contains float RGB without variable EXR metadata such as render time.
     with tempfile.TemporaryDirectory() as tmp:
+        if toply:
+            check_toply(command, Path(tmp).resolve())
         check_ply_inputs(command, Path(tmp))
         check_deep_traversal(command, Path(tmp))
         check_displacement_normals(command, Path(tmp))
@@ -274,8 +311,11 @@ def check(command, *, inputs_only=False):
 
 
 if __name__ == '__main__':
-    inputs_only = sys.argv[1:2] == ['--inputs-only']
-    command = sys.argv[2:] if inputs_only else sys.argv[1:]
-    if not command:
-        sys.exit('usage: check_mesh_cli.py [--inputs-only] <renderer command...>')
-    check(command, inputs_only=inputs_only)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--inputs-only', action='store_true')
+    parser.add_argument('--check-toply', action='store_true')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not args.command:
+        parser.error('provide a renderer command')
+    check(args.command, inputs_only=args.inputs_only, toply=args.check_toply)

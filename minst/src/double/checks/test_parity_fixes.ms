@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use checks.scene_files
+use common.check_displacement
 use common.check_quadrics
 use formats.image
 use formats.image_io
@@ -1837,32 +1838,6 @@ fn test_displaced_xform() {
     ffi.lml_test_record(mem.literal("parity/displaced_mesh_xform"), (ok_value && (ryok && (raw.z == 14.0))) as i32)
 }
 
-fn test_normal_reduction() {
-    let seq: usize = mem.stack(96, 16)
-    let par: usize = mem.stack(96, 16)
-    var i: i64 = 0
-    loop {
-        let a: usize = fixtures.normal_indices() + i as usize * 12
-        let last: bool = i == 32767
-        let first: i32 = if last { -1 } else { 0 }
-        let idx: i32 = if ((i & 1) != 0) { 2 } else { 3 }
-        mem.store_i32(a, first)
-        mem.store_i32(a + 4, 1)
-        mem.store_i32(a + 8, idx)
-        let next: i64 = i + 1
-        if last {
-            break
-        }
-        i = next
-    }
-    shapes_ext.displacement_accum_normals(fixtures.normal_vertices(), seq, 4, fixtures.normal_indices(), 32767)
-    shapes_ext.displacement_accum_normals(fixtures.normal_vertices(), par, 4, fixtures.normal_indices(), 32768)
-    let x: rec.I32x12 = codec.read_i32x12(seq)
-    let y: rec.I32x12 = codec.read_i32x12(par)
-    let all_value: bool = vec.pack_flagx12(vec.eq_i32x12_to_flagx12(x, y)) == 4095
-    ffi.lml_test_record(mem.literal("parity/normal_reduction"), (all_value && (x.lane2 != 0)) as i32)
-}
-
 // Reference both Sample and PDF: the two FP32 formulas can differ by
 // one ULP for a small sphere. Preserve its nonzero solid angle.
 fn check_sphere_cone(shape: usize, distance: f64, px: f64, forward: f64, reverse: f64) -> bool {
@@ -2395,7 +2370,7 @@ pub fn test_parity_fixes_all() {
     test_quadric_curvature()
     test_normal_weights()
     test_displaced_xform()
-    test_normal_reduction()
+    check_displacement.run()
     test_quadric_emission()
     check_quadrics.run()
     test_sphere_cone_uv()

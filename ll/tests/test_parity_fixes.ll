@@ -3007,16 +3007,75 @@ loop:
 reduce:
   call void @pbrt_displacement_accum_normals(ptr @normal_vertices, ptr %seq, i32 4, ptr @normal_indices, i32 32767)
   call void @pbrt_displacement_accum_normals(ptr @normal_vertices, ptr %par, i32 4, ptr @normal_indices, i32 32768)
-  %x = load <12 x i32>, ptr %seq, align 16
-  %y = load <12 x i32>, ptr %par, align 16
-  %eq = icmp eq <12 x i32> %x, %y
-  %mask = bitcast <12 x i1> %eq to i12
-  %all = icmp eq i12 %mask, -1
-  %z = extractelement <12 x i32> %x, i32 2
-  %nz = icmp ne i32 %z, 0
+  ; Compare the complete buffers even when Vec3f holds three doubles.
+  %end = getelementptr [4 x %struct.Vec3f], ptr %seq, i64 1
+  br label %check
+check:
+  %sx = phi ptr [ %seq, %reduce ], [ %sn, %check ]
+  %py = phi ptr [ %par, %reduce ], [ %pn, %check ]
+  %matched = phi i1 [ true, %reduce ], [ %all, %check ]
+  %x = load i32, ptr %sx, align 4
+  %y = load i32, ptr %py, align 4
+  %eq = icmp eq i32 %x, %y
+  %all = and i1 %matched, %eq
+  %sn = getelementptr i32, ptr %sx, i64 1
+  %pn = getelementptr i32, ptr %py, i64 1
+  %more = icmp ne ptr %sn, %end
+  br i1 %more, label %check, label %done
+done:
+  %zp = getelementptr %struct.Vec3f, ptr %seq, i32 0, i32 2
+  %z = load float, ptr %zp, align 4
+  %nz = fcmp one float %z, 0.0
   %ok = and i1 %all, %nz
   %pass = zext i1 %ok to i32
   call void @lml_test_record(ptr @normal_reduction, i32 %pass)
+  ret void
+}
+
+@normal_axes = private unnamed_addr constant [29 x i8] c"parity/normal_reduction_axes\00"
+@axis_vertices = private constant [4 x %struct.Vec3f] [
+  %struct.Vec3f zeroinitializer,
+  %struct.Vec3f { float 1.0, float 0.0, float 0.0 },
+  %struct.Vec3f { float 0.0, float 1.0, float 0.0 },
+  %struct.Vec3f { float 0.0, float 0.0, float 1.0 } ]
+
+; Repeat one triangle normal to each axis and a degenerate face. Replace
+; the last degenerate triangle with an extra +Z face at the scratch cutoff.
+define internal void @test_normal_axes() nounwind {
+entry:
+  %sums = alloca [4 x %struct.Vec3f], align 16
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %group = getelementptr [12 x i32], ptr @normal_indices, i64 %i
+  store [12 x i32] [i32 0, i32 2, i32 3, i32 0, i32 3, i32 1, i32 0, i32 1, i32 2, i32 0, i32 0, i32 0], ptr %group, align 4
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 8192
+  br i1 %more, label %loop, label %reduce
+reduce:
+  %last = getelementptr [3 x i32], ptr @normal_indices, i64 32767
+  store [3 x i32] [i32 0, i32 1, i32 2], ptr %last, align 4
+  call void @lml_parallel_init(i32 2)
+  call void @pbrt_displacement_accum_normals(ptr @axis_vertices, ptr %sums, i32 4, ptr @normal_indices, i32 32767)
+  %a = load <12 x float>, ptr %sums, align 16
+  call void @pbrt_displacement_accum_normals(ptr @axis_vertices, ptr %sums, i32 4, ptr @normal_indices, i32 32768)
+  %b = load <12 x float>, ptr %sums, align 16
+  call void @lml_parallel_cleanup()
+  %before = fcmp oeq <12 x float> %a, <
+    float 8192.0, float 8192.0, float 8192.0,
+    float 0.0, float 8192.0, float 8192.0,
+    float 8192.0, float 0.0, float 8192.0,
+    float 8192.0, float 8192.0, float 0.0>
+  %after = fcmp oeq <12 x float> %b, <
+    float 8192.0, float 8192.0, float 8193.0,
+    float 0.0, float 8192.0, float 8193.0,
+    float 8192.0, float 0.0, float 8193.0,
+    float 8192.0, float 8192.0, float 0.0>
+  %both = and <12 x i1> %before, %after
+  %mask = bitcast <12 x i1> %both to i12
+  %all = icmp eq i12 %mask, -1
+  %pass = zext i1 %all to i32
+  call void @lml_test_record(ptr @normal_axes, i32 %pass)
   ret void
 }
 
@@ -4124,6 +4183,7 @@ entry:
   call void @test_normal_weights()
   call void @test_displaced_xform()
   call void @test_normal_reduction()
+  call void @test_normal_axes()
   call void @test_quadric_emission()
   call void @test_clipped_quadrics()
   call void @test_sphere_cone_uv()

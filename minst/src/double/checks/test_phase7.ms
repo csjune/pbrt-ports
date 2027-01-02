@@ -1728,6 +1728,10 @@ fn test_p7_ao() {
     p7_chk(dr)
     p7_chk(dg)
     p7_chk(db)
+    // Filtering the fine checker must select the same solid plane while
+    // preserving the sampler dimensions used for the AO ray.
+    let mix = run_scene_int(mem.literal("tests/data/ao-mix.pbrt"), 1, 16, 0, 0.0, 8, 8, fin1, 0, 0)
+    p7_chk(mem.load_i32(fin1) == 1 && mix.x == m_cos.x && mix.y == m_cos.y && mix.z == m_cos.z)
     let m_unif: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_aoplane.pbrt"), 1, 64, 1, 0.0, 8, 8, fin2, 0, 0)
     let f2: i32 = mem.load_i32(fin2)
     p7_chk(f2 == 1)
@@ -1860,6 +1864,27 @@ fn test_p7_cornell_advanced() {
     let sp_red: bool = rsv.x > rsv.y
     p7_chk(sp_grn)
     p7_chk(sp_red)
+    p7_end()
+
+    // One full batch of 128 blocks of 64 photons and a one-photon tail.
+    // Parallel logs must replay deposits in the original photon order.
+    p7_begin(mem.literal("phase7/sppm_photon_batches"))
+    let room = mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt")
+    ffi.lml_parallel_init(1)
+    let serial = run_scene_int(room, 7, 2, 8193, 0.0, 16, 16, fin_s, lp_s, rp_s)
+    ffi.lml_parallel_cleanup()
+    p7_chk(mem.load_i32(fin_s) == 1 && serial.y > 0.0)
+    let left = codec.read_vec3f(lp_s)
+    let right = codec.read_vec3f(rp_s)
+    ffi.lml_parallel_init(2)
+    let parallel = run_scene_int(room, 7, 2, 8193, 0.0, 16, 16, fin_s, lp_s, rp_s)
+    ffi.lml_parallel_cleanup()
+    let pl = codec.read_vec3f(lp_s)
+    let pright = codec.read_vec3f(rp_s)
+    p7_chk(mem.load_i32(fin_s) == 1)
+    p7_chk(serial.x == parallel.x && serial.y == parallel.y && serial.z == parallel.z)
+    p7_chk(left.x == pl.x && left.y == pl.y && left.z == pl.z)
+    p7_chk(right.x == pright.x && right.y == pright.y && right.z == pright.z)
     p7_end()
 }
 

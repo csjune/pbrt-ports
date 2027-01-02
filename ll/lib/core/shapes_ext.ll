@@ -4509,13 +4509,16 @@ reduce:
   %f = phi i64 [ 0, %run_par ], [ %f1, %next ]
   %src = getelementptr inbounds %struct.Vec3f, ptr %faces, i64 %f
   %v = load %struct.Vec3f, ptr %src, align 4
-  ; Invalid indices and degenerate faces have a zero scratch slot.
-  %lo = load i64, ptr %src, align 4
-  %hi_p = getelementptr inbounds i32, ptr %src, i64 2
-  %hi = load i32, ptr %hi_p, align 4
-  %nzlo = icmp ne i64 %lo, 0
-  %nzhi = icmp ne i32 %hi, 0
-  %valid = or i1 %nzlo, %nzhi
+  ; Invalid and degenerate faces leave a zero slot. Check all three
+  ; components at renderer precision, including axis-aligned normals.
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %nx = fcmp une float %x, 0.0
+  %ny = fcmp une float %y, 0.0
+  %nz = fcmp une float %z, 0.0
+  %xy = or i1 %nx, %ny
+  %valid = or i1 %xy, %nz
   br i1 %valid, label %add, label %next
 add:
   %idx = mul nuw i64 %f, 3

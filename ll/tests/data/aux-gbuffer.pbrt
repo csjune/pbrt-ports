@@ -2,4 +2,5 @@
 Film "gbuffer" "integer xresolution" 2 "integer yresolution" 17
     "bool savefp16" true
 PixelFilter "box" "float xradius" .5 "float yradius" .5
+Camera "orthographic"
 WorldBegin

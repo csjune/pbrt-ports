@@ -11,6 +11,7 @@ use common.check_lanes
 use common.check_minimum
 use common.check_parameters
 use common.check_records
+use common.check_texture_inputs
 use common.check_wide_film
 use formats.image
 use formats.ptex
@@ -263,6 +264,7 @@ pub fn run() {
     check_minimum.run()
     check_environment.run()
     check_geometry.run()
+    check_texture_inputs.run()
     ffi.lml_test_record(mem.literal("lights/deep_bit_trail"), deep_light_tree() as i32)
     ffi.lml_test_record(mem.literal("intersection/instance_frame_round_trip"), check_instance_frame.round_trip() as i32)
     ffi.lml_test_record(mem.literal("intersection/curve_instances"), scene.check_curve_instances() as i32)

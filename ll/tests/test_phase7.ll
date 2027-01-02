@@ -215,6 +215,8 @@ declare float @pbrt_mlt_sampler_get_1d(ptr)
 @n_p7_sppm_iso = private unnamed_addr constant [24 x i8] c"phase7/sppm_iso_scaling\00", align 1
 
 @p_ao_plane = private unnamed_addr constant [39 x i8] c"build/test_tmp/pbrt_ll_p7_aoplane.pbrt\00", align 1
+@p_ao_mix = private unnamed_addr constant [23 x i8] c"tests/data/ao-mix.pbrt\00"
+@n_sppm_batches = private unnamed_addr constant [27 x i8] c"phase7/sppm_photon_batches\00"
 @p_cornell = private unnamed_addr constant [39 x i8] c"build/test_tmp/pbrt_ll_p7_cornell.pbrt\00", align 1
 @p_caustic = private unnamed_addr constant [39 x i8] c"build/test_tmp/pbrt_ll_p7_caustic.pbrt\00", align 1
 @p_infsky = private unnamed_addr constant [38 x i8] c"build/test_tmp/pbrt_ll_p7_infsky.pbrt\00", align 1
@@ -3580,6 +3582,22 @@ entry:
 ; Test 2: AOIntegrator — Unoccluded Plane (exact 1.0) & Open-Front Cornell Box
 ; ============================================================================
 
+define internal i1 @p7_equal_rgb(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) {
+entry:
+  %ar = extractvalue %struct.Vec3f %a, 0
+  %ag = extractvalue %struct.Vec3f %a, 1
+  %ab = extractvalue %struct.Vec3f %a, 2
+  %br = extractvalue %struct.Vec3f %b, 0
+  %bg = extractvalue %struct.Vec3f %b, 1
+  %bb = extractvalue %struct.Vec3f %b, 2
+  %r = fcmp oeq float %ar, %br
+  %g = fcmp oeq float %ag, %bg
+  %blue = fcmp oeq float %ab, %bb
+  %rg = and i1 %r, %g
+  %same = and i1 %rg, %blue
+  ret i1 %same
+}
+
 define internal void @test_p7_ao() nounwind {
 entry:
   %fin1 = alloca i32, align 4
@@ -3607,6 +3625,15 @@ entry:
   call void @p7_chk(i1 %dr)
   call void @p7_chk(i1 %dg)
   call void @p7_chk(i1 %db)
+
+  ; Filtering the fine checker must select the same solid plane while
+  ; preserving the sampler dimensions used for the AO ray.
+  %mix = call %struct.Vec3f @run_scene_int(ptr @p_ao_mix, i32 1, i32 16, i32 0, float 0.0, i32 8, i32 8, ptr %fin1, ptr null, ptr null)
+  %finite = load i32, ptr %fin1, align 4
+  %valid = icmp eq i32 %finite, 1
+  %same = call i1 @p7_equal_rgb(%struct.Vec3f %mix, %struct.Vec3f %m_cos)
+  call void @p7_chk(i1 %valid)
+  call void @p7_chk(i1 %same)
 
   ; 2. Uniform hemisphere AO (extra_int = 1, 64 spp) -> also converges to 1.0
   %m_unif = call %struct.Vec3f @run_scene_int(ptr @p_ao_plane, i32 1, i32 64, i32 1, float 0.0, i32 8, i32 8, ptr %fin2, ptr null, ptr null)
@@ -3822,7 +3849,35 @@ entry:
   %sp_red = fcmp ogt float %rsr, %rsg
   call void @p7_chk(i1 %sp_grn)
   call void @p7_chk(i1 %sp_red)
+  call void @p7_end()
 
+  ; One full batch of 128 blocks of 64 photons and a one-photon tail.
+  ; Parallel logs must replay deposits in the original photon order.
+  call void @p7_begin(ptr @n_sppm_batches)
+  call void @lml_parallel_init(i32 1)
+  %serial = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 7, i32 2, i32 8193, float 0.0, i32 16, i32 16, ptr %fin_s, ptr %lp_s, ptr %rp_s)
+  call void @lml_parallel_cleanup()
+  %sf = load i32, ptr %fin_s, align 4
+  %left = load %struct.Vec3f, ptr %lp_s, align 4
+  %right = load %struct.Vec3f, ptr %rp_s, align 4
+  call void @lml_parallel_init(i32 2)
+  %parallel = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 7, i32 2, i32 8193, float 0.0, i32 16, i32 16, ptr %fin_s, ptr %lp_s, ptr %rp_s)
+  call void @lml_parallel_cleanup()
+  %pf = load i32, ptr %fin_s, align 4
+  %pl = load %struct.Vec3f, ptr %lp_s, align 4
+  %pright = load %struct.Vec3f, ptr %rp_s, align 4
+  %both = and i32 %sf, %pf
+  %finite = icmp eq i32 %both, 1
+  %green = extractvalue %struct.Vec3f %serial, 1
+  %positive = fcmp ogt float %green, 0.0
+  %same = call i1 @p7_equal_rgb(%struct.Vec3f %serial, %struct.Vec3f %parallel)
+  %same.l = call i1 @p7_equal_rgb(%struct.Vec3f %left, %struct.Vec3f %pl)
+  %same.r = call i1 @p7_equal_rgb(%struct.Vec3f %right, %struct.Vec3f %pright)
+  call void @p7_chk(i1 %finite)
+  call void @p7_chk(i1 %positive)
+  call void @p7_chk(i1 %same)
+  call void @p7_chk(i1 %same.l)
+  call void @p7_chk(i1 %same.r)
   call void @p7_end()
   ret void
 }
@@ -4778,6 +4833,9 @@ entry:
 declare i32 @pbrt_render_volpath(ptr, ptr)
 declare i32 @pbrt_image_has_nonfinite(ptr)
 declare i32 @pbrt_image_read(ptr, ptr)
+declare i32 @pbrt_image_read_transforms(ptr, ptr, ptr, ptr)
+declare void @lml_parallel_init(i32)
+declare void @lml_parallel_cleanup()
 
 define internal i1 @prepare_scene(ptr %sc, ptr %file, ptr %source) nounwind {
 entry:
@@ -4859,6 +4917,9 @@ done:
   ret void
 }
 
+@n_aux_gbuffer_parallel = private unnamed_addr constant [26 x i8] c"film/aux_gbuffer_parallel\00"
+@n_aux_spectral_parallel = private unnamed_addr constant [27 x i8] c"film/aux_spectral_parallel\00"
+@aux_wrong_format = private unnamed_addr constant [31 x i8] c"build/test_tmp/ll-test-aux.png\00"
 @n_aux_gbuffer = private unnamed_addr constant [17 x i8] c"film/aux_gbuffer\00"
 @n_aux_spectral = private unnamed_addr constant [18 x i8] c"film/aux_spectral\00"
 @aux_gbuffer = private unnamed_addr constant [28 x i8] c"tests/data/aux-gbuffer.pbrt\00"
@@ -4930,11 +4991,15 @@ entry:
   ret void
 }
 
-define internal void @check_aux(i1 %gb) nounwind {
+define internal void @check_aux(i1 %gb, i1 %parallel) nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
   %img = alloca %struct.PbrtImage, align 8
-  %name = select i1 %gb, ptr @n_aux_gbuffer, ptr @n_aux_spectral
+  %raw = alloca [21 x i32], align 8
+  %transforms = alloca [33 x i32], align 8
+  %serial.name = select i1 %gb, ptr @n_aux_gbuffer, ptr @n_aux_spectral
+  %parallel.name = select i1 %gb, ptr @n_aux_gbuffer_parallel, ptr @n_aux_spectral_parallel
+  %name = select i1 %parallel, ptr %parallel.name, ptr %serial.name
   %source = select i1 %gb, ptr @aux_gbuffer, ptr @aux_spectral
   call void @p7_begin(ptr %name)
   call i32 @lml_fs_remove(ptr @aux_output)
@@ -4954,12 +5019,22 @@ seed:
   call void @p7_chk(i1 %filled)
   br i1 %filled, label %save, label %done
 save:
+  ; Non-EXR output cannot carry the extra channels. A failed attempt
+  ; must leave the film available to the subsequent EXR writer.
+  %bad = call i32 @pbrt_scene_write_film(ptr %sc, ptr @aux_wrong_format, float 0.5)
+  %rejected = icmp eq i32 %bad, 0
+  call void @p7_chk(i1 %rejected)
+  call i32 @lml_fs_remove(ptr @aux_wrong_format)
+  %workers = select i1 %parallel, i32 2, i32 1
+  call void @lml_parallel_init(i32 %workers)
   %n = call i32 @pbrt_scene_write_film(ptr %sc, ptr @aux_output, float 0.5)
+  call void @lml_parallel_cleanup()
   %saved = icmp ne i32 %n, 0
   call void @p7_chk(i1 %saved)
   br i1 %saved, label %read, label %done
 read:
-  %res = call i32 @pbrt_image_read(ptr @aux_output, ptr %img)
+  store [33 x i32] zeroinitializer, ptr %transforms, align 8
+  %res = call i32 @pbrt_image_read_transforms(ptr @aux_output, ptr %img, ptr %raw, ptr %transforms)
   %decoded = icmp ne i32 %res, 0
   call void @p7_chk(i1 %decoded)
   br i1 %decoded, label %header, label %done
@@ -4969,6 +5044,22 @@ header:
   %h = extractvalue %struct.PbrtImage %image, 1
   %channels = extractvalue %struct.PbrtImage %image, 2
   %format = extractvalue %struct.PbrtImage %image, 3
+  ; Both cameras have identity views. The orthographic camera has a
+  ; half-scale NDC transform. The spherical camera has no projection.
+  ; EXR m44f entries stay binary32 in both renderer precisions.
+  %flags = load i32, ptr %transforms, align 8
+  %camera.ptr = getelementptr i32, ptr %transforms, i64 1
+  %ndc.ptr = getelementptr i32, ptr %transforms, i64 17
+  %camera = load i32, ptr %camera.ptr, align 4
+  %ndc = load i32, ptr %ndc.ptr, align 4
+  %expected.flags = select i1 %gb, i32 3, i32 1
+  %expected.ndc = select i1 %gb, i32 1056964608, i32 0
+  %present = icmp eq i32 %flags, %expected.flags
+  %view = icmp eq i32 %camera, 1065353216
+  %projection = icmp eq i32 %ndc, %expected.ndc
+  call void @p7_chk(i1 %present)
+  call void @p7_chk(i1 %view)
+  call void @p7_chk(i1 %projection)
   %nc = select i1 %gb, i32 25, i32 7
   %fmt = select i1 %gb, i32 1, i32 2
   %width = icmp eq i32 %w, 2
@@ -5017,8 +5108,10 @@ done:
 
 define dso_local void @test_phase7_all() nounwind {
 entry:
-  call void @check_aux(i1 true)
-  call void @check_aux(i1 false)
+  call void @check_aux(i1 true, i1 false)
+  call void @check_aux(i1 false, i1 false)
+  call void @check_aux(i1 true, i1 true)
+  call void @check_aux(i1 false, i1 true)
   call void @test_p7_bootstrap_sum()
   call void @test_p7_path_capacity()
   call void @test_p7_budget()

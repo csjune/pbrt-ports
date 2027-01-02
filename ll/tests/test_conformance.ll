@@ -185,6 +185,7 @@ declare double @llvm.fabs.f64(double)
 declare i32 @pbrt_bvh_build(ptr, ptr, i32)
 declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 declare void @pbrt_bvh_free(ptr)
 declare void @pbrt_xform_scale(float, float, float, ptr)
 declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
@@ -903,7 +904,8 @@ trace:
 }
 
 @curve_name = private unnamed_addr constant [7 x i8] c"strand\00"
-define internal i1 @curve_at(ptr %tree, %struct.Vec3f %expected) nounwind {
+; A negative face index identifies a strand sampled at its center.
+define internal i1 @target_at(ptr %tree, %struct.Vec3f %expected, i32 %face) nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 32
   %ro = insertvalue %struct.Vec3f %expected, float 0.0, 2
@@ -913,9 +915,15 @@ entry:
   %long = fadd float %z, 0.25
   %early = call i32 @pbrt_bvh_intersect(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %short, ptr %si)
   %late = call i32 @pbrt_bvh_intersect(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %long, ptr %si)
+  %shadow.short = call i32 @pbrt_bvh_intersect_p(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %short)
+  %shadow.long = call i32 @pbrt_bvh_intersect_p(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float %long)
   %miss = icmp eq i32 %early, 0
   %hit = icmp ne i32 %late, 0
-  %valid = and i1 %miss, %hit
+  %clear = icmp eq i32 %shadow.short, 0
+  %blocked = icmp ne i32 %shadow.long, 0
+  %closest = and i1 %miss, %hit
+  %shadow = and i1 %clear, %blocked
+  %valid = and i1 %closest, %shadow
   br i1 %valid, label %check, label %failed
 failed:
   ret i1 false
@@ -931,10 +939,32 @@ check:
   %point = call i1 @near3(%struct.Vec3f %p, %struct.Vec3f %expected)
   %center.u = fcmp oeq float %u, 0.5
   %center.v = fcmp oeq float %v, 0.5
-  %ok1 = and i1 %dist, %point
-  %ok2 = and i1 %ok1, %center.u
-  %ok3 = and i1 %ok2, %center.v
-  ret i1 %ok3
+  %center = and i1 %center.u, %center.v
+  %id = extractvalue %struct.SurfaceInteraction %surface, 12
+  %mapped = icmp eq i32 %id, %face
+  %strand = icmp slt i32 %face, 0
+  %target = select i1 %strand, i1 %center, i1 %mapped
+  %position = and i1 %dist, %point
+  %ok = and i1 %position, %target
+  ret i1 %ok
+}
+
+define internal void @make_strand(ptr captures(none) %cv, float %y) nounwind memory(argmem: write) {
+entry:
+  %p0 = insertvalue %struct.Vec3f { float -0.75, float 0.0, float 2.0 }, float %y, 1
+  %p1 = insertvalue %struct.Vec3f { float -0.25, float 0.0, float 2.0 }, float %y, 1
+  %p2 = insertvalue %struct.Vec3f { float 0.25, float 0.0, float 2.0 }, float %y, 1
+  %p3 = insertvalue %struct.Vec3f { float 0.75, float 0.0, float 2.0 }, float %y, 1
+  %c0 = insertvalue %struct.PbrtCurve zeroinitializer, %struct.Vec3f %p0, 0
+  %c1 = insertvalue %struct.PbrtCurve %c0, %struct.Vec3f %p1, 1
+  %c2 = insertvalue %struct.PbrtCurve %c1, %struct.Vec3f %p2, 2
+  %c3 = insertvalue %struct.PbrtCurve %c2, %struct.Vec3f %p3, 3
+  %c4 = insertvalue %struct.PbrtCurve %c3, float 0.25, 4
+  %c5 = insertvalue %struct.PbrtCurve %c4, float 0.25, 5
+  %c6 = insertvalue %struct.PbrtCurve %c5, float 1.0, 7
+  %curve = insertvalue %struct.PbrtCurve %c6, i32 -1, 14
+  store %struct.PbrtCurve %curve, ptr %cv, align 8
+  ret void
 }
 
 define internal i1 @curve_instances() nounwind {
@@ -950,15 +980,7 @@ entry:
   %named = and i1 %exists, %same
   br i1 %named, label %build, label %free
 build:
-  %c0 = insertvalue %struct.PbrtCurve zeroinitializer, %struct.Vec3f { float -0.75, float 0.0, float 2.0 }, 0
-  %c1 = insertvalue %struct.PbrtCurve %c0, %struct.Vec3f { float -0.25, float 0.0, float 2.0 }, 1
-  %c2 = insertvalue %struct.PbrtCurve %c1, %struct.Vec3f { float 0.25, float 0.0, float 2.0 }, 2
-  %c3 = insertvalue %struct.PbrtCurve %c2, %struct.Vec3f { float 0.75, float 0.0, float 2.0 }, 3
-  %c4 = insertvalue %struct.PbrtCurve %c3, float 0.25, 4
-  %c5 = insertvalue %struct.PbrtCurve %c4, float 0.25, 5
-  %c6 = insertvalue %struct.PbrtCurve %c5, float 1.0, 7
-  %curve = insertvalue %struct.PbrtCurve %c6, i32 -1, 14
-  store %struct.PbrtCurve %curve, ptr %cv, align 16
+  call void @make_strand(ptr %cv, float 0.0)
   %world = call i32 @pbrt_scene_add_curve(ptr %sc, ptr %cv)
   %local = call i32 @pbrt_proto_add_curve(ptr %proto, ptr %cv)
   call void @pbrt_xform_translate(%struct.Vec3f { float 4.0, float 0.0, float 3.0 }, ptr %xf)
@@ -1007,8 +1029,8 @@ trace:
   %stationary = icmp eq ptr %motion, null
   %child = and i1 %matches, %stationary
   %tree = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
-  %a = call i1 @curve_at(ptr %tree, %struct.Vec3f { float 0.0, float 0.0, float 2.0 })
-  %b = call i1 @curve_at(ptr %tree, %struct.Vec3f { float 4.0, float 0.0, float 5.0 })
+  %a = call i1 @target_at(ptr %tree, %struct.Vec3f { float 0.0, float 0.0, float 2.0 }, i32 -1)
+  %b = call i1 @target_at(ptr %tree, %struct.Vec3f { float 4.0, float 0.0, float 5.0 }, i32 -1)
   %hits = and i1 %a, %b
   %ok = and i1 %child, %hits
   br label %free
@@ -1016,6 +1038,85 @@ free:
   %result = phi i1 [ false, %entry ], [ false, %build ], [ false, %finalize ], [ false, %inspect ], [ %ok, %trace ]
   call void @pbrt_scene_free(ptr %sc)
   ret i1 %result
+}
+
+@parallel_prototypes_path = private unnamed_addr constant [36 x i8] c"tests/data/parallel-prototypes.pbrt\00"
+define internal i1 @parallel_prototypes() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  call void @lml_parallel_init(i32 2)
+  %rc = call i32 @pbrt_parse_scene_file(ptr @parallel_prototypes_path, ptr %sc)
+  call void @lml_parallel_cleanup()
+  %parsed = icmp ne i32 %rc, 0
+  br i1 %parsed, label %build, label %free
+build:
+  %built = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %built, 0
+  br i1 %ready, label %trace, label %free
+trace:
+  %tree = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %d = call i1 @target_at(ptr %tree, %struct.Vec3f { float 0.0, float 0.0, float 5.0 }, i32 13)
+  %b = call i1 @target_at(ptr %tree, %struct.Vec3f { float 3.0, float 0.0, float 3.0 }, i32 11)
+  %a = call i1 @target_at(ptr %tree, %struct.Vec3f { float 6.0, float 0.0, float 2.0 }, i32 10)
+  %c = call i1 @target_at(ptr %tree, %struct.Vec3f { float 9.0, float 0.0, float 4.0 }, i32 12)
+  %ab = and i1 %a, %b
+  %cd = and i1 %c, %d
+  %all = and i1 %ab, %cd
+  br label %free
+free:
+  %valid = phi i1 [ false, %entry ], [ false, %build ], [ %all, %trace ]
+  call void @pbrt_scene_free(ptr %sc)
+  ret i1 %valid
+}
+
+; One horizontal strand per row. Cross the parallel fill threshold by one
+; and check both sides of each 4096-strand batch, including the last row.
+define internal i1 @parallel_curves() nounwind {
+entry:
+  %tree = alloca %struct.PbrtBVH, align 32
+  %curves = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr (%struct.PbrtCurve, ptr null, i64 32769) to i64))
+  %have = icmp ne ptr %curves, null
+  br i1 %have, label %fill, label %failed
+failed:
+  ret i1 false
+fill:
+  %i = phi i64 [ 0, %entry ], [ %next, %fill ]
+  %y = uitofp i64 %i to float
+  %cv = getelementptr %struct.PbrtCurve, ptr %curves, i64 %i
+  call void @make_strand(ptr %cv, float %y)
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 32769
+  br i1 %more, label %fill, label %build
+build:
+  store %struct.PbrtBVH zeroinitializer, ptr %tree, align 32
+  call void @lml_parallel_init(i32 2)
+  %rc = call i32 @pbrt_bvh_build_ex(ptr %tree, ptr null, i32 0, ptr null, i32 0, ptr %curves, i32 32769, ptr null, i32 0, ptr null)
+  call void @lml_parallel_cleanup()
+  %ready = icmp ne i32 %rc, 0
+  %np = getelementptr %struct.PbrtBVH, ptr %tree, i64 0, i32 3
+  %n = load i32, ptr %np, align 4
+  %complete = icmp eq i32 %n, 32769
+  %ok = and i1 %ready, %complete
+  br i1 %ok, label %trace, label %free
+trace:
+  %row = phi i32 [ 0, %build ], [ %inc, %advance ]
+  %v = uitofp i32 %row to float
+  %target = insertvalue %struct.Vec3f { float 0.0, float 0.0, float 2.0 }, float %v, 1
+  %hit = call i1 @target_at(ptr %tree, %struct.Vec3f %target, i32 -1)
+  br i1 %hit, label %advance, label %free
+advance:
+  %odd = and i32 %row, 1
+  %last = icmp ne i32 %odd, 0
+  %step = select i1 %last, i32 1, i32 4095
+  %inc = add i32 %row, %step
+  %again = icmp ult i32 %inc, 32769
+  br i1 %again, label %trace, label %free
+free:
+  %valid = phi i1 [ false, %build ], [ false, %trace ], [ true, %advance ]
+  call void @pbrt_bvh_free(ptr %tree)
+  call void @lml_free(ptr %curves)
+  ret i1 %valid
 }
 
 define internal i1 @distribution_sample(ptr %table, %struct.Vec2f %u, %struct.Vec2f %expected, float %density) nounwind {
@@ -3227,6 +3328,186 @@ cleanup:
   ret i1 %ok
 }
 
+@name_parallel_prototypes = private unnamed_addr constant [24 x i8] c"bvh/parallel_prototypes\00"
+@name_parallel_curves = private unnamed_addr constant [20 x i8] c"bvh/parallel_curves\00"
+declare i32 @pbrt_displace_mesh(ptr, ptr, ptr, i32, i32, float)
+declare i32 @pbrt_tri_face_index(ptr, i32) nounwind
+
+; A zigzag strip of n triangles has n+2 vertices and 2n+1 distinct edges.
+; Each edge has length 1 or sqrt(65)/8, and each median is shorter than 1.
+; A limit of 1 therefore gives four equal children per face and one vertex
+; per edge. The 60001 shared and boundary edges outgrow the midpoint table.
+define internal void @fill_strip(ptr captures(none) %p, ptr captures(none) %uv, ptr captures(none) %indices) nounwind memory(argmem: write) {
+entry:
+  %faces = getelementptr i32, ptr %indices, i64 90000
+  br label %vertices
+vertices:
+  %i = phi i32 [ 0, %entry ], [ %next, %vertices ]
+  %odd = trunc i32 %i to i1
+  %f = uitofp i32 %i to float
+  %x = fmul float %f, 0.5
+  %y = select i1 %odd, float 0.875, float 0.0
+  %a = insertvalue %struct.Vec2f poison, float %x, 0
+  %b = insertvalue %struct.Vec2f %a, float %y, 1
+  %c = insertvalue %struct.Vec3f zeroinitializer, float %x, 0
+  %d = insertvalue %struct.Vec3f %c, float %y, 1
+  %pp = getelementptr %struct.Vec3f, ptr %p, i32 %i
+  %up = getelementptr %struct.Vec2f, ptr %uv, i32 %i
+  store %struct.Vec3f %d, ptr %pp, align 4
+  store %struct.Vec2f %b, ptr %up, align 4
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 30002
+  br i1 %more, label %vertices, label %triangles
+triangles:
+  %j = phi i32 [ 0, %vertices ], [ %j1, %triangles ]
+  %flip = trunc i32 %j to i1
+  %j1 = add i32 %j, 1
+  %j2 = add i32 %j, 2
+  %v1 = select i1 %flip, i32 %j1, i32 %j2
+  %v2 = select i1 %flip, i32 %j2, i32 %j1
+  %id = add i32 %j, 100
+  %t0 = getelementptr [3 x i32], ptr %indices, i32 %j, i32 0
+  %t1 = getelementptr i32, ptr %t0, i64 1
+  %t2 = getelementptr i32, ptr %t0, i64 2
+  %fp = getelementptr i32, ptr %faces, i32 %j
+  store i32 %j, ptr %t0, align 4
+  store i32 %v1, ptr %t1, align 4
+  store i32 %v2, ptr %t2, align 4
+  store i32 %id, ptr %fp, align 4
+  %again = icmp ult i32 %j1, 30000
+  br i1 %again, label %triangles, label %done
+done:
+  ret void
+}
+
+define internal i1 @refined_strip(ptr %mesh) nounwind {
+entry:
+  %m = load %struct.PbrtTriMesh, ptr %mesh, align 8
+  %nv = extractvalue %struct.PbrtTriMesh %m, 0
+  %nt = extractvalue %struct.PbrtTriMesh %m, 1
+  %p = extractvalue %struct.PbrtTriMesh %m, 2
+  %n = extractvalue %struct.PbrtTriMesh %m, 3
+  %uv = extractvalue %struct.PbrtTriMesh %m, 4
+  %idx = extractvalue %struct.PbrtTriMesh %m, 5
+  %order = extractvalue %struct.PbrtTriMesh %m, 11
+  %vc = icmp eq i32 %nv, 90003
+  %tc = icmp eq i32 %nt, 120000
+  %normals = icmp ne ptr %n, null
+  %mapped = icmp slt i32 %order, 0
+  %counts = and i1 %vc, %tc
+  %attrs = and i1 %normals, %mapped
+  %ready = and i1 %counts, %attrs
+  br i1 %ready, label %vertex, label %failed
+vertex:
+  %i = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %pp = getelementptr %struct.Vec3f, ptr %p, i32 %i
+  %np = getelementptr %struct.Vec3f, ptr %n, i32 %i
+  %up = getelementptr %struct.Vec2f, ptr %uv, i32 %i
+  %position = load %struct.Vec3f, ptr %pp, align 4
+  %normal = load %struct.Vec3f, ptr %np, align 4
+  %st = load %struct.Vec2f, ptr %up, align 4
+  %s = extractvalue %struct.Vec2f %st, 0
+  %t = extractvalue %struct.Vec2f %st, 1
+  %x = insertvalue %struct.Vec3f { float 0.0, float 0.0, float 1.25 }, float %s, 0
+  %expected = insertvalue %struct.Vec3f %x, float %t, 1
+  %displaced = call i1 @near3(%struct.Vec3f %position, %struct.Vec3f %expected)
+  %upward = call i1 @near3(%struct.Vec3f %normal, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  %ok = and i1 %displaced, %upward
+  br i1 %ok, label %advance, label %failed
+advance:
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %nv
+  br i1 %more, label %vertex, label %triangle
+triangle:
+  %j = phi i32 [ 0, %advance ], [ %j1, %step ]
+  %ip = getelementptr [3 x i32], ptr %idx, i32 %j
+  %v = load <3 x i32>, ptr %ip, align 4
+  %valid = icmp ult <3 x i32> %v, <i32 90003, i32 90003, i32 90003>
+  %mask = bitcast <3 x i1> %valid to i3
+  %bounded = icmp eq i3 %mask, -1
+  br i1 %bounded, label %face, label %failed
+face:
+  %parent = lshr i32 %j, 2
+  %target = add i32 %parent, 100
+  %id = call i32 @pbrt_tri_face_index(ptr %mesh, i32 %j)
+  %area = call float @pbrt_tri_area(ptr %mesh, i32 %j)
+  %same = icmp eq i32 %id, %target
+  %quarter = fcmp oeq float %area, 0.109375
+  %child = and i1 %same, %quarter
+  br i1 %child, label %step, label %failed
+step:
+  %j1 = add i32 %j, 1
+  %again = icmp ult i32 %j1, %nt
+  br i1 %again, label %triangle, label %done
+done:
+  ret i1 true
+failed:
+  ret i1 false
+}
+
+define internal i1 @displace_strip(i32 %workers) nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 16
+  %xf = alloca %struct.Transform, align 32
+  %tex = alloca %struct.PbrtTexture, align 16
+  %p = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 30002) to i64))
+  %uv = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr (%struct.Vec2f, ptr null, i64 30002) to i64))
+  %idx = call ptr @lml_alloc_zero(i64 480000)
+  %m0 = insertvalue %struct.PbrtTriMesh zeroinitializer, i32 30002, 0
+  %m1 = insertvalue %struct.PbrtTriMesh %m0, i32 30000, 1
+  %m2 = insertvalue %struct.PbrtTriMesh %m1, ptr %p, 2
+  %m3 = insertvalue %struct.PbrtTriMesh %m2, ptr %uv, 4
+  %m4 = insertvalue %struct.PbrtTriMesh %m3, ptr %idx, 5
+  %m5 = insertvalue %struct.PbrtTriMesh %m4, i32 -1, 11
+  store %struct.PbrtTriMesh %m5, ptr %mesh, align 16
+  %have.p = icmp ne ptr %p, null
+  %have.uv = icmp ne ptr %uv, null
+  %have.i = icmp ne ptr %idx, null
+  %verts = and i1 %have.p, %have.uv
+  %ready = and i1 %verts, %have.i
+  br i1 %ready, label %fill, label %free
+fill:
+  call void @fill_strip(ptr %p, ptr %uv, ptr %idx)
+  call void @pbrt_xform_translate(%struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %xf)
+  %constant = insertvalue %struct.PbrtTexture zeroinitializer, %struct.Vec3f { float 0.25, float 0.25, float 0.25 }, 2
+  store %struct.PbrtTexture %constant, ptr %tex, align 16
+  call void @lml_parallel_init(i32 %workers)
+  ; A zero edge length skips refinement but still applies the transform.
+  %rc = call i32 @pbrt_displace_mesh(ptr %mesh, ptr %xf, ptr %tex, i32 1, i32 0, float 0.0)
+  %skipped = icmp ne i32 %rc, 0
+  %counts = load <2 x i32>, ptr %mesh, align 8
+  %matched = icmp eq <2 x i32> %counts, <i32 30002, i32 30000>
+  %mask = bitcast <2 x i1> %matched to i2
+  %same = icmp eq i2 %mask, -1
+  %resume = and i1 %skipped, %same
+  br i1 %resume, label %refine, label %cleanup
+refine:
+  %result = call i32 @pbrt_displace_mesh(ptr %mesh, ptr null, ptr %tex, i32 1, i32 0, float 1.0)
+  %built = icmp ne i32 %result, 0
+  br label %cleanup
+cleanup:
+  %complete = phi i1 [ false, %fill ], [ %built, %refine ]
+  call void @lml_parallel_cleanup()
+  br i1 %complete, label %check, label %free
+check:
+  %ok = call i1 @refined_strip(ptr %mesh)
+  br label %free
+free:
+  %valid = phi i1 [ false, %entry ], [ false, %cleanup ], [ %ok, %check ]
+  %out = load %struct.PbrtTriMesh, ptr %mesh, align 16
+  %op = extractvalue %struct.PbrtTriMesh %out, 2
+  %on = extractvalue %struct.PbrtTriMesh %out, 3
+  %ou = extractvalue %struct.PbrtTriMesh %out, 4
+  %oi = extractvalue %struct.PbrtTriMesh %out, 5
+  call void @lml_free(ptr %op)
+  call void @lml_free(ptr %on)
+  call void @lml_free(ptr %ou)
+  call void @lml_free(ptr %oi)
+  ret i1 %valid
+}
+
+@name_strip_serial = private unnamed_addr constant [28 x i8] c"shape/displace_strip_serial\00"
+@name_strip_parallel = private unnamed_addr constant [30 x i8] c"shape/displace_strip_parallel\00"
 @name_deep_bit_trail = private unnamed_addr constant [22 x i8] c"lights/deep_bit_trail\00"
 @name_delta_lights = private unnamed_addr constant [25 x i8] c"integrators/delta_lights\00"
 @name_delta_intervals = private unnamed_addr constant [28 x i8] c"integrators/delta_intervals\00"
@@ -3277,6 +3558,18 @@ cleanup:
 define dso_local void @test_conformance() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
+  %parallel_prototypes = call i1 @parallel_prototypes()
+  %parallel_prototypes.ok = zext i1 %parallel_prototypes to i32
+  call void @lml_test_record(ptr @name_parallel_prototypes, i32 %parallel_prototypes.ok)
+  %parallel_curves = call i1 @parallel_curves()
+  %parallel_curves.ok = zext i1 %parallel_curves to i32
+  call void @lml_test_record(ptr @name_parallel_curves, i32 %parallel_curves.ok)
+  %strip_serial = call i1 @displace_strip(i32 1)
+  %strip_serial.ok = zext i1 %strip_serial to i32
+  call void @lml_test_record(ptr @name_strip_serial, i32 %strip_serial.ok)
+  %strip_parallel = call i1 @displace_strip(i32 2)
+  %strip_parallel.ok = zext i1 %strip_parallel to i32
+  call void @lml_test_record(ptr @name_strip_parallel, i32 %strip_parallel.ok)
   %deep_bit_trail = call i1 @deep_light_tree()
   %deep_bit_trail.ok = zext i1 %deep_bit_trail to i32
   call void @lml_test_record(ptr @name_deep_bit_trail, i32 %deep_bit_trail.ok)

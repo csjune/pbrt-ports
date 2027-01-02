@@ -18,6 +18,7 @@ declare float @pbrt_texture_gamma(ptr)
 declare float @pbrt_texture_channel(ptr, i32, i32, i32, i32)
 declare i32 @pbrt_texture_decode(ptr, i64, ptr, i32, ptr, ptr)
 declare void @lml_img_free(ptr)
+declare void @pbrt_goniometric_map(ptr)
 
 ; CPU MIPMap::Filter on these exact pixel grids supplies the reference bits.
 ; 0.25, 0.75, 0.5, 1, 0, 0.125 in row-major binary32 storage.
@@ -168,6 +169,107 @@ fail:
   ret i1 false
 }
 
+@gonio_label = private unnamed_addr constant [26 x i8] c"texture/png16_paeth_gonio\00"
+@palette_label = private unnamed_addr constant [22 x i8] c"texture/tga_palette16\00"
+
+; 2 x 2 linear RGBA16. At the last pixel, Paeth selects the upper left,
+; above and left bytes for R, G and B respectively. Ignore alpha when
+; computing the goniometric map. Its RGB means are 1/2, 5/12, 7/12, 1/4.
+@paeth = private unnamed_addr constant [93 x i8] c"\89\50\4E\47\0D\0A\1A\0A\00\00\00\0D\49\48\44\52\00\00\00\02\00\00\00\02\10\06\00\00\00\22\26\D1\67\00\00\00\24\49\44\41\54\78\9C\05\C1\01\11\00\20\08\04\B0\71\67\30\6C\46\33\BF\19\6E\46\B4\DD\60\8C\13\F1\B6\0A\6E\B5\0F\B6\F4\09\05\FD\17\27\AD\00\00\00\00\49\45\4E\44\AE\42\60\82", align 8
+
+define internal i1 @check_paeth() nounwind {
+entry:
+  %img = alloca %struct.LmlImage, align 8
+  %short = call i32 @pbrt_texture_decode(ptr @paeth, i64 45, ptr %img, i32 1, ptr null, ptr @png_path)
+  %rejected = icmp eq i32 %short, 0
+  br i1 %rejected, label %decode, label %free
+decode:
+  %rc = call i32 @pbrt_texture_decode(ptr @paeth, i64 93, ptr %img, i32 1, ptr null, ptr @png_path)
+  %ready = icmp ne i32 %rc, 0
+  br i1 %ready, label %header, label %failed
+failed:
+  ret i1 false
+header:
+  %shape = load <4 x i32>, ptr %img, align 8
+  %matches = icmp eq <4 x i32> %shape, <i32 2, i32 2, i32 4, i32 1>
+  %mask = bitcast <4 x i1> %matches to i4
+  %right = icmp eq i4 %mask, -1
+  br i1 %right, label %convert, label %free
+convert:
+  %pp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 6
+  %pixels = load ptr, ptr %pp, align 8
+  %rgba = load <16 x i16>, ptr %pixels, align 2
+  %samples = icmp eq <16 x i16> %rgba, <i16 14336, i16 14848, i16 13312, i16 15360, i16 14848, i16 0, i16 14336, i16 14336, i16 13312, i16 14336, i16 15360, i16 0, i16 14336, i16 0, i16 13312, i16 13312>
+  %bits = bitcast <16 x i1> %samples to i16
+  %exact = icmp eq i16 %bits, -1
+  call void @pbrt_goniometric_map(ptr %img)
+  %map = load %struct.LmlImage, ptr %img, align 8
+  %nc = extractvalue %struct.LmlImage %map, 2
+  %data = extractvalue %struct.LmlImage %map, 6
+  %bytes = extractvalue %struct.LmlImage %map, 7
+  %single = icmp eq i32 %nc, 1
+  %compact = icmp eq i64 %bytes, 8
+  %means = load <4 x i16>, ptr %data, align 2
+  %correct = icmp eq <4 x i16> %means, <i16 14336, i16 13995, i16 14507, i16 13312>
+  %mean.mask = bitcast <4 x i1> %correct to i4
+  %average = icmp eq i4 %mean.mask, -1
+  %layout = and i1 %single, %compact
+  %values = and i1 %exact, %average
+  %valid = and i1 %layout, %values
+  br label %free
+free:
+  %ok = phi i1 [ false, %entry ], [ false, %header ], [ %valid, %convert ]
+  call void @lml_img_free(ptr %img)
+  ret i1 %ok
+}
+
+; A top-right RLE TGA with 16-bit palette indices 257 and 258. The
+; 5-bit RGB triples (31,16,1) and (4,28,22) expand to (255,132,8)
+; and (33,231,181). The first color is repeated twice.
+@palette = private unnamed_addr constant [28 x i8] c"\00\01\09\01\01\02\00\10\00\00\00\00\03\00\01\00\10\30\01\7E\96\13\81\01\01\00\02\01", align 8
+
+define internal i1 @check_palette() nounwind {
+entry:
+  %img = alloca %struct.LmlImage, align 8
+  %raw = alloca [28 x i8], align 8
+  %fixture = load [28 x i8], ptr @palette, align 8
+  store [28 x i8] %fixture, ptr %raw, align 8
+  %last = getelementptr i8, ptr %raw, i64 26
+  store i8 0, ptr %last, align 1
+  %low = call i32 @pbrt_texture_decode(ptr %raw, i64 28, ptr %img, i32 0, ptr null, ptr @tga_path)
+  %below = icmp eq i32 %low, 0
+  br i1 %below, label %high, label %free
+high:
+  store i8 3, ptr %last, align 1
+  %above = call i32 @pbrt_texture_decode(ptr %raw, i64 28, ptr %img, i32 0, ptr null, ptr @tga_path)
+  %rejected = icmp eq i32 %above, 0
+  br i1 %rejected, label %decode, label %free
+decode:
+  %rc = call i32 @pbrt_texture_decode(ptr @palette, i64 28, ptr %img, i32 0, ptr null, ptr @tga_path)
+  %ready = icmp ne i32 %rc, 0
+  br i1 %ready, label %header, label %failed
+failed:
+  ret i1 false
+header:
+  %shape = load <4 x i32>, ptr %img, align 8
+  %matches = icmp eq <4 x i32> %shape, <i32 3, i32 1, i32 3, i32 0>
+  %mask = bitcast <4 x i1> %matches to i4
+  %right = icmp eq i4 %mask, -1
+  br i1 %right, label %values, label %free
+values:
+  %pp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 6
+  %pixels = load ptr, ptr %pp, align 8
+  %rgb = load <9 x i8>, ptr %pixels, align 1
+  %colors = icmp eq <9 x i8> %rgb, <i8 33, i8 231, i8 181, i8 255, i8 132, i8 8, i8 255, i8 132, i8 8>
+  %bits = bitcast <9 x i1> %colors to i9
+  %exact = icmp eq i9 %bits, -1
+  br label %free
+free:
+  %valid = phi i1 [ false, %entry ], [ false, %high ], [ false, %header ], [ %exact, %values ]
+  call void @lml_img_free(ptr %img)
+  ret i1 %valid
+}
+
 @filter_label = private unnamed_addr constant [29 x i8] c"texture/disabled_filter_mode\00"
 declare void @pbrt_set_disable_texture_filtering(i32)
 @ramp = private constant [4 x i32] [i32 0, i32 1065353216, i32 0, i32 1065353216], align 8
@@ -241,6 +343,12 @@ entry:
   %tga = call i1 @check_tga()
   %t = zext i1 %tga to i32
   call void @lml_test_record(ptr @tga_label, i32 %t)
+  %paeth = call i1 @check_paeth()
+  %means = zext i1 %paeth to i32
+  call void @lml_test_record(ptr @gonio_label, i32 %means)
+  %palette = call i1 @check_palette()
+  %colors = zext i1 %palette to i32
+  call void @lml_test_record(ptr @palette_label, i32 %colors)
   %collapsed = call i1 @check_disabled_images()
   %mean_ok = zext i1 %collapsed to i32
   call void @lml_test_record(ptr @disabled_label, i32 %mean_ok)

@@ -2403,11 +2403,12 @@ done:
 
 @n_growth = private unnamed_addr constant [28 x i8] c"core/reg_mbvh8_stack_growth\00", align 1
 
-; Lane 0 is nearest and first in mask order. Each level defers seven
-; interior siblings, so both traversal orders reach 280 pending entries.
+; 0x1090849 encodes a balanced eight-leaf tree with X splits. With +0
+; in X the traversal follows lane 0 first, leaving 7 * 40 siblings on
+; the stack. A zero split code would visit the chain last at each node.
 @wide_node = private constant %struct.MBVH8Node {
   [3 x float] [float -2.0, float -2.0, float -2.0], i32 255,
-  [3 x float] [float 1.0, float 1.0, float 1.0], i32 0,
+  [3 x float] [float 1.0, float 1.0, float 1.0], i32 17369161,
   [2 x <8 x i8>] [<8 x i8> zeroinitializer, <8 x i8> splat (i8 4)],
   [2 x <8 x i8>] [<8 x i8> zeroinitializer, <8 x i8> splat (i8 4)],
   [2 x <8 x i8>] [<8 x i8> zeroinitializer, <8 x i8> <i8 5, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>],
@@ -2417,11 +2418,11 @@ done:
 
 define internal void @test_mbvh8_stack_growth() nounwind {
 entry:
-  %nodes = alloca [42 x %struct.MBVH8Node], align 64
+  %nodes = alloca [43 x %struct.MBVH8Node], align 64
   %pack = alloca %struct.MBVH8Pack, align 8
   %bvh = alloca %struct.PbrtBVH, align 8
-  %prim = alloca %struct.BVHPrimRef, align 8
-  %sphere = alloca %struct.PbrtShape, align 16
+  %prim = alloca [2 x %struct.BVHPrimRef], align 8
+  %sphere = alloca [2 x %struct.PbrtShape], align 32
   %si = alloca %struct.SurfaceInteraction, align 16
   call void @c_begin(ptr @n_growth)
   store %struct.PbrtShape zeroinitializer, ptr %sphere
@@ -2435,13 +2436,23 @@ entry:
   store float -1.0, ptr %lo
   store float 1.0, ptr %hi
   store float f0x40C90FDB, ptr %phi
+  ; Concentric spheres at the origin. The terminal leaf hits the smaller
+  ; one at 4.5 before any pending sibling can supply the nearer hit at 4.
+  %outer = load %struct.PbrtShape, ptr %sphere, align 32
+  %inner0 = insertvalue %struct.PbrtShape %outer, float 0.5, 2
+  %inner1 = insertvalue %struct.PbrtShape %inner0, float -0.5, 3
+  %inner = insertvalue %struct.PbrtShape %inner1, float 0.5, 4
+  %small = getelementptr %struct.PbrtShape, ptr %sphere, i64 1
+  store %struct.PbrtShape %inner, ptr %small, align 16
+  %prim1 = getelementptr %struct.BVHPrimRef, ptr %prim, i64 1
   store %struct.BVHPrimRef { i32 -1, i32 0 }, ptr %prim
+  store %struct.BVHPrimRef { i32 -1, i32 1 }, ptr %prim1
   store %struct.PbrtBVH zeroinitializer, ptr %bvh
   %count = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 1
   %prims = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
   %shapes = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 7
   store ptr %pack, ptr %bvh
-  store i32 -42, ptr %count
+  store i32 -43, ptr %count
   store ptr %prim, ptr %prims
   store ptr %sphere, ptr %shapes
   store %struct.MBVH8Pack zeroinitializer, ptr %pack
@@ -2454,33 +2465,39 @@ entry:
 build:
   %i = phi i32 [ 0, %entry ], [ %next, %build ]
   %next = add i32 %i, 1
-  %node = insertvalue %struct.MBVH8Node %wide, i32 %next, 7, 0
+  %done = icmp eq i32 %next, 40
+  %child = select i1 %done, i32 42, i32 %next
+  %node = insertvalue %struct.MBVH8Node %wide, i32 %child, 7, 0
   %dst = getelementptr %struct.MBVH8Node, ptr %nodes, i32 %i
   store %struct.MBVH8Node %node, ptr %dst, align 64
-  %done = icmp eq i32 %next, 40
   br i1 %done, label %setup, label %build
 
 setup:
-  ; Node 40 misses. Only node 41 leads to the sphere via a generic leaf.
+  ; Empty siblings point to node 40. Nodes 41 and 42 are generic leaves.
   %empty = getelementptr %struct.MBVH8Node, ptr %nodes, i64 40
   store %struct.MBVH8Node zeroinitializer, ptr %empty, align 64
   %leaf = getelementptr %struct.MBVH8Node, ptr %nodes, i64 41
   %one = insertvalue %struct.MBVH8Node %wide, i32 1, 1
   %target = insertvalue %struct.MBVH8Node %one, i16 32769, 8, 0
   store %struct.MBVH8Node %target, ptr %leaf, align 64
+  %last_leaf = getelementptr %struct.MBVH8Node, ptr %nodes, i64 42
+  %far = insertvalue %struct.MBVH8Node %target, i32 1, 7, 0
+  store %struct.MBVH8Node %far, ptr %last_leaf, align 64
   %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 5.0)
   %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
   br label %trace
 
 trace:
-  ; Exercise both cap_flags variants with the only hit pending before
-  ; the first growth, between growths, and after the second growth.
+  ; Move the nearer sphere through all 280 deferred slots in both traversal
+  ; variants, including the entries copied at each of the two growths.
   %case = phi i32 [ 0, %setup ], [ %inc, %trace ]
   %tri = and i32 %case, 1
   store i32 %tri, ptr %flags
   %pair = lshr i32 %case, 1
-  %level = mul i32 %pair, 19
-  %slot = getelementptr %struct.MBVH8Node, ptr %nodes, i32 %level, i32 7, i64 7
+  %level = udiv i32 %pair, 7
+  %offset = urem i32 %pair, 7
+  %lane = add i32 %offset, 1
+  %slot = getelementptr %struct.MBVH8Node, ptr %nodes, i32 %level, i32 7, i32 %lane
   store i32 41, ptr %slot
   store %struct.SurfaceInteraction zeroinitializer, ptr %si
   %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0, ptr %si)
@@ -2491,15 +2508,23 @@ trace:
   %ok_h = icmp eq i32 %hit, 1
   call void @c_check(i1 %ok_h)
   call void @c_check(i1 %ok_t)
-  %shadow = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0)
+  %facep = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
+  %face = load i32, ptr %facep, align 4
+  %nearest = icmp eq i32 %face, 0
+  call void @c_check(i1 %nearest)
+  ; Only the pending sphere is within the shadow segment.
+  %shadow = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 4.25)
   %ok_s = icmp eq i32 %shadow, 1
   call void @c_check(i1 %ok_s)
   store i32 40, ptr %slot
-  %miss = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0)
+  %miss = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 4.25)
+  %short = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 4.25, ptr %si)
+  %clipped = icmp eq i32 %short, 0
+  call void @c_check(i1 %clipped)
   %ok_m = icmp eq i32 %miss, 0
   call void @c_check(i1 %ok_m)
   %inc = add i32 %case, 1
-  %last = icmp eq i32 %inc, 6
+  %last = icmp eq i32 %inc, 560
   br i1 %last, label %end, label %trace
 
 end:

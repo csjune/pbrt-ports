@@ -3,4 +3,5 @@ Film "spectral" "integer xresolution" 2 "integer yresolution" 17
     "bool savefp16" false
     "integer nbuckets" 4 "float lambdamin" 400 "float lambdamax" 800
 PixelFilter "box" "float xradius" .5 "float yradius" .5
+Camera "spherical"
 WorldBegin

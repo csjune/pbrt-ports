@@ -3069,10 +3069,9 @@ pub fn displacement_accum_normals(P: usize, N: usize, nv: i32, I: usize, nt: i32
             loop {
                 let src: usize = faces + f as usize * layout.VEC3F_SIZE
                 let v: rec.Vec3f = codec.read_vec3f(src)
-                let lo: i64 = mem.load_i64(src)
-                let hi: i32 = mem.load_i32(src + 8)
-                let nzlo: bool = lo != 0
-                if nzlo || (hi != 0) {
+                // Invalid and degenerate faces leave a zero slot. Check all three
+                // components at renderer precision, including axis-aligned normals.
+                if v.x != 0.0 || v.y != 0.0 || v.z != 0.0 {
                     let p0: usize = I + (f * 3) as usize * 4
                     let a: i32 = mem.load_i32(p0)
                     let b: i32 = mem.load_i32(p0 + 4)

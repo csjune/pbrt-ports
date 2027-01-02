@@ -1471,11 +1471,11 @@ fn test_reg_deep_bvh() {
 }
 
 fn test_mbvh8_stack_growth() {
-    let nodes: usize = mem.stack(5376, 64)
+    let nodes: usize = mem.stack(5504, 64) // 43 nodes
     let pack: usize = mem.stack(layout.MBVH8_PACK_SIZE, 8)
     let bvh_2: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
-    let prim: usize = mem.stack(layout.BVH_PRIM_REF_SIZE, 8)
-    let sphere: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 16)
+    let prim: usize = mem.stack(16, 8)
+    let sphere: usize = mem.stack(416, 16)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     c_begin(mem.literal("core/reg_mbvh8_stack_growth"))
     codec.write_pbrt_shape(sphere, rec.zero_pbrt_shape())
@@ -1484,20 +1484,31 @@ fn test_mbvh8_stack_growth() {
     mem.store_f32(sphere + layout.PBRT_SHAPE_P1, -1.0 as f32)
     mem.store_f32(sphere + layout.PBRT_SHAPE_P2, 1.0 as f32)
     mem.store_f32(sphere + layout.PBRT_SHAPE_P3, 6.2831855 as f32)
+    // The terminal leaf hits the smaller concentric sphere at 4.5 before
+    // any deferred sibling can supply the nearer hit at 4.
+    var inner = codec.read_pbrt_shape(sphere)
+    inner.p0 = 0.5
+    inner.p1 = -0.5
+    inner.p2 = 0.5
+    codec.write_pbrt_shape(sphere + layout.PBRT_SHAPE_SIZE, inner)
     codec.write_bvhprim_ref(prim, rec.BVHPrimRef { mesh_id: -1, triangle_id: 0 })
+    codec.write_bvhprim_ref(prim + layout.BVH_PRIM_REF_SIZE, rec.BVHPrimRef { mesh_id: -1, triangle_id: 1 })
     codec.write_pbrt_bvh(bvh_2, rec.zero_pbrt_bvh())
     mem.store_usize(bvh_2, pack)
-    mem.store_i32(bvh_2 + layout.PBRT_BVH_N_NODES, -42)
+    mem.store_i32(bvh_2 + layout.PBRT_BVH_N_NODES, -43)
     mem.store_usize(bvh_2 + layout.PBRT_BVH_PRIMS, prim)
     mem.store_usize(bvh_2 + layout.PBRT_BVH_SHAPES, sphere)
     codec.write_mbvh8_pack(pack, rec.zero_mbvh8_pack())
     let flags: usize = pack + layout.MBVH8_PACK_CAP_FLAGS
     mem.store_usize(pack + layout.MBVH8_PACK_MBVH_NODES, nodes)
-    let wide: rec.MBVH8Node = codec.read_mbvh8_node(fixtures.wide_node())
+    // A balanced eight-leaf tree with X splits visits lane 0 first for
+    // +0 in X. A zero split code would visit the chain last at each node.
+    var wide = codec.read_mbvh8_node(fixtures.wide_node())
+    wide.pad0 = 0x1090849
     var i: i32 = 0
     loop {
         let next: i32 = i + 1
-        let node: rec.MBVH8Node = vec.with_mbvh8_node_7_0(wide, next)
+        let node = vec.with_mbvh8_node_7_0(wide, if next == 40 { 42 } else { next })
         codec.write_mbvh8_node(nodes + i as usize * layout.MBVH8_NODE_SIZE, node)
         if next == 40 {
             break
@@ -1508,12 +1519,16 @@ fn test_mbvh8_stack_growth() {
     let one: rec.MBVH8Node = vec.with_mbvh8_node_1(wide, 1)
     let target: rec.MBVH8Node = vec.with_mbvh8_node_8_0(one, -32767)
     codec.write_mbvh8_node(nodes + 41 as usize * layout.MBVH8_NODE_SIZE, target)
+    codec.write_mbvh8_node(nodes + 42 * layout.MBVH8_NODE_SIZE, vec.with_mbvh8_node_7_0(target, 1))
     let ro: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 5.0 as f32)
     let rd: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, -1.0 as f32)
     var case: i32 = 0
     loop {
         mem.store_i32(flags, case & 1)
-        let slot: usize = nodes + ((case as u32 >> 1 as u32) as i32 * 19) as usize * layout.MBVH8_NODE_SIZE + layout.MBVH8_NODE_CHILD_IDX + 28
+        // Exercise every pending slot across both stack growths and both
+        // traversal variants, moving the nearer sphere to each in turn.
+        let pair = case as usize / 2
+        let slot = nodes + pair / 7 * layout.MBVH8_NODE_SIZE + layout.MBVH8_NODE_CHILD_IDX + (1 + pair % 7) * 4
         mem.store_i32(slot, 41)
         codec.write_surface_interaction(si, rec.zero_surface_interaction())
         let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, 10.0 as f32, si)
@@ -1521,13 +1536,16 @@ fn test_mbvh8_stack_growth() {
         let ok_t: bool = t == 3.9999998 as f32
         c_check(hit == 1)
         c_check(ok_t)
-        let shadow: i32 = bvh.bvh_intersect_p(bvh_2, ro, rd, 10.0 as f32)
+        c_check(mem.load_i32(si + layout.SURFACE_INTERACTION_FACE) == 0)
+        // Only the pending sphere is within the shadow segment.
+        let shadow: i32 = bvh.bvh_intersect_p(bvh_2, ro, rd, 4.25 as f32)
         c_check(shadow == 1)
         mem.store_i32(slot, 40)
-        let miss: i32 = bvh.bvh_intersect_p(bvh_2, ro, rd, 10.0 as f32)
+        let miss: i32 = bvh.bvh_intersect_p(bvh_2, ro, rd, 4.25 as f32)
         c_check(miss == 0)
+        c_check(bvh.bvh_intersect(bvh_2, ro, rd, 4.25, si) == 0)
         let inc: i32 = case + 1
-        if inc == 6 {
+        if inc == 560 {
             break
         }
         case = inc

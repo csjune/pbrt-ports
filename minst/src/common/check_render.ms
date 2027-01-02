@@ -183,7 +183,22 @@ fn aux_channels(img: usize, gb: bool) -> bool {
     return ffi.lml_img_get_channel(img, 0, 0, 6, 1) == 0.25 && ffi.lml_img_get_channel(img, 1, 16, 3, 1) == 1.5 && splat > 0.534284 && splat < 0.534285 && ffi.lml_img_get_channel(img, 1, 16, 5, 1) == 0.0
 }
 
-fn aux_output(gb: bool) -> bool {
+extern fn lml_exr_read_transforms(data: ptr, size: i64, camera: ptr, ndc: ptr) -> i32
+
+// Both cameras have identity views. The orthographic camera has a half-scale
+// NDC transform. The spherical camera has no projection. Both use EXR m44f.
+fn aux_transforms(data: usize, size: i64, gb: bool) -> bool {
+    let camera = mem.stack(64, 16)
+    let ndc = mem.stack(64, 16)
+    mem.fill(camera, 0, 64)
+    mem.fill(ndc, 0, 64)
+    let mask = lml_exr_read_transforms(data, size, camera, ndc)
+    if mem.load_f32(camera) != 1.0 { return false }
+    if gb { return mask == 3 && mem.load_f32(ndc) == 0.5 }
+    return mask == 1 && mem.load_f32(ndc) == 0.0
+}
+
+fn aux_output(gb: bool, parallel: bool) -> bool {
     let source = if gb { mem.literal("tests/data/aux-gbuffer.pbrt") } else { mem.literal("tests/data/aux-spectral.pbrt") }
     let output = mem.literal("build/test_tmp/minst-test-aux.exr")
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
@@ -191,7 +206,14 @@ fn aux_output(gb: bool) -> bool {
     ffi.lml_fs_remove(output)
     var valid = parser.parse_scene_file(source, sc) != 0 && scene.scene_finalize(sc) != 0
     if valid {
-        valid = fill_aux(codec.read_pbrt_film(sc + layout.PBRT_SCENE_FILM), gb) && scene.scene_write_film(sc, output, 0.5) != 0
+        // Non-EXR output must fail without disturbing the film.
+        let wrong_format = mem.literal("build/test_tmp/minst-test-aux.png")
+        valid = fill_aux(codec.read_pbrt_film(sc + layout.PBRT_SCENE_FILM), gb) &&
+        scene.scene_write_film(sc, wrong_format, 0.5) == 0
+        ffi.lml_fs_remove(wrong_format)
+        ffi.lml_parallel_init(if parallel { 2 } else { 1 })
+        valid = valid && scene.scene_write_film(sc, output, 0.5) != 0
+        ffi.lml_parallel_cleanup()
     }
     scene.scene_free(sc)
     if valid {
@@ -200,7 +222,8 @@ fn aux_output(gb: bool) -> bool {
         valid = data != 0
         if valid {
             let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
-            valid = ffi.lml_exr_decode(data, mem.load_i64(length), img) != 0
+            let size = mem.load_i64(length)
+            valid = aux_transforms(data, size, gb) && ffi.lml_exr_decode(data, size, img) != 0
             ffi.lml_free(data)
             if valid {
                 valid = aux_channels(img, gb)
@@ -260,8 +283,10 @@ pub fn run() {
     ffi.lml_test_record(mem.literal("math/sensor_xyz"), sensor_xyz() as i32)
     ffi.lml_test_record(mem.literal("math/blackbody_rgb"), blackbody_rgb() as i32)
     ffi.lml_test_record(mem.literal("math/equal_energy_rgb"), equal_energy_rgb() as i32)
-    ffi.lml_test_record(mem.literal("film/aux_gbuffer"), aux_output(true) as i32)
-    ffi.lml_test_record(mem.literal("film/aux_spectral"), aux_output(false) as i32)
+    ffi.lml_test_record(mem.literal("film/aux_gbuffer"), aux_output(true, false) as i32)
+    ffi.lml_test_record(mem.literal("film/aux_spectral"), aux_output(false, false) as i32)
+    ffi.lml_test_record(mem.literal("film/aux_gbuffer_parallel"), aux_output(true, true) as i32)
+    ffi.lml_test_record(mem.literal("film/aux_spectral_parallel"), aux_output(false, true) as i32)
     ffi.lml_test_record(mem.literal("media/rgb_grid"), rgb_grid() as i32)
     ffi.lml_test_record(mem.literal("core/binary_bvh"), binary_bvh() as i32)
 }

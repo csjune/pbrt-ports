@@ -1216,10 +1216,10 @@ define internal i1 @__c_near(double %a, double %b, double %tol) nounwind memory(
         s,
         """@wide_node = private constant %struct.MBVH8Node {
   [3 x double] [double -2.0, double -2.0, double -2.0], i32 255,
-  [3 x double] [double 1.0, double 1.0, double 1.0], i32 0,""",
+  [3 x double] [double 1.0, double 1.0, double 1.0], i32 17369161,""",
         """@wide_node = private constant %struct.MBVH8Node {
   [3 x double] [double -2.0, double -2.0, double -2.0], i64 4607182418800017663,
-  [3 x double] [double 1.0, double 1.0, double 1.0], i64 0,""",
+  [3 x double] [double 1.0, double 1.0, double 1.0], i64 17369161,""",
         "test_core.ll wide_node",
     )
     s = must_replace(

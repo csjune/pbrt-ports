@@ -1,0 +1,23 @@
+# Four small prototypes form one parallel batch. Each has a distinct
+# hit distance and face index, independent of the instance order.
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+WorldBegin
+ObjectBegin "a"
+    Shape "trianglemesh" "point3 P" [-1 -1 2 1 -1 2 0 1 2] "integer faceIndices" [10]
+ObjectEnd
+ObjectBegin "b"
+    Shape "trianglemesh" "point3 P" [-1 -1 3 1 -1 3 0 1 3] "integer faceIndices" [11]
+ObjectEnd
+ObjectBegin "c"
+    Shape "trianglemesh" "point3 P" [-1 -1 4 1 -1 4 0 1 4] "integer faceIndices" [12]
+ObjectEnd
+ObjectBegin "d"
+    Shape "trianglemesh" "point3 P" [-1 -1 5 1 -1 5 0 1 5] "integer faceIndices" [13]
+ObjectEnd
+ObjectInstance "d"
+Translate 3 0 0
+ObjectInstance "b"
+Translate 3 0 0
+ObjectInstance "a"
+Translate 3 0 0
+ObjectInstance "c"

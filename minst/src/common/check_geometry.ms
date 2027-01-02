@@ -131,7 +131,25 @@ fn emissive_curve() -> bool {
     return valid
 }
 
+fn parallel_prototypes() -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    ffi.lml_parallel_init(2)
+    let parsed = parser.parse_scene_file(mem.literal("tests/data/parallel-prototypes.pbrt"), sc)
+    ffi.lml_parallel_cleanup()
+    let tree = sc + layout.PBRT_SCENE_BVH
+    let valid = parsed != 0 && scene.scene_finalize(sc) != 0 &&
+    scene.check_target_at(tree, rec.Vec3f { x: 0.0, y: 0.0, z: 5.0 }, 13) &&
+    scene.check_target_at(tree, rec.Vec3f { x: 3.0, y: 0.0, z: 3.0 }, 11) &&
+    scene.check_target_at(tree, rec.Vec3f { x: 6.0, y: 0.0, z: 2.0 }, 10) &&
+    scene.check_target_at(tree, rec.Vec3f { x: 9.0, y: 0.0, z: 4.0 }, 12)
+    scene.scene_free(sc)
+    return valid
+}
+
 pub fn run() {
+    ffi.lml_test_record(mem.literal("bvh/parallel_prototypes"), parallel_prototypes() as i32)
+    ffi.lml_test_record(mem.literal("bvh/parallel_curves"), scene.check_parallel_curves() as i32)
     ffi.lml_test_record(mem.literal("lights/emissive_curve"), emissive_curve() as i32)
     ffi.lml_test_record(mem.literal("material/measured_azimuth"), measured_azimuth() as i32)
     ffi.lml_test_record(mem.literal("bvh/ordered_edges"), ordered_edges(false) as i32)

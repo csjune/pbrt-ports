@@ -1835,7 +1835,17 @@ const SceneBuilder = struct {
         return idx;
     }
 
-    fn buildInlineTrimesh(self: *SceneBuilder, pl: *const ParamList, xf: *const Transform, rev: bool) !?*shapes.TriangleMesh {
+    fn validMeshIndices(self: *SceneBuilder, loc: FileLoc, kind: []const u8, indices: []const i32, n_verts: usize) bool {
+        for (indices) |vi| {
+            if (vi < 0 or @as(usize, @intCast(vi)) >= n_verts) {
+                self.setError(loc, "{s}: vertex index {d} out of bounds for {d} vertices", .{ kind, vi, n_verts });
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn buildInlineTrimesh(self: *SceneBuilder, loc: FileLoc, name: []const u8, pl: *const ParamList, xf: *const Transform, rev: bool) !?*shapes.TriangleMesh {
         const pts = pl.getPoint3s("P") orelse return null;
         if (pts.len == 0) return null;
 
@@ -1849,9 +1859,7 @@ const SceneBuilder = struct {
 
         const n_tris = idx_in.len / 3;
         if (n_tris == 0) return null;
-        for (idx_in[0 .. n_tris * 3]) |vi| {
-            if (vi < 0 or @as(usize, @intCast(vi)) >= pts.len) return null;
-        }
+        if (!self.validMeshIndices(loc, name, idx_in[0 .. n_tris * 3], pts.len)) return null;
 
         const alloc = self.allocator;
         const mesh = try alloc.create(shapes.TriangleMesh);
@@ -1914,7 +1922,7 @@ const SceneBuilder = struct {
         return mesh;
     }
 
-    fn buildInlineBlpmesh(self: *SceneBuilder, pl: *const ParamList, xf: *const Transform, rev: bool) !?*shapes.BilinearPatchMesh {
+    fn buildInlineBlpmesh(self: *SceneBuilder, loc: FileLoc, name: []const u8, pl: *const ParamList, xf: *const Transform, rev: bool) !?*shapes.BilinearPatchMesh {
         const pts = pl.getPoint3s("P") orelse return null;
         if (pts.len == 0) return null;
 
@@ -1928,9 +1936,7 @@ const SceneBuilder = struct {
 
         const n_patches = idx_in.len / 4;
         if (n_patches == 0) return null;
-        for (idx_in[0 .. n_patches * 4]) |vi| {
-            if (vi < 0 or @as(usize, @intCast(vi)) >= pts.len) return null;
-        }
+        if (!self.validMeshIndices(loc, name, idx_in[0 .. n_patches * 4], pts.len)) return null;
 
         const alloc = self.allocator;
         const mesh = try alloc.create(shapes.BilinearPatchMesh);
@@ -2685,13 +2691,13 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
             .edge_length = edge_len,
         } };
     } else if (std.mem.eql(u8, name, "trianglemesh")) {
-        const mesh = (b.buildInlineTrimesh(pl, &xf, rev) catch |err| {
+        const mesh = (b.buildInlineTrimesh(loc, name, pl, &xf, rev) catch |err| {
             b.setError(loc, "out of memory building {s} ({s})", .{ name, @errorName(err) });
             return;
         }) orelse return;
         payload = .{ .trimesh = mesh };
     } else if (std.mem.eql(u8, name, "bilinearmesh") or std.mem.eql(u8, name, "bilinearpatch")) {
-        const mesh = (b.buildInlineBlpmesh(pl, &xf, rev) catch |err| {
+        const mesh = (b.buildInlineBlpmesh(loc, name, pl, &xf, rev) catch |err| {
             b.setError(loc, "out of memory building {s} ({s})", .{ name, @errorName(err) });
             return;
         }) orelse return;
@@ -6317,6 +6323,79 @@ const test_scene_full =
     \\AttributeEnd
     \\
 ;
+
+test "inline mesh indices reject invalid faces at the included shape and ignore incomplete tails" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = fs.defaultIo();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const main = try std.fs.path.join(t.allocator, &.{ dir, "main.pbrt" });
+    defer t.allocator.free(main);
+    const cases = [_]struct { kind: []const u8, points: []const u8, face: []const u8, prefix: []const u8, count: i32 }{
+        .{ .kind = "trianglemesh", .points = "0 0 2  2 0 2  0 2 2", .face = "0 1 2", .prefix = "0 1", .count = 3 },
+        .{ .kind = "bilinearmesh", .points = "0 0 2  2 0 2  0 2 2  2 2 2", .face = "0 1 2 3", .prefix = "0 1 2", .count = 4 },
+    };
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\Include "part.pbrt"
+    ;
+    var err: ParseError = .{};
+    for (cases) |case| {
+        try fs.writeFile(main, src ++ "\nBadDirective\n");
+        for ([_]i32{ -1, case.count }) |bad| {
+            const part = try std.fmt.bufPrint(&buf, "# included mesh\n  Shape \"{s}\" \"point3 P\" [{s}] \"integer indices\" [{s} {s} {d}]\n", .{ case.kind, case.points, case.face, case.prefix, bad });
+            try tmp.dir.writeFile(io, .{ .sub_path = "part.pbrt", .data = part });
+            try t.expectError(LoadError.ParseFailed, loadSceneFile(t.allocator, main, .{ .quiet = true }, &err));
+            try t.expect(std.mem.endsWith(u8, err.filename(), "part.pbrt"));
+            try t.expectEqual(2, err.line);
+            try t.expectEqual(3, err.column);
+            const expected = try std.fmt.bufPrint(&buf, "{s}: vertex index {d} out of bounds for {d} vertices", .{ case.kind, bad, case.count });
+            try t.expectEqualStrings(expected, err.message());
+        }
+        try fs.writeFile(main, src);
+        const tail = try std.fmt.bufPrint(&buf, "Shape \"{s}\" \"point3 P\" [{s}] \"integer indices\" [{s} {d}]\n", .{ case.kind, case.points, case.face, case.count });
+        try tmp.dir.writeFile(io, .{ .sub_path = "part.pbrt", .data = tail });
+        var scene = try loadSceneFile(t.allocator, main, .{ .quiet = true }, &err);
+        defer scene.deinit();
+        try t.expectEqual(1, scene.n_shapes);
+        const ray = Ray.init(Vec3.init(0.25, 0.25, 0), Vec3.init(0, 0, 1), 0, -1);
+        try t.expect(scene.intersectP(ray, 3));
+    }
+}
+
+test "triangle area samples distinguish constant zero, black bilerp and fractional alpha" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\Texture "black" "float" "bilerp" "float v00" 0 "float v01" 0 "float v10" 0 "float v11" 0
+        \\AreaLightSource "diffuse"
+        \\Shape "trianglemesh" "point3 P" [0 0 2  2 0 2  0 2 2] "float alpha" 0
+        \\Shape "trianglemesh" "point3 P" [0 0 2  2 0 2  0 2 2] "texture alpha" "black"
+        \\Shape "trianglemesh" "point3 P" [0 0 2  2 0 2  0 2 2] "float alpha" 0.5
+        \\Shape "trianglemesh" "point3 P" [0 0 2  2 0 2  0 2 2] "float alpha" 1
+    ;
+    var s = try loadSceneString(t.allocator, src, "alpha.pbrt", .{ .quiet = true }, null);
+    defer s.deinit();
+    try t.expectEqual(4, s.lights.len);
+    const swl = SampledWavelengths{ .lambda = .{ 460, 550, 625, 730 } };
+    const u = [_]Vec2{ Vec2.init(0.375, 0.375), Vec2.init(0.5, 0.875) };
+    const p = [_]Vec3{ Vec3.init(0.375, 1.25, 2), Vec3.init(1.25, 0.25, 2) };
+    const n = Vec3.init(0, 0, 1);
+    for (s.lights, 0..) |*light, i| {
+        try t.expectEqual(if (i == 0) lights.LightType.delta_position else .area, light.lightType());
+        for (u, p, 0..) |sample, point, j| {
+            const le = light.sampleLe(sample, Vec2.init(0.5, 0.5), &swl, 0, tex.evalAlphaCallback, @ptrCast(&s.textures));
+            try t.expectEqual(i == 0 or i == 3 or (i == 2 and j == 0), le.valid);
+            if (le.valid) try t.expect(le.L[0] > 0 and le.pdf_pos == 0.5 and le.pdf_dir == types.inv_pi);
+            const pdf = light.pdfLePos(point, n, Vec2.init(0, 0), n);
+            try t.expect(pdf.pdf_pos == 0.5 and pdf.pdf_dir == types.inv_pi);
+        }
+    }
+}
 
 test "constant zero alpha removes the area light mask but keeps the primitive masked" {
     const t = std.testing;

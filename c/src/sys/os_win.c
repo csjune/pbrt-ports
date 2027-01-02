@@ -282,13 +282,19 @@ i32 sys_open_ro(const char *path) {
     return fd_alloc(h);
 }
 
+static i32 win_file_error(void) {
+    DWORD error = GetLastError();
+    return error > 0 && error <= INT32_MAX ? -(i32)error : -1;
+}
+
 i32 sys_open_wo_trunc(const char *path) {
     WCHAR *w = win_utf8_to_utf16(path);
     if (!w) return -1;
     HANDLE h = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_ALL, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    i32 error = h == INVALID_HANDLE_VALUE ? win_file_error() : 0;
     sys_free(w);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (error) return error;
     return fd_alloc(h);
 }
 
@@ -308,7 +314,7 @@ isize sys_write(i32 fd, const void *buf, usize len) {
     DWORD chunk = len > 0x10000000u ? 0x10000000u : (DWORD)len;
     DWORD wrote = 0;
     if (!WriteFile(h, buf, chunk, &wrote, nullptr))
-        return -1;
+        return win_file_error();
     return (isize)wrote;
 }
 
@@ -321,7 +327,7 @@ i32 sys_close(i32 fd) {
     fd_unlock();
     if (!h)
         return -1;
-    return CloseHandle(h) ? 0 : -1;
+    return CloseHandle(h) ? 0 : win_file_error();
 }
 
 i64 sys_fd_size(i32 fd) {

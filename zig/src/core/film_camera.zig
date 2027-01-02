@@ -5878,6 +5878,8 @@ test "film output reports open and write failures before a clean PFM or EXR retr
         const path = try std.fs.path.join(t.allocator, &.{ dir, "output", case.name });
         defer t.allocator.free(path);
         try t.expectError(error.FileNotFound, film.writeImage(t.allocator, path, 1));
+        if (case.kind != .spectral)
+            try t.expectError(error.FileNotFound, film.writeFloatRgb(t.allocator, path, 1));
         try tmp.dir.createDir(io, "output", .default_dir);
         if (@import("builtin").os.tag == .linux and fs.fileExists("/dev/full")) {
             // Keep the extension for format dispatch. /dev/full opens normally

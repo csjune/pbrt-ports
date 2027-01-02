@@ -4,19 +4,50 @@
 #include "mem.h"
 #include "syscall.h"
 
-bool sys_write_all(i32 fd, const void *buf, usize len) {
+static const char *output_error(i32 code, const char *fallback) {
+    // The OS wrappers return negative errno (Linux/Darwin) or Win32 error codes.
+    switch (-code) {
+#if defined(_WIN32)
+        case 2: case 3: return "No such file or directory";
+        case 5: return "Access denied";
+        case 19: return "Write-protected media";
+        case 32: return "Sharing violation";
+        case 39: case 112: return "No space left on device";
+        case 123: return "Invalid file name";
+        case 267: return "Not a directory";
+#else
+        case 2: return "No such file or directory";
+        case 5: return "Input/output error";
+        case 13: return "Permission denied";
+        case 20: return "Not a directory";
+        case 21: return "Is a directory";
+        case 24: return "Too many open files";
+        case 27: return "File too large";
+        case 28: return "No space left on device";
+        case 30: return "Read-only file system";
+#endif
+        default: return fallback;
+    }
+}
+
+static const char *write_all_error(i32 fd, const void *buf, usize len) {
     const u8 *p = (const u8 *)buf;
     usize left = len;
     while (left > 0) {
         isize w = sys_write(fd, p, left);
-        if (w < 0) {
-            if (w == -EINTR) continue;
-            return false;
-        }
+#if !defined(_WIN32)
+        if (w == -EINTR) continue;
+#endif
+        if (w < 0) return output_error((i32)w, "cannot write output file");
+        if (w == 0) return "write made no progress";
         p += (usize)w;
         left -= (usize)w;
     }
-    return true;
+    return nullptr;
+}
+
+bool sys_write_all(i32 fd, const void *buf, usize len) {
+    return write_all_error(fd, buf, len) == nullptr;
 }
 
 #if defined(__linux__)
@@ -196,14 +227,17 @@ void sys_munmap_file(u8 *ptr, usize size, bool is_mmap) {
     }
 }
 
-bool sys_write_entire_file(const char *path, const void *data, usize size) {
+const char *sys_write_entire_file_error(const char *path, const void *data, usize size) {
     i32 fd = sys_open_wo_trunc(path);
-    if (fd < 0)
-        return false;
-    bool ok = sys_write_all(fd, data, size);
-    if (sys_close(fd) != 0)
-        ok = false;
-    return ok;
+    if (fd < 0) return output_error(fd, "cannot open output file");
+    const char *error = write_all_error(fd, data, size);
+    i32 closed = sys_close(fd);
+    if (!error && closed != 0) error = output_error(closed, "cannot close output file");
+    return error;
+}
+
+bool sys_write_entire_file(const char *path, const void *data, usize size) {
+    return sys_write_entire_file_error(path, data, size) == nullptr;
 }
 
 // ============================================================================

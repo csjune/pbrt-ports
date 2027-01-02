@@ -3,6 +3,7 @@
 //           Half/Float/Uint, RGB/RGBA/Y/RY/BY (with chroma upsampling), chromaticities->colorspace.
 
 #include "codec/codec.h"
+#include "codec/exr_output.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
 #include "sys/mem.h"
@@ -2325,45 +2326,6 @@ fail_planes:
 // ============================================================================
 
 typedef struct {
-    u8   *data;
-    usize len;
-    usize cap;
-} ExrOutBuf;
-
-static bool eb_reserve(ExrOutBuf *b, usize extra) {
-    if (extra <= b->cap - b->len)
-        return true;
-    usize ncap = b->cap ? b->cap * 2 : 4096;
-    while (ncap < b->len + extra)
-        ncap *= 2;
-    u8 *np = (u8 *)sys_realloc(b->data, ncap);
-    if (!np) return false;
-    b->data = np;
-    b->cap = ncap;
-    return true;
-}
-
-static bool eb_push(ExrOutBuf *b, const void *src, usize n) {
-    if (!eb_reserve(b, n)) return false;
-    memcpy(b->data + b->len, src, n);
-    b->len += n;
-    return true;
-}
-
-static bool eb_push_u8(ExrOutBuf *b, u8 v)  { return eb_push(b, &v, 1); }
-static bool eb_push_i32(ExrOutBuf *b, i32 v) { return eb_push(b, &v, 4); }
-static bool eb_push_u32(ExrOutBuf *b, u32 v) { return eb_push(b, &v, 4); }
-static bool eb_push_f32(ExrOutBuf *b, f32 v) { return eb_push(b, &v, 4); }
-
-static bool eb_push_attr(ExrOutBuf *b, const char *name, const char *type, const void *val, u32 sz) {
-    if (!eb_push(b, name, strlen(name) + 1)) return false;
-    if (!eb_push(b, type, strlen(type) + 1)) return false;
-    if (!eb_push_u32(b, sz)) return false;
-    if (sz > 0 && !eb_push(b, val, sz)) return false;
-    return true;
-}
-
-typedef struct {
     u8 *raw_blk;
     u8 *tmp_blk;
 } ExrWriteScratch;
@@ -2479,16 +2441,15 @@ bool c_exr_write(const char *path, const CImage *img, bool write_half) {
     return c_exr_write_chromaticities(path, img, write_half, nullptr);
 }
 
-bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_half,
-                                const f32 xy[8]) {
+const char *c_exr_write_error(const char *path, const CImage *img, bool write_half, const f32 xy[8]) {
     if (!path || !img || img->width <= 0 || img->height <= 0 || img->n_channels <= 0)
-        return false;
+        return "invalid image dimensions or output path";
     if (!img->pixels_f32 && !img->pixels_u8)
-        return false;
+        return "missing image pixels";
 
     i32 w = img->width, h = img->height, nc = img->n_channels;
     if (nc > 4)
-        return false;
+        return "unsupported channel count";
 
     // Alphabetical channel names & source channel index mapping
     const char *ch_names[4];
@@ -2514,7 +2475,7 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
 
     ExrOutBuf ob = {};
     if (!eb_reserve(&ob, 4096))
-        return false;
+        return "out of memory";
 
     // Magic + Version 2 (scanline)
     eb_push_u32(&ob, 0x01312F76u);
@@ -2586,9 +2547,9 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
     constexpr i32 LPB = 16;
     i32 n_chunks = (h + LPB - 1) / LPB;
     usize tbl_off = ob.len;
-    if (!eb_reserve(&ob, (usize)n_chunks * 8)) {
+    if (chlist.failed || !eb_reserve(&ob, (usize)n_chunks * 8)) {
         sys_free(ob.data);
-        return false;
+        return "out of memory";
     }
     memset(ob.data + tbl_off, 0, (usize)n_chunks * 8);
     ob.len += (usize)n_chunks * 8;
@@ -2601,7 +2562,7 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
     ExrWriteScratch *scratches = (ExrWriteScratch *)sys_alloc_zero((usize)n_slots * sizeof(ExrWriteScratch));
     if (!chunk_bufs || !chunk_lens || !scratches) {
         sys_free(chunk_bufs); sys_free(chunk_lens); sys_free(scratches); sys_free(ob.data);
-        return false;
+        return "out of memory";
     }
 
     ExrSimpleWriteCtx wctx = {};
@@ -2642,8 +2603,12 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
     sys_free(chunk_bufs);
     sys_free(chunk_lens);
 
-    if (ok)
-        ok = sys_write_entire_file(path, ob.data, ob.len);
+    const char *error = ok ? eb_write(&ob, path) : "out of memory";
     sys_free(ob.data);
-    return ok;
+    return error;
+}
+
+bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_half,
+                                const f32 xy[8]) {
+    return c_exr_write_error(path, img, write_half, xy) == nullptr;
 }

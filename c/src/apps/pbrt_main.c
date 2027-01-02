@@ -176,8 +176,7 @@ static bool dispatch_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
         pbrt_integrate_path(scene, opts, stats);
         break;
     case PBRT_INTEGRATOR_BDPT:
-        pbrt_integrate_bdpt(scene, opts, stats);
-        break;
+        return pbrt_integrate_bdpt(scene, opts, stats);
     case PBRT_INTEGRATOR_LIGHTPATH:
         pbrt_integrate_lightpath(scene, opts, stats);
         break;
@@ -517,12 +516,11 @@ int c_main(int argc, char **argv) {
     scene.film.spp = eff_spp;
 
     f64 t_write_start = sys_time_sec();
-    bool wrote = sppm ? pbrt_film_write_float_rgb(&scene.film, out_path, stats.splat_scale)
-                      : pbrt_film_write_image(&scene.film, out_path, stats.splat_scale);
+    const char *write_error = pbrt_film_write_error(&scene.film, out_path, stats.splat_scale, sppm);
     f64 t_write_elapsed = sys_time_sec() - t_write_start;
 
-    if (!wrote) {
-        c_eprintf("pbrt: failed to write image \"%s\"\n", out_path);
+    if (write_error) {
+        c_eprintf("pbrt: failed to write image \"%s\": %s\n", out_path, write_error);
         pbrt_scene_destroy(&scene);
         sys_parallel_cleanup();
         return 1;

@@ -36,6 +36,12 @@ fn writeErrFmt(comptime fmt: []const u8, args: anytype) void {
     fs.writeStderr(msg);
 }
 
+fn reportImageError(path: []const u8, err: anyerror) void {
+    fs.writeStderr("pbrt: failed to write image \"");
+    fs.writeStderr(path);
+    writeErrFmt("\": {s}\n", .{@errorName(err)});
+}
+
 fn writeOutFmt(comptime fmt: []const u8, args: anytype) void {
     var buf: [4096]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt, args) catch return;
@@ -448,8 +454,13 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (scene.integrator.kind == .function and !use_wf) {
-        integ.function.run(&scene) catch |err| {
-            writeErrFmt("pbrt: failed to generate {s}: {s}\n", .{ scene.integrator.function_output, @errorName(err) });
+        var failed_image: ?[]const u8 = null;
+        integ.function.runWithImageError(&scene, &failed_image) catch |err| {
+            if (failed_image) |path| {
+                reportImageError(path, err);
+            } else {
+                writeErrFmt("pbrt: failed to generate {s}: {s}\n", .{ scene.integrator.function_output, @errorName(err) });
+            }
             return 1;
         };
         return 0;
@@ -464,7 +475,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stats = integ.RenderStats{};
     const t_render_start = thread.monotonicSeconds();
     integ.dispatch(&scene, &opts, &stats) catch |err| switch (err) {
-        error.UnsupportedSpectralFilm => return 1,
+        error.UnsupportedSpectralFilm, error.BdptImageFailed => return 1,
         error.UnsupportedSimpleVolPathLight => {
             fs.writeStderr("pbrt: SimpleVolPathIntegrator only supports area and infinite light sources\n");
             return 1;
@@ -493,8 +504,8 @@ pub fn main(init: std.process.Init) !u8 {
         scene.film.writeImage(alloc, out_path, stats.splat_scale);
     const t_write_elapsed = thread.monotonicSeconds() - t_write_start;
 
-    write_res catch {
-        writeErrFmt("pbrt: failed to write image \"{s}\"\n", .{out_path});
+    write_res catch |err| {
+        reportImageError(out_path, err);
         return 1;
     };
 

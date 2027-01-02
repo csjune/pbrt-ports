@@ -228,6 +228,14 @@ fn writePreview(alloc: std.mem.Allocator, function: Function, path: []const u8, 
 }
 
 pub fn run(scene: *const sc.Scene) !void {
+    var failed_image: ?[]const u8 = null;
+    return runWithImageError(scene, &failed_image);
+}
+
+/// Preserve the original error and identify failures of the optional image
+/// separately from generation of the MSE report.
+pub fn runWithImageError(scene: *const sc.Scene, failed_image: *?[]const u8) !void {
+    failed_image.* = null;
     const alloc = scene.allocator;
     const cfg = &scene.integrator;
     const sampler = &scene.sampler;
@@ -238,7 +246,12 @@ pub fn run(scene: *const sc.Scene) !void {
         return error.InvalidFunctionDomain;
     const count: usize = @intCast(width * height);
     const function = Function.init(cfg.function_kind);
-    if (cfg.function_image.len > 0) try writePreview(alloc, function, cfg.function_image, width, height);
+    if (cfg.function_image.len > 0) {
+        writePreview(alloc, function, cfg.function_image, width, height) catch |err| {
+            failed_image.* = cfg.function_image;
+            return err;
+        };
+    }
 
     var pass = Pass{
         .scene = scene,
@@ -345,6 +358,25 @@ test "function diagnostic serial error reduction and shortest decimals" {
     for ([_]Float{ std.math.floatTrueMin(Float), 0.039042962329742165, types.one_minus_eps, 0.125, 0.33333334, 3.456789123456789 }) |v| {
         try t.expectEqual(v, try std.fmt.parseFloat(Float, try format(&buf, v)));
     }
+}
+
+test "function output identifies image failures separately from the report before sampling" {
+    const t = std.testing;
+    var frame = @import("../core/film_camera.zig").Film{
+        .pixel_bounds = vm.Bounds2i.init(.{ .x = 0, .y = 0 }, .{ .x = 1, .y = 1 }),
+    };
+    var scene = sc.Scene{
+        .allocator = t.failing_allocator,
+        .film = &frame,
+        .sampler = .{ .spp = 1 },
+        .integrator = .{ .kind = .function, .function_kind = .step, .function_output = "report.txt", .function_image = "preview.exr" },
+    };
+    var failed_image: ?[]const u8 = null;
+    try t.expectError(error.OutOfMemory, runWithImageError(&scene, &failed_image));
+    try t.expectEqualStrings("preview.exr", failed_image.?);
+    scene.integrator.function_image = "";
+    try t.expectError(error.OutOfMemory, runWithImageError(&scene, &failed_image));
+    try t.expect(failed_image == null);
 }
 
 test "function step reports balanced samples and preserves the cropped preview" {

@@ -4200,13 +4200,19 @@ static void test_area_alpha_samples_and_pdfs(void) {
     const Vec2f u[] = {vec2(0.375, 0.375), vec2(0.5, 0.875)};
     const Vec3f p[] = {vec3(0.375, 1.25, 2), vec3(1.25, 0.25, 2)};
     const Vec3f n = vec3(0, 0, 1);
+    // v4 HashFloat(Point3f) at the exact surface positions, before ray offset.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float threshold[] = {0x1.1c7c728p-4, 0x1.88e45222p-1};
+#else
+    const Float threshold[] = {0x1.8c0dfp-2f, 0x1.6a1a86p-1f};
+#endif
     for (i32 i = 0; i < 2; ++i) {
         // The distant receiver forces area sampling, with a vertical
         // connection of length 128 and solid-angle density 128^2 / 2.
         PbrtLightSampleCtx ctx = pbrt_light_ctx_point(v3_add(p[i], vec3(0, 0, 128)), 0);
         EXPECT_TRUE(pbrt_light_pdf_li(&light, ctx, v3_neg(n), false) == 8192);
-        Float values[] = {0, 1};
-        const bool accepted[] = {false, true};
+        Float values[] = {0, 1, 0.5, threshold[i], pbrt_next_float_down(threshold[i])};
+        const bool accepted[] = {false, true, i == 0, true, false};
         for (usize j = 0; j < ARRAY_LEN(values); ++j) {
             PbrtLightLeSample le = pbrt_light_sample_le(&light, u[i], vec2(0.5, 0.5), &swl, 0,
                                                          area_test_alpha, &values[j]);
@@ -4230,6 +4236,12 @@ static void test_area_alpha_samples_and_pdfs(void) {
         Float pos, dir;
         pbrt_light_pdf_le_pos(&light, p[i], n, vec2(0, 0), n, &pos, &dir);
         EXPECT_TRUE(pos == 0.5 && dir == PBRT_INV_PI);
+    }
+    Float half = PBRT_F(0.5);
+    for (int negative = 0; negative < 2; ++negative) {
+        Vec3f q = vec3(negative ? -0.0 : 0.0, 0, 2);
+        SampledSpectrum L = pbrt_light_l_area(&light, q, n, vec2(0, 0), n, &swl, area_test_alpha, &half);
+        EXPECT_TRUE(negative ? L[0] == 2 : spec_is_zero(L));
     }
     pbrt_light_destroy(&light);
 }

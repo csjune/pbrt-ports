@@ -1099,11 +1099,11 @@ static usize png_append_chunk(u8 *dst, const char tag[4], const u8 *payload, usi
     return 12 + payload_len;
 }
 
-bool c_png_write(const char *path, const CImage *img) {
+const char *c_png_write_error(const char *path, const CImage *img) {
     if (!path || !img || img->width <= 0 || img->height <= 0)
-        return false;
+        return "invalid image dimensions or output path";
     if (!img->pixels_f32 && !img->pixels_u8)
-        return false;
+        return "missing image pixels";
 
     i32 w = img->width;
     i32 h = img->height;
@@ -1113,7 +1113,7 @@ bool c_png_write(const char *path, const CImage *img) {
     else if (nc == 2) color_type = 4;
     else if (nc == 3) color_type = 2;
     else if (nc == 4) color_type = 6;
-    else              return false;
+    else              return "unsupported channel count";
 
     bool has_alpha = (nc == 2 || nc == 4);
     i32 color_ch = has_alpha ? (nc - 1) : nc;
@@ -1125,7 +1125,7 @@ bool c_png_write(const char *path, const CImage *img) {
     if (!raw || !row_u8) {
         sys_free(raw);
         sys_free(row_u8);
-        return false;
+        return "out of memory";
     }
 
     for (i32 y = 0; y < h; ++y) {
@@ -1160,14 +1160,14 @@ bool c_png_write(const char *path, const CImage *img) {
     u8 *zdata = c_zlib_compress(raw, raw_size, &zlen, 6);
     sys_free(raw);
     if (!zdata)
-        return false;
+        return "PNG compression failed";
 
     // 8 (sig) + 25 (IHDR) + 13 (sRGB) + (12 + zlen) (IDAT) + 12 (IEND)
     usize total_len = 8 + 25 + 13 + (12 + zlen) + 12;
     u8 *png = (u8 *)sys_alloc(total_len);
     if (!png) {
         sys_free(zdata);
-        return false;
+        return "out of memory";
     }
 
     static const u8 sig[8] = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
@@ -1192,7 +1192,11 @@ bool c_png_write(const char *path, const CImage *img) {
 
     pos += png_append_chunk(png + pos, "IEND", nullptr, 0);
 
-    bool ok = sys_write_entire_file(path, png, pos);
+    const char *error = sys_write_entire_file_error(path, png, pos);
     sys_free(png);
-    return ok;
+    return error;
+}
+
+bool c_png_write(const char *path, const CImage *img) {
+    return c_png_write_error(path, img) == nullptr;
 }

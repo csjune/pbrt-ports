@@ -496,6 +496,94 @@ static void test_concat_transform_rounding(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_inline_mesh_vertex_indices(void) {
+    const struct {
+        const char *kind, *points, *face, *prefix;
+        i32 count;
+    } cases[] = {
+        { "trianglemesh", "0 0 2  2 0 2  0 2 2", "0 1 2", "0 1", 3 },
+        { "bilinearmesh", "0 0 2  2 0 2  0 2 2  2 2 2", "0 1 2 3", "0 1 2", 4 },
+    };
+    char name[64], path[128], main[128], src[256], part[256];
+    c_snprintf(main, sizeof(main), "build/test_tmp/main-%llu.pbrt", (unsigned long long)sys_current_tid());
+    c_snprintf(name, sizeof(name), "mesh-%llu.pbrt", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    for (usize k = 0; k < ARRAY_LEN(cases); ++k) {
+        for (i32 i = 0; i < 3; ++i) {
+            i32 bad = i == 0 ? -1 : cases[k].count;
+            // A complete, valid face precedes the invalid one. An incomplete
+            // trailing face must instead be ignored, including its bad index.
+            usize n = c_snprintf(part, sizeof(part),
+                "# included mesh\n  Shape \"%s\" \"point3 P\" [%s] \"integer indices\" [%s %s %d]\n",
+                cases[k].kind, cases[k].points, cases[k].face, i == 2 ? "" : cases[k].prefix, bad);
+            EXPECT_TRUE(sys_write_entire_file(path, part, n));
+            n = c_snprintf(src, sizeof(src),
+                "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+                "WorldBegin\nInclude \"%s\"\n%s", name, i == 2 ? "" : "BadDirective\n");
+            EXPECT_TRUE(sys_write_entire_file(main, src, n));
+            bool ok = pbrt_scene_build_file(main, &opts, &scene, &err);
+            EXPECT_TRUE(ok == (i == 2));
+            if (ok) {
+                EXPECT_EQ_I64(scene.n_shapes, 1);
+                Ray ray = ray_make(vec3(.25f, .25f, 0), vec3(0, 0, 1), 0, -1);
+                EXPECT_TRUE(pbrt_scene_intersect_p(&scene, ray, 3, PBRT_ALPHA_U_HASH));
+                pbrt_scene_destroy(&scene);
+            } else {
+                char expected[128];
+                c_snprintf(expected, sizeof(expected), "%s: vertex index %d out of bounds for %d vertices",
+                           cases[k].kind, bad, cases[k].count);
+                EXPECT_TRUE(err.has_error && err.loc.filename && c_strstr(err.loc.filename, name));
+                EXPECT_EQ_I64(err.loc.line, 2);
+                EXPECT_EQ_I64(err.loc.column, 3);
+                EXPECT_TRUE(c_streq(err.message, expected));
+            }
+        }
+    }
+    EXPECT_TRUE(sys_unlink(path) == 0);
+    EXPECT_TRUE(sys_unlink(main) == 0);
+}
+
+static void test_triangle_area_alpha_masks(void) {
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+        "WorldBegin\n"
+        "Texture \"black\" \"float\" \"bilerp\" \"float v00\" 0 \"float v01\" 0 \"float v10\" 0 \"float v11\" 0\n"
+        "AreaLightSource \"diffuse\"\n"
+        "Shape \"trianglemesh\" \"point3 P\" [0 0 2  2 0 2  0 2 2] \"float alpha\" 0\n"
+        "Shape \"trianglemesh\" \"point3 P\" [0 0 2  2 0 2  0 2 2] \"texture alpha\" \"black\"\n"
+        "Shape \"trianglemesh\" \"point3 P\" [0 0 2  2 0 2  0 2 2] \"float alpha\" 0.5\n"
+        "Shape \"trianglemesh\" \"point3 P\" [0 0 2  2 0 2  0 2 2] \"float alpha\" 1\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene s = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "alpha.pbrt", &opts, &s, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(s.n_lights, 4);
+    SampledWavelengths swl = { .lambda = { 460, 550, 625, 730 } };
+    const Vec2f u[] = { vec2(.375f, .375f), vec2(.5f, .875f) };
+    const Vec3f p[] = { vec3(.375f, 1.25f, 2), vec3(1.25f, .25f, 2) };
+    const Vec3f n = vec3(0, 0, 1);
+    for (i32 i = 0; i < s.n_lights; ++i) {
+        const PbrtLight *light = &s.lights[i];
+        EXPECT_EQ_I64(light->type, i == 0 ? PBRT_LTYPE_DELTA_POSITION : PBRT_LTYPE_AREA);
+        for (usize j = 0; j < ARRAY_LEN(u); ++j) {
+            PbrtLightLeSample le = pbrt_light_sample_le(light, u[j], vec2(.5f, .5f), &swl, 0,
+                                                        pbrt_tex_eval_alpha, &s.textures);
+            EXPECT_TRUE(le.valid == (i == 0 || i == 3 || (i == 2 && j == 0)));
+            if (le.valid) EXPECT_TRUE(le.L[0] > 0 && le.pdf_pos == .5 && le.pdf_dir == PBRT_INV_PI);
+            Float pos, dir;
+            pbrt_light_pdf_le_pos(light, p[j], n, vec2(0, 0), n, &pos, &dir);
+            EXPECT_TRUE(pos == .5 && dir == PBRT_INV_PI);
+        }
+    }
+    pbrt_scene_destroy(&s);
+}
+
 /* Only a constant zero removes the emitter's mask. The primitive stays masked. */
 static void test_area_light_zero_alpha(void) {
     const char *path = "build/test_tmp/black.pfm";
@@ -2885,6 +2973,8 @@ int c_main(int argc, char **argv) {
         TEST_RUN(shared_nanovdb_density);
         TEST_RUN(function_integrator_diagnostics);
         TEST_RUN(synthetic_cornell_and_queries);
+        TEST_RUN(inline_mesh_vertex_indices);
+        TEST_RUN(triangle_area_alpha_masks);
         TEST_RUN(area_light_zero_alpha);
         TEST_RUN(bilinear_emission_distribution);
         TEST_RUN(bilinear_emission_errors);

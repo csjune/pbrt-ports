@@ -1442,11 +1442,51 @@ fn bdptTileWorker(ctx: *BdptTileCtx, x0: i32, y0: i32, x1: i32, y1: i32) void {
     _ = ctx.samples_completed.fetchAdd(local_samples, .monotonic);
 }
 
+pub const BdptError = error{ BdptImageFailed, OutOfMemory };
+
+const BdptStrategy = struct {
+    depth: u32 = 0,
+    s: u32 = 0,
+    t: u32 = 2,
+
+    fn reportFailure(self: BdptStrategy, err: anyerror) BdptError {
+        var buf: [64]u8 = undefined;
+        const path = bdptFilmName(&buf, self.depth, self.s, self.t);
+        std.debug.print("pbrt: failed to write image \"{s}\": {s}\n", .{ path, @errorName(err) });
+        return error.BdptImageFailed;
+    }
+};
+
+fn deinitStrategyFilms(alloc: std.mem.Allocator, films: []?fc.Film) void {
+    for (films) |*slot| {
+        if (slot.*) |*film| film.deinit(alloc);
+    }
+    alloc.free(films);
+}
+
+fn initStrategyFilms(alloc: std.mem.Allocator, source: *const fc.Film, max_depth: i32, current: *BdptStrategy) ![]?fc.Film {
+    const n: usize = @intCast(@divTrunc((1 + max_depth) * (6 + max_depth), 2));
+    const films = try alloc.alloc(?fc.Film, n);
+    @memset(films, null);
+    errdefer deinitStrategyFilms(alloc, films);
+    var depth: i32 = 0;
+    while (depth <= max_depth) : (depth += 1) {
+        var s: i32 = 0;
+        while (s <= depth + 2) : (s += 1) {
+            const t = depth + 2 - s;
+            if (t == 0 or (s == 1 and t == 1)) continue;
+            current.* = .{ .depth = @intCast(depth), .s = @intCast(s), .t = @intCast(t) };
+            films[@intCast(bdptBufferIndex(s, t))] = try fc.Film.initMatchingRgb(alloc, source);
+        }
+    }
+    return films;
+}
+
 pub fn integrateBdpt(
     scene: *sc.Scene,
     opts: *const sc.SceneOverrides,
     out_stats: ?*common.RenderStats,
-) void {
+) BdptError!void {
     const t0 = thread.monotonicSeconds();
     if (out_stats) |st| st.* = .{};
     if (!scene.has_film) return;
@@ -1470,40 +1510,18 @@ pub fn integrateBdpt(
     const seed: i32 = scene.samplerSeed(opts);
 
     // BDPT uses PowerLightSampler (context-less light sampling matching pbrt-v4)
-    var power_ls = lights.LightSampler.init(alloc, .power, scene.lights) catch return;
+    var power_ls = try lights.LightSampler.init(alloc, .power, scene.lights);
     defer power_ls.deinit(alloc);
 
-    var proto = PrototypeSampler.init(alloc, scene, spp, seed) catch return;
+    var proto = try PrototypeSampler.init(alloc, scene, spp, seed);
     defer proto.deinit(alloc);
 
-    var weight_films: []?fc.Film = &.{};
-    if (vis_strat or vis_wt) {
-        const n_wf: usize = @intCast(@divTrunc((1 + max_depth) * (6 + max_depth), 2));
-        if (alloc.alloc(?fc.Film, n_wf)) |wfs| {
-            @memset(wfs, null);
-            var depth: i32 = 0;
-            while (depth <= max_depth) : (depth += 1) {
-                var s: i32 = 0;
-                while (s <= depth + 2) : (s += 1) {
-                    const t = depth + 2 - s;
-                    if (t == 0 or (s == 1 and t == 1)) continue;
-                    const bi = bdptBufferIndex(s, t);
-                    if (bi >= 0 and @as(usize, @intCast(bi)) < n_wf) {
-                        wfs[@intCast(bi)] = fc.Film.initMatchingRgb(alloc, scene.film) catch null;
-                    }
-                }
-            }
-            weight_films = wfs;
-        } else |_| {}
-    }
-    defer {
-        if (weight_films.len > 0) {
-            for (weight_films) |*slot| {
-                if (slot.*) |*wf| wf.deinit(alloc);
-            }
-            alloc.free(weight_films);
-        }
-    }
+    var strategy = BdptStrategy{};
+    const weight_films: []?fc.Film = if (vis_strat or vis_wt)
+        initStrategyFilms(alloc, scene.film, max_depth, &strategy) catch |err| return strategy.reportFailure(err)
+    else
+        &.{};
+    defer deinitStrategyFilms(alloc, weight_films);
 
     var ctx = BdptTileCtx{
         .scene = scene,
@@ -1531,16 +1549,11 @@ pub fn integrateBdpt(
             while (s <= depth + 2) : (s += 1) {
                 const t = depth + 2 - s;
                 if (t == 0 or (s == 1 and t == 1)) continue;
-                const bi = bdptBufferIndex(s, t);
-                if (bi >= 0 and @as(usize, @intCast(bi)) < weight_films.len) {
-                    if (weight_films[@intCast(bi)]) |*wf| {
-                        var fname_buf: [64]u8 = undefined;
-                        const fname = bdptFilmName(&fname_buf, @intCast(depth), @intCast(s), @intCast(t));
-                        wf.writeImage(alloc, fname, inv_spp) catch |err| {
-                            std.debug.print("Warning: failed to write BDPT debug image '{s}': {s}\n", .{ fname, @errorName(err) });
-                        };
-                    }
-                }
+                const film = &weight_films[@intCast(bdptBufferIndex(s, t))].?;
+                strategy = .{ .depth = @intCast(depth), .s = @intCast(s), .t = @intCast(t) };
+                var buf: [64]u8 = undefined;
+                const path = bdptFilmName(&buf, strategy.depth, strategy.s, strategy.t);
+                film.writeImage(alloc, path, inv_spp) catch |err| return strategy.reportFailure(err);
             }
         }
     }
@@ -2519,6 +2532,32 @@ fn checkFilmFiniteAndMean(film: *const fc.Film, splat_scale: Float) !f64 {
     return if (count > 0) sum / @as(f64, @floatFromInt(count)) else 0.0;
 }
 
+test "BDPT releases earlier strategy films if a later allocation fails" {
+    const t = std.testing;
+    const box = fc.Filter.initBox(Vec2.init(0.5, 0.5));
+    const cfg = fc.FilmConfig.default(2, 1);
+    var source = try fc.Film.init(t.allocator, &cfg, &box);
+    defer source.deinit(t.allocator);
+    const Check = struct {
+        fn create(alloc: std.mem.Allocator, film: *const fc.Film) !void {
+            var strategy = BdptStrategy{};
+            const films = try initStrategyFilms(alloc, film, 1, &strategy);
+            defer deinitStrategyFilms(alloc, films);
+            try std.testing.expectEqual(@as(u32, 2), strategy.s);
+            try std.testing.expectEqual(@as(u32, 1), strategy.t);
+            var count: usize = 0;
+            for (films) |slot| {
+                if (slot) |wf| {
+                    try std.testing.expectEqual(2, wf.rgb_pixels.len);
+                    count += 1;
+                }
+            }
+            try std.testing.expectEqual(4, count);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Check.create, .{&source});
+}
+
 test "bdpt film names use zero-padded strategy indices without signs" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("bdpt_d00_s00_t02.exr", bdptFilmName(&buf, 0, 0, 2));
@@ -2538,7 +2577,7 @@ test "bdpt cornell box renders finite positive radiance with zero leaks" {
     defer scene.deinit();
 
     var stats = common.RenderStats{};
-    integrateBdpt(&scene, &opts, &stats);
+    try integrateBdpt(&scene, &opts, &stats);
 
     try std.testing.expect(stats.total_rays > 0);
     try std.testing.expectEqual(@as(i64, 16 * 16 * 8), stats.samples_completed);
@@ -2806,7 +2845,7 @@ test "bdpt escaped endpoint ray(1) portal visibility" {
         var scene_near = try sc.loadSceneString(alloc, near_scene_src, "portal_near.pbrt", opts, &perr);
         defer scene_near.deinit();
         var stats = common.RenderStats{};
-        integrateBdpt(&scene_near, &opts, &stats);
+        try integrateBdpt(&scene_near, &opts, &stats);
         const mean_near = try checkFilmFiniteAndMean(scene_near.film, stats.splat_scale);
         try std.testing.expectEqual(@as(f64, 0.0), mean_near);
     }
@@ -2814,7 +2853,7 @@ test "bdpt escaped endpoint ray(1) portal visibility" {
         var scene_far = try sc.loadSceneString(alloc, far_scene_src, "portal_far.pbrt", opts, &perr);
         defer scene_far.deinit();
         var stats = common.RenderStats{};
-        integrateBdpt(&scene_far, &opts, &stats);
+        try integrateBdpt(&scene_far, &opts, &stats);
         const mean_far = try checkFilmFiniteAndMean(scene_far.film, stats.splat_scale);
         try std.testing.expect(mean_far > 0.0);
     }
@@ -2845,7 +2884,7 @@ test "bdpt participating medium renders finite positive radiance" {
     defer scene.deinit();
 
     var stats = common.RenderStats{};
-    integrateBdpt(&scene, &opts, &stats);
+    try integrateBdpt(&scene, &opts, &stats);
     const mean = try checkFilmFiniteAndMean(scene.film, stats.splat_scale);
     try std.testing.expect(mean > 0.0);
 }
@@ -2990,7 +3029,7 @@ test "bdpt isolates single scattering in a fog sphere" {
         var scene = try sc.loadSceneString(alloc, src, "bdpt_fog.pbrt", opts, &perr);
         defer scene.deinit();
         var stats = common.RenderStats{};
-        integrateBdpt(&scene, &opts, &stats);
+        try integrateBdpt(&scene, &opts, &stats);
         _ = try checkFilmFiniteAndMean(scene.film, stats.splat_scale);
         var center: f64 = 0;
         var upper: f64 = 0;

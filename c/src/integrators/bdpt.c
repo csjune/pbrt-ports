@@ -1179,11 +1179,11 @@ static void bdpt_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw)
     atomic_fetch_add_explicit(&ctx->samples_completed, local_samples, memory_order_relaxed);
 }
 
-void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
+bool pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
                          PbrtRenderStats *out_stats) {
     f64 t0 = sys_time_sec();
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
-    if (!scene) return;
+    if (!scene) return false;
 
     ensure_worker_pool(opts);
 
@@ -1200,19 +1200,22 @@ void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
     PbrtLightSampler power_ls = {};
     pbrt_light_sampler_init(&power_ls, PBRT_LSAMPLER_POWER, scene->lights, scene->n_lights);
 
+    const char *image_error = nullptr;
+    char image_name[64];
     PbrtFilm *weight_films = nullptr;
     i32 n_weight_films = 0;
     if (vis_strat || vis_wt) {
         n_weight_films = (1 + max_depth) * (6 + max_depth) / 2;
         weight_films = (PbrtFilm *)sys_alloc_zero((usize)n_weight_films * sizeof(PbrtFilm));
-        if (weight_films) {
-            for (i32 depth = 0; depth <= max_depth; ++depth) {
-                for (i32 s = 0; s <= depth + 2; ++s) {
-                    i32 t = depth + 2 - s;
-                    if (t == 0 || (s == 1 && t == 1)) continue;
-                    i32 bi = bdpt_buffer_index(s, t);
-                    if (bi >= 0 && bi < n_weight_films)
-                        pbrt_film_init_matching_rgb(&weight_films[bi], &scene->film);
+        for (i32 depth = 0; depth <= max_depth; ++depth) {
+            for (i32 s = 0; s <= depth + 2; ++s) {
+                i32 t = depth + 2 - s;
+                if (t == 0 || (s == 1 && t == 1)) continue;
+                i32 bi = bdpt_buffer_index(s, t);
+                if (!weight_films || !pbrt_film_init_matching_rgb(&weight_films[bi], &scene->film)) {
+                    c_snprintf(image_name, sizeof(image_name), "bdpt_d%02d_s%02d_t%02d.exr", depth, s, t);
+                    image_error = "could not allocate strategy film";
+                    goto done;
                 }
             }
         }
@@ -1248,18 +1251,12 @@ void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
                 i32 t = depth + 2 - s;
                 if (t == 0 || (s == 1 && t == 1)) continue;
                 i32 bi = bdpt_buffer_index(s, t);
-                if (bi >= 0 && bi < n_weight_films && weight_films[bi].rgb_pixels) {
-                    char fname[64];
-                    c_snprintf(fname, sizeof(fname), "bdpt_d%02d_s%02d_t%02d.exr", depth, s, t);
-                    pbrt_film_write_image(&weight_films[bi], fname, inv_spp);
-                    pbrt_film_destroy(&weight_films[bi]);
-                }
+                c_snprintf(image_name, sizeof(image_name), "bdpt_d%02d_s%02d_t%02d.exr", depth, s, t);
+                image_error = pbrt_film_write_error(&weight_films[bi], image_name, inv_spp, false);
+                if (image_error) goto done;
             }
         }
-        sys_free(weight_films);
     }
-
-    pbrt_light_sampler_destroy(&power_ls);
 
     if (out_stats) {
         out_stats->render_time_sec   = sys_time_sec() - t0;
@@ -1267,6 +1264,15 @@ void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
         out_stats->samples_completed = atomic_load_explicit(&ctx.samples_completed, memory_order_relaxed);
         out_stats->splat_scale       = inv_spp;
     }
+
+done:
+    if (weight_films) {
+        for (i32 i = 0; i < n_weight_films; ++i) pbrt_film_destroy(&weight_films[i]);
+        sys_free(weight_films);
+    }
+    pbrt_light_sampler_destroy(&power_ls);
+    if (image_error) c_eprintf("pbrt: failed to write image \"%s\": %s\n", image_name, image_error);
+    return image_error == nullptr;
 }
 
 /* ============================================================================

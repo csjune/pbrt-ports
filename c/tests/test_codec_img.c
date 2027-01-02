@@ -1,6 +1,7 @@
 // c/tests/test_codec_img.c — Zero-CRT unit + real-asset test suite for deflate/PNG/PFM/QOI/TGA/HDR/EXR/Ptex.
 
 #include "codec/codec.h"
+#include "codec/exr_output.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
 #include "sys/mem.h"
@@ -1632,6 +1633,36 @@ static void test_exr_chunk_errors_and_recovery(void) {
     }
 }
 
+static void test_exr_output_allocation_failure(void) {
+    char name[80], path[128];
+    c_snprintf(name, sizeof(name), "exr-buffer-%llu.exr", (unsigned long long)sys_current_tid());
+    test_tmp_path(path, sizeof(path), name);
+    const char marker[] = "previous output";
+    EXPECT_TRUE(sys_write_entire_file(path, marker, sizeof(marker)));
+
+    ExrOutBuf buf = {};
+    EXPECT_TRUE(eb_push_u32(&buf, 0x01312f76));
+    // Force sys_realloc to reject a capacity of SIZE_MAX. Even a small
+    // subsequent append must not let the incomplete image reach the file.
+    EXPECT_TRUE(!eb_reserve(&buf, (usize)-1 - buf.len));
+    EXPECT_TRUE(!eb_push_u32(&buf, 2));
+    EXPECT_TRUE(c_streq(eb_write(&buf, path), "out of memory"));
+    sys_free(buf.data);
+
+    usize len = 0;
+    u8 *bytes = sys_read_entire_file(path, &len);
+    EXPECT_TRUE(bytes && len == sizeof(marker) && memcmp(bytes, marker, len) == 0);
+    sys_free(bytes);
+    f32 value = .25f;
+    CImage src = {.width = 1, .height = 1, .n_channels = 1, .fmt = CIMG_FMT_FLOAT, .pixels_f32 = &value};
+    EXPECT_TRUE(c_exr_write_error(path, &src, false, nullptr) == nullptr);
+    CImage out = {};
+    EXPECT_TRUE(c_image_read(path, CIMG_ENC_LINEAR, 0, &out));
+    EXPECT_TRUE(out.pixels_f32 && out.pixels_f32[0] == value);
+    c_image_free(&out);
+    EXPECT_TRUE(sys_unlink(path) == 0);
+}
+
 static void test_pfm_exr_write_failure_and_retry(void) {
     const char marker[] = "previous output";
     const f32 expected[] = {-2, 0, 0.25f, 4, 0.5f, 131072};
@@ -1646,6 +1677,7 @@ static void test_pfm_exr_write_failure_and_retry(void) {
         // Reject a missing pixel buffer before truncating the old output.
         EXPECT_TRUE(sys_write_entire_file(path, marker, sizeof(marker)));
         EXPECT_TRUE(!c_image_write(path, &src));
+        EXPECT_TRUE(c_streq(c_image_write_error(path, &src), "missing image pixels"));
         usize len = 0;
         u8 *bytes = sys_read_entire_file(path, &len);
         EXPECT_TRUE(bytes && len == sizeof(marker) && memcmp(bytes, marker, len) == 0);
@@ -1665,6 +1697,8 @@ static void test_pfm_exr_write_failure_and_retry(void) {
             }
             bool wrote = exr ? c_exr_write("/dev/full", &src, false) : c_pfm_write("/dev/full", &src);
             EXPECT_TRUE(!wrote);
+            if (exr)
+                EXPECT_TRUE(c_streq(c_exr_write_error("/dev/full", &src, false, nullptr), "No space left on device"));
             EXPECT_TRUE(memcmp(pixels, expected, sizeof(pixels)) == 0);
         }
 #endif
@@ -1687,6 +1721,7 @@ int c_main(int argc, char **argv) {
     sys_parallel_init(4);
 
     c_printf("=== C23 Zero-CRT Codec & Image Test Suite ===\n");
+    TEST_RUN(exr_output_allocation_failure);
     TEST_RUN(pfm_exr_write_failure_and_retry);
     TEST_RUN(exr_chunk_errors_and_recovery);
     TEST_RUN(gzip_member_boundaries);

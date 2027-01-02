@@ -284,6 +284,9 @@ void               pbrt_film_add_splat(PbrtFilm *film, Vec2f p_film, SampledSpec
 Vec3f              pbrt_film_get_pixel_rgb(const PbrtFilm *film, Point2i p, Float splat_scale);
 Vec3f              pbrt_film_to_output_rgb(const PbrtFilm *film, SampledSpectrum L,
                                            const SampledWavelengths *swl);
+/* Returns nullptr on success or a static description of the output failure. */
+const char        *pbrt_film_write_error(const PbrtFilm *film, const char *path, Float splat_scale,
+                                         bool force_float_rgb);
 /* SPPM outputs the reconstructed RGB image, not the film's named channels. */
 bool               pbrt_film_write_float_rgb(const PbrtFilm *film, const char *path, Float splat_scale);
 bool               pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_scale);

@@ -2715,6 +2715,14 @@ static void test_film_output_open_failure_and_retry(void) {
             continue;
         }
         EXPECT_TRUE(!pbrt_film_write_image(&film, path, 1));
+#if defined(_WIN32)
+        const char *expected_error = "Access denied";
+#else
+        const char *expected_error = "Is a directory";
+#endif
+        EXPECT_TRUE(c_streq(pbrt_film_write_error(&film, path, 1, false), expected_error));
+        if (cfg.kind != PBRT_FILM_SPECTRAL)
+            EXPECT_TRUE(c_streq(pbrt_film_write_error(&film, path, 1, true), expected_error));
         EXPECT_TRUE(sys_rmdir(path) == 0);
         CImage img = {};
         bool read = pbrt_film_write_image(&film, path, 1) && c_image_read(path, CIMG_ENC_LINEAR, 0, &img);

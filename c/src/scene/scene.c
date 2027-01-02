@@ -659,6 +659,7 @@ typedef struct SceneBuilder {
     PbrtSceneOptions opts;
     bool             had_error;
     PbrtParseError   err;
+    PbrtParserTarget target;
 
     /* Runtime option overrides (set from opts & Option directives) */
     PbrtRenderCoordSys render_cs;
@@ -1579,7 +1580,21 @@ static void cb_area_light_source(void *user, const char *name, const PbrtParamLi
 }
 
 /* Helpers to build inline shapes immediately during parse (avoids duplicating huge vertex/curve arrays). */
-static PbrtTriangleMesh *build_inline_trimesh(const PbrtParamList *pl, const Transform *xf,
+static bool valid_mesh_indices(PbrtParserTarget *target, const char *kind, const i32 *indices,
+                               u32 count, u32 n_verts) {
+    for (u32 i = 0; i < count; ++i) {
+        if (indices[i] < 0 || (u32)indices[i] >= n_verts) {
+            target->abort_parse = true;
+            c_snprintf(target->abort_msg, sizeof(target->abort_msg),
+                       "%s: vertex index %d out of bounds for %u vertices", kind, indices[i], n_verts);
+            return false;
+        }
+    }
+    return true;
+}
+
+static PbrtTriangleMesh *build_inline_trimesh(PbrtParserTarget *target, const char *name,
+                                              const PbrtParamList *pl, const Transform *xf,
                                               bool reverse_orientation) {
     u32 n_p = 0, n_idx = 0;
     const Vec3f *P = pbrt_param_get_point3s(pl, "P", &n_p);
@@ -1598,9 +1613,7 @@ static PbrtTriangleMesh *build_inline_trimesh(const PbrtParamList *pl, const Tra
     u32 n_tris = n_idx / 3u;
     if (n_tris == 0u) return nullptr;
 
-    for (u32 i = 0; i < n_tris * 3u; ++i) {
-        if (idx_in[i] < 0 || (u32)idx_in[i] >= n_p) return nullptr;
-    }
+    if (!valid_mesh_indices(target, name, idx_in, n_tris * 3u, n_p)) return nullptr;
 
     PbrtTriangleMesh *m = (PbrtTriangleMesh *)sys_alloc_zero(sizeof(PbrtTriangleMesh));
     if (!m) return nullptr;
@@ -1667,7 +1680,8 @@ static PbrtTriangleMesh *build_inline_trimesh(const PbrtParamList *pl, const Tra
     return m;
 }
 
-static PbrtBilinearPatchMesh *build_inline_blpmesh(const PbrtParamList *pl, const Transform *xf,
+static PbrtBilinearPatchMesh *build_inline_blpmesh(PbrtParserTarget *target, const char *name,
+                                                   const PbrtParamList *pl, const Transform *xf,
                                                    bool reverse_orientation) {
     u32 n_p = 0, n_idx = 0;
     const Vec3f *P = pbrt_param_get_point3s(pl, "P", &n_p);
@@ -1685,9 +1699,7 @@ static PbrtBilinearPatchMesh *build_inline_blpmesh(const PbrtParamList *pl, cons
     }
     u32 n_patches = n_idx / 4u;
     if (n_patches == 0u) return nullptr;
-    for (u32 i = 0; i < n_patches * 4u; ++i) {
-        if (idx_in[i] < 0 || (u32)idx_in[i] >= n_p) return nullptr;
-    }
+    if (!valid_mesh_indices(target, name, idx_in, n_patches * 4u, n_p)) return nullptr;
 
     PbrtBilinearPatchMesh *m = (PbrtBilinearPatchMesh *)sys_alloc_zero(sizeof(PbrtBilinearPatchMesh));
     if (!m) return nullptr;
@@ -2025,13 +2037,13 @@ static void cb_shape(void *user, const char *name, const PbrtParamList *params, 
         }
         pushed = true;
     } else if (c_streq(name, "trianglemesh")) {
-        PbrtTriangleMesh *m = build_inline_trimesh(pl, &xf, rev);
+        PbrtTriangleMesh *m = build_inline_trimesh(&b->target, name, pl, &xf, rev);
         if (!m) return;
         sh.kind      = PSHAPE_TRIMESH;
         sh.u.trimesh = m;
         pushed = true;
     } else if (c_streq(name, "bilinearmesh") || c_streq(name, "bilinearpatch")) {
-        PbrtBilinearPatchMesh *m = build_inline_blpmesh(pl, &xf, rev);
+        PbrtBilinearPatchMesh *m = build_inline_blpmesh(&b->target, name, pl, &xf, rev);
         if (!m) return;
         sh.kind                   = PSHAPE_BLPMESH;
         sh.u.blp.mesh             = m;
@@ -2174,7 +2186,8 @@ static void cb_import_scope(void *user, bool enter, PbrtFileLoc loc) {
     }
 }
 
-static void setup_parser_target(PbrtParserTarget *t, SceneBuilder *b) {
+static void setup_parser_target(SceneBuilder *b) {
+    PbrtParserTarget *t = &b->target;
     memset(t, 0, sizeof(*t));
     t->user                   = b;
     t->on_option              = cb_option;
@@ -5110,12 +5123,11 @@ bool pbrt_scene_build_file(const char *path, const PbrtSceneOptions *opts,
     builder_init(&b, dir, opts);
     sys_free(dir);
 
-    PbrtParserTarget target;
-    setup_parser_target(&target, &b);
+    setup_parser_target(&b);
 
     f64 t0 = sys_time_sec();
     PbrtParseError perr = {};
-    bool parsed = pbrt_parse_file(path, &target, &perr);
+    bool parsed = pbrt_parse_file(path, &b.target, &perr);
     f64 parse_sec = sys_time_sec() - t0;
 
     if (!parsed || b.had_error) {
@@ -5148,12 +5160,11 @@ bool pbrt_scene_build_string(const char *src, usize len, const char *filename,
     builder_init(&b, dir, opts);
     sys_free(dir);
 
-    PbrtParserTarget target;
-    setup_parser_target(&target, &b);
+    setup_parser_target(&b);
 
     f64 t0 = sys_time_sec();
     PbrtParseError perr = {};
-    bool parsed = pbrt_parse_string(src, len, filename ? filename : "<string>", &target, &perr);
+    bool parsed = pbrt_parse_string(src, len, filename ? filename : "<string>", &b.target, &perr);
     f64 parse_sec = sys_time_sec() - t0;
 
     if (!parsed || b.had_error) {

@@ -6,6 +6,7 @@
  */
 #include "core/film_camera.h"
 
+#include "codec/exr_output.h"
 #include "core/bxdf.h"
 #include "data/tables.h"
 #include "sys/io_fmt.h"
@@ -1623,43 +1624,6 @@ Vec3f pbrt_film_to_output_rgb(const PbrtFilm *film, SampledSpectrum L,
 }
 
 /* Lightweight OpenEXR 2.0 multi-channel ZIP scanline writer (for GBuffer & Spectral EXRs) */
-typedef struct {
-    u8   *data;
-    usize len;
-    usize cap;
-} McExrBuf;
-
-static bool mc_reserve(McExrBuf *b, usize extra) {
-    if (extra <= b->cap - b->len) return true;
-    usize ncap = b->cap ? b->cap * 2 : 4096;
-    while (ncap < b->len + extra) ncap *= 2;
-    u8 *np = (u8 *)sys_realloc(b->data, ncap);
-    if (!np) return false;
-    b->data = np;
-    b->cap = ncap;
-    return true;
-}
-
-static bool mc_push(McExrBuf *b, const void *src, usize n) {
-    if (!mc_reserve(b, n)) return false;
-    memcpy(b->data + b->len, src, n);
-    b->len += n;
-    return true;
-}
-
-static bool mc_push_u8(McExrBuf *b, u8 v)  { return mc_push(b, &v, 1); }
-static bool mc_push_i32(McExrBuf *b, i32 v) { return mc_push(b, &v, 4); }
-static bool mc_push_u32(McExrBuf *b, u32 v) { return mc_push(b, &v, 4); }
-
-static bool mc_push_attr(McExrBuf *b, const char *name, const char *type,
-                         const void *val, u32 sz) {
-    if (!mc_push(b, name, strlen(name) + 1)) return false;
-    if (!mc_push(b, type, strlen(type) + 1)) return false;
-    if (!mc_push_u32(b, sz)) return false;
-    if (sz > 0 && !mc_push(b, val, sz)) return false;
-    return true;
-}
-
 static void mc_deinterleave_predict(const u8 *src, u8 *dst, usize n) {
     usize half = (n + 1) >> 1;
     usize i0 = 0, i1 = half;
@@ -1756,9 +1720,9 @@ static void mc_exr_write_chunk_range(i64 begin, i64 end, i32 tid, void *raw) {
     }
 }
 
-static bool write_multichannel_exr(const char *path, const PbrtFilm *film,
-                                   i32 n_ch, const char *const *ch_names,
-                                   const Float *const *planes) {
+static const char *write_multichannel_exr(const char *path, const PbrtFilm *film,
+                                          i32 n_ch, const char *const *ch_names,
+                                          const Float *const *planes) {
     i32 w = film->width, h = film->height;
     Bounds2i pixel_bounds = film->pixel_bounds;
     Point2i full_res = film->full_resolution;
@@ -1766,7 +1730,7 @@ static bool write_multichannel_exr(const char *path, const PbrtFilm *film,
     bool write_half = film->write_fp16;
     /* OpenEXR requires channels sorted lexicographically by name */
     i32 *order = (i32 *)sys_alloc((usize)n_ch * sizeof(i32));
-    if (!order) return false;
+    if (!order) return "out of memory";
     for (i32 i = 0; i < n_ch; ++i) order[i] = i;
     for (i32 i = 1; i < n_ch; ++i) {
         i32 key = order[i];
@@ -1781,77 +1745,77 @@ static bool write_multichannel_exr(const char *path, const PbrtFilm *film,
     i32 pt = write_half ? 1 : 2; /* HALF=1, FLOAT=2 */
     usize bps = write_half ? 2 : 4;
 
-    McExrBuf ob = { 0 };
-    if (!mc_reserve(&ob, 4096)) {
+    ExrOutBuf ob = { 0 };
+    if (!eb_reserve(&ob, 4096)) {
         sys_free(order);
-        return false;
+        return "out of memory";
     }
 
-    mc_push_u32(&ob, 0x01312F76u);
-    mc_push_u32(&ob, 2u);
+    eb_push_u32(&ob, 0x01312F76u);
+    eb_push_u32(&ob, 2u);
 
-    McExrBuf chlist = { 0 };
+    ExrOutBuf chlist = { 0 };
     for (i32 c = 0; c < n_ch; ++c) {
         const char *nm = ch_names[order[c]];
-        mc_push(&chlist, nm, strlen(nm) + 1);
-        mc_push_i32(&chlist, pt);
+        eb_push(&chlist, nm, strlen(nm) + 1);
+        eb_push_i32(&chlist, pt);
         u8 pad[4] = { 0, 0, 0, 0 };
-        mc_push(&chlist, pad, 4);
-        mc_push_i32(&chlist, 1);
-        mc_push_i32(&chlist, 1);
+        eb_push(&chlist, pad, 4);
+        eb_push_i32(&chlist, 1);
+        eb_push_i32(&chlist, 1);
     }
-    mc_push_u8(&chlist, 0);
-    mc_push_attr(&ob, "channels", "chlist", chlist.data, (u32)chlist.len);
+    eb_push_u8(&chlist, 0);
+    eb_push_attr(&ob, "channels", "chlist", chlist.data, (u32)chlist.len);
     sys_free(chlist.data);
 
     u8 comp = 3; /* ZIP */
-    mc_push_attr(&ob, "compression", "compression", &comp, 1);
+    eb_push_attr(&ob, "compression", "compression", &comp, 1);
 
     i32 dw[4] = { pixel_bounds.pmin.x, pixel_bounds.pmin.y,
                   pixel_bounds.pmax.x - 1, pixel_bounds.pmax.y - 1 };
     i32 disp[4] = { 0, 0, full_res.x - 1, full_res.y - 1 };
-    mc_push_attr(&ob, "dataWindow", "box2i", dw, 16);
-    mc_push_attr(&ob, "displayWindow", "box2i", disp, 16);
+    eb_push_attr(&ob, "dataWindow", "box2i", dw, 16);
+    eb_push_attr(&ob, "displayWindow", "box2i", disp, 16);
 
     u8 line_order = 0;
-    mc_push_attr(&ob, "lineOrder", "lineOrder", &line_order, 1);
+    eb_push_attr(&ob, "lineOrder", "lineOrder", &line_order, 1);
     f32 aspect = 1.0f;
-    mc_push_attr(&ob, "pixelAspectRatio", "float", &aspect, 4);
+    eb_push_attr(&ob, "pixelAspectRatio", "float", &aspect, 4);
     f32 swc[2] = { 0.0f, 0.0f };
-    mc_push_attr(&ob, "screenWindowCenter", "v2f", swc, 8);
+    eb_push_attr(&ob, "screenWindowCenter", "v2f", swc, 8);
     f32 sww = 1.0f;
-    mc_push_attr(&ob, "screenWindowWidth", "float", &sww, 4);
+    eb_push_attr(&ob, "screenWindowWidth", "float", &sww, 4);
 
     if (cs_id != PBRT_CS_SRGB) {
         const RGBColorSpace *cs = pbrt_colorspace_get(cs_id);
         f32 chr[8] = { (f32)cs->r.x, (f32)cs->r.y, (f32)cs->g.x, (f32)cs->g.y,
                        (f32)cs->b.x, (f32)cs->b.y, (f32)cs->w.x, (f32)cs->w.y };
-        mc_push_attr(&ob, "chromaticities", "chromaticities", chr, 32);
+        eb_push_attr(&ob, "chromaticities", "chromaticities", chr, 32);
     }
     if (film->render_time_sec > PBRT_F(0.0)) {
         f32 rt_f32 = (f32)film->render_time_sec;
-        mc_push_attr(&ob, "renderTimeSeconds", "float", &rt_f32, 4);
+        eb_push_attr(&ob, "renderTimeSeconds", "float", &rt_f32, 4);
     }
     if (film->spp > 0)
-        mc_push_attr(&ob, "samplesPerPixel", "int", &film->spp, 4);
+        eb_push_attr(&ob, "samplesPerPixel", "int", &film->spp, 4);
     if (film->camera_metadata.has_view)
-        mc_push_attr(&ob, "worldToCamera", "m44f", film->camera_metadata.world_to_camera, 64);
+        eb_push_attr(&ob, "worldToCamera", "m44f", film->camera_metadata.world_to_camera, 64);
     if (film->camera_metadata.has_projection)
-        mc_push_attr(&ob, "worldToNDC", "m44f", film->camera_metadata.world_to_ndc, 64);
+        eb_push_attr(&ob, "worldToNDC", "m44f", film->camera_metadata.world_to_ndc, 64);
 
     if (film->kind == PBRT_FILM_SPECTRAL) {
-        mc_push_attr(&ob, "spectralLayoutVersion", "string", "1.0", 3);
-        mc_push_attr(&ob, "emissiveUnits", "string", "W.m^-2.sr^-1", 12);
+        eb_push_attr(&ob, "spectralLayoutVersion", "string", "1.0", 3);
+        eb_push_attr(&ob, "emissiveUnits", "string", "W.m^-2.sr^-1", 12);
     }
-    mc_push_u8(&ob, 0); /* End header */
+    eb_push_u8(&ob, 0); /* End header */
 
     constexpr i32 LPB = 16;
     i32 n_chunks = (h + LPB - 1) / LPB;
     usize tbl_off = ob.len;
-    if (!mc_reserve(&ob, (usize)n_chunks * 8)) {
+    if (chlist.failed || !eb_reserve(&ob, (usize)n_chunks * 8)) {
         sys_free(order);
         sys_free(ob.data);
-        return false;
+        return "out of memory";
     }
     memset(ob.data + tbl_off, 0, (usize)n_chunks * 8);
     ob.len += (usize)n_chunks * 8;
@@ -1868,7 +1832,7 @@ static bool write_multichannel_exr(const char *path, const PbrtFilm *film,
         sys_free(scratches);
         sys_free(order);
         sys_free(ob.data);
-        return false;
+        return "out of memory";
     }
 
     McExrWriteCtx wctx = {};
@@ -1896,9 +1860,9 @@ static bool write_multichannel_exr(const char *path, const PbrtFilm *film,
             i32 y0 = ci * LPB;
             u64 chunk_off = (u64)ob.len;
             memcpy(ob.data + tbl_off + (usize)ci * 8, &chunk_off, 8);
-            mc_push_i32(&ob, dw[1] + y0);
-            mc_push_i32(&ob, (i32)chunk_lens[ci]);
-            mc_push(&ob, chunk_bufs[ci], chunk_lens[ci]);
+            eb_push_i32(&ob, dw[1] + y0);
+            eb_push_i32(&ob, (i32)chunk_lens[ci]);
+            eb_push(&ob, chunk_bufs[ci], chunk_lens[ci]);
         }
     }
     for (i32 ci = 0; ci < n_chunks; ++ci)
@@ -1907,10 +1871,9 @@ static bool write_multichannel_exr(const char *path, const PbrtFilm *film,
     sys_free(chunk_lens);
     sys_free(order);
 
-    if (ok)
-        ok = sys_write_entire_file(path, ob.data, ob.len);
+    const char *error = ok ? eb_write(&ob, path) : "out of memory";
     sys_free(ob.data);
-    return ok;
+    return error;
 }
 
 static Float clamp_fp16_if_needed(Float v, bool fp16) {
@@ -1919,10 +1882,12 @@ static Float clamp_fp16_if_needed(Float v, bool fp16) {
     return v;
 }
 
-static bool write_rgb_image(const PbrtFilm *film, const char *path, Float splat_scale, bool half);
+static const char *write_rgb_image(const PbrtFilm *film, const char *path, Float splat_scale, bool half);
 
-bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_scale) {
-    if (!film || !path || film->width <= 0 || film->height <= 0) return false;
+const char *pbrt_film_write_error(const PbrtFilm *film, const char *path, Float splat_scale,
+                                  bool force_float_rgb) {
+    if (!film || !path || film->width <= 0 || film->height <= 0) return "invalid film or output path";
+    if (force_float_rgb) return write_rgb_image(film, path, splat_scale, false);
     usize npix = (usize)film->width * (usize)film->height;
 
     if (film->kind == PBRT_FILM_GBUFFER && ends_with_ci(path, ".exr")) {
@@ -1938,7 +1903,7 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_s
             "RelativeVariance.R", "RelativeVariance.G", "RelativeVariance.B"
         };
         Float *slab = (Float *)sys_alloc(25 * npix * sizeof(Float));
-        if (!slab) return false;
+        if (!slab) return "out of memory";
         const Float *planes[25];
         for (i32 c = 0; c < 25; ++c) planes[c] = slab + (usize)c * npix;
 
@@ -1983,9 +1948,9 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_s
                     slab[(usize)c * npix + idx] = vals[c];
             }
         }
-        bool ok = write_multichannel_exr(path, film, 25, gbuf_names, planes);
+        const char *error = write_multichannel_exr(path, film, 25, gbuf_names, planes);
         sys_free(slab);
-        return ok;
+        return error;
     }
 
     if (film->kind == PBRT_FILM_SPECTRAL && ends_with_ci(path, ".exr")) {
@@ -1996,7 +1961,7 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_s
         const Float **planes = (const Float **)sys_alloc((usize)n_ch * sizeof(Float *));
         if (!slab || !names || !name_buf || !planes) {
             sys_free(slab); sys_free(names); sys_free(name_buf); sys_free(planes);
-            return false;
+            return "out of memory";
         }
         names[0] = "R";
         names[1] = "G";
@@ -2013,7 +1978,7 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_s
                        (unsigned long long)(milli % 1000u));
             if (b && strcmp(dst, names[2 + b]) == 0) {
                 sys_free(slab); sys_free(names); sys_free(name_buf); sys_free(planes);
-                return false;
+                return "duplicate spectral channel names";
             }
             names[3 + b] = dst;
         }
@@ -2043,24 +2008,27 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_s
                 }
             }
         }
-        bool ok = write_multichannel_exr(path, film, n_ch, names, planes);
+        const char *error = write_multichannel_exr(path, film, n_ch, names, planes);
         sys_free(slab); sys_free(names); sys_free(name_buf); sys_free(planes);
-        return ok;
+        return error;
     }
 
     return write_rgb_image(film, path, splat_scale, film->write_fp16);
 }
 
-bool pbrt_film_write_float_rgb(const PbrtFilm *film, const char *path, Float splat_scale) {
-    return film && path && film->width > 0 && film->height > 0 &&
-           write_rgb_image(film, path, splat_scale, false);
+bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_scale) {
+    return pbrt_film_write_error(film, path, splat_scale, false) == nullptr;
 }
 
-static bool write_rgb_image(const PbrtFilm *film, const char *path, Float splat_scale, bool half) {
+bool pbrt_film_write_float_rgb(const PbrtFilm *film, const char *path, Float splat_scale) {
+    return pbrt_film_write_error(film, path, splat_scale, true) == nullptr;
+}
+
+static const char *write_rgb_image(const PbrtFilm *film, const char *path, Float splat_scale, bool half) {
     usize npix = (usize)film->width * (usize)film->height;
     /* Standard RGB image output (EXR / PNG / PFM / QOI) */
     f32 *pixels = (f32 *)sys_alloc(npix * 3 * sizeof(f32));
-    if (!pixels) return false;
+    if (!pixels) return "out of memory";
     const bool is_exr = ends_with_ci(path, ".exr");
     const bool to_srgb = !is_exr && film->colorspace->id != PBRT_CS_SRGB;
     const bool clamp_half = is_exr && half;
@@ -2101,19 +2069,18 @@ static bool write_rgb_image(const PbrtFilm *film, const char *path, Float splat_
         .camera_metadata = film->camera_metadata
     };
 
-    bool ok;
+    const char *error;
     if (is_exr) {
         const RGBColorSpace *cs = film->colorspace;
         f32 xy[8] = { (f32)cs->r.x, (f32)cs->r.y, (f32)cs->g.x, (f32)cs->g.y,
                       (f32)cs->b.x, (f32)cs->b.y, (f32)cs->w.x, (f32)cs->w.y };
-        ok = c_exr_write_chromaticities(path, &img, half, xy);
-    } else if (ends_with_ci(path, ".png")) ok = c_png_write(path, &img);
-    else if (ends_with_ci(path, ".pfm")) ok = c_pfm_write(path, &img);
-    else if (ends_with_ci(path, ".qoi")) ok = c_qoi_write(path, &img);
-    else                                 ok = c_image_write(path, &img);
+        error = c_exr_write_error(path, &img, half, xy);
+    } else {
+        error = c_image_write_error(path, &img);
+    }
 
     sys_free(pixels);
-    return ok;
+    return error;
 }
 
 /* ============================================================================

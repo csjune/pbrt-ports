@@ -8,6 +8,8 @@ bool  sys_write_all(i32 fd, const void *buf, usize len);
 [[nodiscard]] u8 *sys_read_entire_file(const char *path, usize *out_size);
 [[nodiscard]] u8 *sys_mmap_file(const char *path, usize *out_size, bool *out_is_mmap);
 void  sys_munmap_file(u8 *ptr, usize size, bool is_mmap);
+// Returns nullptr on success or a static error description on failure.
+const char *sys_write_entire_file_error(const char *path, const void *data, usize size);
 bool  sys_write_entire_file(const char *path, const void *data, usize size);
 bool  sys_file_exists(const char *path);
 #if !defined(_WIN32)

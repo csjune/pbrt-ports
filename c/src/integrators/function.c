@@ -228,7 +228,7 @@ usize pbrt_function_format(char out[32], Float mse) {
     return (usize)(p - out);
 }
 
-static bool write_preview(const PbrtFunction *fn, const char *path, i32 width, i32 height) {
+static const char *write_preview(const PbrtFunction *fn, const char *path, i32 width, i32 height) {
     PbrtRNG rng = pbrt_rng_default();
     usize len = strlen(path);
     bool png = len >= 4 && path[len - 4] == '.' && (path[len - 3] | 32) == 'p' &&
@@ -238,7 +238,7 @@ static bool write_preview(const PbrtFunction *fn, const char *path, i32 width, i
     usize count = (usize)width * (usize)height;
     if (png) image.pixels_u8 = sys_alloc(count);
     else image.pixels_f32 = sys_alloc(count * sizeof(f32));
-    if (!image.pixels_u8 && !image.pixels_f32) return false;
+    if (!image.pixels_u8 && !image.pixels_f32) return "out of memory";
     for (i32 y = 0; y < height; ++y) {
         for (i32 x = 0; x < width; ++x) {
             Float sum = 0;
@@ -257,9 +257,9 @@ static bool write_preview(const PbrtFunction *fn, const char *path, i32 width, i
             } else image.pixels_f32[i] = value;
         }
     }
-    bool ok = c_image_write(path, &image);
+    const char *error = c_image_write_error(path, &image);
     c_image_free(&image);
-    return ok;
+    return error;
 }
 
 bool pbrt_integrate_function(const PbrtScene *scene) {
@@ -270,9 +270,12 @@ bool pbrt_integrate_function(const PbrtScene *scene) {
     const PbrtSampler *sampler = &scene->sampler;
     if (width <= 0 || height <= 0 || count > INT32_MAX || sampler->spp <= 0) return false;
     FunctionPass pass = { .scene = scene, .width = width, .fn = pbrt_function_make(cfg->function_kind) };
-    if (cfg->function_image && !write_preview(&pass.fn, cfg->function_image, width, height)) {
-        c_eprintf("pbrt: failed to write %s\n", cfg->function_image);
-        return false;
+    if (cfg->function_image) {
+        const char *error = write_preview(&pass.fn, cfg->function_image, width, height);
+        if (error) {
+            c_eprintf("pbrt: failed to write image \"%s\": %s\n", cfg->function_image, error);
+            return false;
+        }
     }
 
     bool ok = false;

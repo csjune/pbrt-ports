@@ -33,7 +33,7 @@ pub fn kindName(k: sc.IntegratorKind, wf: bool) []const u8 {
     };
 }
 
-pub fn dispatch(scene: *sc.Scene, opts: *const sc.SceneOverrides, out_stats: *RenderStats) (SppmError || path.SimpleVolPathError)!void {
+pub fn dispatch(scene: *sc.Scene, opts: *const sc.SceneOverrides, out_stats: *RenderStats) (SppmError || path.SimpleVolPathError || bdpt.BdptError)!void {
     out_stats.* = .{};
     if (scene.use_wavefront or opts.use_wavefront) {
         wavefront.integrateWavefront(scene, opts, out_stats);
@@ -42,7 +42,7 @@ pub fn dispatch(scene: *sc.Scene, opts: *const sc.SceneOverrides, out_stats: *Re
     switch (scene.integrator.kind) {
         .volpath => path.integrateVolPath(scene, opts, out_stats),
         .path => path.integratePath(scene, opts, out_stats),
-        .bdpt => bdpt.integrateBdpt(scene, opts, out_stats),
+        .bdpt => try bdpt.integrateBdpt(scene, opts, out_stats),
         .lightpath => bdpt.integrateLightPath(scene, opts, out_stats),
         .mlt => bdpt.integrateMlt(scene, opts, out_stats),
         .sppm => try sppm.integrateSppm(scene, opts, out_stats),

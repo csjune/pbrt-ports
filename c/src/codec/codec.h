@@ -86,6 +86,11 @@ bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out);
 bool c_image_read_compact(const char *path, CImgEncoding enc, Float gamma, CImage *out);
 bool c_image_write(const char *path, const CImage *img);
 
+// Detailed variants return nullptr on success or a static error description.
+const char *c_image_write_error(const char *path, const CImage *img);
+const char *c_png_write_error(const char *path, const CImage *img);
+const char *c_exr_write_error(const char *path, const CImage *img, bool write_half, const f32 xy[8]);
+
 // Format-specific readers & writers
 bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out);
 bool c_png_read_mem_u8(const u8 *data, usize len, CImgEncoding enc, Float gamma, CImage *out);

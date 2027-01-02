@@ -260,11 +260,11 @@ bool c_pfm_read_mem(const u8 *data, usize len, CImage *out) {
     return true;
 }
 
-bool c_pfm_write(const char *path, const CImage *img) {
+static const char *pfm_write_error(const char *path, const CImage *img) {
     if (!path || !img || img->width <= 0 || img->height <= 0)
-        return false;
+        return "invalid image dimensions or output path";
     if (!img->pixels_f32 && !img->pixels_u8)
-        return false;
+        return "missing image pixels";
 
     i32 w = img->width, h = img->height;
     i32 src_ch = img->n_channels;
@@ -278,7 +278,7 @@ bool c_pfm_write(const char *path, const CImage *img) {
     usize body_bytes = (usize)h * row_floats * sizeof(f32);
     u8 *buf = (u8 *)sys_alloc(hdr_len + body_bytes);
     if (!buf)
-        return false;
+        return "out of memory";
     memcpy(buf, hdr, hdr_len);
 
     f32 *dst = (f32 *)(buf + hdr_len);
@@ -314,9 +314,13 @@ bool c_pfm_write(const char *path, const CImage *img) {
         }
     }
 
-    bool ok = sys_write_entire_file(path, buf, hdr_len + body_bytes);
+    const char *error = sys_write_entire_file_error(path, buf, hdr_len + body_bytes);
     sys_free(buf);
-    return ok;
+    return error;
+}
+
+bool c_pfm_write(const char *path, const CImage *img) {
+    return pfm_write_error(path, img) == nullptr;
 }
 
 // ============================================================================
@@ -467,11 +471,11 @@ bool c_qoi_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma
     return qoi_read_mem_impl(data, len, enc, gamma, false, out);
 }
 
-bool c_qoi_write(const char *path, const CImage *img) {
+static const char *qoi_write_error(const char *path, const CImage *img) {
     if (!path || !img || img->width <= 0 || img->height <= 0)
-        return false;
+        return "invalid image dimensions or output path";
     if (!img->pixels_f32 && !img->pixels_u8)
-        return false;
+        return "missing image pixels";
 
     i32 w = img->width, h = img->height;
     i32 src_ch = img->n_channels;
@@ -481,7 +485,7 @@ bool c_qoi_write(const char *path, const CImage *img) {
 
     u8 *buf = (u8 *)sys_alloc(max_size);
     if (!buf)
-        return false;
+        return "out of memory";
 
     memcpy(buf, "qoif", 4);
     wr_be32(buf + 4, (u32)w);
@@ -569,9 +573,13 @@ bool c_qoi_write(const char *path, const CImage *img) {
     memcpy(buf + pos, qoi_end, 8);
     pos += 8;
 
-    bool ok = sys_write_entire_file(path, buf, pos);
+    const char *error = sys_write_entire_file_error(path, buf, pos);
     sys_free(buf);
-    return ok;
+    return error;
+}
+
+bool c_qoi_write(const char *path, const CImage *img) {
+    return qoi_write_error(path, img) == nullptr;
 }
 
 // ============================================================================
@@ -1002,16 +1010,20 @@ bool c_image_read_compact(const char *path, CImgEncoding enc, Float gamma, CImag
     return image_read_impl(path, enc, gamma, true, out);
 }
 
-bool c_image_write(const char *path, const CImage *img) {
+const char *c_image_write_error(const char *path, const CImage *img) {
     if (!path || !img)
-        return false;
+        return "invalid image or output path";
     if (ends_with_ci(path, ".exr"))
-        return c_exr_write(path, img, img->fmt == CIMG_FMT_HALF);
+        return c_exr_write_error(path, img, img->fmt == CIMG_FMT_HALF, nullptr);
     if (ends_with_ci(path, ".png"))
-        return c_png_write(path, img);
+        return c_png_write_error(path, img);
     if (ends_with_ci(path, ".pfm"))
-        return c_pfm_write(path, img);
+        return pfm_write_error(path, img);
     if (ends_with_ci(path, ".qoi"))
-        return c_qoi_write(path, img);
-    return false;
+        return qoi_write_error(path, img);
+    return "unsupported image format";
+}
+
+bool c_image_write(const char *path, const CImage *img) {
+    return c_image_write_error(path, img) == nullptr;
 }

@@ -399,7 +399,7 @@ static void test_cornell_bdpt_lightpath_mlt_parity(void) {
     PbrtRenderStats st_bdpt = {};
     PbrtSceneOptions o_bdpt = pbrt_scene_options_default();
     o_bdpt.spp_override = 64;
-    pbrt_integrate_bdpt(&scene, &o_bdpt, &st_bdpt);
+    EXPECT_TRUE(pbrt_integrate_bdpt(&scene, &o_bdpt, &st_bdpt));
     FilmStats f_bdpt = compute_film_stats(&scene.film, full, st_bdpt.splat_scale);
 
     /* 2. LightPath (128 spp for tight variance on splats) */
@@ -532,14 +532,14 @@ static void test_552_spp_and_crop_splat_invariance(void) {
     PbrtRenderStats st16 = {};
     PbrtSceneOptions o16 = pbrt_scene_options_default();
     o16.spp_override = 16;
-    pbrt_integrate_bdpt(&scene_full, &o16, &st16);
+    EXPECT_TRUE(pbrt_integrate_bdpt(&scene_full, &o16, &st16));
     FilmStats f16 = compute_film_stats(&scene_full.film, full, st16.splat_scale);
 
     pbrt_film_reset(&scene_full.film);
     PbrtRenderStats st64 = {};
     PbrtSceneOptions o64 = pbrt_scene_options_default();
     o64.spp_override = 64;
-    pbrt_integrate_bdpt(&scene_full, &o64, &st64);
+    EXPECT_TRUE(pbrt_integrate_bdpt(&scene_full, &o64, &st64));
     FilmStats f64_full = compute_film_stats(&scene_full.film, full, st64.splat_scale);
     FilmStats f64_sub  = compute_film_stats(&scene_full.film, crop_rect, st64.splat_scale);
 
@@ -559,7 +559,7 @@ static void test_552_spp_and_crop_splat_invariance(void) {
     }
 
     PbrtRenderStats st_crop = {};
-    pbrt_integrate_bdpt(&scene_crop, &opts_crop, &st_crop);
+    EXPECT_TRUE(pbrt_integrate_bdpt(&scene_crop, &opts_crop, &st_crop));
     FilmStats f64_crop = compute_film_stats(&scene_crop.film, crop_rect, st_crop.splat_scale);
 
     f64 d_spp  = rel_diff(f16.mean_rgb, f64_full.mean_rgb);
@@ -679,7 +679,7 @@ static void run_shading_normal_case(const char *label, const char *pbrt_src, i32
         PbrtRenderStats st_b = {}, st_l = {}, st_m = {};
         pbrt_film_reset(&scene.film);
         opts.spp_override = spp_bdpt;
-        pbrt_integrate_bdpt(&scene, &opts, &st_b);
+        EXPECT_TRUE(pbrt_integrate_bdpt(&scene, &opts, &st_b));
         FilmStats b = compute_film_stats(&scene.film, full, st_b.splat_scale);
         pbrt_film_reset(&scene.film);
         opts.spp_override = spp_lp;
@@ -779,7 +779,7 @@ static void test_media_interface_infinite_dispersive(void) {
         opts.seed = seed;
         PbrtRenderStats st_bdpt = {}, st_mlt = {};
         pbrt_film_reset(&scene.film);
-        pbrt_integrate_bdpt(&scene, &opts, &st_bdpt);
+        EXPECT_TRUE(pbrt_integrate_bdpt(&scene, &opts, &st_bdpt));
         FilmStats bdpt = compute_film_stats(&scene.film, full, st_bdpt.splat_scale);
         pbrt_film_reset(&scene.film);
         pbrt_integrate_mlt(&scene, &opts, &st_mlt);
@@ -831,7 +831,7 @@ static void test_bdpt_single_scatter(void) {
         EXPECT_TRUE(ok);
         if (!ok) return;
         PbrtRenderStats stats = {};
-        pbrt_integrate_bdpt(&scene, &opts, &stats);
+        EXPECT_TRUE(pbrt_integrate_bdpt(&scene, &opts, &stats));
         f64 center = 0, upper = 0, lower = 0;
         for (i32 y = 0; y < 16; ++y) {
             for (i32 x = 0; x < 16; ++x) {

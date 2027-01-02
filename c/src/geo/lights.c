@@ -2242,10 +2242,10 @@ static bool area_alpha_masked(const PbrtLight *l, Vec3f p, Vec2f uv,
     Float a = alpha_fn(alpha_ctx, l->alpha_tex_id, uv, l->shape.face_index);
     if (a >= PBRT_F(1.0)) return false;
     if (a <= PBRT_F(0.0)) return true;
-    /* Canonicalize -0.0f before hashing */
-    Vec3f pc = { p.x + PBRT_F(0.0), p.y + PBRT_F(0.0), p.z + PBRT_F(0.0) };
-    u64 h = pbrt_murmur_hash64a(&pc, sizeof(pc), 0);
-    Float u = cf_min((Float)(h >> 40) * PBRT_F(0x1p-24), PBRT_ONE_MINUS_EPS);
+    // HashFloat(intr.p()) uses the low 32 bits and preserves signed zero.
+    const Float pos[3] = {p.x, p.y, p.z};
+    u64 h = pbrt_murmur_hash64a(pos, sizeof(pos), 0);
+    Float u = (Float)(u32)h * PBRT_F(0x1p-32);
     return u > a;
 }
 

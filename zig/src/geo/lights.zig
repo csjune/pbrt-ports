@@ -3492,10 +3492,10 @@ pub const DiffuseAreaLight = struct {
         const a = eval(alpha_ctx, self.alpha_tex_id, uv, self.shape.face_index);
         if (a >= 1.0) return false;
         if (a <= 0.0) return true;
-        // Canonicalize -0.0 before hashing.
-        const pc = Vec3.init(p.x + 0.0, p.y + 0.0, p.z + 0.0);
-        const h = vm.murmurHash64A(std.mem.asBytes(&pc), 0);
-        const u = types.fmin(@as(Float, @floatFromInt(h >> 40)) * 0x1p-24, types.one_minus_eps);
+        // HashFloat(intr.p()) uses the low 32 bits and preserves signed zero.
+        const pos = [3]Float{ p.x, p.y, p.z };
+        const h = vm.murmurHash64A(std.mem.asBytes(&pos), 0);
+        const u = @as(Float, @floatFromInt(@as(u32, @truncate(h)))) * 0x1p-32;
         return u > a;
     }
 
@@ -6308,13 +6308,15 @@ test "area alpha acceptance leaves the sampling PDFs unchanged" {
     const u = [_]Vec2{ Vec2.init(0.375, 0.375), Vec2.init(0.5, 0.875) };
     const p = [_]Vec3{ Vec3.init(0.375, 1.25, 2), Vec3.init(1.25, 0.25, 2) };
     const n = Vec3.init(0, 0, 1);
-    for (p, u) |point, sample| {
+    // v4 HashFloat(Point3f) at the exact surface positions, before ray offset.
+    const threshold = if (Float == f64) [_]Float{ 0x1.1c7c728p-4, 0x1.88e45222p-1 } else [_]Float{ 0x1.8c0dfp-2, 0x1.6a1a86p-1 };
+    for (p, u, threshold, 0..) |point, sample, limit, i| {
         // The distant receiver forces area sampling, with a vertical
         // connection of length 128 and solid-angle density 128^2 / 2.
         const ctx = LightSampleContext.point(point.add(Vec3.init(0, 0, 128)), 0);
         try t.expectEqual(@as(Float, 8192), light.pdfLi(ctx, n.neg(), false));
-        var values = [_]Float{ 0, 1 };
-        const accepted = [_]bool{ false, true };
+        var values = [_]Float{ 0, 1, 0.5, limit, std.math.nextAfter(Float, limit, 0) };
+        const accepted = [_]bool{ false, true, i == 0, true, false };
         for (&values, accepted) |*a, valid| {
             const le = light.sampleLe(sample, Vec2.init(0.5, 0.5), &swl, 0, alpha, a);
             try t.expectEqual(valid, le.valid);
@@ -6335,4 +6337,7 @@ test "area alpha acceptance leaves the sampling PDFs unchanged" {
         const pdf = light.pdfLePos(point, n, Vec2.init(0, 0), n);
         try t.expect(pdf.pdf_pos == 0.5 and pdf.pdf_dir == types.inv_pi);
     }
+    var half: Float = 0.5;
+    try t.expect(spec.specIsZero(light.lArea(Vec3.init(0, 0, 2), n, Vec2.init(0, 0), n, &swl, alpha, &half)));
+    try t.expectEqual(@as(Float, 2), light.lArea(Vec3.init(-0.0, 0, 2), n, Vec2.init(0, 0), n, &swl, alpha, &half)[0]);
 }

@@ -1827,6 +1827,7 @@ pub const Sampler = struct {
             const n_tiles: usize = @intCast(s.pmj_tile_size * s.pmj_tile_size);
             const n_pix_samples = n_tiles * @as(usize, @intCast(clamped_spp));
             s.pmj_pixel_samples = try allocator.alloc(Vec2, n_pix_samples);
+            errdefer allocator.free(s.pmj_pixel_samples);
             @memset(s.pmj_pixel_samples, .{});
             s.owns_pmj_samples = true;
 
@@ -2603,4 +2604,34 @@ test "exponential and trimmed logistic PDFs integrate to the analytic interval m
         try std.testing.expectApproxEqAbs(1 - @exp(-4 * @as(f64, s)), exp_mass * 4 / 2048, 3e-6);
         try std.testing.expectApproxEqAbs(@as(f64, 1), trimmed_mass * 5 / 2048, 3e-6);
     }
+}
+
+test "PMJ tile creation frees partial tables and clones borrow the stratified pixel samples" {
+    const t = std.testing;
+    try t.checkAllAllocationFailures(t.allocator, struct {
+        fn check(alloc: std.mem.Allocator) !void {
+            var owner = try Sampler.init(alloc, .pmj02bn, 16, Point2i.init(128, 128), .fast_owen, 71);
+            defer owner.deinit(alloc);
+            const pixel = Point2i.init(3, 5);
+            owner.startPixel(pixel, 7, 0);
+            const saved = owner.getPixel2D();
+            {
+                var clone = owner.clone();
+                defer clone.deinit(alloc);
+                var occupied: [16]bool = @splat(false);
+                for (0..16) |i| {
+                    // Pixel samples repeat one tile away, even across the origin.
+                    clone.startPixel(Point2i.init(pixel.x - owner.pmj_tile_size, pixel.y), @intCast(i), 0);
+                    const sample = clone.getPixel2D();
+                    if (i == 7) try t.expectEqual(saved, sample);
+                    try t.expect(sample.x >= 0 and sample.x < 1 and sample.y >= 0 and sample.y < 1);
+                    const x: usize = @intFromFloat(4 * sample.x);
+                    const y: usize = @intFromFloat(4 * sample.y);
+                    try t.expect(!occupied[y * 4 + x]);
+                    occupied[y * 4 + x] = true;
+                }
+            }
+            try t.expectEqual(saved, owner.getPixel2D());
+        }
+    }.check, .{});
 }

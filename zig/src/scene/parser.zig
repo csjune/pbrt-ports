@@ -1707,11 +1707,12 @@ pub fn parseFiles(
     } else {
         for (paths) |p| {
             if (!ok) break;
-            if (ctx.root_dir.len > 0) allocator.free(ctx.root_dir);
-            ctx.root_dir = pathDirnameAlloc(allocator, p) catch {
+            const next_dir = pathDirnameAlloc(allocator, p) catch {
                 ctx.setErr(.{ .filename = p, .line = 1, .column = 1 }, "out of memory", .{});
                 return false;
             };
+            if (ctx.root_dir.len > 0) allocator.free(ctx.root_dir);
+            ctx.root_dir = next_dir;
             ok = ctx.pushFile(p, .{ .filename = p, .line = 1, .column = 1 }) and parseDirectives(&ctx);
         }
     }
@@ -4464,4 +4465,81 @@ test "include depth counts live files and preserves the rejecting location" {
     try t.expect(parseFile(t.allocator, next, &target, &err));
     try t.expect(!err.has_error);
     try t.expectEqual(@as(u64, 1), stats.shapes);
+}
+
+test "failure switching input files releases the previous root and lets the caller retry" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(fs.defaultIo(), &buf);
+    const first = try std.fs.path.join(t.allocator, &.{ buf[0..n], "first.pbrt" });
+    defer t.allocator.free(first);
+    const second = try std.fs.path.join(t.allocator, &.{ buf[0..n], "second.pbrt" });
+    defer t.allocator.free(second);
+    try fs.writeFile(first, "WorldBegin\n");
+    try fs.writeFile(second, "Shape \"sphere\"\n");
+    const paths = [_][]const u8{ first, second };
+    var stats = TestCountStats{};
+    var target = stats.makeTarget();
+    var err = ParseError{};
+    var baseline = t.FailingAllocator.init(t.allocator, .{});
+    try t.expect(parseFile(baseline.allocator(), first, &target, &err));
+    try t.expectEqual(baseline.allocated_bytes, baseline.freed_bytes);
+
+    // Fail the first allocation after the first file has been consumed.
+    stats = .{};
+    var fail = t.FailingAllocator.init(t.allocator, .{ .fail_index = baseline.alloc_index });
+    try t.expect(!parseFiles(fail.allocator(), &paths, &target, &err));
+    try t.expect(fail.has_induced_failure and err.has_error);
+    try t.expectEqual(fail.allocated_bytes, fail.freed_bytes);
+    try t.expectEqualStrings(second, err.filename());
+    try t.expectEqualStrings("out of memory", err.message());
+    try t.expect(stats.world_begins == 1 and stats.shapes == 0 and stats.end_of_files == 0);
+
+    stats = .{};
+    try t.expect(parseFiles(t.allocator, &paths, &target, &err));
+    try t.expect(!err.has_error and stats.world_begins == 1 and stats.shapes == 1 and stats.end_of_files == 1);
+}
+
+test "allocation failure discards partial parameter lists before dispatching a shape" {
+    const t = std.testing;
+    const src =
+        \\Shape "trianglemesh"
+        \\    "point3 P" [0 0 0  1 0 0  0 1 0]
+        \\    "integer indices" [0 1 2]
+        \\    "bool flags" [true false true]
+        \\    "spectrum values" [420 0.5 570 1]
+        \\    "string tags" ["light" "camera" "surface"]
+        \\    "float alpha" 0.5
+        \\    "texture mask" "opacity"
+    ;
+    const Callbacks = struct {
+        fn comment(_: ?*anyopaque, _: []const u8, _: FileLoc) void {}
+    };
+    for ([_]bool{ false, true }) |comments| {
+        var step: usize = 0;
+        while (true) : (step += 1) {
+            var fail = t.FailingAllocator.init(t.allocator, .{ .fail_index = step, .resize_fail_index = 0 });
+            var stats = TestCountStats{};
+            var target = stats.makeTarget();
+            // Comment callbacks switch numeric arrays to the general token reader.
+            if (comments) target.on_comment = Callbacks.comment;
+            var err = ParseError{};
+            const ok = parseString(fail.allocator(), src, "mesh.pbrt", &target, &err);
+            try t.expectEqual(fail.allocated_bytes, fail.freed_bytes);
+            if (!ok) {
+                try t.expect(fail.has_induced_failure and err.has_error);
+                try t.expect(std.mem.startsWith(u8, err.message(), "out of memory"));
+                try t.expectEqualStrings("mesh.pbrt", err.filename());
+                try t.expect(err.line >= 1 and err.line <= 8 and err.column > 0);
+                try t.expect(stats.shapes == 0 and stats.end_of_files == 0);
+                continue;
+            }
+            // Retaining arena capacity after the final directive is optional.
+            try t.expect(!err.has_error and stats.shapes == 1 and stats.end_of_files == 1);
+            try t.expect(stats.total_params == 7 and stats.total_vertices == 3);
+            if (!fail.has_induced_failure) break;
+        }
+    }
 }

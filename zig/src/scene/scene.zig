@@ -355,24 +355,12 @@ pub const Scene = struct {
             self.blas_list = &.{};
         }
         if (self.tri_meshes.len > 0) {
-            for (self.tri_meshes) |tm| {
-                tm.deinit(alloc);
-                alloc.destroy(tm);
-            }
+            for (self.tri_meshes) |tm| destroySceneMesh(alloc, tm);
             alloc.free(self.tri_meshes);
             self.tri_meshes = &.{};
         }
         if (self.blp_meshes.len > 0) {
-            for (self.blp_meshes) |bm| {
-                if (bm.image_dist) |dist_const| {
-                    const dist = @constCast(dist_const);
-                    dist.deinit(alloc);
-                    alloc.destroy(dist);
-                    bm.image_dist = null;
-                }
-                bm.deinit(alloc);
-                alloc.destroy(bm);
-            }
+            for (self.blp_meshes) |bm| destroySceneMesh(alloc, bm);
             alloc.free(self.blp_meshes);
             self.blp_meshes = &.{};
         }
@@ -1185,6 +1173,26 @@ const PendingAreaLight = struct {
     raw_img_id: i32 = -1,
 };
 
+fn destroySceneMesh(alloc: std.mem.Allocator, mesh: anytype) void {
+    if (@TypeOf(mesh) == *shapes.BilinearPatchMesh) {
+        if (mesh.image_dist) |dc| {
+            const dist = @constCast(dc);
+            dist.deinit(alloc);
+            alloc.destroy(dist);
+        }
+    }
+    mesh.deinit(alloc);
+    alloc.destroy(mesh);
+}
+
+fn releasePendingMesh(alloc: std.mem.Allocator, payload: *const PendingShapePayload) void {
+    switch (payload.*) {
+        .trimesh => |opt| if (opt) |tm| destroySceneMesh(alloc, tm),
+        .blpmesh => |bp| if (bp.mesh) |bm| destroySceneMesh(alloc, bm),
+        else => {},
+    }
+}
+
 const PendingShapePayload = union(enum) {
     plymesh: struct {
         ply_cache_id: i32 = -1,
@@ -1379,7 +1387,6 @@ const SceneBuilder = struct {
             try fs.normalizePath(allocator, root_dir)
         else
             try allocator.dupe(u8, ".");
-        errdefer allocator.free(rdir);
 
         const srgb = spec.getColorSpace(.srgb);
         var b = SceneBuilder{
@@ -1409,31 +1416,7 @@ const SceneBuilder = struct {
     }
 
     fn freeUnclaimedShapes(allocator: std.mem.Allocator, list: *std.ArrayList(PendingShape)) void {
-        for (list.items) |*sh| {
-            switch (sh.payload) {
-                .trimesh => |*tm_opt| {
-                    if (tm_opt.*) |tm| {
-                        tm.deinit(allocator);
-                        allocator.destroy(tm);
-                        tm_opt.* = null;
-                    }
-                },
-                .blpmesh => |*bp| {
-                    if (bp.mesh) |bm| {
-                        if (bm.image_dist) |dist_const| {
-                            const dist = @constCast(dist_const);
-                            dist.deinit(allocator);
-                            allocator.destroy(dist);
-                            bm.image_dist = null;
-                        }
-                        bm.deinit(allocator);
-                        allocator.destroy(bm);
-                        bp.mesh = null;
-                    }
-                },
-                else => {},
-            }
-        }
+        for (list.items) |*sh| releasePendingMesh(allocator, &sh.payload);
         list.deinit(allocator);
         list.* = .empty;
     }
@@ -1569,6 +1552,10 @@ const SceneBuilder = struct {
 
     // ---- Phase 1 Deduplicated Asset Registration ----
 
+    fn assetRegistrationError(self: *SceneBuilder, loc: FileLoc, path: []const u8, err: anyerror) void {
+        self.setError(loc, "Could not register asset \"{s}\" ({s}).", .{ path, @errorName(err) });
+    }
+
     fn cacheRegRawImg(
         self: *SceneBuilder,
         raw_path: []const u8,
@@ -1600,6 +1587,7 @@ const SceneBuilder = struct {
             .is_exr = fs.endsWithIgnoreCase(resolved, ".exr"),
             .keep_for_light = keep_for_light,
         });
+        errdefer _ = self.raw_imgs.pop();
         const arena_key = try self.arenaDup(key);
         try self.raw_img_map.put(self.allocator, arena_key, id);
         return id;
@@ -1638,6 +1626,7 @@ const SceneBuilder = struct {
             .max_aniso = max_aniso,
             .normal_map = normal_map,
         });
+        errdefer _ = self.mm_cache.pop();
         const arena_key = try self.arenaDup(key);
         try self.mm_cache_map.put(self.allocator, arena_key, id);
         return id;
@@ -1655,6 +1644,7 @@ const SceneBuilder = struct {
 
         const id: i32 = @intCast(self.ptex_cache.items.len);
         try self.ptex_cache.append(self.allocator, .{ .path = resolved });
+        errdefer _ = self.ptex_cache.pop();
         try self.ptex_cache_map.put(self.allocator, resolved, id);
         return id;
     }
@@ -1694,6 +1684,7 @@ const SceneBuilder = struct {
 
         const id: i32 = @intCast(self.nvdb_cache.items.len);
         try self.nvdb_cache.append(self.allocator, .{ .path = resolved, .grid_name = gn_dup });
+        errdefer _ = self.nvdb_cache.pop();
         const arena_key = try self.arenaDup(key);
         try self.nvdb_cache_map.put(self.allocator, arena_key, id);
         return id;
@@ -1711,6 +1702,7 @@ const SceneBuilder = struct {
 
         const id: i32 = @intCast(self.bsdf_cache.items.len);
         try self.bsdf_cache.append(self.allocator, .{ .path = resolved });
+        errdefer _ = self.bsdf_cache.pop();
         try self.bsdf_cache_map.put(self.allocator, resolved, id);
         return id;
     }
@@ -2141,6 +2133,11 @@ const SceneBuilder = struct {
         // independently. Keep the nested transform in the parent BLAS.
         const pid: i32 = @intCast(self.protos.items.len);
         try self.protos.append(self.allocator, .{ .name = null });
+        // The caller still owns the mesh until the instance is registered.
+        errdefer {
+            var proto = self.protos.pop().?;
+            proto.shapes.deinit(self.allocator);
+        }
         try self.protos.items[@intCast(pid)].shapes.append(self.allocator, sh);
         const destination = if (self.active_proto >= 0)
             &self.protos.items[@intCast(self.active_proto)].children
@@ -2461,11 +2458,13 @@ fn cbTexture(
             const fm = parseTexFilterMode(merged.getOneString("filter", "bilinear"), b.disable_texture_filtering);
             const wm = parseTexWrapMode(merged.getOneString("wrap", "repeat"));
             const max_aniso = merged.getOneFloat("maxanisotropy", 8.0);
-            mm_id = b.cacheRegMipmap(fn_str, loc, enc_spec.enc, enc_spec.gamma, fm, wm, max_aniso, false) catch -1;
+            mm_id = b.cacheRegMipmap(fn_str, loc, enc_spec.enc, enc_spec.gamma, fm, wm, max_aniso, false) catch |err|
+                return b.assetRegistrationError(loc, fn_str, err);
         }
     } else if (std.mem.eql(u8, texname, "ptex")) {
         const fn_str = merged.getOneString("filename", "");
-        if (fn_str.len > 0) ptex_id = b.cacheRegPtex(fn_str, loc) catch -1;
+        if (fn_str.len > 0) ptex_id = b.cacheRegPtex(fn_str, loc) catch |err|
+            return b.assetRegistrationError(loc, fn_str, err);
     }
 
     const name_dup = b.arenaDup(name) catch return;
@@ -2487,7 +2486,10 @@ fn cbTexture(
 
 fn cbMaterial(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
     const b = getBuilder(user);
-    const idx = b.addPendingMaterial(null, name, params, loc) catch return;
+    const idx = b.addPendingMaterial(null, name, params, loc) catch |err| {
+        b.setError(loc, "out of memory registering material \"{s}\" ({s})", .{ name, @errorName(err) });
+        return;
+    };
     b.gs.current_mat_idx = idx;
     b.gs.current_mat_name = null;
 }
@@ -2523,8 +2525,10 @@ fn cbMakeNamedMedium(user: ?*anyopaque, name: []const u8, params: *const ParamLi
         const gname = merged.getOneString("gridname", "density");
         const tname = merged.getOneString("temperaturename", "temperature");
         if (fn_str.len > 0) {
-            dens_id = b.cacheRegNvdb(fn_str, gname, loc) catch -1;
-            temp_id = b.cacheRegNvdb(fn_str, tname, loc) catch -1;
+            dens_id = b.cacheRegNvdb(fn_str, gname, loc) catch |err|
+                return b.assetRegistrationError(loc, fn_str, err);
+            temp_id = b.cacheRegNvdb(fn_str, tname, loc) catch |err|
+                return b.assetRegistrationError(loc, fn_str, err);
         }
     }
 
@@ -2564,7 +2568,8 @@ fn cbLightSource(user: ?*anyopaque, name: []const u8, params: *const ParamList, 
     var raw_img_id: i32 = -1;
     const fn_str = merged.getOneString("filename", "");
     if (fn_str.len > 0) {
-        raw_img_id = b.cacheRegRawImg(fn_str, loc, .auto, 1.0, true) catch -1;
+        raw_img_id = b.cacheRegRawImg(fn_str, loc, .auto, 1.0, true) catch |err|
+            return b.assetRegistrationError(loc, fn_str, err);
     }
 
     const name_dup = b.arenaDup(name) catch return;
@@ -2620,7 +2625,8 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
             } else {
                 const afn = b.gs.area_light_params.getOneString("filename", "");
                 const raw_id: i32 = if (afn.len > 0)
-                    (b.cacheRegRawImg(afn, b.gs.area_light_loc, .auto, 1.0, true) catch -1)
+                    b.cacheRegRawImg(afn, b.gs.area_light_loc, .auto, 1.0, true) catch |err|
+                        return b.assetRegistrationError(loc, afn, err)
                 else
                     -1;
                 area_idx = @intCast(b.area_lights.items.len);
@@ -2630,8 +2636,9 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
                     .cs = b.gs.area_light_cs,
                     .loc = b.gs.area_light_loc,
                     .raw_img_id = raw_id,
-                }) catch {
-                    area_idx = -1;
+                }) catch |err| {
+                    b.setError(loc, "out of memory registering area light ({s})", .{@errorName(err)});
+                    return;
                 };
             }
         }
@@ -2678,10 +2685,16 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
             .edge_length = edge_len,
         } };
     } else if (std.mem.eql(u8, name, "trianglemesh")) {
-        const mesh = (b.buildInlineTrimesh(pl, &xf, rev) catch return) orelse return;
+        const mesh = (b.buildInlineTrimesh(pl, &xf, rev) catch |err| {
+            b.setError(loc, "out of memory building {s} ({s})", .{ name, @errorName(err) });
+            return;
+        }) orelse return;
         payload = .{ .trimesh = mesh };
     } else if (std.mem.eql(u8, name, "bilinearmesh") or std.mem.eql(u8, name, "bilinearpatch")) {
-        const mesh = (b.buildInlineBlpmesh(pl, &xf, rev) catch return) orelse return;
+        const mesh = (b.buildInlineBlpmesh(pl, &xf, rev) catch |err| {
+            b.setError(loc, "out of memory building {s} ({s})", .{ name, @errorName(err) });
+            return;
+        }) orelse return;
         var emiss_id: i32 = -1;
         const efn = pl.getOneString("emissionfilename", "");
         if (efn.len > 0 and mesh.uv == null) {
@@ -2699,9 +2712,14 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
         const indices = pl.getInts("indices") orelse return;
         const pts = pl.getPoint3s("P") orelse return;
         if (indices.len == 0 or pts.len == 0) return;
-        const mesh = b.allocator.create(shapes.TriangleMesh) catch return;
-        mesh.* = shapes.loopSubdivide(b.allocator, &xf, rev, levels, indices, pts) catch {
+        const mesh = b.allocator.create(shapes.TriangleMesh) catch |err| {
+            b.setError(loc, "out of memory building {s} ({s})", .{ name, @errorName(err) });
+            return;
+        };
+        mesh.* = shapes.loopSubdivide(b.allocator, &xf, rev, levels, indices, pts) catch |err| {
             b.allocator.destroy(mesh);
+            if (err == error.OutOfMemory)
+                b.setError(loc, "out of memory building {s} ({s})", .{ name, @errorName(err) });
             return;
         };
         payload = .{ .trimesh = mesh };
@@ -2724,7 +2742,10 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
         const phimax = pl.getOneFloat("phimax", 360.0);
         payload = .{ .disk = shapes.Disk.init(xf, rev, height, radius, inner, phimax) };
     } else if (std.mem.eql(u8, name, "curve")) {
-        const batch = (b.buildInlineCurvesInto(pl, &xf, rev) catch return) orelse return;
+        const batch = (b.buildInlineCurvesInto(pl, &xf, rev) catch |err| {
+            b.setError(loc, "out of memory building {s} ({s})", .{ name, @errorName(err) });
+            return;
+        }) orelse return;
         if (batch.count == 0) return;
         payload = .{ .curve = .{ .offset = batch.offset, .count = batch.count } };
     } else {
@@ -2749,10 +2770,12 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
         };
         if (animated) {
             b.pushAnimatedShape(sh, world_xf) catch |err| {
+                releasePendingMesh(b.allocator, &sh.payload);
                 b.setError(loc, "out of memory pushing shape instance ({s})", .{@errorName(err)});
             };
         } else {
             b.pushPendingShape(sh) catch |err| {
+                releasePendingMesh(b.allocator, &sh.payload);
                 b.setError(loc, "out of memory pushing shape ({s})", .{@errorName(err)});
             };
         }
@@ -4945,21 +4968,9 @@ const MeshStoreVec = struct {
     blps: std.ArrayList(*shapes.BilinearPatchMesh) = .empty,
 
     fn deinitAll(self: *MeshStoreVec, alloc: std.mem.Allocator) void {
-        for (self.tris.items) |tm| {
-            tm.deinit(alloc);
-            alloc.destroy(tm);
-        }
+        for (self.tris.items) |tm| destroySceneMesh(alloc, tm);
         self.tris.deinit(alloc);
-        for (self.blps.items) |bm| {
-            if (bm.image_dist) |dc| {
-                const dist = @constCast(dc);
-                dist.deinit(alloc);
-                alloc.destroy(dist);
-                bm.image_dist = null;
-            }
-            bm.deinit(alloc);
-            alloc.destroy(bm);
-        }
+        for (self.blps.items) |bm| destroySceneMesh(alloc, bm);
         self.blps.deinit(alloc);
     }
 };
@@ -5211,11 +5222,13 @@ fn materializeTrimeshIntoBvh(
 ) !void {
     const alloc = b.allocator;
     if (mesh.n_tris <= 0) {
-        mesh.deinit(alloc);
-        alloc.destroy(mesh);
+        destroySceneMesh(alloc, mesh);
         return;
     }
-    try ms.tris.append(alloc, mesh);
+    ms.tris.append(alloc, mesh) catch |err| {
+        destroySceneMesh(alloc, mesh);
+        return err;
+    };
     const first_prim: u32 = @intCast(bvh_b.prim_refs.items.len);
     _ = try bvh_b.addTrimesh(alloc, mesh, mat_id, -1, med_in, med_out, alpha_id);
 
@@ -5256,17 +5269,13 @@ fn materializeBlpmeshIntoBvh(
 ) !void {
     const alloc = b.allocator;
     if (mesh.n_patches <= 0) {
-        if (mesh.image_dist) |dc| {
-            const dist = @constCast(dc);
-            dist.deinit(alloc);
-            alloc.destroy(dist);
-            mesh.image_dist = null;
-        }
-        mesh.deinit(alloc);
-        alloc.destroy(mesh);
+        destroySceneMesh(alloc, mesh);
         return;
     }
-    try ms.blps.append(alloc, mesh);
+    ms.blps.append(alloc, mesh) catch |err| {
+        destroySceneMesh(alloc, mesh);
+        return err;
+    };
     const first_prim: u32 = @intCast(bvh_b.prim_refs.items.len);
     _ = try bvh_b.addBlpmesh(alloc, mesh, mat_id, -1, med_in, med_out, alpha_id);
 
@@ -8111,5 +8120,279 @@ test "film white balance and gain from ISO, shutter exposure and scale with defa
             try t.expect(normal.x > 0 and normal.y > 0 and normal.z > 0);
             try t.expectEqual(normal.scale(case.gain), sensor.toSensorRgb(L, &swl));
         }
+    }
+}
+
+test "scene builder initialization releases the root directory on every allocation failure" {
+    const Check = struct {
+        fn init(allocator: std.mem.Allocator) !void {
+            var b = try SceneBuilder.init(allocator, "models", .{});
+            defer b.deinit();
+            try std.testing.expectEqualStrings("models", b.root_dir);
+            try std.testing.expectEqual(1, b.mats.items.len);
+            try std.testing.expectEqualStrings("diffuse", b.mats.items[0].type_name);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.init, .{});
+}
+
+test "asset registration publishes only complete entries and can be retried after allocation failure" {
+    const t = std.testing;
+    const Check = struct {
+        fn register(b: *SceneBuilder) !void {
+            try t.expectEqual(0, try b.cacheRegMipmap("albedo.exr", .{}, .linear, 1, .bilinear, .repeat, 8, false));
+            try t.expectEqual(0, try b.cacheRegPtex("face.ptx", .{}));
+            try t.expectEqual(0, try b.cacheRegBsdf("paint.bsdf", .{}));
+            try t.expectEqual(0, try b.cacheRegNvdb("fog.nvdb", "density", .{}));
+            try t.expectEqual(1, try b.cacheRegNvdb("fog.nvdb", "temperature", .{}));
+            try t.expectEqual(0, try b.cacheRegPly("model.ply", .{}));
+        }
+    };
+
+    // Keep the builder alive after each failure. Retrying must find prior
+    // entries by key and must never reuse a dangling path or grid name.
+    var step: usize = 0;
+    while (true) : (step += 1) {
+        var fail = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0 });
+        var b = try SceneBuilder.init(fail.allocator(), ".", .{});
+        defer b.deinit();
+        fail.fail_index = fail.alloc_index + step;
+        Check.register(&b) catch |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            try t.expect(fail.has_induced_failure);
+            try t.expectEqual(b.raw_img_map.count(), b.raw_imgs.items.len);
+            try t.expectEqual(b.mm_cache_map.count(), b.mm_cache.items.len);
+            try t.expectEqual(b.ptex_cache_map.count(), b.ptex_cache.items.len);
+            try t.expectEqual(b.bsdf_cache_map.count(), b.bsdf_cache.items.len);
+            try t.expectEqual(b.nvdb_cache_map.count(), b.nvdb_cache.items.len);
+            try t.expectEqual(b.ply_cache_map.count(), b.ply_cache.items.len);
+        };
+        fail.fail_index = std.math.maxInt(usize);
+        try Check.register(&b);
+        try t.expectEqual(1, b.raw_imgs.items.len);
+        try t.expectEqual(1, b.mm_cache.items.len);
+        try t.expectEqual(1, b.ptex_cache.items.len);
+        try t.expectEqual(1, b.bsdf_cache.items.len);
+        try t.expectEqual(2, b.nvdb_cache.items.len);
+        try t.expectEqualStrings("temperature", b.nvdb_cache.items[1].grid_name);
+        try t.expectEqual(1, b.ply_cache.items.len);
+        if (!fail.has_induced_failure) break;
+    }
+}
+
+test "builder allocation errors abort parsing at the directive before later state changes" {
+    const t = std.testing;
+    const Case = struct { setup: []const u8 = "", directive: []const u8, reason: []const u8 };
+    const cases = [_]Case{
+        .{ .directive = "Camera \"perspective\"", .reason = "camera coordinate system" },
+        .{ .directive = "WorldBegin", .reason = "world coordinate system" },
+        .{ .directive = "CoordinateSystem \"frame\"", .reason = "coordinate system \"frame\"" },
+        .{ .directive = "AttributeBegin", .reason = "AttributeBegin" },
+        .{ .directive = "TransformBegin", .reason = "TransformBegin" },
+        .{ .directive = "ObjectBegin \"ball\"", .reason = "ObjectBegin" },
+        .{ .directive = "Texture \"mask\" \"float\" \"constant\"", .reason = "texture \"mask\"" },
+        .{ .directive = "Material \"measured\" \"string filename\" \"paint.bsdf\"", .reason = "material \"measured\"" },
+        .{ .directive = "MakeNamedMaterial \"glass\" \"string type\" \"dielectric\" \"string normalmap\" \"n.exr\"", .reason = "material \"glass\"" },
+        .{ .directive = "MakeNamedMedium \"fog\" \"string type\" \"homogeneous\"", .reason = "medium \"fog\"" },
+        .{ .directive = "LightSource \"point\"", .reason = "light \"point\"" },
+        .{ .directive = "Shape \"sphere\"", .reason = "pushing shape" },
+        .{ .setup = "ActiveTransform EndTime Translate 1 0 0", .directive = "Shape \"sphere\"", .reason = "pushing shape instance" },
+        .{ .setup = "ObjectBegin \"ball\" Shape \"sphere\" ObjectEnd", .directive = "ObjectInstance \"ball\"", .reason = "ObjectInstance \"ball\"" },
+        .{ .directive = "Shape \"plymesh\" \"string filename\" \"unit.ply\"", .reason = "register PLY file \"unit.ply\"" },
+    };
+    for (cases) |case| {
+        var b = try SceneBuilder.init(t.allocator, ".", .{ .quiet = true });
+        defer b.deinit();
+        var target = setupParserTarget(&b);
+        b.active_target = &target;
+        var err = ParseError{};
+        try t.expect(parser.parseString(t.allocator, case.setup, "setup.pbrt", &target, &err));
+
+        // Keep parser scratch space and the string arena working. Only the
+        // allocation requested by the builder callback should fail.
+        b.allocator = t.failing_allocator;
+        defer b.allocator = t.allocator;
+        var buf: [256]u8 = undefined;
+        const input = try std.fmt.bufPrint(&buf, "\n  {s}\nReverseOrientation", .{case.directive});
+        try t.expect(!parser.parseString(t.allocator, input, "input.pbrt", &target, &err));
+        try t.expect(b.had_error and b.err.has_error and target.abort_parse and err.has_error);
+        try t.expect(!b.gs.reverse_orientation);
+        try t.expectEqualStrings("input.pbrt", err.filename());
+        try t.expect(err.line == 2 and err.column == 3);
+        try t.expectEqualStrings(b.err.message(), err.message());
+        try t.expectEqualStrings(target.abortMsg(), err.message());
+        try t.expect(std.mem.indexOf(u8, err.message(), case.reason) != null);
+        try t.expect(std.mem.indexOf(u8, err.message(), "OutOfMemory") != null);
+    }
+}
+
+test "failed geometry construction frees pending and transferred triangle and patch meshes" {
+    const t = std.testing;
+    const src =
+        \\Shape "trianglemesh" "point3 P" [0 0 0 1 0 0 0 1 0]
+        \\Shape "bilinearmesh" "point3 P" [0 0 2 1 0 2 0 1 2 1 1 2]
+    ;
+    var step: usize = 0;
+    while (true) : (step += 1) {
+        var fail = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0 });
+        const allocator = fail.allocator();
+        var b = try SceneBuilder.init(allocator, ".", .{});
+        defer b.deinit();
+        var target = setupParserTarget(&b);
+        try t.expect(parser.parseString(t.allocator, src, "meshes.pbrt", &target, null));
+        try t.expectEqual(2, b.world_shapes.items.len);
+        var scene = Scene{ .allocator = allocator };
+        defer scene.deinit();
+        fail.fail_index = fail.alloc_index + step;
+        try t.expectError(error.OutOfMemory, buildGeometryAndLights(&b, &scene));
+        try t.expect(fail.has_induced_failure);
+        // A failure at the first accelerator allocation occurs after both
+        // meshes have moved out of the builder. Later allocations are BVH work.
+        if (b.world_shapes.items.len == 0) break;
+    }
+}
+
+test "out of memory building inline geometry aborts the shape instead of dropping it" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "Shape \"trianglemesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0]",
+        "Shape \"bilinearmesh\" \"point3 P\" [0 0 2 1 0 2 0 1 2 1 1 2]",
+        "Shape \"curve\" \"point3 P\" [0 0 0 1 0 0 2 0 1 3 0 1]",
+        "Shape \"loopsubdiv\" \"integer levels\" 1 \"integer indices\" [0 1 2] \"point3 P\" [0 0 0 1 0 0 0 1 0]",
+    }) |src| {
+        for ([_]bool{ false, true }) |animated| {
+            var step: usize = 0;
+            while (true) : (step += 1) {
+                var fail = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0 });
+                var b = try SceneBuilder.init(fail.allocator(), ".", .{});
+                defer b.deinit();
+                var target = setupParserTarget(&b);
+                b.active_target = &target;
+                var err = ParseError{};
+                if (animated) try t.expect(parser.parseString(t.allocator, "ActiveTransform EndTime Translate 1 0 0", "moving.pbrt", &target, &err));
+                fail.fail_index = fail.alloc_index + step;
+                const ok = parser.parseString(t.allocator, src, "shape.pbrt", &target, &err);
+                if (!fail.has_induced_failure) {
+                    try t.expect(ok);
+                    try t.expectEqual(1, if (animated) b.instances.items.len else b.world_shapes.items.len);
+                    break;
+                }
+                try t.expect(!ok and b.had_error and target.abort_parse);
+                try t.expectEqualStrings("shape.pbrt", err.filename());
+                try t.expect(err.line == 1 and err.column == 1);
+                try t.expect(std.mem.indexOf(u8, err.message(), "OutOfMemory") != null);
+                try t.expect(b.instances.items.len == 0 and b.world_shapes.items.len == 0);
+            }
+        }
+    }
+}
+
+test "padded Sobol scenes reproduce v4 samples and stratification in all randomization modes" {
+    const t = std.testing;
+    // CPU v4, pixel (4, 9), sample 7, dimensions 3, 4-5 and 6.
+    const cases = [_]struct { []const u8, [4]Float }{
+        .{ "none", .{ 0x1.8p-3, 0x1p-4, 0x1.ep-1, 0x1.ep-1 } },
+        .{ "permutedigits", .{ 0x1.e7ddc714p-2, 0x1.7b319c58p-1, 0x1.c8bd3062p-1, 0x1.ec121392p-1 } },
+        .{ "fastowen", .{ 0x1.0e6918f6p-1, 0x1.85726a38p-3, 0x1.753d85d8p-2, 0x1.91a695a8p-2 } },
+        .{ "owen", .{ 0x1.4b60127ep-1, 0x1.77bbcd5p-2, 0x1.14df2cdp-2, 0x1.80cc764p-6 } },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\Film "rgb" "integer xresolution" 16 "integer yresolution" 16
+            \\Sampler "paddedsobol" "integer pixelsamples" 16 "integer seed" 71 "string randomization" "{s}"
+            \\WorldBegin
+        , .{case[0]});
+        var scene = try loadSceneString(t.allocator, src, "sobol.pbrt", .{ .quiet = true }, null);
+        defer scene.deinit();
+        var strata: [16]bool = @splat(false);
+        var cells: [16]bool = @splat(false);
+        for (0..16) |k| {
+            scene.sampler.startPixel(Point2i.init(4, 9), @intCast(k), 3);
+            const a = scene.sampler.get1D();
+            const b = scene.sampler.get2D();
+            const c = scene.sampler.get1D();
+            if (k == 7) try t.expectEqual(case[1], [4]Float{ a, b.x, b.y, c });
+            try t.expect(a >= 0 and a < 1 and b.x >= 0 and b.x < 1 and b.y >= 0 and b.y < 1);
+            const j: usize = @intFromFloat(16 * a);
+            const x: usize = @intFromFloat(4 * b.x);
+            const y: usize = @intFromFloat(4 * b.y);
+            try t.expect(!strata[j] and !cells[4 * y + x]);
+            strata[j] = true;
+            cells[4 * y + x] = true;
+        }
+    }
+}
+
+test "a bilinear mix chooses the correct spectral response across a triangle" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\Texture "ramp" "float" "bilerp" "float v00" -1 "float v01" -1 "float v10" 2 "float v11" 2
+        \\MakeNamedMaterial "dark" "string type" "diffuse" "spectrum reflectance" [360 .25 830 .25]
+        \\MakeNamedMaterial "light" "string type" "diffuse" "spectrum reflectance" [360 .75 830 .75]
+        \\Material "mix" "string materials" ["dark" "light"] "texture amount" "ramp"
+        \\Shape "trianglemesh" "point3 P" [0 0 0  1 0 0  0 1 0] "integer indices" [0 1 2]
+        \\    "point2 uv" [0 0  1 0  0 1]
+    ;
+    var scene = try loadSceneString(t.allocator, src, "ramp.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    // Amount is 3u - 1. At u = 1/2 an exact tie selects the second material.
+    const cases = [_]struct { x: Float, draw: Float, rho: Float }{
+        .{ .x = 0.25, .draw = 0, .rho = 0.25 },
+        .{ .x = 0.5, .draw = 0.5, .rho = 0.75 },
+        .{ .x = 0.5, .draw = vm.nextFloatUp(0.5), .rho = 0.25 },
+        .{ .x = 0.75, .draw = 1, .rho = 0.75 },
+    };
+    for (cases) |case| {
+        const ray = Ray.init(Vec3.init(case.x, 0.125, 1), Vec3.init(0, 0, -1), 0, -1);
+        const hit = scene.intersect(ray, 2) orelse return error.TestUnexpectedResult;
+        var si = hit.si;
+        try t.expectEqual(case.x, si.uv.x);
+        var swl = spec.sampleVisibleWavelengths(0.375);
+        if (case.x != 0.5) {
+            const aov = scene.evalAlbedo(&si, &swl);
+            inline for (0..4) |i| try t.expectApproxEqAbs(case.rho, aov[i], vm.gamma(32));
+        }
+        const bsdf = scene.evalBsdf(&si, &swl, case.draw, true, .radiance, null) orelse return error.TestUnexpectedResult;
+        const f = bsdf.f(si.wo, si.n, .radiance);
+        inline for (0..4) |i| try t.expectApproxEqAbs(case.rho, types.pi * f[i], vm.gamma(8));
+    }
+}
+
+test "asset allocation failures cannot silently replace textures, media or emitters" {
+    const t = std.testing;
+    const Case = struct { area: []const u8 = "", directive: []const u8, asset: []const u8 };
+    const cases = [_]Case{
+        .{ .directive = "Texture \"color\" \"spectrum\" \"imagemap\" \"string filename\" \"map.exr\"", .asset = "map.exr" },
+        .{ .directive = "Texture \"mask\" \"float\" \"ptex\" \"string filename\" \"face.ptx\"", .asset = "face.ptx" },
+        .{ .directive = "MakeNamedMedium \"mist\" \"string type\" \"nanovdb\" \"string filename\" \"fog.nvdb\"", .asset = "fog.nvdb" },
+        .{ .directive = "LightSource \"infinite\" \"string filename\" \"sky.exr\"", .asset = "sky.exr" },
+        .{ .area = "AreaLightSource \"diffuse\" \"string filename\" \"lamp.exr\"", .directive = "Shape \"disk\"", .asset = "lamp.exr" },
+        .{ .area = "AreaLightSource \"diffuse\"", .directive = "Shape \"disk\"", .asset = "area light" },
+    };
+    for (cases) |case| {
+        var b = try SceneBuilder.init(t.allocator, ".", .{ .quiet = true });
+        defer b.deinit();
+        var target = setupParserTarget(&b);
+        b.active_target = &target;
+        var err = ParseError{};
+        if (case.area.len > 0) try t.expect(parser.parseString(t.allocator, case.area, "setup.pbrt", &target, &err));
+        // Leave room for a pending directive, but not for its asset.
+        try b.texs.ensureUnusedCapacity(t.allocator, 1);
+        try b.meds.ensureUnusedCapacity(t.allocator, 1);
+        try b.lights.ensureUnusedCapacity(t.allocator, 1);
+        try b.world_shapes.ensureUnusedCapacity(t.allocator, 1);
+        if (case.area.len > 0 and std.mem.indexOf(u8, case.area, "filename") != null)
+            try b.area_lights.ensureUnusedCapacity(t.allocator, 1);
+        b.allocator = t.failing_allocator;
+        defer b.allocator = t.allocator;
+        try t.expect(!parser.parseString(t.allocator, case.directive, "assets.pbrt", &target, &err));
+        try t.expect(b.had_error and target.abort_parse and err.has_error);
+        try t.expect(std.mem.indexOf(u8, err.message(), case.asset) != null);
+        try t.expect(std.mem.indexOf(u8, err.message(), "OutOfMemory") != null);
+        try t.expect(b.texs.items.len == 0 and b.meds.items.len == 0 and b.lights.items.len == 0);
+        try t.expect(b.world_shapes.items.len == 0 and b.area_lights.items.len == 0);
     }
 }

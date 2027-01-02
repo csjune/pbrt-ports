@@ -6291,3 +6291,48 @@ test "clipped area lights sample both emission sides and keep the original cone 
         }
     }
 }
+
+test "area alpha acceptance leaves the sampling PDFs unchanged" {
+    const t = std.testing;
+    const swl = spec.sampleVisibleWavelengths(0.25);
+    const tri = LightShape.triangle(Vec3.init(0, 0, 2), Vec3.init(2, 0, 2), Vec3.init(0, 2, 2), null, null, 17, false);
+    var light = try Light.initDiffuseArea(t.allocator, Transform.identity(), tri, SpecParam.constant(2), null, false, null, 1, false, 5, false, -1);
+    defer light.deinit(t.allocator);
+    const alpha = struct {
+        fn eval(ctx: ?*anyopaque, tex_id: i32, _: Vec2, face: i32) Float {
+            if (tex_id != 5 or face != 17) return 0;
+            const value: *const Float = @ptrCast(@alignCast(ctx.?));
+            return value.*;
+        }
+    }.eval;
+    const u = [_]Vec2{ Vec2.init(0.375, 0.375), Vec2.init(0.5, 0.875) };
+    const p = [_]Vec3{ Vec3.init(0.375, 1.25, 2), Vec3.init(1.25, 0.25, 2) };
+    const n = Vec3.init(0, 0, 1);
+    for (p, u) |point, sample| {
+        // The distant receiver forces area sampling, with a vertical
+        // connection of length 128 and solid-angle density 128^2 / 2.
+        const ctx = LightSampleContext.point(point.add(Vec3.init(0, 0, 128)), 0);
+        try t.expectEqual(@as(Float, 8192), light.pdfLi(ctx, n.neg(), false));
+        var values = [_]Float{ 0, 1 };
+        const accepted = [_]bool{ false, true };
+        for (&values, accepted) |*a, valid| {
+            const le = light.sampleLe(sample, Vec2.init(0.5, 0.5), &swl, 0, alpha, a);
+            try t.expectEqual(valid, le.valid);
+            if (le.valid) {
+                try t.expectEqual(point, le.p_light);
+                try t.expect(le.pdf_pos == 0.5 and le.pdf_dir == types.inv_pi);
+                try t.expectEqual(@as(Float, 2), le.L[0]);
+            }
+            const li = light.sampleLi(ctx, sample, &swl, false, alpha, a);
+            try t.expectEqual(valid, li.valid);
+            if (li.valid) {
+                try t.expectEqual(point, li.p_light);
+                try t.expect(li.wi.z == -1 and li.pdf == 8192 and li.L[0] == 2);
+            }
+            const L = light.lArea(point, n, Vec2.init(0, 0), n, &swl, alpha, a);
+            try t.expect(if (valid) L[0] == 2 else spec.specIsZero(L));
+        }
+        const pdf = light.pdfLePos(point, n, Vec2.init(0, 0), n);
+        try t.expect(pdf.pdf_pos == 0.5 and pdf.pdf_dir == types.inv_pi);
+    }
+}

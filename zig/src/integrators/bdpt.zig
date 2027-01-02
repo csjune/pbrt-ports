@@ -3013,3 +3013,139 @@ test "bdpt isolates single scattering in a fog sphere" {
         }
     }
 }
+
+test "MLT growth and rejection restore interleaved camera, light and connection streams" {
+    const t = std.testing;
+    var ms = MltSampler.init(t.allocator, 16, 42, 7, 0.01, 1, mlt_num_streams);
+    defer ms.deinit();
+
+    // A single proposal spans both the 64- and 128-sample allocation boundaries.
+    var initial: [132]Float = undefined;
+    var reference = ms.rng;
+    for (0..3) |stream| {
+        ms.startStream(@intCast(stream));
+        for (0..22) |i| {
+            const pair = ms.get2D();
+            initial[stream + 6 * i] = reference.nextFloat();
+            initial[stream + 6 * i + 3] = reference.nextFloat();
+            try t.expectEqual(initial[stream + 6 * i], pair.x);
+            try t.expectEqual(initial[stream + 6 * i + 3], pair.y);
+        }
+    }
+    try t.expectEqual(initial.len, ms.sample_len);
+    for ([_]Float{ 1, 0 }) |probability| {
+        ms.large_step_prob = probability;
+        ms.startIteration();
+        try t.expectEqual(probability == 1, ms.large_step);
+        for ([_]i32{ mlt_stream_connection, mlt_stream_camera, mlt_stream_light }) |stream| {
+            ms.startStream(stream);
+            for (0..44) |i| {
+                const value = ms.get1D();
+                const index = @as(usize, @intCast(stream)) + 3 * i;
+                try t.expect(value >= 0 and value < 1);
+                try t.expectEqual(value, ms.samples[index].value);
+                try t.expectEqual(initial[index], ms.samples[index].value_backup);
+                try t.expectEqual(1, ms.samples[index].last_mod_iter);
+            }
+        }
+        ms.reject();
+        try t.expectEqual(0, ms.current_iter);
+        try t.expectEqual(0, ms.last_large_step_iter);
+        for (initial, ms.samples[0..initial.len]) |value, sample| {
+            try t.expectEqual(value, sample.value);
+            try t.expectEqual(0, sample.last_mod_iter);
+        }
+    }
+}
+
+test "MLT lazy dimensions reset once and combine skipped small steps before rollback" {
+    const t = std.testing;
+    var ms = MltSampler.init(t.allocator, 16, 3, 11, 1.0 / 64.0, 1, mlt_num_streams);
+    defer ms.deinit();
+    ms.startStream(mlt_stream_light);
+    _ = ms.get1D();
+    ms.startIteration();
+    ms.startStream(mlt_stream_camera);
+    _ = ms.get1D();
+    ms.accept();
+    ms.large_step_prob = 0;
+    for (0..3) |_| {
+        ms.startIteration();
+        ms.startStream(mlt_stream_camera);
+        _ = ms.get1D();
+        ms.accept();
+    }
+
+    ms.startIteration();
+    ms.startStream(mlt_stream_light);
+    var reference = ms.rng;
+    const reset_value = reference.nextFloat();
+    const quantile = reference.nextFloat();
+    const proposed = ms.get1D();
+    try t.expectEqual(reference.state, ms.rng.state);
+    // Four small steps have standard deviation 2*sigma. Invert the
+    // wrapped displacement with the normal CDF, independent of ErfInv.
+    const change = proposed - reset_value;
+    const z = (change - @round(change)) / (2 * ms.sigma * types.sqrt2);
+    try t.expectApproxEqAbs(quantile, (1 + math.cfErf(z)) * 0.5, if (Float == f32) 2e-6 else 1e-14);
+    ms.reject();
+    try t.expectEqual(4, ms.current_iter);
+    try t.expectEqual(1, ms.last_large_step_iter);
+    try t.expectEqual(1, ms.samples[mlt_stream_light].last_mod_iter);
+    try t.expectEqual(reset_value, ms.samples[mlt_stream_light].value);
+    try t.expectEqual(4, ms.samples[mlt_stream_camera].last_mod_iter);
+}
+
+test "MLT zero quantile wraps below one and nonfinite proposals preserve the previous value" {
+    const t = std.testing;
+    var rng = PbrtRNG{ .state = 0, .inc = 1 };
+    var reference = rng;
+    try t.expectEqual(@as(Float, 0), reference.nextFloat());
+    // A negative displacement so small that 1 + delta rounds to 1.
+    try t.expectEqual(types.one_minus_eps, mltSmallStepMutate(&rng, 0, 0x1p-70));
+    try t.expectEqual(reference.state, rng.state);
+    for ([_]Float{ std.math.inf(Float), std.math.nan(Float) }) |sigma| {
+        try t.expectEqual(@as(Float, 0.375), mltSmallStepMutate(&rng, 0.375, sigma));
+    }
+}
+
+test "bdpt normalizes both point to medium strategies and restores each subpath" {
+    const t = std.testing;
+    const pos = Vec3.init(0, 0, 2);
+    var sources = [_]lights.Light{lights.Light.initPoint(lights.Transform.translate(pos), lights.SpecParam.constant(1), 1, -1)};
+    defer sources[0].deinit(t.allocator);
+    const scene = sc.Scene{ .lights = &sources };
+    var sampler = try lights.LightSampler.init(t.allocator, .uniform, &sources);
+    defer sampler.deinit(t.allocator);
+
+    // A camera cannot hit a point emitter. Only the two strategies that
+    // connect through the medium compete, with no surface cosine factors.
+    const pe: Float = 1 / (16 * types.pi);
+    for ([_]bool{ false, true }) |parallel| {
+        const pc: Float = if (parallel) 0.25 else 0.125;
+        var light = [_]BdptVertex{
+            .{ .kind = .light, .light_idx = 0, .p = pos, .pdf_fwd = 1, .pdf_rev = 3 },
+            .{ .kind = .medium, .delta = true, .pdf_fwd = pe, .pdf_rev = 5 },
+        };
+        var cam = [_]BdptVertex{
+            .{ .kind = .camera, .p = Vec3.init(0, 0, -4), .ortho_area = if (parallel) 8 else 0, .pdf_rev = 7 },
+            .{ .kind = .medium, .delta = true, .pdf_fwd = pc, .pdf_rev = 9 },
+        };
+        for ([_]Float{ 0.25, 1 }) |crop| {
+            const total = crop * pc + pe;
+            var sum: Float = 0;
+            for ([_]i32{ 1, 2 }) |s| {
+                var sampled = if (s == 1) light[0] else cam[0];
+                sampled.delta = true;
+                const w = misWeight(&scene, &sampler, &light, &cam, &sampled, null, 2, s, 3 - s, crop);
+                const expected = (if (s == 1) crop * pc else pe) / total;
+                try t.expectApproxEqAbs(expected, w, vm.gamma(8) * expected);
+                sum += w;
+                try t.expect(sampled.delta and sampled.pdf_rev == (if (s == 1) @as(Float, 3) else 7));
+                try t.expect(light[1].delta and light[0].pdf_rev == 3 and light[1].pdf_rev == 5);
+                try t.expect(cam[1].delta and cam[0].pdf_rev == 7 and cam[1].pdf_rev == 9);
+            }
+            try t.expectApproxEqAbs(@as(Float, 1), sum, vm.gamma(8));
+        }
+    }
+}

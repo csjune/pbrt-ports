@@ -205,15 +205,10 @@ Shape "disk" "float radius" 0.125 "float alpha" {alpha}
                 raise AssertionError(f'{flags}: disk center ({xy} 2): {masked} != {expected}')
 
 
-def check_emitter_hits(command, root):
-    """A camera path hitting the emitter must evaluate the same emission mask."""
-    # The ray from (0,0,0) along +Z passes the primitive alpha test at both
-    # heights. The emitter's separate position hash exceeds 0.5 at 2.25 and
-    # falls below it at 0.875 in both precisions. Keep the hit off the disk axis.
-    scene = '''Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+EMITTER_HIT = '''Film "rgb" "integer xresolution" 1 "integer yresolution" 1
 PixelFilter "box"
-Camera "orthographic"
-Sampler "stratified" "integer xsamples" 1 "integer ysamples" 1 "bool jitter" false
+Camera "orthographic" {window}
+{sampler}
 Integrator "{mode}" "integer maxdepth" 0 {options}
 WorldBegin
 Material "diffuse" "rgb reflectance" [{albedo}]
@@ -221,6 +216,14 @@ Translate 0.25 0.125 0
 AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
 Shape "disk" "float radius" 0.5 "float height" {height} "float alpha" {alpha}
 '''
+
+
+def check_emitter_hits(command, root):
+    """A camera path hitting the emitter must evaluate the same emission mask."""
+    # The ray from (0,0,0) along +Z passes the primitive alpha test at both
+    # heights. The emitter's separate position hash exceeds 0.5 at 2.25 and
+    # falls below it at 0.875 in both precisions. Keep the hit off the disk axis.
+    sampler = 'Sampler "stratified" "integer xsamples" 1 "integer ysamples" 1 "bool jitter" false'
     for mode in ('path', 'bdpt', 'volpath', 'wavefront', 'simplepath', 'simplevolpath', 'randomwalk', 'sppm'):
         options = '"integer photonsperiteration" 4' if mode == 'sppm' else ''
         flags = ['--wavefront'] if mode == 'wavefront' else []
@@ -228,8 +231,8 @@ Shape "disk" "float radius" 0.5 "float height" {height} "float alpha" {alpha}
         albedo = '0 0 0' if mode == 'simplevolpath' else '0.5 0.5 0.5'
 
         def hit(height, alpha, *, allow_black=False):
-            text = scene.format(mode='path' if flags else mode, options=options,
-                                albedo=albedo, height=height, alpha=alpha)
+            text = EMITTER_HIT.format(window='', sampler=sampler, mode='path' if flags else mode,
+                                      options=options, albedo=albedo, height=height, alpha=alpha)
             data = render_probe([*command, *flags], root / 'emission.pbrt', text, (1, 1),
                                 allow_black=allow_black)
             return struct.unpack('<3f', data)
@@ -239,6 +242,33 @@ Shape "disk" "float radius" 0.5 "float height" {height} "float alpha" {alpha}
         accepted = hit(0.875, 0.5)
         if any(rejected) or accepted != opaque:
             raise AssertionError(f'{mode}: expected black and {opaque}, got {rejected} and {accepted}')
+
+
+def check_mlt_emitter_hits(command, root):
+    """MLT at depth zero connects the camera directly to the emitting surface."""
+    # MLT varies the film sample. Keep the screen window smaller than half an
+    # ulp of both disk offsets, even in FP64. All samples round to the same
+    # object-space x and y, while the primitive still tests individual rays.
+    src, dst = root / 'emitter-mlt.pbrt', root / 'emitter-mlt.pfm'
+    for height, alpha, rejected in [(2.25, 1, False), (2.25, 0.5, True), (0.875, 0.5, False)]:
+        scene = EMITTER_HIT.format(
+            window='"float screenwindow" [-1e-18 1e-18 -1e-18 1e-18]', sampler='', mode='mlt',
+            options='"integer chains" 2 "integer bootstrapsamples" 128 "integer mutationsperpixel" 64',
+            albedo='0.5 0.5 0.5', height=height, alpha=alpha)
+        src.write_text(scene, encoding='ascii')
+        dst.unlink(missing_ok=True)
+        result = subprocess.run([*command, '--quiet', '--nthreads', '1', '--disable-wavelength-jitter',
+                                 '--seed', '0', '--outfile', dst, src], capture_output=True, timeout=30)
+        if rejected:
+            if (not 0 < result.returncode < 128 or dst.exists() or
+                    b'No light carrying paths found during bootstrap sampling' not in result.stderr):
+                raise AssertionError(f'MLT: expected no contribution or output, got exit '
+                                     f'{result.returncode} and {result.stderr[-512:]!r}')
+        else:
+            if result.returncode or not dst.is_file():
+                raise AssertionError(f'MLT: expected light at {height} with alpha {alpha}, '
+                                     f'got exit {result.returncode} and {result.stderr[-512:]!r}')
+            decode_pfm(dst.read_bytes(), 1, 1)
 
 
 def check_deep_traversal(command, root):
@@ -397,7 +427,8 @@ def check(command, *, inputs_only=False, toply=False):
         check_ply_inputs(command, Path(tmp))
         check_disk_emission(command, Path(tmp))
         check_emitter_hits(command, Path(tmp))
-        print('PASS: included mesh indices, fractional emission and camera hits in eight modes')
+        check_mlt_emitter_hits(command, Path(tmp))
+        print('PASS: included mesh indices, fractional emission and camera hits in nine modes')
         check_deep_traversal(command, Path(tmp))
         check_displacement_normals(command, Path(tmp))
         check_filtered_faces(command, Path(tmp))

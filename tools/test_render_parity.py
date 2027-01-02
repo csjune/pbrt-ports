@@ -14,7 +14,7 @@ from check_cli_flags import run_tev_preview
 from check_film_cli import check_output_failures
 from check_mesh_cli import (check_deep_traversal, check_disk_emission, check_displacement_normals,
                             check_emitter_hits, check_filtered_faces, check_mesh_indices,
-                            check_patch_images, check_ply_inputs)
+                            check_mlt_emitter_hits, check_patch_images, check_ply_inputs)
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
@@ -588,6 +588,32 @@ class OutputTests(unittest.TestCase):
         for fault in ('skip mask', 'reject all'):
             with self.subTest(fault=fault), self.assertRaises(AssertionError):
                 check_emitter_hits(['renderer'], Path('.'))
+
+    @patch('check_mesh_cli.subprocess.run')
+    def test_mlt_mask_requires_a_bootstrap_error_and_two_lit_controls(self, run):
+        def invoke(args, **kwargs):
+            dst, src = args[-2:]
+            text = src.read_text()
+            self.assertIn('Integrator "mlt" "integer maxdepth" 0', text)
+            self.assertFalse(dst.exists())
+            rejected = '"float height" 2.25 "float alpha" 0.5' in text
+            if rejected and fault != 'ignore':
+                if fault == 'output':
+                    dst.write_bytes(b'unexpected image')
+                error = b'No light carrying paths found during bootstrap sampling'
+                return subprocess.CompletedProcess(args, 1, b'', b'other' if fault == 'cause' else error)
+            dst.write_bytes(b'PF\n1 1\n-1\n' + pixel(0 if fault == 'black' else 1))
+            return subprocess.CompletedProcess(args, 0, b'', b'')
+
+        run.side_effect = invoke
+        with tempfile.TemporaryDirectory() as tmp:
+            fault = None
+            check_mlt_emitter_hits(['renderer'], Path(tmp))
+            self.assertEqual(run.call_count, 3)
+            for fault in ('ignore', 'output', 'cause', 'black'):
+                error = ValueError if fault == 'black' else AssertionError
+                with self.subTest(fault=fault), self.assertRaises(error):
+                    check_mlt_emitter_hits(['renderer'], Path(tmp))
 
     @patch('check_film_cli.subprocess.run')
     def test_final_writes_require_the_target_and_cause_and_a_valid_retry(self, run):

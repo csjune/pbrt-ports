@@ -101,7 +101,7 @@ jobs:
           renderer="src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           flags=()
           if [[ "$BIN_DIR" = bin-double ]]; then flags+=(--fp64); fi
-          python3 ../tools/check_film_cli.py "$renderer"
+          python3 ../tools/check_film_cli.py --extra-formats "$renderer"
           python3 ../tools/check_portal_bdpt.py "${flags[@]}" "$renderer"
           python3 ../tools/check_sppm.py "$renderer"
           python3 ../tools/check_transport_cli.py "${flags[@]}" "$renderer"
@@ -582,8 +582,8 @@ jobs:
           if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
           python3 tools/check_mesh_cli.py --inputs-only --check-toply _build-v4/pbrt
           python3 tools/check_mesh_cli.py --check-toply v4o/build/pbrt
-          python3 tools/check_film_cli.py --require-sppm-location _build-v4/pbrt
-          python3 tools/check_film_cli.py v4o/build/pbrt
+          python3 tools/check_film_cli.py --extra-formats --require-sppm-location _build-v4/pbrt
+          python3 tools/check_film_cli.py --extra-formats v4o/build/pbrt
           python3 tools/check_portal_bdpt.py $FP64_FLAG _build-v4/pbrt v4o/build/pbrt
           python3 tools/check_camera_cli.py v4o/build/pbrt --reference _build-v4/pbrt
           python3 tools/check_sppm.py _build-v4/pbrt
@@ -683,7 +683,7 @@ jobs:
           flags=()
           if [[ $FLOAT_AS_DOUBLE == 1 ]]; then flags+=(--fp64); fi
           python3 tools/check_mesh_cli.py --check-toply "$renderer"
-          python3 tools/check_film_cli.py "$renderer"
+          python3 tools/check_film_cli.py --extra-formats "$renderer"
           python3 tools/check_portal_bdpt.py "${flags[@]}" "$renderer"
           python3 tools/check_sppm.py "$renderer"
           python3 tools/check_transport_cli.py "${flags[@]}" "$renderer"

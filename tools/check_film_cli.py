@@ -3,7 +3,9 @@
 
 import argparse
 import math
+import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -355,7 +357,108 @@ def check_spectral_sppm(renderer, tmp, require_location=False, timeout=30):
                              f'got {result.returncode} and {result.stderr[-512:]!r}')
 
 
-def check(renderer, tmp, imgtool=None, *, require_location=False):
+def check_output_failures(renderer, tmp, *, extra_formats=False):
+    """Require a diagnostic and a failed exit for open and delayed write errors."""
+    scene = tmp / 'output.pbrt'
+    template = '''Film "{film}" "integer xresolution" 2 "integer yresolution" 2
+PixelFilter "box"
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator {integrator}
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+'''
+    check_full = Path('/dev/full').is_char_device()
+    environment = dict(os.environ)
+    environment.pop('SPPM_RADIUS', None)
+    retries = 0
+
+    def validate_retry(target):
+        # Check the requested dimensions and the format-specific end markers.
+        data = target.read_bytes()
+        size = struct.pack('>II', 2, 2)
+        if target.suffix == '.pfm':
+            decode_pfm(data, 2, 2)
+        elif target.suffix == '.exr':
+            attrs = attributes(target)
+            if attrs.get(b'dataWindow') != struct.pack('<4i', 0, 0, 1, 1):
+                raise ValueError(f'{target.name}: wrong EXR dimensions')
+        elif target.suffix == '.png':
+            if (not data.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR' + size) or
+                    not data.endswith(b'IEND\xaeB\x60\x82')):
+                raise ValueError(f'{target.name}: invalid PNG retry')
+        elif target.suffix == '.qoi':
+            if not data.startswith(b'qoif' + size) or not data.endswith(bytes(7) + b'\x01'):
+                raise ValueError(f'{target.name}: invalid QOI retry')
+
+    def probe(name, integrator, *, film='rgb', flags=(), auxiliary=None):
+        nonlocal retries
+        scene.write_text(template.format(film=film, integrator=integrator), encoding='ascii')
+        output = tmp / name
+        target = tmp / auxiliary if auxiliary else output
+        env = {**environment, 'SPPM_RADIUS': '1'} if auxiliary == 'sppm_radius.png' else environment
+        label = f'{integrator}, {flags}, {target.name}'
+        args = [*command(renderer), '--quiet', '--nthreads', '1', *flags, '--outfile', output, scene]
+
+        def run():
+            return subprocess.run(args, cwd=tmp, capture_output=True, timeout=30, env=env)
+
+        def expect_error():
+            result = run()
+            # Some writers put the filename before the failed operation,
+            # others quote it after. In both cases require a reason as well.
+            lines = result.stderr.decode(errors='replace').splitlines()
+            filename = re.escape(target.name)
+            diagnostic = (rf'(?:{filename}: unable to write image|'
+                          rf'failed to write (?:output )?image .*{filename}["\']?): \S')
+            if (not 0 < result.returncode < 128 or
+                    not any(re.search(diagnostic, line, re.I) for line in lines)):
+                raise ValueError(f'{label}: expected an image write error with filename and cause, '
+                                 f'got exit {result.returncode} and {result.stderr[-512:]!r}')
+
+        target.mkdir()
+        marker = target / 'keep'
+        marker.write_bytes(b'untouched')
+        expect_error()
+        if marker.read_bytes() != b'untouched':
+            raise ValueError(f'{label}: changed an existing directory')
+        marker.unlink()
+        target.rmdir()
+        if check_full:
+            target.symlink_to('/dev/full')
+            expect_error()
+            if not target.is_symlink():
+                raise ValueError(f'{label}: replaced the output symlink')
+            target.unlink()
+
+        result = run()
+        if result.returncode or not target.is_file():
+            raise ValueError(f'{label}: retry failed, exit {result.returncode}, {result.stderr[-512:]!r}')
+        validate_retry(target)
+        retries += 1
+
+    path = '"path" "integer maxdepth" 1'
+    sppm = '"sppm" "integer maxdepth" 1 "integer photonsperiteration" 4'
+    probe('cpu.pfm', path)
+    probe('cpu.exr', path)
+    probe('wavefront.pfm', path, flags=('--wavefront',))
+    probe('sppm.pfm', sppm)
+    for kind in ('gbuffer', 'spectral'):
+        probe(kind + '.exr', path, film=kind)
+    probe('mlt.pfm', '"mlt" "integer maxdepth" 0 "integer chains" 2 '
+                     '"integer bootstrapsamples" 32 "integer mutationsperpixel" 4')
+    probe('bdpt.exr', '"bdpt" "integer maxdepth" 0 "bool visualizeweights" true',
+          auxiliary='bdpt_d00_s00_t02.exr')
+    probe('curve.txt', '"function" "string imagefilename" "function.png"', auxiliary='function.png')
+    if extra_formats:
+        probe('cpu.png', path)
+        probe('cpu.qoi', path)
+        probe('radius.pfm', sppm, auxiliary='sppm_radius.png')
+    print(f'PASS: {retries * (1 + check_full)} output failures and {retries} successful retries:', renderer)
+
+
+def check(renderer, tmp, imgtool=None, *, require_location=False, extra_formats=False):
+    check_output_failures(renderer, tmp, extra_formats=extra_formats)
     check_pfm_precision(renderer, tmp)
     check_bdpt_films(renderer, tmp)
     check_spectral_sppm(renderer, tmp, require_location)
@@ -395,6 +498,8 @@ if __name__ == '__main__':
     parser.add_argument('--check-camera-errors', action='store_true',
                         help='Include shutter and lens diagnostics for ports with one-based columns')
     parser.add_argument('--transforms-only', action='store_true')
+    parser.add_argument('--extra-formats', action='store_true',
+                        help='Check PNG and QOI film writes and the optional SPPM radius map')
     parser.add_argument('--require-sppm-location', action='store_true',
                         help='require the Integrator line in the spectral SPPM diagnostic')
     parser.add_argument('--imgtool', type=Path, help='Check EXR transforms through info and conversions')
@@ -410,5 +515,5 @@ if __name__ == '__main__':
                 print('PASS: camera transforms:', exe)
                 continue
             check(exe.resolve(), Path(root), args.imgtool.resolve() if args.imgtool else None,
-                  require_location=args.require_sppm_location)
-        print('PASS: PFM precision, BDPT films, SPPM output and RGB EXR metadata:', exe)
+                  require_location=args.require_sppm_location, extra_formats=args.extra_formats)
+        print('PASS: final writes, PFM precision, BDPT films, SPPM output and RGB EXR metadata:', exe)

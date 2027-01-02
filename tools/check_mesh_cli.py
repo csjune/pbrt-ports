@@ -5,6 +5,7 @@ import argparse
 import math
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -54,17 +55,61 @@ def check_toply(command, root):
         raise AssertionError(f'--toply valid mesh: exit {result.returncode}, {result.stderr[-512:]!r}')
 
 
-def check_ply_inputs(command, root):
-    """An absent shape must never yield a successful, incomplete render."""
-    root = root.resolve()
-    command = absolute_command(command)
-    base = '''Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+INPUT_SCENE = '''Film "rgb" "integer xresolution" 2 "integer yresolution" 2
 Camera "perspective"
 Sampler "independent" "integer pixelsamples" 1
 Integrator "path" "integer maxdepth" 1
 WorldBegin
 LightSource "infinite" "rgb L" [1 1 1]
 '''
+
+
+def check_mesh_indices(command, root):
+    """A bad face in an include must not disappear or replace a good frame."""
+    root = root.resolve()
+    command = absolute_command(command)
+    scene, piece = root / 'indices.pbrt', root / 'faces.pbrt'
+    image = root / 'indices.pfm'
+    scene.write_text(INPUT_SCENE + 'Include "faces.pbrt"\n', encoding='ascii')
+
+    def run(indices, *flags):
+        piece.write_text(f'# mesh\n  Shape "{shape}" "point3 P" [{points}]\n'
+                         f'  "integer indices" [{indices}]\n', encoding='ascii')
+        return subprocess.run([*command, '--quiet', '--nthreads', '2', *flags, '--outfile', image, scene],
+                              cwd=root, capture_output=True, timeout=30, encoding='utf-8', errors='replace')
+
+    for shape, points, face in [
+            ('trianglemesh', '0 0 2  1 0 2  0 1 2', '0 1 2'),
+            ('bilinearmesh', '0 0 2  1 0 2  0 1 2  1 1 2', '0 1 2 3')]:
+        count = len(face.split())
+        # Only completed faces are consumed. A surplus index is discarded.
+        image.unlink(missing_ok=True)
+        result = run(face + ' -1')
+        if result.returncode or not image.is_file():
+            raise AssertionError(f'{shape}: valid face failed: {result.stderr[-512:]}')
+        decode_pfm(image.read_bytes(), 2, 2)
+        previous = b'previous render'
+        for prefix, flags in (('', ()), (face + ' ', ('--wavefront',))):
+            for bad in (-1, count):
+                if prefix:
+                    image.write_bytes(previous)
+                else:
+                    image.unlink(missing_ok=True)
+                result = run(prefix + face.rsplit(' ', 1)[0] + f' {bad}', *flags)
+                diagnostic = (rf'faces\.pbrt:2:\d+:.*{shape}: vertex index {bad} '
+                              rf'out of (bounds|range) for {count} vertices')
+                if (not 0 < result.returncode < 128 or not re.search(diagnostic, result.stderr)
+                        or (not prefix and image.exists())
+                        or (prefix and (not image.is_file() or image.read_bytes() != previous))):
+                    raise AssertionError(f'{shape} index {bad}, prefix {prefix!r}: expected a scene error '
+                                         f'and no output change, got exit {result.returncode}\n{result.stderr[-512:]}')
+
+
+def check_ply_inputs(command, root):
+    """An absent shape must never yield a successful, incomplete render."""
+    root = root.resolve()
+    command = absolute_command(command)
+    base = INPUT_SCENE
     mesh = 'Shape "plymesh" "string filename" "{}"\n'
     missing = mesh.format('missing.ply')
     scene = root / 'mesh-input.pbrt'
@@ -127,6 +172,37 @@ def render_probe(command, scene, text, size, threads=1, *, allow_black=False):
         raise AssertionError(f'{scene.name}: expected a successful render, got exit {result.returncode}\n'
                              f'{result.stdout[-512:]}')
     return decode_pfm(image.read_bytes(), *size, allow_black=allow_black)
+
+
+def check_disk_emission(command, root):
+    """Hit the receiver and sample the exact center of an off-camera disk."""
+    # A single unjittered stratum fixes u = (0.5, 0.5). At these centers
+    # v4's HashFloat(p) falls below and above 0.5 in both precisions.
+    scene = '''Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+PixelFilter "box"
+Camera "orthographic"
+Sampler "stratified" "integer xsamples" 1 "integer ysamples" 1 "bool jitter" false
+Integrator "path" "integer maxdepth" 1
+WorldBegin
+Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]
+Shape "trianglemesh" "point3 P" [-2 -2 3  0 2 3  2 -2 3]
+Translate {xy} 2
+AreaLightSource "diffuse" "rgb L" [4 4 4]
+Shape "disk" "float radius" 0.125 "float alpha" {alpha}
+'''
+    def image(flags, xy, alpha, *, allow_black=False):
+        data = render_probe([*command, *flags], root / 'disk.pbrt',
+                            scene.format(xy=xy, alpha=alpha), (1, 1), allow_black=allow_black)
+        return struct.unpack('<3f', data)
+
+    for flags in ([], ['--wavefront']):
+        for xy, passes in [('0.375 1.25', True), ('1.25 0.25', False)]:
+            # The mask rejects samples without changing the accepted PDF.
+            opaque = image(flags, xy, 1)
+            masked = image(flags, xy, 0.5, allow_black=not passes)
+            expected = opaque if passes else (0, 0, 0)
+            if masked != expected:
+                raise AssertionError(f'{flags}: disk center ({xy} 2): {masked} != {expected}')
 
 
 def check_deep_traversal(command, root):
@@ -281,7 +357,10 @@ def check(command, *, inputs_only=False, toply=False):
     with tempfile.TemporaryDirectory() as tmp:
         if toply:
             check_toply(command, Path(tmp).resolve())
+        check_mesh_indices(command, Path(tmp))
         check_ply_inputs(command, Path(tmp))
+        check_disk_emission(command, Path(tmp))
+        print('PASS: included mesh indices and fractional emission on CPU and wavefront')
         check_deep_traversal(command, Path(tmp))
         check_displacement_normals(command, Path(tmp))
         check_filtered_faces(command, Path(tmp))

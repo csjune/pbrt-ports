@@ -11,8 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from check_cli_flags import run_tev_preview
-from check_mesh_cli import (check_deep_traversal, check_displacement_normals, check_filtered_faces,
-                            check_patch_images, check_ply_inputs)
+from check_film_cli import check_output_failures
+from check_mesh_cli import (check_deep_traversal, check_disk_emission, check_displacement_normals,
+                            check_filtered_faces, check_mesh_indices, check_patch_images, check_ply_inputs)
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
@@ -512,6 +513,82 @@ class CaseTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    @patch('check_mesh_cli.subprocess.run')
+    def test_included_faces_require_location_and_preserve_old_images(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            defect = None
+            checked = []
+
+            def exercise(args, **kwargs):
+                image = args[-2]
+                source = (root / 'faces.pbrt').read_text()
+                shape = source.split('"')[1]
+                n = 3 if shape == 'trianglemesh' else 4
+                faces = source.split('indices" [')[1].split(']')[0].split()
+                self.assertIn('--quiet', args)
+                self.assertIn('Include "faces.pbrt"', args[-1].read_text())
+                if len(faces) == n + 1:
+                    self.assertEqual(faces[-1], '-1')
+                    image.write_bytes(b'PF\n2 2\n-1\n' + 4 * pixel(1))
+                    return subprocess.CompletedProcess(args, 0, '', '')
+                checked.append((shape, int(faces[-1]), image.exists()))
+                error = f'faces.pbrt:2:3: {shape}: vertex index {faces[-1]} out of bounds for {n} vertices'
+                if defect == 'location':
+                    error = error.replace('faces.pbrt:2:', 'indices.pbrt:6:')
+                if defect == 'remove' and image.exists():
+                    image.unlink()
+                if defect == 'save':
+                    image.write_bytes(b'bad')
+                return subprocess.CompletedProcess(args, -6 if defect == 'abort' else 1, '', error)
+
+            run.side_effect = exercise
+            check_mesh_indices(['renderer'], root)
+            self.assertCountEqual(checked, [(kind, i, prior) for kind, n in [('trianglemesh', 3), ('bilinearmesh', 4)]
+                                             for i in (-1, n) for prior in (False, True)])
+            for defect in ('location', 'remove', 'save', 'abort'):
+                with self.subTest(defect=defect), self.assertRaises(AssertionError):
+                    check_mesh_indices(['renderer'], root)
+
+    @patch('check_mesh_cli.render_probe')
+    def test_disk_mask_rejects_swapped_samples_and_changed_weights(self, probe):
+        def frame(args, path, source, size, **kwargs):
+            self.assertEqual(size, (1, 1))
+            if '"float alpha" 1' in source:
+                return pixel(1)
+            passes = 'Translate 0.375 1.25 2' in source
+            if fault == 'inverted' and '--wavefront' in args:
+                passes = not passes
+            return pixel((0.5 if fault == 'weighted' else 1) if passes else 0)
+
+        probe.side_effect = frame
+        fault = None
+        check_disk_emission(['renderer'], Path('.'))
+        self.assertEqual(probe.call_count, 8)
+        for fault in ('inverted', 'weighted'):
+            with self.subTest(fault=fault), self.assertRaises(AssertionError):
+                check_disk_emission(['renderer'], Path('.'))
+
+    @patch('check_film_cli.subprocess.run')
+    def test_final_writes_require_the_target_and_cause_and_a_valid_retry(self, run):
+        def save(args, **kwargs):
+            dst = args[-2]
+            self.assertIn('--quiet', args)
+            if dst.is_dir() or dst.is_symlink():
+                name = 'wrong.pfm' if fault == 'filename' else dst.name
+                reason = '' if fault == 'reason' else ': disk full'
+                err = f'failed to write image "{name}"{reason}'.encode()
+                code = {'success': 0, 'abort': -6}.get(fault, 1)
+                return subprocess.CompletedProcess(args, code, b'', err)
+            if fault != 'missing':
+                dst.write_bytes(b'PF\n2 2\n-1\n' + pixel(1) * 4)
+            return subprocess.CompletedProcess(args, 0, b'', b'')
+
+        run.side_effect = save
+        for fault in ('success', 'abort', 'filename', 'reason', 'missing'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                check_output_failures(Path('renderer'), Path(tmp))
+
     @patch('check_mesh_cli.subprocess.run')
     def test_mesh_inputs_and_editing_modes(self, run):
         with tempfile.TemporaryDirectory() as tmp:

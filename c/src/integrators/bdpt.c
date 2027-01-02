@@ -338,8 +338,8 @@ static SampledSpectrum vertex_f(const PbrtBDPTVertex *v, const PbrtBDPTVertex *n
     return spec_zero();
 }
 
-static SampledSpectrum vertex_le(const PbrtScene *scene, const PbrtBDPTVertex *v,
-                                 const PbrtBDPTVertex *prev_v, const SampledWavelengths *swl) {
+SampledSpectrum pbrt_bdpt_vertex_le(const PbrtScene *scene, const PbrtBDPTVertex *v,
+                                     const PbrtBDPTVertex *prev_v, const SampledWavelengths *swl) {
     if (!vertex_is_light(v)) return spec_zero();
     Vec3f w = v3_sub(prev_v->p, v->p);
     Float l2 = v3_len_sq(w);
@@ -359,8 +359,9 @@ static SampledSpectrum vertex_le(const PbrtScene *scene, const PbrtBDPTVertex *v
     }
     if (v->kind == BDPT_VERTEX_SURFACE && v->area_light_id >= 0 &&
         v->area_light_id < scene->n_lights) {
-        return pbrt_light_l_area(&scene->lights[v->area_light_id],
-                                 v->p, v->ng, v->uv, w, swl, nullptr, nullptr);
+        /* Vertex::Le tests the position hash independently of the ray hit. */
+        return pbrt_light_l_area(&scene->lights[v->area_light_id], v->p, v->ng, v->uv,
+                                 w, swl, pbrt_tex_eval_alpha, (void *)&scene->textures);
     }
     return spec_zero();
 }
@@ -945,7 +946,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
         /* Interpret camera subpath directly as complete path hitting light */
         const PbrtBDPTVertex *pt = &cam_verts[t - 1];
         if (vertex_is_light(pt))
-            L = vertex_le(scene, pt, &cam_verts[t - 2], swl) * pt->beta;
+            L = pbrt_bdpt_vertex_le(scene, pt, &cam_verts[t - 2], swl) * pt->beta;
 
     } else if (t == 1) {
         /* Connect light subpath vertex qs directly to camera lens */

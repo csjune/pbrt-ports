@@ -495,7 +495,16 @@ fn vertexLe(
     if (v.kind == .surface and v.area_light_id >= 0 and
         @as(usize, @intCast(v.area_light_id)) < scene.lights.len)
     {
-        return scene.lights[@intCast(v.area_light_id)].lArea(v.p, v.ng, v.uv, w, swl, null, null);
+        // Vertex::Le tests the position hash independently of the ray hit.
+        return scene.lights[@intCast(v.area_light_id)].lArea(
+            v.p,
+            v.ng,
+            v.uv,
+            w,
+            swl,
+            tex.evalAlphaCallback,
+            @ptrCast(@constCast(&scene.textures)),
+        );
     }
     return spec.specZero();
 }
@@ -2694,6 +2703,35 @@ fn checkPortalMis(sources: []lights.Light, wi: Vec3, two: bool, transmit: bool) 
             const actual = misWeight(&scene, &sampler, &light, &cam, &endpoint, direct, 0, 1, 2, 1);
             try std.testing.expect(actual == baseline and baseline > 0 and baseline < 1);
         }
+    }
+}
+
+test "bdpt camera endpoint checks area alpha after ray acceptance" {
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\Translate 1.625 0.375 2
+        \\AreaLightSource "diffuse" "rgb L" [4 4 4]
+        \\Shape "disk" "float radius" 0.5 "float alpha" 0.5
+    ;
+    var opts = sc.SceneOverrides.default();
+    opts.n_threads = 1;
+    var perr = sc.ParseError{};
+    var scene = try sc.loadSceneString(std.testing.allocator, src, "endpoint.pbrt", opts, &perr);
+    defer scene.deinit();
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    // Both ray hashes pass. Only the first position hash passes in FP32 and FP64.
+    for ([_]Float{ 1.375, 1.6875 }, 0..) |x, i| {
+        const ray = Ray.init(Vec3.init(x, 0.25, 3), Vec3.init(0, 0, -1), 0, -1);
+        const hit = scene.intersect(ray, 2) orelse return error.TestUnexpectedResult;
+        const si = hit.si;
+        try std.testing.expectEqual(0, si.area_light_id);
+        const prev = BdptVertex{ .kind = .surface, .p = ray.o };
+        const v = vertexCreateSurface(&si, &.{}, ray.medium_id, spec.specSplat(1), 1, &prev);
+        const unmasked = scene.lights[0].lArea(si.p, si.n, si.uv, si.wo, &swl, null, null);
+        try std.testing.expect(unmasked[0] > 0);
+        const le = vertexLe(&scene, &v, &prev, &swl);
+        try std.testing.expectEqual(if (i == 0) unmasked else spec.specZero(), le);
     }
 }
 

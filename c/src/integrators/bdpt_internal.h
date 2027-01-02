@@ -49,6 +49,10 @@ i32 pbrt_bdpt_gen_light_subpath(const PbrtScene *scene, const PbrtLightSampler *
                                 i32 max_depth, Float time,
                                 PbrtBDPTVertex *path, bool regularize, i64 *ray_count);
 
+/* Emission from a camera subpath endpoint (s == 0). */
+SampledSpectrum pbrt_bdpt_vertex_le(const PbrtScene *scene, const PbrtBDPTVertex *v,
+                                     const PbrtBDPTVertex *prev_v, const SampledWavelengths *swl);
+
 /* SampleLi sees an offset receiver. Check emission toward the actual endpoint. */
 PBRT_INLINE bool pbrt_bdpt_area_backface(const PbrtLight *light, Vec3f receiver,
                                          const PbrtLightLiSample *ls) {

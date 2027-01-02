@@ -222,6 +222,42 @@ static void check_portal_mis(PbrtLight *lights, i32 count, Vec3f wi, bool two, b
     pbrt_light_sampler_destroy(&sampler);
 }
 
+static void test_camera_endpoint_area_alpha(void) {
+    const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+        "WorldBegin\n"
+        "Translate 1.625 0.375 2\n"
+        "AreaLightSource \"diffuse\" \"rgb L\" [4 4 4]\n"
+        "Shape \"disk\" \"float radius\" 0.5 \"float alpha\" 0.5\n";
+    PbrtScene scene = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.n_threads = 1;
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "endpoint.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    SampledWavelengths swl = pbrt_swl_sample_visible(.5f);
+    // Both ray hashes pass. Only the first position hash passes in FP32 and FP64.
+    const Float x[] = {1.375f, 1.6875f};
+    for (i32 i = 0; i < 2; ++i) {
+        Ray ray = ray_make(vec3(x[i], .25f, 3), vec3(0, 0, -1), 0, -1);
+        SurfaceInteraction si;
+        Float t;
+        bool hit = pbrt_scene_intersect(&scene, ray, 2, PBRT_ALPHA_U_HASH, &si, &t);
+        EXPECT_TRUE(hit && si.area_light_id == 0);
+        if (!hit || si.area_light_id != 0) continue;
+        PbrtBDPTVertex prev = {.kind = BDPT_VERTEX_SURFACE, .p = ray.o};
+        PbrtBDPTVertex v = {.kind = BDPT_VERTEX_SURFACE, .p = si.p, .ng = si.n,
+                            .uv = si.uv, .area_light_id = si.area_light_id};
+        SampledSpectrum unmasked = pbrt_light_l_area(&scene.lights[0], si.p, si.n, si.uv,
+                                                     si.wo, &swl, nullptr, nullptr);
+        EXPECT_TRUE(unmasked[0] > 0);
+        SampledSpectrum le = pbrt_bdpt_vertex_le(&scene, &v, &prev, &swl);
+        EXPECT_TRUE(i == 0 ? spec_is_zero(le - unmasked) : spec_is_zero(le));
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_direct_area_support(void) {
     PbrtLight light;
     PbrtLightShape disk = pbrt_lshape_disk(xf_identity(), 0, 1, 0, 360, false);
@@ -906,6 +942,7 @@ int c_main(int argc, char **argv) {
     c_printf("=== P5-B C23 BDPT, LightPath & MLT Integrator Parity Test Suite ===\n");
     TEST_RUN(point_medium_mis);
     TEST_RUN(portal_mis);
+    TEST_RUN(camera_endpoint_area_alpha);
     TEST_RUN(direct_area_support);
     TEST_RUN(portal_first_scatter);
     TEST_RUN(mlt_bootstrap_sum);

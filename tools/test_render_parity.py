@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from check_cli_flags import run_tev_preview
-from check_mesh_cli import check_filtered_faces, check_patch_images, check_ply_inputs
+from check_mesh_cli import check_deep_traversal, check_filtered_faces, check_patch_images, check_ply_inputs
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
@@ -515,14 +515,22 @@ class OutputTests(unittest.TestCase):
     def test_mesh_inputs_and_editing_modes(self, run):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            existing = []
+            damage = None
 
             def exercise(args, **kwargs):
                 self.assertIn('--quiet', args)
                 self.assertEqual(kwargs['cwd'], root.resolve())
                 if '--outfile' not in args:
                     return subprocess.CompletedProcess(args, 0, 'Shape "plymesh" "missing.ply"', '')
-                self.assertFalse(args[-2].exists())
                 source = args[-1].read_text(encoding='ascii')
+                if args[-2].exists():
+                    self.assertEqual(args[-2].read_bytes(), b'previous render')
+                    existing.append('include' if 'Include' in source else 'emitter')
+                    if damage == 'truncate':
+                        args[-2].write_bytes(b'')
+                    elif damage == 'remove':
+                        args[-2].unlink()
                 name = next((file for file in ('broken.ply', 'empty.ply', 'unsupported.ply')
                              if file in source), 'missing.ply')
                 if 'Include' in source:
@@ -532,6 +540,10 @@ class OutputTests(unittest.TestCase):
             run.side_effect = exercise
             check_ply_inputs(['renderer'], root)
             self.assertEqual(run.call_count, 11)
+            self.assertCountEqual(existing, ['include', 'emitter'])
+            for damage in ('truncate', 'remove'):
+                with self.subTest(damage=damage), self.assertRaisesRegex(AssertionError, 'existing output'):
+                    check_ply_inputs(['renderer'], root)
             for code, error, saved in [(0, 'missing.ply', False), (-6, 'missing.ply', False),
                                        (0xc0000005, 'missing.ply', False),
                                        (1, '', False), (1, 'missing.ply', True)]:
@@ -543,6 +555,35 @@ class OutputTests(unittest.TestCase):
                 run.side_effect = fail
                 with self.subTest(code=code, error=error, saved=saved), self.assertRaises(AssertionError):
                     check_ply_inputs(['renderer'], root)
+
+    @patch('check_mesh_cli.subprocess.run')
+    def test_deep_traversal_compares_each_tree_to_its_own_control(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            modes = []
+            fail = None
+
+            def exercise(args, **kwargs):
+                self.assertFalse(args[-2].exists())
+                source = args[-1].read_text(encoding='ascii')
+                kd = 'Accelerator "kdtree"' in source
+                deep = source.count('Shape "trianglemesh"') == 2
+                modes.append((kd, deep))
+                if deep and fail == 'exit':
+                    return subprocess.CompletedProcess(args, -11, '')
+                value = 1 if kd else 2
+                if deep and fail == 'wrong' and kd:
+                    value = 3
+                if fail == 'black':
+                    value = 0
+                args[-2].write_bytes(b'PF\n1 1\n-1\n' + pixel(value))
+                return subprocess.CompletedProcess(args, 0, '')
+
+            run.side_effect = exercise
+            check_deep_traversal(['renderer'], Path(tmp))
+            self.assertEqual(modes, [(False, False), (False, True), (True, False), (True, True)])
+            for fail, error in [('exit', AssertionError), ('wrong', AssertionError), ('black', ValueError)]:
+                with self.subTest(fail=fail), self.assertRaises(error):
+                    check_deep_traversal(['renderer'], Path(tmp))
 
     @patch('check_mesh_cli.subprocess.run')
     def test_filtered_ply_controls(self, run):

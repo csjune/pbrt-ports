@@ -13,7 +13,8 @@ from unittest.mock import patch
 from check_cli_flags import run_tev_preview
 from check_film_cli import check_output_failures
 from check_mesh_cli import (check_deep_traversal, check_disk_emission, check_displacement_normals,
-                            check_filtered_faces, check_mesh_indices, check_patch_images, check_ply_inputs)
+                            check_emitter_hits, check_filtered_faces, check_mesh_indices,
+                            check_patch_images, check_ply_inputs)
 from check_render_parity import (check_feature_response, check_mask, compare, difference,
                                  material_choices, preview_pixels, seed_groups, select)
 from check_sppm import decode_pfm, render
@@ -568,6 +569,25 @@ class OutputTests(unittest.TestCase):
         for fault in ('inverted', 'weighted'):
             with self.subTest(fault=fault), self.assertRaises(AssertionError):
                 check_disk_emission(['renderer'], Path('.'))
+
+    @patch('check_mesh_cli.render_probe')
+    def test_emitter_hits_require_both_sides_of_the_threshold(self, probe):
+        def frame(args, path, source, size, **kwargs):
+            if '"float alpha" 1' in source:
+                return pixel(1)
+            if '"bdpt"' in source and fault == 'skip mask':
+                return pixel(1)
+            if '--wavefront' in args and fault == 'reject all':
+                return pixel(0)
+            return pixel(1 if '"float height" 0.875' in source else 0)
+
+        probe.side_effect = frame
+        fault = None
+        check_emitter_hits(['renderer'], Path('.'))
+        self.assertEqual(probe.call_count, 24)
+        for fault in ('skip mask', 'reject all'):
+            with self.subTest(fault=fault), self.assertRaises(AssertionError):
+                check_emitter_hits(['renderer'], Path('.'))
 
     @patch('check_film_cli.subprocess.run')
     def test_final_writes_require_the_target_and_cause_and_a_valid_retry(self, run):

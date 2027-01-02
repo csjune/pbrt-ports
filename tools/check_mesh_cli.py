@@ -205,6 +205,42 @@ Shape "disk" "float radius" 0.125 "float alpha" {alpha}
                 raise AssertionError(f'{flags}: disk center ({xy} 2): {masked} != {expected}')
 
 
+def check_emitter_hits(command, root):
+    """A camera path hitting the emitter must evaluate the same emission mask."""
+    # The ray from (0,0,0) along +Z passes the primitive alpha test at both
+    # heights. The emitter's separate position hash exceeds 0.5 at 2.25 and
+    # falls below it at 0.875 in both precisions. Keep the hit off the disk axis.
+    scene = '''Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+PixelFilter "box"
+Camera "orthographic"
+Sampler "stratified" "integer xsamples" 1 "integer ysamples" 1 "bool jitter" false
+Integrator "{mode}" "integer maxdepth" 0 {options}
+WorldBegin
+Material "diffuse" "rgb reflectance" [{albedo}]
+Translate 0.25 0.125 0
+AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
+Shape "disk" "float radius" 0.5 "float height" {height} "float alpha" {alpha}
+'''
+    for mode in ('path', 'bdpt', 'volpath', 'wavefront', 'simplepath', 'simplevolpath', 'randomwalk', 'sppm'):
+        options = '"integer photonsperiteration" 4' if mode == 'sppm' else ''
+        flags = ['--wavefront'] if mode == 'wavefront' else []
+        # simplevolpath needs a surface with no scattering.
+        albedo = '0 0 0' if mode == 'simplevolpath' else '0.5 0.5 0.5'
+
+        def hit(height, alpha, *, allow_black=False):
+            text = scene.format(mode='path' if flags else mode, options=options,
+                                albedo=albedo, height=height, alpha=alpha)
+            data = render_probe([*command, *flags], root / 'emission.pbrt', text, (1, 1),
+                                allow_black=allow_black)
+            return struct.unpack('<3f', data)
+
+        opaque = hit(2.25, 1)
+        rejected = hit(2.25, 0.5, allow_black=True)
+        accepted = hit(0.875, 0.5)
+        if any(rejected) or accepted != opaque:
+            raise AssertionError(f'{mode}: expected black and {opaque}, got {rejected} and {accepted}')
+
+
 def check_deep_traversal(command, root):
     """Only the deferred face emits. Dropping it turns a bright pixel black."""
     def render(text):
@@ -360,7 +396,8 @@ def check(command, *, inputs_only=False, toply=False):
         check_mesh_indices(command, Path(tmp))
         check_ply_inputs(command, Path(tmp))
         check_disk_emission(command, Path(tmp))
-        print('PASS: included mesh indices and fractional emission on CPU and wavefront')
+        check_emitter_hits(command, Path(tmp))
+        print('PASS: included mesh indices, fractional emission and camera hits in eight modes')
         check_deep_traversal(command, Path(tmp))
         check_displacement_normals(command, Path(tmp))
         check_filtered_faces(command, Path(tmp))

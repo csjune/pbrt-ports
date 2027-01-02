@@ -1809,6 +1809,12 @@ public class ImageIOTests
             }
 
             Assert.True(image.Write(path));
+            if (format == "qoi")
+            {
+                // An encoding failure must leave the completed image intact.
+                Image empty = new(PixelFormat.Float, new Point2i(1, 0), ["R", "G", "B"]);
+                Assert.False(empty.Write(path));
+            }
             Image stored = Image.Read(path).image;
             Assert.Equal(image.Resolution(), stored.Resolution());
             ImageChannelDesc rgb = stored.GetChannelDesc(["R", "G", "B"]);
